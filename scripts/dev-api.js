@@ -12,6 +12,8 @@ import { execSync, spawn, spawnSync, execFile } from 'child_process'
 import { fileURLToPath } from 'url'
 import net from 'net'
 import http from 'http'
+import https from 'https'
+import { text as streamText } from 'node:stream/consumers'
 import crypto from 'crypto'
 import { once } from 'events'
 import * as YAML from 'yaml'
@@ -11066,13 +11068,17 @@ function mediaProviderDocs(provider) {
 function inferMediaModelCapabilities(id, label = '') {
   const text = `${id || ''} ${label || ''}`.toLowerCase()
   const caps = []
-  if (text.includes('seedream') || text.includes('gpt-image') || text.includes('dall-e') || text.includes('text-to-image') || text.includes('image-generation') || text.includes('image_generation') || text.includes('t2i')) {
+  if (isH3ImageModel(id) || text.includes('seedream') || text.includes('gpt-image') || text.includes('dall-e') || text.includes('text-to-image') || text.includes('image-generation') || text.includes('image_generation') || text.includes('t2i')) {
     caps.push('image')
   }
   if (text.includes('seedance') || text.includes('sora') || text.includes('text-to-video') || text.includes('image-to-video') || text.includes('video-generation') || text.includes('video_generation') || text.includes('t2v') || text.includes('i2v')) {
     caps.push('video')
   }
   return caps
+}
+
+function isH3ImageModel(model) {
+  return model === 'MiniMax-H3-Image' || model === 'MiniMax-H3-Image-Highspeed'
 }
 
 function isGptImageModel(model = '') {
@@ -11096,6 +11102,11 @@ function buildMediaImagePayload(provider, request) {
   if (isOpenAICompatibleMediaProvider(provider.provider)) {
     const size = normalizeOpenAIImageSize(mediaStr(request, 'size'))
     if (size) payload.size = size
+    if (isH3ImageModel(provider.imageModel)) {
+      if (request.images?.length) throw new Error('H3 image generation accepts text prompts only.')
+      payload.response_format = 'url'
+      return payload
+    }
     if (!isGptImageModel(provider.imageModel)) payload.response_format = 'b64_json'
   } else {
     const size = mediaStr(request, 'size')
@@ -11493,7 +11504,8 @@ async function saveImageOutputs(provider, jobId, response) {
     }
     if (typeof item?.b64_json === 'string') {
       const pure = item.b64_json.includes(',') ? item.b64_json.split(',').pop() : item.b64_json
-      assets.push(writeMediaAssetBytes('image', jobId, i, Buffer.from(pure, 'base64'), 'image/png'))
+      const format = ['jpeg', 'webp'].includes(response.output_format) ? response.output_format : 'png'
+      assets.push(writeMediaAssetBytes('image', jobId, i, Buffer.from(pure, 'base64'), `image/${format}`))
     }
   }
   if (!assets.length) throw new Error('服务商响应中没有可保存的图片 URL 或 base64')
@@ -11587,12 +11599,29 @@ function markMediaJobFailed(jobId, error) {
   }
 }
 
+// A single POST with a deadline covering both headers and body. Native fetch
+// can time out waiting for headers before H3's ten-minute generation window.
+async function postH3Image(url, options, timeoutSeconds) {
+  const transport = new URL(url).protocol === 'https:' ? https : http
+  const req = transport.request(url, {
+    method: 'POST',
+    headers: options.headers,
+    signal: AbortSignal.timeout(Math.max(600, timeoutSeconds) * 1000),
+  })
+  const received = once(req, 'response')
+  req.end(options.body)
+  const [res] = await received
+  return { status: res.statusCode, ok: res.statusCode >= 200 && res.statusCode < 300, text: () => streamText(res) }
+}
+
 async function executeQueuedImageJob(jobId, request) {
   const providerId = mediaStr(request, 'provider')
   const provider = loadMediaProviderConfig(providerId, 'image', mediaStr(request, 'model'))
   const payload = buildMediaImagePayload(provider, request)
   const endpoint = buildMediaApiUrl(provider.baseUrl, '/images/generations')
-  const resp = await fetchWithTimeout(endpoint, {
+  const h3 = isOpenAICompatibleMediaProvider(providerId) && isH3ImageModel(provider.imageModel)
+  const send = h3 ? postH3Image : fetchWithTimeout
+  const resp = await send(endpoint, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${provider.apiKey}`,
@@ -11604,12 +11633,17 @@ async function executeQueuedImageJob(jobId, request) {
   if (!resp.ok) {
     throw new Error(sanitizeProviderError(`HTTP ${resp.status}: ${JSON.stringify(parsed)}`, provider.apiKey))
   }
+  const errors = h3 && Array.isArray(parsed?.data)
+    ? parsed.data.flatMap((item, i) => item?.error ? [`Image ${i + 1}: ${item.error.message || item.error.code || 'Generation failed'}`] : [])
+    : []
+  const warning = sanitizeProviderError(errors.join('\n'), provider.apiKey)
+  if (warning && errors.length === parsed.data.length) throw new Error(warning)
   const assets = await saveImageOutputs(provider, jobId, parsed)
   return updateMediaJob(jobId, entry => {
     entry.request = truncateLargeStrings(payload)
     entry.assets = assets
     entry.rawProviderResponse = truncateLargeStrings(parsed)
-    entry.error = null
+    entry.error = warning || null
     if (entry.status !== 'canceled') {
       entry.status = 'succeeded'
       entry.providerStatus = 'completed'

@@ -83,3 +83,7 @@ Pi 和 OpenCode 的卸载只移除各自受管运行时，保留配置与历史�
 | Pi 无响应或等待确认 | 当前会话审批、后台会话提示、运行日志；断线恢复不自动重复发送任务 |
 
 提交反馈时附面板/引擎版本、部署方式、具体页面、错误文字及脱敏日志。不要附 API Key、Token、Cookie 或完整凭据文件。
+
+## H3 text-to-image in the Media Center
+
+In Media Center settings, select the customizable NewAPI connection. Set the base URL to `https://api.minimax.io/v1` (global) or `https://api.minimax.cn/v1` (China), enter the API key for that region, and set the image model to `MiniMax-H3-Image` or `MiniMax-H3-Image-Highspeed`. Save the settings and submit a text prompt on the image tab. Check the job details if fewer images arrive than requested.
