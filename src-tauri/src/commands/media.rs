@@ -769,7 +769,8 @@ fn provider_docs(provider: &str) -> Value {
 fn infer_model_capabilities(id: &str, label: &str) -> Vec<&'static str> {
     let text = format!("{id} {label}").to_ascii_lowercase();
     let mut caps = Vec::new();
-    if text.contains("seedream")
+    if is_h3_image_model(id)
+        || text.contains("seedream")
         || text.contains("gpt-image")
         || text.contains("dall-e")
         || text.contains("text-to-image")
@@ -881,6 +882,10 @@ fn extract_media_models(value: &Value) -> Vec<Value> {
     result
 }
 
+fn is_h3_image_model(model: &str) -> bool {
+    matches!(model, "MiniMax-H3-Image" | "MiniMax-H3-Image-Highspeed")
+}
+
 fn is_gpt_image_model(model: &str) -> bool {
     model.trim().to_ascii_lowercase().starts_with("gpt-image")
 }
@@ -913,6 +918,10 @@ fn build_image_generation_payload(provider: &MediaProviderConfig, request: &Valu
     if is_openai_compatible_provider(&provider.provider) {
         if let Some(size) = normalize_openai_image_size(str_field(request, "size")) {
             payload["size"] = Value::String(size);
+        }
+        if is_h3_image_model(&provider.image_model) {
+            payload["response_format"] = Value::String("url".into());
+            return payload;
         }
         if !is_gpt_image_model(&provider.image_model) {
             payload["response_format"] = Value::String("b64_json".into());
@@ -1508,7 +1517,12 @@ async fn save_image_outputs(
             let bytes = general_purpose::STANDARD
                 .decode(pure)
                 .map_err(|e| format!("图片 base64 解码失败: {e}"))?;
-            assets.push(write_asset_bytes("image", job_id, idx, &bytes, "image/png", None).await?);
+            let mime = match str_field(response, "output_format") {
+                "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                _ => "image/png",
+            };
+            assets.push(write_asset_bytes("image", job_id, idx, &bytes, mime, None).await?);
         }
     }
     if assets.is_empty() {
@@ -1529,6 +1543,7 @@ fn media_http_client(timeout_seconds: u64) -> Result<reqwest::Client, String> {
     super::build_http_client_no_proxy_no_redirect(
         Duration::from_secs(timeout_seconds),
         Some("ClawPanel Media"),
+        None,
     )
 }
 
@@ -1655,10 +1670,54 @@ pub async fn fetch_media_models(provider: String) -> Result<Value, String> {
     }))
 }
 
+fn h3_image_warning(response: &Value, api_key: &str) -> Result<Option<String>, String> {
+    let Some(items) = response["data"].as_array() else {
+        return Ok(None);
+    };
+    let mut errors = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if let Some(error) = item["error"].as_object() {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.get("code").and_then(Value::as_str))
+                .unwrap_or("Generation failed");
+            errors.push(format!(
+                "Image {}: {}",
+                index + 1,
+                sanitize_provider_error(message, api_key)
+            ));
+        }
+    }
+    if errors.is_empty() {
+        Ok(None)
+    } else if errors.len() == items.len() {
+        Err(errors.join("\n"))
+    } else {
+        Ok(Some(errors.join("\n")))
+    }
+}
+
 async fn execute_queued_image_job(job_id: &str, request: &Value) -> Result<Value, String> {
     let provider_id = str_field(request, "provider").to_string();
     let provider = load_provider_config(&provider_id, "image", str_field(request, "model"))?;
-    let client = media_http_client(provider.timeout_seconds)?;
+    let h3 = is_openai_compatible_provider(&provider.provider)
+        && is_h3_image_model(&provider.image_model);
+    let client = if h3 {
+        if request["images"]
+            .as_array()
+            .is_some_and(|images| !images.is_empty())
+        {
+            return Err("H3 image generation accepts text prompts only.".into());
+        }
+        super::build_http_client_no_proxy_no_redirect(
+            Duration::from_secs(provider.timeout_seconds.max(600)),
+            Some("ClawPanel Media"),
+            Some(reqwest::retry::never()),
+        )?
+    } else {
+        media_http_client(provider.timeout_seconds)?
+    };
     let payload = build_image_generation_payload(&provider, request);
     let endpoint = build_api_url(&provider.base_url, "/images/generations");
     let resp = client
@@ -1678,12 +1737,17 @@ async fn execute_queued_image_job(job_id: &str, request: &Value) -> Result<Value
         let error = sanitize_provider_error(&format!("HTTP {status}: {parsed}"), &provider.api_key);
         return Err(error);
     }
+    let warning = if h3 {
+        h3_image_warning(&parsed, &provider.api_key)?
+    } else {
+        None
+    };
     let assets = save_image_outputs(&client, &provider, job_id, &parsed).await?;
     update_media_job(job_id, |entry| {
         entry["request"] = truncate_large_strings(&payload);
         entry["assets"] = Value::Array(assets.clone());
         entry["rawProviderResponse"] = truncate_large_strings(&parsed);
-        entry["error"] = Value::Null;
+        entry["error"] = json!(warning);
         if str_field(entry, "status") != "canceled" {
             entry["status"] = Value::String("succeeded".into());
             entry["providerStatus"] = Value::String("completed".into());
@@ -2281,6 +2345,46 @@ mod tests {
         assert_eq!(public["providers"]["openai"]["apiKeySaved"], true);
         assert_eq!(public["providers"]["newapi"]["apiKey"], "");
         assert_eq!(public["providers"]["newapi"]["apiKeySaved"], true);
+    }
+
+    #[test]
+    fn h3_uses_regional_image_endpoints_and_reports_failed_items() {
+        for (base_url, model) in [
+            ("https://api.minimax.io/v1", "MiniMax-H3-Image"),
+            ("https://api.minimax.cn/v1", "MiniMax-H3-Image-Highspeed"),
+        ] {
+            let provider = MediaProviderConfig {
+                provider: PROVIDER_NEWAPI.into(),
+                base_url: base_url.into(),
+                api_key: String::new(),
+                image_model: model.into(),
+                video_model: String::new(),
+                timeout_seconds: 30,
+            };
+            let payload = build_image_generation_payload(
+                &provider,
+                &json!({"prompt":"snow", "size":"1024x1024", "count":2}),
+            );
+            assert_eq!(
+                build_api_url(&provider.base_url, "/images/generations"),
+                format!("{base_url}/images/generations")
+            );
+            assert_eq!(
+                payload,
+                json!({"model":model,"prompt":"snow","n":2,"size":"1024x1024","response_format":"url"})
+            );
+            assert_eq!(infer_model_capabilities(model, ""), vec!["image"]);
+        }
+        let error = json!({"error":{"code":"1027", "message":"Image withheld"}});
+        let partial = json!({"data":[{"url":"https://example.org/image.jpg"},error]});
+        assert_eq!(
+            h3_image_warning(&partial, "").unwrap().as_deref(),
+            Some("Image 2: Image withheld")
+        );
+        assert_eq!(
+            h3_image_warning(&json!({"data":[error]}), "").unwrap_err(),
+            "Image 1: Image withheld"
+        );
     }
 
     #[test]
