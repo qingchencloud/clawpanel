@@ -60,6 +60,7 @@ export const PROVIDER_PRESETS = [
   { key: 'xai', label: 'xAI (Grok)', baseUrl: 'https://api.x.ai/v1', api: 'openai-completions', site: 'https://console.x.ai/', desc: 'Elon Musk 旗下 AI，支持 Grok 系列模型' },
   { key: 'groq', label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', api: 'openai-completions', site: 'https://console.groq.com/keys', desc: '超快推理平台，支持 Llama、Mixtral 等开源模型' },
   { key: 'openrouter', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', api: 'openai-completions', site: 'https://openrouter.ai/keys', desc: '模型聚合路由，一个 Key 访问所有主流模型' },
+  { key: 'aimlapi', label: 'AI/ML API', baseUrl: 'https://api.aimlapi.com/v1', api: 'openai-completions', site: 'https://aimlapi.com/app/keys', desc: 'OpenAI 兼容的模型聚合网关，一个 Key 访问 OpenAI、Anthropic、Google、DeepSeek 等模型' },
   { key: 'nvidia', label: 'NVIDIA NIM', baseUrl: 'https://integrate.api.nvidia.com/v1', api: 'openai-completions', site: 'https://build.nvidia.com/models', desc: '英伟达推理平台，支持 Llama、Mistral 等模型' },
   { key: 'ollama', label: 'Ollama (本地)', baseUrl: 'http://127.0.0.1:11434/v1', api: 'openai-completions', site: 'https://ollama.com/' },
 ]
@@ -109,6 +110,13 @@ export const MODEL_PRESETS = {
   groq: [
     { id: 'llama-3.3-70b-versatile', name: 'Llama 3.3 70B', contextWindow: 32768 },
     { id: 'mixtral-8x7b-32768', name: 'Mixtral 8x7B', contextWindow: 32768 },
+  ],
+  // 模型 ID 取自 GET https://api.aimlapi.com/v1/models 中 type=openai/chat-completions 的条目
+  aimlapi: [
+    { id: 'openai/gpt-4o-mini', name: 'GPT-4o Mini', contextWindow: 128000 },
+    { id: 'anthropic/claude-sonnet-5-5', name: 'Claude Sonnet 5.5', contextWindow: 1000000, reasoning: true },
+    { id: 'google/gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash Lite', contextWindow: 1000000, reasoning: true },
+    { id: 'deepseek/deepseek-v4-flash', name: 'DeepSeek V4 Flash', contextWindow: 1000000, reasoning: true },
   ],
   ollama: [
     { id: 'qwen3:32b', name: 'Qwen 3 32B', contextWindow: 32768 },

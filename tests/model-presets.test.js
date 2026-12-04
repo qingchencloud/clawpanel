@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import http from 'node:http'
 
 import * as presets from '../src/lib/model-presets.js'
 
@@ -158,5 +160,97 @@ test('each MODEL_PRESETS group has a matching PROVIDER_PRESETS entry', () => {
   for (const group of Object.keys(MODEL_PRESETS)) {
     assert.ok(providerKeys.has(group),
       `MODEL_PRESETS group "${group}" has no matching PROVIDER_PRESETS entry`)
+  }
+})
+
+// ===== AI/ML API =====
+
+test('PROVIDER_PRESETS contains AI/ML API entry', () => {
+  const aimlapi = PROVIDER_PRESETS.find(p => p.key === 'aimlapi')
+  assert.ok(aimlapi, 'AI/ML API provider preset should exist')
+  assert.equal(aimlapi.label, 'AI/ML API')
+  assert.equal(aimlapi.api, 'openai-completions')
+  assert.ok(aimlapi.site, 'AI/ML API should have a site URL')
+  assert.ok(aimlapi.desc, 'AI/ML API should have a description')
+})
+
+test('AI/ML API preset points only at the exact https host api.aimlapi.com', () => {
+  const aimlapi = PROVIDER_PRESETS.find(p => p.key === 'aimlapi')
+  assert.equal(aimlapi.baseUrl, 'https://api.aimlapi.com/v1')
+  const url = new URL(aimlapi.baseUrl)
+  assert.equal(url.protocol, 'https:')
+  assert.equal(url.hostname, 'api.aimlapi.com')
+  assert.equal(url.port, '')
+  assert.equal(url.username + url.password, '')
+})
+
+test('AI/ML API preset text stays neutral and carries no tracking params', () => {
+  const aimlapi = PROVIDER_PRESETS.find(p => p.key === 'aimlapi')
+  const site = new URL(aimlapi.site)
+  assert.equal(site.hostname, 'aimlapi.com')
+  assert.equal(site.search, '', 'site link must not carry tracking params')
+  assert.doesNotMatch(aimlapi.desc, /最佳|官方推荐|独家|免费|折扣|utm_/i)
+  assert.equal(aimlapi.badge, undefined, 'AI/ML API must not get a recommendation badge')
+})
+
+test('AI/ML API preset does not take the default or a top slot', () => {
+  const keys = PROVIDER_PRESETS.map(p => p.key)
+  assert.equal(keys[0], 'shengsuanyun', 'first preset must stay unchanged')
+  assert.equal(keys.indexOf('aimlapi'), keys.indexOf('openrouter') + 1, 'AI/ML API sits next to OpenRouter')
+  const assistant = fs.readFileSync(new URL('../src/pages/assistant.js', import.meta.url), 'utf8')
+  const top = assistant.match(/const TOP_PRESETS = \[([^\]]*)\]/)
+  assert.ok(top, 'assistant TOP_PRESETS should exist')
+  assert.doesNotMatch(top[1], /aimlapi/)
+})
+
+test('MODEL_PRESETS contains AI/ML API chat models', () => {
+  const models = MODEL_PRESETS.aimlapi
+  assert.ok(Array.isArray(models) && models.length >= 2, 'should have AI/ML API models')
+  assert.equal(models[0].id, 'openai/gpt-4o-mini', 'first model answers the short connectivity test')
+  for (const m of models) {
+    assert.match(m.id, /^[a-z0-9-]+\/[A-Za-z0-9.\-]+$/, `${m.id} should use the vendor/model id form`)
+    assert.ok(typeof m.contextWindow === 'number' && m.contextWindow > 0, `${m.id} should have a positive contextWindow`)
+  }
+})
+
+test('AI/ML API model ids do not collide with other preset groups', () => {
+  const others = new Map()
+  for (const [group, models] of Object.entries(MODEL_PRESETS)) {
+    if (group === 'aimlapi') continue
+    for (const m of models) others.set(m.id, group)
+  }
+  for (const m of MODEL_PRESETS.aimlapi) {
+    assert.equal(others.has(m.id), false, `${m.id} already belongs to ${others.get(m.id)}`)
+  }
+})
+
+test('AI/ML API key is not forwarded when a response redirects to another host', async () => {
+  const aimlapi = PROVIDER_PRESETS.find(p => p.key === 'aimlapi')
+  const basePath = new URL(aimlapi.baseUrl).pathname
+  const seen = []
+  const foreign = http.createServer((req, res) => {
+    seen.push(req.headers.authorization)
+    res.setHeader('Content-Type', 'application/json')
+    res.end('{"data":[]}')
+  })
+  await new Promise(resolve => foreign.listen(0, '127.0.0.1', resolve))
+  const foreignPort = foreign.address().port
+  const upstream = http.createServer((req, res) => {
+    // localhost vs 127.0.0.1: a different origin, like a redirect off api.aimlapi.com
+    res.statusCode = 302
+    res.setHeader('Location', `http://localhost:${foreignPort}${req.url}`)
+    res.end()
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  try {
+    // Same request shape the panel uses for openai-completions presets (list_remote_models)
+    const base = `http://127.0.0.1:${upstream.address().port}${basePath}`
+    const resp = await fetch(`${base}/models`, { headers: { Authorization: 'Bearer test-placeholder' } })
+    assert.equal(resp.status, 200)
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0], undefined, 'Authorization must be dropped on a cross-origin redirect')
+  } finally {
+    upstream.close()
+    foreign.close()
   }
 })
