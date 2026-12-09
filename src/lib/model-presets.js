@@ -94,6 +94,7 @@ export const MODEL_PRESETS = {
   ],
   minimax: [
     { id: 'MiniMax-M3', name: 'MiniMax M3', contextWindow: 524288 },
+    { id: 'MiniMax-M4', name: 'MiniMax M4', contextWindow: 1000000 },
     { id: 'MiniMax-M2.7', name: 'MiniMax M2.7', contextWindow: 1000000 },
     { id: 'MiniMax-M2.7-highspeed', name: 'MiniMax M2.7 Highspeed', contextWindow: 1000000 },
   ],

@@ -128,6 +128,11 @@ test('MiniMax model presets have required fields', () => {
   }
 })
 
+test('MiniMax-M4 is available with its one-million-token context', () => {
+  const m4 = MODEL_PRESETS.minimax.find(model => model.id === 'MiniMax-M4')
+  assert.equal(m4?.contextWindow, 1000000)
+})
+
 test('MiniMax M2.7 models have 1M context window', () => {
   const m27 = MODEL_PRESETS.minimax.find(m => m.id === 'MiniMax-M2.7')
   assert.equal(m27.contextWindow, 1000000)
