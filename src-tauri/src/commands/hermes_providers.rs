@@ -271,6 +271,7 @@ const P_MINIMAX: HermesProvider = HermesProvider {
     models_probe: PROBE_ANTHROPIC,
     models: &[
         "MiniMax-M3",
+        "MiniMax-M4",
         "MiniMax-M2.7",
         "MiniMax-M2.5",
         "MiniMax-M2.1",
@@ -291,6 +292,7 @@ const P_MINIMAX_CN: HermesProvider = HermesProvider {
     models_probe: PROBE_ANTHROPIC,
     models: &[
         "MiniMax-M3",
+        "MiniMax-M4",
         "MiniMax-M2.7",
         "MiniMax-M2.5",
         "MiniMax-M2.1",
@@ -989,6 +991,14 @@ mod tests {
         assert!(get_provider("nous").is_some());
         assert!(get_provider("custom").is_some());
         assert!(get_provider("nonexistent").is_none());
+    }
+
+    #[test]
+    fn minimax_m4_is_available_in_both_api_key_regions() {
+        for id in ["minimax", "minimax-cn"] {
+            assert!(get_provider(id).unwrap().models.contains(&"MiniMax-M4"));
+        }
+        assert_eq!(find_provider_by_model("MiniMax-M4"), None);
     }
 
     #[test]
