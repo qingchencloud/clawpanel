@@ -372,7 +372,7 @@ pub fn build_http_client(
     timeout: Duration,
     user_agent: Option<&str>,
 ) -> Result<reqwest::Client, String> {
-    build_http_client_opt(timeout, user_agent, true, true)
+    build_http_client_opt(timeout, user_agent, true, true, None)
 }
 
 /// 构建模型请求用的 HTTP 客户端
@@ -384,17 +384,18 @@ pub fn build_http_client_no_proxy(
     let use_proxy = read_panel_config_value()
         .and_then(|v| v.get("networkProxy")?.get("proxyModelRequests")?.as_bool())
         .unwrap_or(false);
-    build_http_client_opt(timeout, user_agent, use_proxy, true)
+    build_http_client_opt(timeout, user_agent, use_proxy, true, None)
 }
 
 pub fn build_http_client_no_proxy_no_redirect(
     timeout: Duration,
     user_agent: Option<&str>,
+    retry: Option<reqwest::retry::Builder>,
 ) -> Result<reqwest::Client, String> {
     let use_proxy = read_panel_config_value()
         .and_then(|v| v.get("networkProxy")?.get("proxyModelRequests")?.as_bool())
         .unwrap_or(false);
-    build_http_client_opt(timeout, user_agent, use_proxy, false)
+    build_http_client_opt(timeout, user_agent, use_proxy, false, retry)
 }
 
 fn build_http_client_opt(
@@ -402,12 +403,16 @@ fn build_http_client_opt(
     user_agent: Option<&str>,
     use_proxy: bool,
     follow_redirects: bool,
+    retry: Option<reqwest::retry::Builder>,
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
         .gzip(true)
         .brotli(true)
         .deflate(true);
+    if let Some(policy) = retry {
+        builder = builder.retry(policy);
+    }
     if !follow_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());
     }
