@@ -27,9 +27,9 @@ jobs:
       fail-fast: false
       matrix:
         platform:
-          # macOS Apple Silicon
-          - name: macOS (ARM64)
-            os: macos-15
+          # macOS Intel；Apple Silicon 产物在发布流程交叉编译
+          - name: macOS (x64)
+            os: macos-15-intel
           # Linux x86_64
           - name: Linux (x64)
             os: ubuntu-latest

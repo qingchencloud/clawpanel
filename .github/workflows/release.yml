@@ -131,7 +131,7 @@ jobs:
       matrix:
         platform:
           - name: macOS (Apple Silicon)
-            os: macos-15
+            os: macos-15-intel
             args: --target aarch64-apple-darwin
             rust_target: aarch64-apple-darwin
             artifact: macos-arm64
