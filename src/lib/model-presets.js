@@ -61,6 +61,7 @@ export const PROVIDER_PRESETS = [
   { key: 'groq', label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', api: 'openai-completions', site: 'https://console.groq.com/keys', desc: '超快推理平台，支持 Llama、Mixtral 等开源模型' },
   { key: 'openrouter', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', api: 'openai-completions', site: 'https://openrouter.ai/keys', desc: '模型聚合路由，一个 Key 访问所有主流模型' },
   { key: 'requesty', label: 'Requesty', baseUrl: 'https://router.requesty.ai/v1', api: 'openai-completions', site: 'https://app.requesty.ai/api-keys', desc: 'OpenAI 兼容的模型网关，模型 ID 格式为 厂商/模型，例如 openai/gpt-4o-mini' },
+  { key: 'bf16', label: 'bf16.ai', baseUrl: 'https://api.bf16.ai/v1', api: 'openai-completions', site: 'https://bf16.ai/dashboard/keys', desc: 'OpenAI Chat Completions 兼容的开源模型推理接口，支持通过 /v1/models 获取模型列表，模型 ID 格式为 厂商/模型' },
   { key: 'nvidia', label: 'NVIDIA NIM', baseUrl: 'https://integrate.api.nvidia.com/v1', api: 'openai-completions', site: 'https://build.nvidia.com/models', desc: '英伟达推理平台，支持 Llama、Mistral 等模型' },
   { key: 'ollama', label: 'Ollama (本地)', baseUrl: 'http://127.0.0.1:11434/v1', api: 'openai-completions', site: 'https://ollama.com/' },
 ]
@@ -111,6 +112,15 @@ export const MODEL_PRESETS = {
   groq: [
     { id: 'llama-3.3-70b-versatile', name: 'Llama 3.3 70B', contextWindow: 32768 },
     { id: 'mixtral-8x7b-32768', name: 'Mixtral 8x7B', contextWindow: 32768 },
+  ],
+  bf16: [
+    { id: 'deepseek/deepseek-v4.1-flash-uncensored', name: 'DeepSeek V4.1 Flash (Uncensored)', contextWindow: 1048576, reasoning: true },
+    { id: 'deepseek/deepseek-v4.1-flash-uncensored-fast', name: 'DeepSeek V4.1 Flash Fast (Uncensored)', contextWindow: 1048576, reasoning: true },
+    { id: 'qwen/qwen4-35b-a3b-uncensored', name: 'Qwen4 35B-A3B (Uncensored)', contextWindow: 1048576, reasoning: true },
+    { id: 'zai-org/glm-5.3-flash-uncensored', name: 'GLM-5.3 Flash (Uncensored)', contextWindow: 1048576, reasoning: true },
+    { id: 'zai-org/glm-5.3-uncensored', name: 'GLM-5.3 (Uncensored)', contextWindow: 1048576, reasoning: true },
+    { id: 'moonshotai/kimi-k3.1-pro-uncensored', name: 'Kimi K3.1 Pro (Uncensored)', contextWindow: 1048576, reasoning: true },
+    { id: 'bf16/auto', name: 'BF16 Auto Router', contextWindow: 1048576, reasoning: true },
   ],
   ollama: [
     { id: 'qwen3:32b', name: 'Qwen 3 32B', contextWindow: 32768 },

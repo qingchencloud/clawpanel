@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 
 globalThis.window = { location: { hostname: 'localhost' } }
 const storage = new Map()
@@ -11,6 +14,7 @@ globalThis.localStorage = {
 
 const { api } = await import('../src/lib/tauri-api.js')
 const channels = await import('../src/lib/model-channels.js')
+const hermesProviders = await import('../src/engines/hermes/lib/providers.js')
 const devApi = await import('../scripts/dev-api.js')
 
 const originalApi = {
@@ -264,4 +268,143 @@ test('Requesty 渠道写入独立 provider，Hermes 侧回退到 custom 端点',
   } finally {
     api.hermesListProviders = originalList
   }
+})
+
+test('bf16.ai 渠道支持 BF16_API_KEY 环境变量引用与 OpenClaw SecretRef 同步', async () => {
+  const secretRef = { source: 'env', provider: 'default', id: 'BF16_API_KEY' }
+  const prevEnv = process.env.BF16_API_KEY
+  try {
+    // 未设置 BF16_API_KEY 时，解析与校验必须明确失败
+    delete process.env.BF16_API_KEY
+    assert.throws(() => devApi.resolveModelApiKey('${BF16_API_KEY}'), /BF16_API_KEY/)
+    assert.throws(() => devApi.resolveModelApiKey(secretRef), /BF16_API_KEY/)
+    assert.throws(
+      () => devApi.validateModelProviderEnvRefs({
+        models: {
+          providers: {
+            bf16: {
+              baseUrl: 'https://api.bf16.ai/v1',
+              api: 'openai-completions',
+              apiKey: '${BF16_API_KEY}',
+            },
+          },
+        },
+      }),
+      /BF16_API_KEY/,
+    )
+
+    // 设置 BF16_API_KEY 后，字符串占位与结构化 SecretRef 均可解析
+    process.env.BF16_API_KEY = 'bf16-test-env-key'
+    assert.equal(devApi.resolveModelApiKey('${BF16_API_KEY}'), 'bf16-test-env-key')
+    assert.equal(devApi.resolveModelApiKey(secretRef), 'bf16-test-env-key')
+    assert.doesNotThrow(() => devApi.validateModelProviderEnvRefs({
+      models: {
+        providers: {
+          bf16: {
+            baseUrl: 'https://api.bf16.ai/v1',
+            api: 'openai-completions',
+            apiKey: '${BF16_API_KEY}',
+          },
+        },
+      },
+    }))
+  } finally {
+    if (prevEnv === undefined) delete process.env.BF16_API_KEY
+    else process.env.BF16_API_KEY = prevEnv
+  }
+
+  // OpenClaw 同步写入独立 bf16 provider，并原样保留 BF16_API_KEY SecretRef
+  let written = null
+  api.readOpenclawConfig = async () => written || ({ models: { providers: {} } })
+  api.writeOpenclawConfig = async patch => { written = patch }
+  api.revealModelChannelKey = async () => {
+    throw new Error('SecretRef 同步 OpenClaw 时不应读取明文')
+  }
+
+  const channel = {
+    id: 'bf16-ch',
+    name: 'bf16.ai',
+    presetKey: 'bf16',
+    baseUrl: 'https://api.bf16.ai/v1',
+    apiType: 'openai-completions',
+    apiKeyRef: secretRef,
+    models: [{ id: 'deepseek/deepseek-v4.1-flash-uncensored', name: 'DeepSeek V4.1 Flash (Uncensored)', contextWindow: 1048576 }],
+    defaultModel: 'deepseek/deepseek-v4.1-flash-uncensored',
+  }
+  assert.equal(channels.channelProviderKey(channel), 'bf16')
+
+  const result = await channels.syncChannelToOpenclaw(channel, { setDefault: true })
+  assert.equal(result.verified, true)
+  assert.equal(result.providerKey, 'bf16')
+  assert.equal(written.models.providers.bf16.baseUrl, 'https://api.bf16.ai/v1')
+  assert.equal(written.models.providers.bf16.api, 'openai-completions')
+  assert.deepEqual(written.models.providers.bf16.apiKey, secretRef)
+  assert.equal(written.agents.defaults.model.primary, 'bf16/deepseek/deepseek-v4.1-flash-uncensored')
+
+  // 浏览器助手拒绝直接持久化未展开的 BF16_API_KEY 环境变量占位
+  assert.throws(() => channels.syncChannelToAssistant(channel, '${BF16_API_KEY}'), /环境变量|env/i)
+})
+
+test('bf16.ai 渠道在 Hermes 侧回退到 custom 端点、保留受管键边界且不触发误推断', async () => {
+  const channel = {
+    id: 'bf16-ch',
+    name: 'bf16.ai',
+    presetKey: 'bf16',
+    baseUrl: 'https://api.bf16.ai/v1',
+    apiType: 'openai-completions',
+    models: [{ id: 'deepseek/deepseek-v4.1-flash-uncensored' }],
+    defaultModel: 'deepseek/deepseek-v4.1-flash-uncensored',
+  }
+
+  // Hermes 内核没有原生 bf16 provider：渠道应回退到 custom，且 Base URL 不应误匹配其他厂商
+  const mockProviders = [
+    { id: 'openai-api', authType: 'api_key', baseUrl: 'https://api.openai.com/v1', apiKeyEnvVars: ['OPENAI_API_KEY'] },
+    { id: 'deepseek', authType: 'api_key', baseUrl: 'https://api.deepseek.com/v1', apiKeyEnvVars: ['DEEPSEEK_API_KEY'] },
+    { id: 'openrouter', authType: 'api_key', baseUrl: 'https://openrouter.ai/api/v1', apiKeyEnvVars: ['OPENROUTER_API_KEY'] },
+    { id: 'custom', authType: 'api_key', baseUrl: '', apiKeyEnvVars: ['OPENAI_API_KEY', 'CUSTOM_API_KEY'] },
+  ]
+  assert.equal(hermesProviders.inferProviderByBaseUrl(mockProviders, channel.baseUrl), null)
+
+  const originalList = api.hermesListProviders
+  api.hermesListProviders = async () => mockProviders
+  try {
+    const target = await channels.resolveHermesTarget(channel)
+    assert.equal(target?.id, 'custom')
+  } finally {
+    api.hermesListProviders = originalList
+  }
+
+  // Hermes custom 同步写入 OPENAI_BASE_URL + OPENAI_API_KEY + CUSTOM_API_KEY，不篡改非受管的 BF16_API_KEY
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-bf16-hermes-'))
+  try {
+    fs.writeFileSync(path.join(home, '.env'), 'BF16_API_KEY=keep-user-unmanaged\n')
+    const syncRes = devApi.syncHermesProviderFilesAt(home, {
+      provider: 'custom',
+      apiKey: 'bf16-test-key',
+      baseUrl: channel.baseUrl,
+      model: channel.defaultModel,
+      setDefault: true,
+    })
+    assert.equal(syncRes.verified, true)
+    assert.equal(syncRes.providerId, 'custom')
+    assert.equal(syncRes.envKey, 'OPENAI_API_KEY')
+
+    const envText = fs.readFileSync(path.join(home, '.env'), 'utf8')
+    assert.match(envText, /^OPENAI_API_KEY=bf16-test-key$/m)
+    assert.match(envText, /^CUSTOM_API_KEY=bf16-test-key$/m)
+    assert.match(envText, /^OPENAI_BASE_URL=https:\/\/api\.bf16\.ai\/v1$/m)
+    assert.match(envText, /^BF16_API_KEY=keep-user-unmanaged$/m)
+
+    const yamlText = fs.readFileSync(path.join(home, 'config.yaml'), 'utf8')
+    assert.match(yamlText, /provider: custom/)
+    assert.match(yamlText, /default: deepseek\/deepseek-v4\.1-flash-uncensored/)
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+
+  // 确认 Hermes 受管环境变量列表仍由原生注册表驱动，不含未在内核注册的 BF16_API_KEY
+  const hermesRust = fs.readFileSync(new URL('../src-tauri/src/commands/hermes_providers.rs', import.meta.url), 'utf8')
+  assert.equal(hermesRust.includes('BF16_API_KEY'), false)
+  assert.match(hermesRust, /base_url_env_var:\s*"OPENAI_BASE_URL"/)
+  assert.match(hermesRust, /api_key_env_vars:\s*&\[\s*"OPENAI_API_KEY",\s*"CUSTOM_API_KEY"\s*\]/)
 })
