@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 
 import * as presets from '../src/lib/model-presets.js'
 
@@ -99,6 +100,86 @@ test('Requesty 预设不带静态模型，也不进入赞助或免费推荐位',
   assert.equal(requesty.badge, undefined)
   assert.equal(requesty.sponsored, undefined)
   assert.equal(requesty.hidden, undefined)
+})
+
+test('bf16.ai 预设使用 OpenAI 兼容接口、官方 Key 页面与中性技术文案', () => {
+  const bf16 = PROVIDER_PRESETS.find(p => p.key === 'bf16')
+  assert.ok(bf16, 'bf16.ai provider preset should exist')
+  assert.equal(bf16.label, 'bf16.ai')
+  assert.equal(bf16.baseUrl, 'https://api.bf16.ai/v1')
+  assert.equal(bf16.api, 'openai-completions')
+  assert.equal(bf16.site, 'https://bf16.ai/dashboard/keys')
+  assert.ok(bf16.desc, 'bf16.ai should have a description')
+
+  const baseUrl = new URL(bf16.baseUrl)
+  assert.equal(baseUrl.protocol, 'https:')
+  assert.equal(baseUrl.hostname, 'api.bf16.ai')
+  assert.equal(baseUrl.pathname, '/v1')
+  assert.equal(baseUrl.search, '')
+
+  const siteUrl = new URL(bf16.site)
+  assert.equal(siteUrl.protocol, 'https:')
+  assert.equal(siteUrl.hostname, 'bf16.ai')
+  assert.equal(siteUrl.search, '', 'site URL 不得携带 UTM 或跟踪参数')
+
+  // 文案保持中性，且不夸大未实现的图片/视频/语音生成能力
+  assert.doesNotMatch(bf16.desc, /最佳|官方推荐|独家|免费|折扣|utm_|图片生成|视频生成|语音生成/i)
+})
+
+test('bf16.ai 预设不占默认推荐位、助手常用列表或赞助标记', () => {
+  const bf16 = PROVIDER_PRESETS.find(p => p.key === 'bf16')
+  assert.equal(bf16.badge, undefined)
+  assert.equal(bf16.sponsored, undefined)
+  assert.equal(bf16.hidden, undefined)
+
+  const keys = PROVIDER_PRESETS.map(p => p.key)
+  assert.equal(keys[0], 'shengsuanyun')
+  assert.equal(keys.indexOf('bf16'), keys.indexOf('requesty') + 1)
+
+  const assistantSource = readFileSync(new URL('../src/pages/assistant.js', import.meta.url), 'utf8')
+  const topMatch = assistantSource.match(/const TOP_PRESETS = \[([^\]]*)\]/)
+  assert.ok(topMatch, 'assistant.js 应定义 TOP_PRESETS')
+  assert.doesNotMatch(topMatch[1], /'bf16'|"bf16"/)
+})
+
+test('bf16.ai 静态模型预设有效且不与其他服务商或 Hermes 模型名冲突', () => {
+  const models = MODEL_PRESETS.bf16
+  assert.ok(Array.isArray(models) && models.length >= 6, 'bf16 应包含已核验的静态模型预设')
+  assert.equal(models[0].id, 'deepseek/deepseek-v4.1-flash-uncensored')
+
+  const expectedIds = [
+    'deepseek/deepseek-v4.1-flash-uncensored',
+    'deepseek/deepseek-v4.1-flash-uncensored-fast',
+    'qwen/qwen4-35b-a3b-uncensored',
+    'zai-org/glm-5.3-flash-uncensored',
+    'zai-org/glm-5.3-uncensored',
+    'moonshotai/kimi-k3.1-pro-uncensored',
+    'bf16/auto',
+  ]
+  assert.deepEqual(models.map(m => m.id), expectedIds)
+
+  for (const m of models) {
+    assert.match(m.id, /^[a-z0-9-]+\/[a-z0-9.:-]+$/, `${m.id} 应使用 厂商/模型 格式`)
+    assert.ok(m.name, `${m.id} 缺少显示名`)
+    assert.equal(m.contextWindow, 1048576, `${m.id} 上下文长度应为 1048576`)
+    assert.equal(m.reasoning, true, `${m.id} 应标记支持推理`)
+  }
+
+  // 检查与其他 OpenClaw 预设组无重名，避免破坏模型反查
+  const otherPresetIds = new Map()
+  for (const [group, list] of Object.entries(MODEL_PRESETS)) {
+    if (group === 'bf16') continue
+    for (const m of list) otherPresetIds.set(m.id, group)
+  }
+  for (const m of models) {
+    assert.equal(otherPresetIds.has(m.id), false, `${m.id} 与 ${otherPresetIds.get(m.id)} 静态模型冲突`)
+  }
+
+  // 检查与 Hermes Rust 静态模型目录无重名，避免影响 find_provider_by_model
+  const hermesRust = readFileSync(new URL('../src-tauri/src/commands/hermes_providers.rs', import.meta.url), 'utf8')
+  for (const m of models) {
+    assert.equal(hermesRust.includes(`"${m.id}"`), false, `${m.id} 与 Hermes 静态模型目录冲突`)
+  }
 })
 
 test('all provider presets have required fields', () => {
