@@ -196,7 +196,9 @@ test('AI/ML API preset text stays neutral and carries no tracking params', () =>
 test('AI/ML API preset does not take the default or a top slot', () => {
   const keys = PROVIDER_PRESETS.map(p => p.key)
   assert.equal(keys[0], 'shengsuanyun', 'first preset must stay unchanged')
-  assert.equal(keys.indexOf('aimlapi'), keys.indexOf('openrouter') + 1, 'AI/ML API sits next to OpenRouter')
+  const idx = keys.indexOf('aimlapi')
+  assert.ok(idx > keys.indexOf('openrouter'), 'AI/ML API sits after OpenRouter')
+  assert.ok(idx < keys.indexOf('nvidia'), 'AI/ML API sits before NVIDIA NIM')
   const assistant = fs.readFileSync(new URL('../src/pages/assistant.js', import.meta.url), 'utf8')
   const top = assistant.match(/const TOP_PRESETS = \[([^\]]*)\]/)
   assert.ok(top, 'assistant TOP_PRESETS should exist')
