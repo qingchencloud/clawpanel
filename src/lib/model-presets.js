@@ -60,6 +60,7 @@ export const PROVIDER_PRESETS = [
   { key: 'xai', label: 'xAI (Grok)', baseUrl: 'https://api.x.ai/v1', api: 'openai-completions', site: 'https://console.x.ai/', desc: 'Elon Musk 旗下 AI，支持 Grok 系列模型' },
   { key: 'groq', label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', api: 'openai-completions', site: 'https://console.groq.com/keys', desc: '超快推理平台，支持 Llama、Mixtral 等开源模型' },
   { key: 'openrouter', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', api: 'openai-completions', site: 'https://openrouter.ai/keys', desc: '模型聚合路由，一个 Key 访问所有主流模型' },
+  { key: 'requesty', label: 'Requesty', baseUrl: 'https://router.requesty.ai/v1', api: 'openai-completions', site: 'https://app.requesty.ai/api-keys', desc: 'OpenAI 兼容的模型网关，模型 ID 格式为 厂商/模型，例如 openai/gpt-4o-mini' },
   { key: 'aimlapi', label: 'AI/ML API', baseUrl: 'https://api.aimlapi.com/v1', api: 'openai-completions', site: 'https://aimlapi.com/app/keys', desc: 'OpenAI 兼容的模型聚合网关，一个 Key 访问 OpenAI、Anthropic、Google、DeepSeek 等模型' },
   { key: 'nvidia', label: 'NVIDIA NIM', baseUrl: 'https://integrate.api.nvidia.com/v1', api: 'openai-completions', site: 'https://build.nvidia.com/models', desc: '英伟达推理平台，支持 Llama、Mistral 等模型' },
   { key: 'ollama', label: 'Ollama (本地)', baseUrl: 'http://127.0.0.1:11434/v1', api: 'openai-completions', site: 'https://ollama.com/' },
@@ -95,6 +96,7 @@ export const MODEL_PRESETS = {
   ],
   minimax: [
     { id: 'MiniMax-M3', name: 'MiniMax M3', contextWindow: 524288 },
+    { id: 'MiniMax-M4', name: 'MiniMax M4', contextWindow: 1000000 },
     { id: 'MiniMax-M2.7', name: 'MiniMax M2.7', contextWindow: 1000000 },
     { id: 'MiniMax-M2.7-highspeed', name: 'MiniMax M2.7 Highspeed', contextWindow: 1000000 },
   ],
