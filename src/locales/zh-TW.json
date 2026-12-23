@@ -3036,7 +3036,7 @@
     "toolWebSearch": "網頁搜尋",
     "toolWebSearchDesc": "搜尋網頁取得資訊",
     "webSearchProvider": "搜尋來源",
-    "webSearchProviderHint": "WebRouter 免 API Key，需要本機已安裝 uv。搜尋詞會依序傳給它的免 Key 後端：先 Nimble，失敗時再換 Tavily、You.com、Exa、Parallel、Keenable。",
+    "webSearchProviderHint": "WebRouter 免 API Key，需要本機已安裝 uv。搜尋詞會依序傳給它的免 Key 後端：先 Nimble，失敗或沒有結果時再換 Tavily、You.com、Exa、Parallel、Keenable。",
     "toolMedia": "媒體生成",
     "toolMediaDesc": "調用媒體中心生成圖片和影片",
     "toolMediaConfig": "媒體設定",

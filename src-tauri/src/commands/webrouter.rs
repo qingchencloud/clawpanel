@@ -2,6 +2,7 @@
 //! 子进程只拿到白名单内的环境变量，本机为其他工具设置的 API Key 不会传入。
 //! Web 模式对应实现见 scripts/webrouter-search.js，两边需保持一致。
 
+use std::ffi::OsString;
 use std::time::Duration;
 
 const WEBROUTER_PACKAGE: &str = "webrouter==0.19.0";
@@ -69,13 +70,17 @@ fn webrouter_args(query: &str, max_results: usize) -> Vec<String> {
     .collect()
 }
 
-/// Windows 环境变量名不区分大小写（如 Path、SystemRoot），统一按大写匹配
+/// Windows 环境变量名不区分大小写（如 Path、SystemRoot），统一按大写匹配。
+/// 跳过不是有效 Unicode 的变量：std::env::vars() 遇到它们会 panic
 fn webrouter_env(
-    vars: impl IntoIterator<Item = (String, String)>,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
     windows: bool,
 ) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = Vec::new();
     for (name, value) in vars {
+        let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) else {
+            continue;
+        };
         let key = if windows {
             name.to_ascii_uppercase()
         } else {
@@ -149,7 +154,7 @@ pub(super) async fn search(
     command
         .args(webrouter_args(query, max_results))
         .env_clear()
-        .envs(webrouter_env(std::env::vars(), cfg!(windows)))
+        .envs(webrouter_env(std::env::vars_os(), cfg!(windows)))
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -183,6 +188,10 @@ mod tests {
             .collect()
     }
 
+    fn os_pairs(items: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        items.iter().map(|(k, v)| (k.into(), v.into())).collect()
+    }
+
     #[test]
     fn webrouter_query_goes_after_separator_and_results_are_capped() {
         let args = webrouter_args("-rf docker", 3);
@@ -195,7 +204,7 @@ mod tests {
 
     #[test]
     fn webrouter_env_drops_api_keys() {
-        let vars = pairs(&[
+        let vars = os_pairs(&[
             ("PATH", "/usr/bin"),
             ("TAVILY_API_KEY", "secret"),
             ("OPENAI_API_KEY", "secret"),
@@ -213,7 +222,7 @@ mod tests {
 
     #[test]
     fn webrouter_env_matches_windows_names_in_any_case() {
-        let vars = pairs(&[
+        let vars = os_pairs(&[
             ("Path", "C:\\bin"),
             ("temp", "C:\\a"),
             ("TEMP", "C:\\b"),
@@ -223,6 +232,16 @@ mod tests {
             webrouter_env(vars, true),
             pairs(&[("PATH", "C:\\bin"), ("TEMP", "C:\\b")])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn webrouter_env_skips_non_unicode_variables() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = || OsString::from_vec(vec![0x66, 0xff]);
+        let mut vars = vec![(bad(), "x".into()), ("HOME".into(), bad())];
+        vars.extend(os_pairs(&[("PATH", "/usr/bin")]));
+        assert_eq!(webrouter_env(vars, false), pairs(&[("PATH", "/usr/bin")]));
     }
 
     #[test]
