@@ -3035,6 +3035,8 @@
     "toolProcessList": "进程列表",
     "toolWebSearch": "网页搜索",
     "toolWebSearchDesc": "搜索网页获取信息",
+    "webSearchProvider": "搜索来源",
+    "webSearchProviderHint": "WebRouter 免 API Key，需要本机已安装 uv。搜索词会依次发给它的免 Key 后端：先 Nimble，失败时再换 Tavily、You.com、Exa、Parallel、Keenable。",
     "toolMedia": "媒体生成",
     "toolMediaDesc": "调用媒体中心生成图片和视频",
     "toolMediaConfig": "媒体配置",

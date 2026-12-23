@@ -3236,7 +3236,7 @@ async function executeTool(name, args = {}) {
     case 'ask_user':
       return await showAskUserCard(args)
     case 'web_search':
-      return await api.assistantWebSearch(args.query, args.max_results)
+      return await api.assistantWebSearch(args.query, args.max_results, _config.webSearchProvider)
     case 'fetch_url':
       return await api.assistantFetchUrl(args.url)
     case 'get_media_config':
@@ -4209,6 +4209,14 @@ function showSettings() {
             <input type="checkbox" id="ast-tool-websearch" ${c.tools?.webSearch !== false ? 'checked' : ''}>
             <span class="ast-switch-track"></span>
           </label>
+          <div class="form-group" style="margin:4px 0 10px">
+            <label class="form-label" for="ast-websearch-provider">${t('assistant.webSearchProvider')}</label>
+            <select class="form-input" id="ast-websearch-provider" style="width:100%">
+              <option value="duckduckgo" ${c.webSearchProvider !== 'webrouter' ? 'selected' : ''}>DuckDuckGo</option>
+              <option value="webrouter" ${c.webSearchProvider === 'webrouter' ? 'selected' : ''}>WebRouter</option>
+            </select>
+            <div class="form-hint">${t('assistant.webSearchProviderHint')}</div>
+          </div>
           <label class="ast-switch-row">
             <span>${t('assistant.toolMedia')} <span style="color:var(--text-tertiary);font-size:11px">— ${t('assistant.toolMediaDesc')}</span></span>
             <input type="checkbox" id="ast-tool-media" ${c.tools?.media === true ? 'checked' : ''}>
@@ -5006,6 +5014,7 @@ function showSettings() {
     _config.tools.terminal = overlay.querySelector('#ast-tool-terminal').checked
     _config.tools.fileOps = overlay.querySelector('#ast-tool-fileops').checked
     _config.tools.webSearch = overlay.querySelector('#ast-tool-websearch').checked
+    _config.webSearchProvider = overlay.querySelector('#ast-websearch-provider').value
     _config.tools.media = overlay.querySelector('#ast-tool-media').checked
     _config.autoRounds = parseInt(overlay.querySelector('#ast-auto-rounds').value, 10) || 0
     // 灵魂来源

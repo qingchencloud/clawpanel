@@ -3109,6 +3109,14 @@ async fn run_install_command_streaming(
     Ok((status, format!("{stderr_text}\n{stdout_text}")))
 }
 
+/// 让其他命令复用 ClawPanel 管理的 uv：增强 PATH、便携目录与 PyPI 镜像
+pub(super) fn apply_uv_runtime_env(cmd: &mut tokio::process::Command) {
+    apply_hermes_runtime_env_tokio(cmd, &hermes_enhanced_path());
+    if let Some(mirror) = pypi_mirror_url() {
+        cmd.env("UV_DEFAULT_INDEX", mirror);
+    }
+}
+
 /// 获取 PyPI 镜像 URL（如果配置了的话）
 fn pypi_mirror_url() -> Option<String> {
     super::read_panel_config_value()
