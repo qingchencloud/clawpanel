@@ -3035,6 +3035,8 @@
     "toolProcessList": "Process list",
     "toolWebSearch": "Web search",
     "toolWebSearchDesc": "Search the web for information",
+    "webSearchProvider": "Search source",
+    "webSearchProviderHint": "WebRouter needs no API key, only uv on this machine. Queries go to its keyless backends in turn: Nimble first, then Tavily, You.com, Exa, Parallel and Keenable if one fails or returns nothing.",
     "toolMedia": "メディア生成",
     "toolMediaDesc": "メディアセンターで画像と動画を生成",
     "toolMediaConfig": "Media config",

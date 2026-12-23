@@ -595,7 +595,7 @@ export const api = {
   assistantSystemInfo: () => invoke('assistant_system_info'),
   assistantListProcesses: (filter) => invoke('assistant_list_processes', { filter: filter || null }),
   assistantCheckPort: (port) => invoke('assistant_check_port', { port }),
-  assistantWebSearch: (query, maxResults) => invoke('assistant_web_search', { query, max_results: maxResults || 5 }),
+  assistantWebSearch: (query, maxResults, provider) => invoke('assistant_web_search', { query, max_results: maxResults || 5, provider: provider || null }),
   assistantFetchUrl: (url) => invoke('assistant_fetch_url', { url }),
 
   // Skills 管理

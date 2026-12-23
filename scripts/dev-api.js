@@ -23,6 +23,7 @@ import { channelPluginStatusAt, channelPluginStatusFromInventory, installChannel
 import { buildWeixinCompatibilityStatus, resolveWeixinInstallVersion } from './weixin-compat.js'
 import * as skillhubSdk from './lib/skillhub-sdk.js'
 import { createBackgroundJobQueue } from './media-background-queue.js'
+import { searchWebRouter } from './webrouter-search.js'
 import { normalizeModelApiType } from '../src/lib/model-presets.js'
 import {
   OPENCLAW_PROTOCOL_PREFERRED_RANGE,
@@ -358,6 +359,15 @@ export function independentRuntimePath() {
   extra.push(path.join(home, '.local', 'bin'), path.join(home, '.cargo', 'bin'))
   if (!isWindows) extra.push('/usr/local/bin', '/usr/bin', '/bin')
   return [...extra, process.env.PATH || ''].filter(Boolean).join(path.delimiter)
+}
+
+function formatSearchResults(query, results) {
+  if (results.length === 0) return `搜索「${query}」未找到相关结果。`
+  let output = `搜索「${query}」找到 ${results.length} 条结果：\n\n`
+  results.forEach((r, i) => {
+    output += `${i + 1}. **${r.title}**\n   ${r.url}\n   ${r.snippet}\n\n`
+  })
+  return output
 }
 
 function hermesEnhancedPath() {
@@ -16779,8 +16789,20 @@ const handlers = {
 
   // === AI 助手联网搜索工具 ===
 
-  async assistant_web_search({ query, max_results = 5 }) {
+  async assistant_web_search({ query, max_results = 5, provider }) {
     if (!query) throw new Error('搜索关键词不能为空')
+    if (provider === 'webrouter') {
+      try {
+        const { networkProxy, pypiMirror } = readPanelConfig()
+        return formatSearchResults(query, await searchWebRouter(query, max_results, {
+          path: hermesEnhancedPath(),
+          proxyUrl: typeof networkProxy === 'string' ? networkProxy : networkProxy?.url,
+          pypiMirror,
+        }))
+      } catch (err) {
+        return `搜索失败: ${err.message}。`
+      }
+    }
     try {
       // 使用 DuckDuckGo HTML 搜索
       const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`
@@ -16822,15 +16844,7 @@ const handlers = {
         }
       }
 
-      if (results.length === 0) {
-        return `搜索「${query}」未找到相关结果。`
-      }
-
-      let output = `搜索「${query}」找到 ${results.length} 条结果：\n\n`
-      results.forEach((r, i) => {
-        output += `${i + 1}. **${r.title}**\n   ${r.url}\n   ${r.snippet}\n\n`
-      })
-      return output
+      return formatSearchResults(query, results)
     } catch (err) {
       return `搜索失败: ${err.message}。请检查网络连接。`
     }

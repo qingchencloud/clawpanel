@@ -370,13 +370,36 @@ async fn get_port_process(port: u16) -> String {
     }
 }
 
-/// 联网搜索（DuckDuckGo HTML）
+/// 把搜索结果（标题、链接、摘要）整理成返回给模型的文本
+fn format_search_results(query: &str, results: &[(String, String, String)]) -> String {
+    if results.is_empty() {
+        return format!("搜索「{}」未找到相关结果。", query);
+    }
+    let mut output = format!("搜索「{}」找到 {} 条结果：\n\n", query, results.len());
+    for (i, (title, url, snippet)) in results.iter().enumerate() {
+        output.push_str(&format!(
+            "{}. **{}**\n   {}\n   {}\n\n",
+            i + 1,
+            title,
+            url,
+            snippet
+        ));
+    }
+    output
+}
+
+/// 联网搜索（默认 DuckDuckGo HTML，可在助手设置中改用 WebRouter）
 #[tauri::command]
 pub async fn assistant_web_search(
     query: String,
     max_results: Option<usize>,
+    provider: Option<String>,
 ) -> Result<String, String> {
     let max = max_results.unwrap_or(5);
+    if provider.as_deref() == Some("webrouter") {
+        let results = super::webrouter::search(&query, max).await?;
+        return Ok(format_search_results(&query, &results));
+    }
     let url = format!(
         "https://html.duckduckgo.com/html/?q={}",
         urlencoding::encode(&query)
@@ -429,21 +452,7 @@ pub async fn assistant_web_search(
         }
     }
 
-    if results.is_empty() {
-        return Ok(format!("搜索「{}」未找到相关结果。", query));
-    }
-
-    let mut output = format!("搜索「{}」找到 {} 条结果：\n\n", query, results.len());
-    for (i, (title, url, snippet)) in results.iter().enumerate() {
-        output.push_str(&format!(
-            "{}. **{}**\n   {}\n   {}\n\n",
-            i + 1,
-            title,
-            url,
-            snippet
-        ));
-    }
-    Ok(output)
+    Ok(format_search_results(&query, &results))
 }
 
 /// 抓取 URL 内容（通过 Jina Reader API）
