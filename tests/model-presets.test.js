@@ -101,6 +101,24 @@ test('Requesty 预设不带静态模型，也不进入赞助或免费推荐位',
   assert.equal(requesty.hidden, undefined)
 })
 
+test('MartLLM 预设使用 OpenAI 兼容接口与 Key 页面', () => {
+  const martllm = PROVIDER_PRESETS.find(p => p.key === 'martllm')
+  assert.ok(martllm, 'MartLLM provider preset should exist')
+  assert.equal(martllm.label, 'MartLLM')
+  assert.equal(martllm.baseUrl, 'https://api.martllm.com/v1')
+  assert.equal(martllm.api, 'openai-completions')
+  assert.equal(martllm.site, 'https://martllm.com/dashboard/keys')
+  assert.ok(!/[?&](ref|utm_)/.test(martllm.site), 'Key page link carries no tracking parameters')
+})
+
+test('MartLLM 预设不带静态模型，也不进入赞助或免费推荐位', () => {
+  const martllm = PROVIDER_PRESETS.find(p => p.key === 'martllm')
+  assert.equal(MODEL_PRESETS.martllm, undefined)
+  assert.equal(martllm.badge, undefined)
+  assert.equal(martllm.sponsored, undefined)
+  assert.equal(martllm.hidden, undefined)
+})
+
 test('all provider presets have required fields', () => {
   for (const p of PROVIDER_PRESETS) {
     assert.ok(p.key, `preset missing key`)
