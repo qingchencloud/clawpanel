@@ -61,7 +61,7 @@ export const PROVIDER_PRESETS = [
   { key: 'groq', label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', api: 'openai-completions', site: 'https://console.groq.com/keys', desc: '超快推理平台，支持 Llama、Mixtral 等开源模型' },
   { key: 'openrouter', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', api: 'openai-completions', site: 'https://openrouter.ai/keys', desc: '模型聚合路由，一个 Key 访问所有主流模型' },
   { key: 'requesty', label: 'Requesty', baseUrl: 'https://router.requesty.ai/v1', api: 'openai-completions', site: 'https://app.requesty.ai/api-keys', desc: 'OpenAI 兼容的模型网关，模型 ID 格式为 厂商/模型，例如 openai/gpt-4o-mini' },
-  { key: 'martllm', label: 'MartLLM', baseUrl: 'https://api.martllm.com/v1', api: 'openai-completions', site: 'https://martllm.com/dashboard/keys', desc: 'OpenAI 兼容的模型网关，模型 ID 格式为 厂商/模型，例如 anthropic/claude-sonnet-5.6' },
+  { key: 'martllm', label: 'MartLLM', baseUrl: 'https://api.martllm.com/v1', api: 'openai-completions', site: 'https://martllm.com/dashboard/keys', desc: 'OpenAI 兼容的模型网关，模型 ID 格式为 厂商/模型，例如 deepseek/deepseek-v4.1-flash' },
   { key: 'nvidia', label: 'NVIDIA NIM', baseUrl: 'https://integrate.api.nvidia.com/v1', api: 'openai-completions', site: 'https://build.nvidia.com/models', desc: '英伟达推理平台，支持 Llama、Mistral 等模型' },
   { key: 'ollama', label: 'Ollama (本地)', baseUrl: 'http://127.0.0.1:11434/v1', api: 'openai-completions', site: 'https://ollama.com/' },
 ]
