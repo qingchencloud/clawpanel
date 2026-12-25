@@ -265,3 +265,23 @@ test('Requesty 渠道写入独立 provider，Hermes 侧回退到 custom 端点',
     api.hermesListProviders = originalList
   }
 })
+
+test('MartLLM 渠道写入独立 provider，Hermes 侧回退到 custom 端点', async () => {
+  const channel = {
+    id: 'ml', name: 'MartLLM', presetKey: 'martllm', baseUrl: 'https://api.martllm.com/v1',
+    apiType: 'openai-completions', models: [{ id: 'deepseek/deepseek-v4.1-flash' }], defaultModel: 'deepseek/deepseek-v4.1-flash',
+  }
+  assert.equal(channels.channelProviderKey(channel), 'martllm')
+
+  // Hermes 内核没有原生 martllm provider，应走 custom（OPENAI_BASE_URL + OPENAI_API_KEY）
+  const originalList = api.hermesListProviders
+  api.hermesListProviders = async () => [
+    { id: 'custom', authType: 'api_key', apiKeyEnvVars: ['OPENAI_API_KEY', 'CUSTOM_API_KEY'] },
+  ]
+  try {
+    const target = await channels.resolveHermesTarget(channel)
+    assert.equal(target?.id, 'custom')
+  } finally {
+    api.hermesListProviders = originalList
+  }
+})
