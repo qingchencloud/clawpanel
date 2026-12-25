@@ -101,6 +101,24 @@ test('Requesty 预设不带静态模型，也不进入赞助或免费推荐位',
   assert.equal(requesty.hidden, undefined)
 })
 
+test('TrustedRouter 预设使用 OpenAI 兼容接口与官方 Key 页面', () => {
+  const trustedrouter = PROVIDER_PRESETS.find(p => p.key === 'trustedrouter')
+  assert.ok(trustedrouter, 'TrustedRouter provider preset should exist')
+  assert.equal(trustedrouter.label, 'TrustedRouter')
+  assert.equal(trustedrouter.baseUrl, 'https://api.trustedrouter.com/v1')
+  assert.equal(trustedrouter.api, 'openai-completions')
+  assert.equal(trustedrouter.site, 'https://trustedrouter.com/console/api-keys')
+  assert.ok(trustedrouter.desc, 'TrustedRouter should have a description')
+})
+
+test('TrustedRouter 预设不带静态模型，也不进入赞助或免费推荐位', () => {
+  const trustedrouter = PROVIDER_PRESETS.find(p => p.key === 'trustedrouter')
+  assert.equal(MODEL_PRESETS.trustedrouter, undefined)
+  assert.equal(trustedrouter.badge, undefined)
+  assert.equal(trustedrouter.sponsored, undefined)
+  assert.equal(trustedrouter.hidden, undefined)
+})
+
 test('all provider presets have required fields', () => {
   for (const p of PROVIDER_PRESETS) {
     assert.ok(p.key, `preset missing key`)
