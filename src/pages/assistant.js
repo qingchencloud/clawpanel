@@ -2981,7 +2981,9 @@ async function callResponsesAPI(base, messages, onChunk, tools = []) {
   await readSSEStream(resp, json => {
     const error = json.error || json.response?.error
     if (error || json.type === 'error') streamError = error?.message || json.message || error
-    const delta = json.type === 'response.output_text.delta' ? json.delta : json.choices?.[0]?.delta?.content
+    const delta = json.type === 'response.output_text.delta' || json.type === 'response.refusal.delta'
+      ? json.delta
+      : json.choices?.[0]?.delta?.content
     if (delta) onChunk(delta)
   }, _abortController?.signal)
   if (streamError) throw new Error(enhanceModelCallError(streamError))

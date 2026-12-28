@@ -54,6 +54,22 @@ test('显式 Responses 单次流式请求，末帧无换行也保留', async t =
   assert.deepEqual(body.input, messages)
 })
 
+test('Responses 仅返回拒答时逐段显示，不重复已完成的内容', async t => {
+  assistant.setup(config)
+  const events = [
+    { type: 'response.refusal.delta', delta: '无法' },
+    { type: 'response.refusal.delta', delta: '回答。' },
+    { type: 'response.refusal.done', refusal: '无法回答。' },
+  ]
+  t.mock.method(globalThis, 'fetch', async () => new Response(
+    events.map(event => 'data: ' + JSON.stringify(event)).join('\n\n'),
+    { headers: { 'Content-Type': 'text/event-stream' } },
+  ))
+  const chunks = []
+  await assistant.callAI(messages, text => chunks.push(text))
+  assert.deepEqual(chunks, ['无法', '回答。'])
+})
+
 test('Responses 同轮多个工具逐个审批，回放所有输出并按 call_id 回传结果', async t => {
   const confirm = t.mock.fn(async () => false)
   assistant.setup({ ...config, tools: { terminal: true } }, confirm)
