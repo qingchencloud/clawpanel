@@ -15,6 +15,8 @@ import {
   isSupportedModelApiType,
   modelApiTypeOptions,
   normalizeModelApiType,
+  providerPresetRequiresApiKey,
+  providerOriginChanged,
 } from '../lib/model-presets.js'
 import { t } from '../lib/i18n.js'
 import { scheduleGatewayRestart, fireRestartNow, cancelPendingRestart, onRestartState } from '../lib/gateway-restart-queue.js'
@@ -1304,7 +1306,7 @@ function addProvider(page, state) {
       <div class="form-group">
         <label class="form-label">${t('models.apiKey')}</label>
         <input class="form-input" data-name="apiKey" placeholder="${t('models.apiKeyPlaceholder')}">
-        <div class="form-hint">${t('models.apiKeyHint')}</div>
+        <div class="form-hint" data-hint="apiKey">${t('models.apiKeyHint')}</div>
       </div>
       <div class="form-group">
         <label class="form-label">${t('models.apiType')}</label>
@@ -1329,8 +1331,13 @@ function addProvider(page, state) {
       const preset = PROVIDER_PRESETS.find(p => p.key === btn.dataset.preset)
       if (!preset) return
       overlay.querySelector('[data-name="key"]').value = preset.key
-      overlay.querySelector('[data-name="baseUrl"]').value = preset.baseUrl
+      const baseInput = overlay.querySelector('[data-name="baseUrl"]')
+      if (providerOriginChanged(baseInput.value, preset.baseUrl)) overlay.querySelector('[data-name="apiKey"]').value = ''
+      baseInput.value = preset.baseUrl
       overlay.querySelector('[data-name="api"]').value = preset.api
+      overlay.querySelector('[data-hint="apiKey"]').textContent = t(
+        preset.requiresApiKey ? 'engine.configApiKeyRequired' : 'models.apiKeyHint'
+      )
       // 高亮选中的预设
       overlay.querySelectorAll('.preset-btn').forEach(b => b.style.opacity = '0.5')
       btn.style.opacity = '1'
@@ -1600,6 +1607,15 @@ function handleSelectAll(section) {
   if (batchDelBtn) batchDelBtn.disabled = allChecked
 }
 
+function providerCanConnect(providerKey, provider) {
+  if (!providerPresetRequiresApiKey({ key: providerKey, baseUrl: provider?.baseUrl })) return true
+  const apiKey = provider?.apiKey
+  const hasKey = apiKey && (typeof apiKey === 'object' || String(apiKey).trim())
+  if (hasKey) return true
+  toast(t('modelChannels.fetchNeedInput'), 'warning')
+  return false
+}
+
 // 批量删除选中的模型
 async function handleBatchDelete(section, page, state, providerKey) {
   const checked = [...section.querySelectorAll('.model-checkbox:checked')]
@@ -1639,6 +1655,7 @@ async function handleBatchTest(section, state, providerKey) {
   }
 
   const provider = state.config.models.providers[providerKey]
+  if (!providerCanConnect(providerKey, provider)) return
   const checked = [...section.querySelectorAll('.model-checkbox:checked')]
   const ids = checked.length
     ? checked.map(cb => cb.dataset.modelId)
@@ -1721,6 +1738,7 @@ async function handleBatchTest(section, state, providerKey) {
 // 从服务商远程获取模型列表
 async function fetchRemoteModels(btn, page, state, providerKey) {
   const provider = state.config.models.providers[providerKey]
+  if (!providerCanConnect(providerKey, provider)) return
   btn.disabled = true
   btn.textContent = t('models.fetchingModels')
 
@@ -1829,6 +1847,7 @@ async function fetchRemoteModels(btn, page, state, providerKey) {
 // 测试模型连通性(记录耗时和状态)
 async function testModel(btn, state, providerKey, idx) {
   const provider = state.config.models.providers[providerKey]
+  if (!providerCanConnect(providerKey, provider)) return
   const model = provider.models[idx]
   const modelId = typeof model === 'string' ? model : model.id
 

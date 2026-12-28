@@ -38,7 +38,7 @@ export const HERMES_TARGET_MAP = {
 
 /** 晴辰助手支持的 apiType 族（见 assistant.js normalizeApiType） */
 export const ASSISTANT_SUPPORTED_API_TYPES = [
-  'openai-completions', 'anthropic-messages', 'google-generative-ai', 'ollama',
+  'openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai', 'ollama',
 ]
 
 const DSH_SUPPORTED_API_TYPES = new Set([

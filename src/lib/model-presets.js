@@ -61,9 +61,24 @@ export const PROVIDER_PRESETS = [
   { key: 'groq', label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', api: 'openai-completions', site: 'https://console.groq.com/keys', desc: '超快推理平台，支持 Llama、Mixtral 等开源模型' },
   { key: 'openrouter', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', api: 'openai-completions', site: 'https://openrouter.ai/keys', desc: '模型聚合路由，一个 Key 访问所有主流模型' },
   { key: 'requesty', label: 'Requesty', baseUrl: 'https://router.requesty.ai/v1', api: 'openai-completions', site: 'https://app.requesty.ai/api-keys', desc: 'OpenAI 兼容的模型网关，模型 ID 格式为 厂商/模型，例如 openai/gpt-4o-mini' },
+  { key: 'xindu', label: 'Xindu', baseUrl: 'https://xindu.xyz/v1', api: 'openai-responses', site: 'https://xindu.xyz', desc: 'OpenAI Responses 兼容的模型网关，模型列表使用 API Key 动态获取', requiresApiKey: true },
   { key: 'nvidia', label: 'NVIDIA NIM', baseUrl: 'https://integrate.api.nvidia.com/v1', api: 'openai-completions', site: 'https://build.nvidia.com/models', desc: '英伟达推理平台，支持 Llama、Mistral 等模型' },
   { key: 'ollama', label: 'Ollama (本地)', baseUrl: 'http://127.0.0.1:11434/v1', api: 'openai-completions', site: 'https://ollama.com/' },
 ]
+
+function providerOrigin(value) {
+  try { return new URL(value).origin } catch { return '' }
+}
+
+export function providerOriginChanged(previous, next) {
+  return Boolean(previous) && providerOrigin(previous) !== providerOrigin(next)
+}
+
+export function providerPresetRequiresApiKey({ key, baseUrl } = {}) {
+  const origin = providerOrigin(baseUrl)
+  return PROVIDER_PRESETS.some(preset => preset.requiresApiKey
+    && (preset.key === key || (origin && providerOrigin(preset.baseUrl) === origin)))
+}
 
 // 胜算云服务商配置
 export const SHENGSUANYUN = {

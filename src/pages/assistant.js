@@ -13,7 +13,11 @@ import { icon, statusIcon } from '../lib/icons.js'
 import {
   PROVIDER_PRESETS,
   API_TYPES as SHARED_API_TYPES,
+  normalizeModelApiType,
+  providerPresetRequiresApiKey,
+  providerOriginChanged,
 } from '../lib/model-presets.js'
+import { ASSISTANT_SUPPORTED_API_TYPES } from '../lib/model-channels.js'
 import { t } from '../lib/i18n.js'
 import { getActiveEngineId } from '../lib/engine-manager.js'
 import { enhanceModelCallError } from '../lib/model-error-diagnosis.js'
@@ -59,22 +63,21 @@ const DEFAULT_MODE = 'execute'
 const API_TYPES = SHARED_API_TYPES
 
 function normalizeApiType(raw) {
-  const type = (raw || '').trim()
-  if (type === 'anthropic' || type === 'anthropic-messages') return 'anthropic-messages'
-  if (type === 'google-gemini' || type === 'google-generative-ai') return 'google-generative-ai'
-  if (type === 'ollama') return 'ollama'
-  if (type === 'openai' || type === 'openai-completions' || type === 'openai-responses') return 'openai-completions'
-  return 'openai-completions'
+  const type = normalizeModelApiType(raw)
+  return ASSISTANT_SUPPORTED_API_TYPES.includes(type) ? type : 'openai-completions'
 }
 
-function requiresApiKey(apiType) {
+function requiresApiKey(apiType, baseUrl = _config?.baseUrl) {
   const type = normalizeApiType(apiType)
-  return type === 'anthropic-messages' || type === 'google-generative-ai'
+  return type === 'anthropic-messages'
+    || type === 'google-generative-ai'
+    || providerPresetRequiresApiKey({ baseUrl })
 }
 
 function apiHintText(apiType) {
   return {
     'openai-completions': t('assistant.apiHintOpenai'),
+    'openai-responses': t('assistant.apiHintOpenai'),
     'anthropic-messages': t('assistant.apiHintAnthropic'),
     'google-generative-ai': t('assistant.apiHintGemini'),
     'ollama': 'Ollama 原生 API，baseUrl 填 http://127.0.0.1:11434（不需要 /v1）',
@@ -84,6 +87,7 @@ function apiHintText(apiType) {
 function apiBasePlaceholder(apiType) {
   return {
     'openai-completions': t('assistant.apiBasePlaceholderOpenai'),
+    'openai-responses': t('assistant.apiBasePlaceholderOpenai'),
     'anthropic-messages': 'https://api.anthropic.com',
     'google-generative-ai': 'https://generativelanguage.googleapis.com/v1beta',
     'ollama': 'http://127.0.0.1:11434',
@@ -93,6 +97,7 @@ function apiBasePlaceholder(apiType) {
 function apiKeyPlaceholder(apiType) {
   return {
     'openai-completions': t('assistant.apiKeyPlaceholderOpenai'),
+    'openai-responses': t('assistant.apiKeyPlaceholderOpenai'),
     'anthropic-messages': 'sk-ant-...',
     'google-generative-ai': 'AIza...',
     'ollama': 'ollama-local',
@@ -2629,7 +2634,7 @@ function cleanBaseUrl(raw, apiType) {
     if (!base.endsWith('/v1')) base += '/v1'
     return base
   }
-  if (type === 'google-gemini') {
+  if (type === 'google-generative-ai') {
     // Gemini: https://generativelanguage.googleapis.com/v1beta
     return base
   }
@@ -2681,7 +2686,7 @@ function buildActiveSlots() {
     if (!fb || fb.enabled === false) continue
     if (!fb.baseUrl || !fb.model) continue
     const apiType = normalizeApiType(fb.apiType)
-    if (requiresApiKey(apiType) && !fb.apiKey) continue
+    if (requiresApiKey(apiType, fb.baseUrl) && !fb.apiKey?.trim()) continue
     slots.push({
       label: fb.label || fb.model,
       baseUrl: fb.baseUrl,
@@ -2758,7 +2763,7 @@ async function callAIWithSlot(slot, messages, onChunk) {
 
 async function _callAIOnce(messages, onChunk) {
   const apiType = normalizeApiType(_config.apiType)
-  if (!_config.baseUrl || !_config.model || (requiresApiKey(apiType) && !_config.apiKey)) {
+  if (!_config.baseUrl || !_config.model || (requiresApiKey(apiType) && !_config.apiKey?.trim())) {
     throw new Error(t('assistant.errConfigFirst'))
   }
 
@@ -2779,8 +2784,13 @@ async function _callAIOnce(messages, onChunk) {
       return
     }
 
-    if (apiType === 'google-gemini') {
+    if (apiType === 'google-generative-ai') {
       await callGeminiGenerate(base, allMessages, onChunk)
+      return
+    }
+
+    if (apiType === 'openai-responses') {
+      await callResponsesAPI(base, allMessages, onChunk)
       return
     }
 
@@ -2917,20 +2927,25 @@ async function callChatCompletions(base, messages, onChunk) {
 }
 
 // ── Responses API（/v1/responses）──
-async function callResponsesAPI(base, messages, onChunk) {
-  const url = base + '/responses'
-  const input = messages.filter(m => m.role !== 'system')
-  const instructions = messages.find(m => m.role === 'system')?.content || ''
-
+async function callResponsesAPI(base, messages, onChunk, tools = []) {
+  const input = messages.filter(m => m.role !== 'system').map(message => {
+    if (message.role !== 'user' || !Array.isArray(message.content)) return message
+    const content = message.content.map(part => part.type === 'image_url'
+      ? { type: 'input_image', image_url: part.image_url.url, detail: part.image_url.detail }
+      : { type: 'input_text', text: part.text })
+    return { ...message, content }
+  })
   const body = {
     model: _config.model,
     input,
-    instructions,
-    stream: true,
-    temperature: _config.temperature || 0.7,
+    instructions: messages.find(m => m.role === 'system')?.content || '',
+    stream: !tools.length,
+    temperature: _config.temperature ?? 0.7,
   }
+  // Responses 的函数定义是扁平的，保留现有工具的可选参数。
+  if (tools.length) body.tools = tools.map(tool => ({ type: 'function', strict: false, ...tool.function }))
 
-  const resp = await fetchWithRetry(url, {
+  const resp = await fetch(base + '/responses', {
     method: 'POST',
     headers: authHeaders(),
     body: JSON.stringify(body),
@@ -2950,16 +2965,26 @@ async function callResponsesAPI(base, messages, onChunk) {
     throw new Error(enhanceModelCallError(errMsg))
   }
 
-  await readSSEStream(resp, (json) => {
-    // Responses API 的流式事件格式
-    if (json.type === 'response.output_text.delta') {
-      if (json.delta) onChunk(json.delta)
-    }
-    // 兼容：有些代理会转换为 choices 格式
-    if (json.choices?.[0]?.delta?.content) {
-      onChunk(json.choices[0].delta.content)
-    }
+  if (tools.length || resp.headers.get('content-type')?.includes('application/json')) {
+    const data = await resp.json()
+    if (data.error) throw new Error(enhanceModelCallError(data.error.message || data.error))
+    const output = data.output || []
+    const content = output.filter(item => item.type === 'message')
+      .flatMap(item => item.content).map(part => part.text || part.refusal || '').join('')
+    const calls = output.filter(item => item.type === 'function_call')
+    if (!content && !calls.length) throw new Error(t('assistant.errInvalidResponse'))
+    if (!tools.length) onChunk(content)
+    return { output, content, calls }
+  }
+
+  let streamError
+  await readSSEStream(resp, json => {
+    const error = json.error || json.response?.error
+    if (error || json.type === 'error') streamError = error?.message || json.message || error
+    const delta = json.type === 'response.output_text.delta' ? json.delta : json.choices?.[0]?.delta?.content
+    if (delta) onChunk(delta)
   }, _abortController?.signal)
+  if (streamError) throw new Error(enhanceModelCallError(streamError))
 }
 
 // ── Anthropic Messages API（/v1/messages）──
@@ -3109,17 +3134,14 @@ async function readSSEStream(resp, onEvent, signal) {
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
 
       // chunk 超时：如果 30 秒内没有收到任何数据，视为超时
-      const readPromise = reader.read()
-      const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error(t('assistant.errStreamTimeout'))), TIMEOUT_CHUNK)
-      )
-      const { done, value } = await Promise.race([readPromise, timeoutPromise])
-      if (done) {
-        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
-        break
-      }
-
-      buffer += decoder.decode(value, { stream: true })
+      let timer
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(t('assistant.errStreamTimeout'))), TIMEOUT_CHUNK)
+      })
+      const { done, value } = await Promise.race([reader.read(), timeoutPromise]).finally(() => clearTimeout(timer))
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+      // 最后一帧可能没有换行；结束时一并刷新 UTF-8 解码器和行缓冲。
+      buffer += done ? decoder.decode() + '\n' : decoder.decode(value, { stream: true })
       const lines = buffer.split('\n')
       buffer = lines.pop() || ''
 
@@ -3139,6 +3161,7 @@ async function readSSEStream(resp, onEvent, signal) {
           onEvent(JSON.parse(data))
         } catch {}
       }
+      if (done) break
     }
   } finally {
     signal?.removeEventListener('abort', onAbort)
@@ -3474,7 +3497,7 @@ async function executeToolWithSafety(toolName, args, tcForConfirm) {
 // 带工具调用的 AI 请求（流式，支持 tool_calls 循环 + 打字机效果）
 async function callAIWithTools(messages, onStatus, onToolProgress, onChunk) {
   const apiType = normalizeApiType(_config.apiType)
-  if (!_config.baseUrl || !_config.model || (requiresApiKey(apiType) && !_config.apiKey)) {
+  if (!_config.baseUrl || !_config.model || (requiresApiKey(apiType) && !_config.apiKey?.trim())) {
     throw new Error(t('assistant.errConfigFirst'))
   }
 
@@ -3569,7 +3592,7 @@ async function callAIWithTools(messages, onStatus, onToolProgress, onChunk) {
     }
 
     // ── Gemini 工具调用 ──
-    if (apiType === 'google-gemini') {
+    if (apiType === 'google-generative-ai') {
       const systemMsg = currentMessages.find(m => m.role === 'system')?.content || ''
       const chatMsgs = currentMessages.filter(m => m.role !== 'system')
       const contents = chatMsgs.map(m => ({
@@ -3622,6 +3645,33 @@ async function callAIWithTools(messages, onStatus, onToolProgress, onChunk) {
       }
 
       return { content: textParts, toolHistory }
+    }
+
+    if (apiType === 'openai-responses') {
+      const { output, content, calls } = await callResponsesAPI(base, currentMessages, onChunk, tools)
+      if (!calls.length) return { content, toolHistory }
+
+      // 整轮回放（含推理项），工具结果用 call_id 而非输出项 id 关联。
+      currentMessages.push(...output)
+      for (const call of calls) {
+        if (_abortController.signal.aborted) throw new DOMException('Aborted', 'AbortError')
+        if (!call.call_id || !tools.some(tool => tool.function.name === call.name)) {
+          throw new Error(t('assistant.errInvalidResponse'))
+        }
+        const args = JSON.parse(call.arguments)
+        const entry = { name: call.name, args, result: null, approved: true, pending: true }
+        toolHistory.push(entry)
+        onToolProgress(toolHistory)
+        const { result, approved } = await executeToolWithSafety(call.name, args)
+        Object.assign(entry, { result, approved, pending: false })
+        onToolProgress(toolHistory)
+        currentMessages.push({
+          type: 'function_call_output',
+          call_id: call.call_id,
+          output: typeof result === 'string' ? result : JSON.stringify(result),
+        })
+      }
+      continue
     }
 
     // ── OpenAI 工具调用（流式） ──
@@ -4558,6 +4608,7 @@ function showSettings() {
   const apiKeyInput = overlay.querySelector('#ast-apikey')
   overlay.querySelectorAll('.ast-preset-btn').forEach(btn => {
     btn.onclick = () => {
+      if (providerOriginChanged(baseUrlInput.value, btn.dataset.url)) apiKeyInput.value = ''
       baseUrlInput.value = btn.dataset.url
       apiTypeSelect.value = btn.dataset.api
       apiTypeSelect.dispatchEvent(new Event('change'))
@@ -4775,8 +4826,8 @@ function showSettings() {
     const apiKey = overlay.querySelector('#ast-apikey').value.trim()
     const model = overlay.querySelector('#ast-model').value.trim()
     const selApiType = normalizeApiType(overlay.querySelector('#ast-apitype').value || 'openai-completions')
-    if (!baseUrl || (requiresApiKey(selApiType) && !apiKey)) {
-      resultEl.innerHTML = '<span style="color:var(--warning)">' + escHtml(requiresApiKey(selApiType) ? t('assistant.testFillUrlKey') : t('assistant.testFillUrl')) + '</span>'
+    if (!baseUrl || (requiresApiKey(selApiType, baseUrl) && !apiKey)) {
+      resultEl.innerHTML = '<span style="color:var(--warning)">' + escHtml(requiresApiKey(selApiType, baseUrl) ? t('assistant.testFillUrlKey') : t('assistant.testFillUrl')) + '</span>'
       return
     }
     if (!model) {
@@ -4831,8 +4882,8 @@ function showSettings() {
     const baseUrl = overlay.querySelector('#ast-baseurl').value.trim()
     const apiKey = overlay.querySelector('#ast-apikey').value.trim()
     const selApiType = normalizeApiType(overlay.querySelector('#ast-apitype').value || 'openai-completions')
-    if (!baseUrl || (requiresApiKey(selApiType) && !apiKey)) {
-      resultEl.innerHTML = '<span style="color:var(--warning)">' + escHtml(requiresApiKey(selApiType) ? t('assistant.testFillUrlKey') : t('assistant.testFillUrl')) + '</span>'
+    if (!baseUrl || (requiresApiKey(selApiType, baseUrl) && !apiKey)) {
+      resultEl.innerHTML = '<span style="color:var(--warning)">' + escHtml(requiresApiKey(selApiType, baseUrl) ? t('assistant.testFillUrlKey') : t('assistant.testFillUrl')) + '</span>'
       return
     }
     btn.disabled = true
