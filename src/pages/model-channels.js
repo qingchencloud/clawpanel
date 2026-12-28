@@ -3,7 +3,7 @@ import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
 import { icon } from '../lib/icons.js'
 import { t } from '../lib/i18n.js'
-import { PROVIDER_PRESETS, API_TYPES } from '../lib/model-presets.js'
+import { PROVIDER_PRESETS, API_TYPES, providerOriginChanged } from '../lib/model-presets.js'
 import {
   channelFingerprint,
   channelProviderKey,
@@ -325,6 +325,14 @@ function collectDraft(page, state) {
   draft.baseUrl = (page.querySelector('#mch-base-url')?.value || '').trim().replace(/\/+$/, '')
   draft.apiType = page.querySelector('#mch-api-type')?.value || 'openai-completions'
   draft.typedKey = page.querySelector('#mch-api-key')?.value?.trim() || ''
+  // 跨站切换渠道时，不能把原服务商保存在后端的 Key 带到新地址。
+  if (!draft.typedKey && draft.apiKeySaved) {
+    const saved = state.doc.channels.find(channel => channel.id === draft.id)
+    if (providerOriginChanged(saved?.baseUrl, draft.baseUrl)) {
+      toast(t('modelChannels.fetchNeedInput'), 'warning')
+      return null
+    }
+  }
   const lines = (page.querySelector('#mch-models')?.value || '')
     .split('\n').map(line => line.trim()).filter(Boolean)
   const seen = new Set()
@@ -352,6 +360,7 @@ function bindEvents(page, state) {
       if (preset) {
         const baseUrlInput = page.querySelector('#mch-base-url')
         const apiTypeSelect = page.querySelector('#mch-api-type')
+        if (providerOriginChanged(baseUrlInput.value, preset.baseUrl)) page.querySelector('#mch-api-key').value = ''
         if (baseUrlInput && preset.baseUrl) baseUrlInput.value = preset.baseUrl
         if (apiTypeSelect && preset.api) apiTypeSelect.value = preset.api
         const nameInput = page.querySelector('#mch-name')
