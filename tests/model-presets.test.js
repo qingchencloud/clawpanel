@@ -101,6 +101,24 @@ test('Requesty 预设不带静态模型，也不进入赞助或免费推荐位',
   assert.equal(requesty.hidden, undefined)
 })
 
+test('Voight 预设使用 OpenAI 兼容接口与官方 Key 页面', () => {
+  const voight = PROVIDER_PRESETS.find(p => p.key === 'voight')
+  assert.ok(voight, 'Voight provider preset should exist')
+  assert.equal(voight.label, 'Voight')
+  assert.equal(voight.baseUrl, 'https://gateway.voight.xyz/v1')
+  assert.equal(voight.api, 'openai-completions')
+  assert.equal(voight.site, 'https://dashboard.voight.xyz/keys')
+  assert.ok(voight.desc, 'Voight should have a description')
+})
+
+test('Voight 预设不带静态模型，也不进入赞助或免费推荐位', () => {
+  const voight = PROVIDER_PRESETS.find(p => p.key === 'voight')
+  assert.equal(MODEL_PRESETS.voight, undefined)
+  assert.equal(voight.badge, undefined)
+  assert.equal(voight.sponsored, undefined)
+  assert.equal(voight.hidden, undefined)
+})
+
 test('all provider presets have required fields', () => {
   for (const p of PROVIDER_PRESETS) {
     assert.ok(p.key, `preset missing key`)
