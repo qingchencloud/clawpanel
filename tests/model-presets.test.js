@@ -83,6 +83,21 @@ test('MiniMax provider preset has site and description', () => {
   assert.ok(minimax.desc, 'MiniMax should have a description')
 })
 
+test('BuildItOmi 预设使用 OpenAI 兼容接口，模型名不与其他服务商冲突', () => {
+  const provider = PROVIDER_PRESETS.find(p => p.key === 'builditomi')
+  assert.ok(provider, 'BuildItOmi provider preset should exist')
+  assert.equal(provider.baseUrl, 'https://api.builditomi.com/v1')
+  assert.equal(provider.api, 'openai-completions')
+  assert.equal(provider.site, 'https://arka.builditomi.com/keys')
+  assert.equal(provider.badge, undefined)
+  assert.equal(provider.sponsored, undefined)
+  const ids = MODEL_PRESETS.builditomi.map(m => m.id)
+  assert.deepEqual(ids, ['arka-1.3-max', 'arka-1.2-max'])
+  for (const [key, models] of Object.entries(MODEL_PRESETS)) {
+    if (key !== 'builditomi') assert.ok(!models.some(m => ids.includes(m.id)), key)
+  }
+})
+
 test('Requesty 预设使用 OpenAI 兼容接口与官方 Key 页面', () => {
   const requesty = PROVIDER_PRESETS.find(p => p.key === 'requesty')
   assert.ok(requesty, 'Requesty provider preset should exist')
