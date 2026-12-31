@@ -13,6 +13,7 @@ import { icon, statusIcon } from '../lib/icons.js'
 import {
   PROVIDER_PRESETS,
   API_TYPES as SHARED_API_TYPES,
+  isAiapiNetworkUrl,
 } from '../lib/model-presets.js'
 import { t } from '../lib/i18n.js'
 import { getActiveEngineId } from '../lib/engine-manager.js'
@@ -4558,6 +4559,8 @@ function showSettings() {
   const apiKeyInput = overlay.querySelector('#ast-apikey')
   overlay.querySelectorAll('.ast-preset-btn').forEach(btn => {
     btn.onclick = () => {
+      // 为其他服务商输入的 Key 不能发给 AI API
+      if (isAiapiNetworkUrl(btn.dataset.url) && !isAiapiNetworkUrl(baseUrlInput.value)) apiKeyInput.value = ''
       baseUrlInput.value = btn.dataset.url
       apiTypeSelect.value = btn.dataset.api
       apiTypeSelect.dispatchEvent(new Event('change'))

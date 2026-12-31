@@ -119,3 +119,14 @@ export const MODEL_PRESETS = {
     { id: 'deepseek-r1:32b', name: 'DeepSeek R1 32B', contextWindow: 32768, reasoning: true },
   ],
 }
+
+/** 地址是否指向 AI API (aiapi.network) */
+export function isAiapiNetworkUrl(url) {
+  return /^https:\/\/api\.aiapi\.network(\/|$)/i.test(String(url || '').trim())
+}
+
+/** 渠道从其他服务商改为 AI API 且没填新 Key 时返回 true：已保存的旧 Key 不能发给 AI API。 */
+export function needsNewAiapiNetworkKey(draft, savedChannel) {
+  return !draft.typedKey && isAiapiNetworkUrl(draft.baseUrl)
+    && Boolean(savedChannel?.apiKeySaved) && !isAiapiNetworkUrl(savedChannel.baseUrl)
+}

@@ -3,7 +3,7 @@ import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
 import { icon } from '../lib/icons.js'
 import { t } from '../lib/i18n.js'
-import { PROVIDER_PRESETS, API_TYPES } from '../lib/model-presets.js'
+import { PROVIDER_PRESETS, API_TYPES, isAiapiNetworkUrl, needsNewAiapiNetworkKey } from '../lib/model-presets.js'
 import {
   channelFingerprint,
   channelProviderKey,
@@ -316,6 +316,10 @@ function renderEditor(state) {
   `
 }
 
+function savedChannel(state, id) {
+  return (state.doc.channels || []).find(c => c.id === id)
+}
+
 // 从编辑器 DOM 收集草稿（保存 / 拉取模型共用）
 function collectDraft(page, state) {
   const draft = state.editing
@@ -352,6 +356,9 @@ function bindEvents(page, state) {
       if (preset) {
         const baseUrlInput = page.querySelector('#mch-base-url')
         const apiTypeSelect = page.querySelector('#mch-api-type')
+        const keyInput = page.querySelector('#mch-api-key')
+        // 为其他服务商输入的 Key 不能发给 AI API
+        if (keyInput && isAiapiNetworkUrl(preset.baseUrl) && !isAiapiNetworkUrl(baseUrlInput?.value)) keyInput.value = ''
         if (baseUrlInput && preset.baseUrl) baseUrlInput.value = preset.baseUrl
         if (apiTypeSelect && preset.api) apiTypeSelect.value = preset.api
         const nameInput = page.querySelector('#mch-name')
@@ -426,6 +433,7 @@ async function saveEditor(page, state) {
   if (!draft) return
   if (!draft.name) { toast(t('modelChannels.nameRequired'), 'warning'); return }
   if (!/^https?:\/\//.test(draft.baseUrl)) { toast(t('modelChannels.baseUrlRequired'), 'warning'); return }
+  if (needsNewAiapiNetworkKey(draft, savedChannel(state, draft.id))) { toast(t('modelChannels.fetchNeedInput'), 'warning'); return }
   const channel = {
     id: draft.id,
     name: draft.name,
@@ -456,7 +464,7 @@ async function fetchModelsIntoEditor(page, state) {
   if (!draft) return
   // 明文 Key：优先编辑框输入，其次已保存渠道 reveal
   let apiKey = draft.typedKey
-  if (!apiKey && draft.apiKeySaved) {
+  if (!apiKey && draft.apiKeySaved && !needsNewAiapiNetworkKey(draft, savedChannel(state, draft.id))) {
     apiKey = await api.revealModelChannelKey(draft.id).catch(() => '')
   }
   if (!/^https?:\/\//.test(draft.baseUrl) || !apiKey) {

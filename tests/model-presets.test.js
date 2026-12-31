@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 
 import * as presets from '../src/lib/model-presets.js'
 
@@ -199,4 +200,24 @@ test('each MODEL_PRESETS group has a matching PROVIDER_PRESETS entry', () => {
     assert.ok(providerKeys.has(group),
       `MODEL_PRESETS group "${group}" has no matching PROVIDER_PRESETS entry`)
   }
+})
+
+test('从其他服务商改为 AI API (aiapi.network) 时必须填写新 Key', () => {
+  const { isAiapiNetworkUrl, needsNewAiapiNetworkKey } = presets
+  const aiapi = PROVIDER_PRESETS.find(p => p.key === 'aiapi-network').baseUrl
+  assert.equal(isAiapiNetworkUrl(aiapi), true)
+  assert.equal(isAiapiNetworkUrl('https://api.aiapi.network.example.com/v1'), false)
+
+  const openai = { baseUrl: 'https://api.openai.com/v1', apiKeySaved: true }
+  assert.equal(needsNewAiapiNetworkKey({ baseUrl: aiapi, typedKey: '' }, openai), true)
+  assert.equal(needsNewAiapiNetworkKey({ baseUrl: aiapi, typedKey: 'new-key' }, openai), false)
+  assert.equal(needsNewAiapiNetworkKey({ baseUrl: aiapi, typedKey: '' }, { baseUrl: aiapi, apiKeySaved: true }), false)
+  assert.equal(needsNewAiapiNetworkKey({ baseUrl: 'https://api.deepseek.com', typedKey: '' }, openai), false)
+
+  const channels = readFileSync(new URL('../src/pages/model-channels.js', import.meta.url), 'utf8')
+  assert.match(channels, /if \(needsNewAiapiNetworkKey\([^\n]+return \}\n  const channel = \{/)
+  assert.match(channels, /draft\.apiKeySaved && !needsNewAiapiNetworkKey\(/)
+  assert.match(channels, /!isAiapiNetworkUrl\(baseUrlInput\?\.value\)\) keyInput\.value = ''/)
+  const assistant = readFileSync(new URL('../src/pages/assistant.js', import.meta.url), 'utf8')
+  assert.match(assistant, /!isAiapiNetworkUrl\(baseUrlInput\.value\)\) apiKeyInput\.value = ''\n      baseUrlInput\.value = btn\.dataset\.url/)
 })
