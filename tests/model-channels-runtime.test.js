@@ -265,3 +265,24 @@ test('Requesty 渠道写入独立 provider，Hermes 侧回退到 custom 端点',
     api.hermesListProviders = originalList
   }
 })
+
+test('AI API (aiapi.network) 渠道写入独立 provider，Hermes 侧回退到 custom 端点', async () => {
+  const channel = {
+    id: 'aiapi', name: 'AI API (aiapi.network)', presetKey: 'aiapi-network', baseUrl: 'https://api.aiapi.network/v1',
+    apiType: 'openai-completions', models: [{ id: 'deepseek-v4.1-flash' }], defaultModel: 'deepseek-v4.1-flash',
+  }
+  assert.equal(channels.channelProviderKey(channel), 'aiapi-network')
+
+  // Hermes 内核没有原生 aiapi-network provider，应走 custom（OPENAI_BASE_URL + OPENAI_API_KEY）
+  const originalList = api.hermesListProviders
+  api.hermesListProviders = async () => [
+    { id: 'openrouter', authType: 'api_key', apiKeyEnvVars: ['OPENROUTER_API_KEY'] },
+    { id: 'custom', authType: 'api_key', apiKeyEnvVars: ['OPENAI_API_KEY', 'CUSTOM_API_KEY'] },
+  ]
+  try {
+    const target = await channels.resolveHermesTarget(channel)
+    assert.equal(target?.id, 'custom')
+  } finally {
+    api.hermesListProviders = originalList
+  }
+})

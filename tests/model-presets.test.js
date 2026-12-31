@@ -101,6 +101,23 @@ test('Requesty 预设不带静态模型，也不进入赞助或免费推荐位',
   assert.equal(requesty.hidden, undefined)
 })
 
+test('AI API (aiapi.network) 预设使用 OpenAI 兼容接口与 Key 页面', () => {
+  const aiapi = PROVIDER_PRESETS.find(p => p.key === 'aiapi-network')
+  assert.ok(aiapi, 'AI API provider preset should exist')
+  assert.equal(aiapi.label, 'AI API (aiapi.network)')
+  assert.equal(aiapi.baseUrl, 'https://api.aiapi.network/v1')
+  assert.equal(aiapi.api, 'openai-completions')
+  assert.equal(aiapi.site, 'https://aiapi.network/keys')
+  assert.ok(aiapi.desc, 'AI API should have a description')
+})
+
+test('AI API (aiapi.network) 预设不带静态模型，也不进入赞助或免费推荐位', () => {
+  const aiapi = PROVIDER_PRESETS.find(p => p.key === 'aiapi-network')
+  assert.equal(MODEL_PRESETS['aiapi-network'], undefined)
+  assert.equal(aiapi.badge, undefined)
+  assert.equal(aiapi.hidden, undefined)
+})
+
 test('all provider presets have required fields', () => {
   for (const p of PROVIDER_PRESETS) {
     assert.ok(p.key, `preset missing key`)
