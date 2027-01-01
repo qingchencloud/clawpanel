@@ -6,6 +6,7 @@
  */
 import { api } from '../lib/tauri-api.js'
 import { t } from '../lib/i18n.js'
+import { withButtonLoading } from '../lib/sw-loading.js'
 import { toast } from './toast.js'
 import { enhanceSwSelects } from './sw-select.js'
 
@@ -127,21 +128,22 @@ export function showDeeplinkImportModal(initialUrl = '') {
         close(null)
         return
       }
-      if (e.target.closest('#dl-btn-parse')) {
-        await doParse()
+      const parseBtn = e.target.closest('#dl-btn-parse')
+      if (parseBtn) {
+        await withButtonLoading(parseBtn, () => doParse())
         return
       }
-      if (e.target.closest('#dl-btn-apply') && parsed && currentUrl) {
-        const btn = e.target.closest('#dl-btn-apply')
-        btn.disabled = true
-        try {
-          const res = await api.switchDeeplinkApply(currentUrl)
-          toast(t('sw.deeplinkImported', { summary: parsed.summary || '' }), 'success')
-          close(res)
-        } catch (err) {
-          btn.disabled = false
-          toast(err?.message || String(err), 'error')
-        }
+      const applyBtn = e.target.closest('#dl-btn-apply')
+      if (applyBtn && parsed && currentUrl) {
+        await withButtonLoading(applyBtn, async () => {
+          try {
+            const res = await api.switchDeeplinkApply(currentUrl)
+            toast(t('sw.deeplinkImported', { summary: parsed.summary || '' }), 'success')
+            close(res)
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          }
+        })
       }
     })
 
@@ -149,7 +151,7 @@ export function showDeeplinkImportModal(initialUrl = '') {
     document.body.appendChild(overlay)
     enhanceSwSelects(overlay)
     overlay.querySelector('#dl-url-input')?.focus()
-    if (currentUrl) doParse()
+    if (currentUrl) withButtonLoading(overlay.querySelector('#dl-btn-parse'), () => doParse())
   })
 }
 

@@ -13,6 +13,8 @@ import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
 import { enhanceSwSelects } from '../components/sw-select.js'
 import { showConfigDiffModal } from '../components/config-diff-modal.js'
+import { withButtonLoading, renderSpinner } from '../lib/sw-loading.js'
+import { renderAppIcon } from '../lib/switch-app-icons.js'
 import { t } from '../lib/i18n.js'
 
 function esc(s) {
@@ -216,6 +218,7 @@ export async function render() {
     skillRepos: [],
     repoBrowse: null,
     repoLoading: false,
+    repoReqSeq: 0,
     showSkillInstall: false,
     skillInstallMode: 'github',
     skillDistributeMode: 'symlink',
@@ -378,7 +381,7 @@ function renderMcpEditor(draft, state) {
           <div class="sw-chip-row">
             ${matrixApps.map(a => `
               <button type="button" class="sw-chip-toggle ${enabledSet.has(a.id) ? 'is-on' : ''}" data-ed-mcp-app="${esc(a.id)}">
-                <span class="sw-chip-glyph">${esc(a.glyph || 'AI')}</span>
+                ${renderAppIcon(a.id, a.glyph, 14)}
                 <span>${esc(a.name)}</span>
               </button>
             `).join('')}
@@ -459,7 +462,7 @@ function renderMcpTab(state) {
                         style="${!isReady && !isOn ? 'opacity:0.65' : ''}"
                         title="${esc(a.name)} (${esc(a.mcpFormat)})"
                         data-mcp-toggle-srv="${esc(srv.id)}" data-mcp-toggle-app="${esc(a.id)}">
-                        <span class="sw-chip-glyph">${esc(a.glyph || 'AI')}</span>
+                        ${renderAppIcon(a.id, a.glyph, 14)}
                         <span>${esc(a.name)}</span>
                       </button>
                     `
@@ -561,7 +564,7 @@ function renderPromptsTab(state) {
                 return `
                   <button type="button" class="sw-chip-toggle ${selected ? 'is-on' : ''}"
                     title="${esc(a.promptFile)}" data-pr-app="${esc(a.appId)}">
-                    <span class="sw-chip-glyph">${esc(a.glyph || 'AI')}</span>
+                    ${renderAppIcon(a.appId, a.glyph, 14)}
                     <span>${esc(a.name)}${matched ? ' ✓' : ''}</span>
                   </button>
                 `
@@ -665,12 +668,13 @@ function renderSkillsTab(state) {
                 <input class="sw-input sw-mono" id="sk-repo-sub" placeholder="subpath">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-sk-repo-add">${esc(t('sw.skillsRepoAddBtn'))}</button>
               </div>
-              ${state.repoLoading ? `<div class="sw-empty">${esc(t('sw.skillsRepoScanning'))}</div>` : (
+              <div id="sk-repo-browse-body">
+              ${state.repoLoading ? `<div class="sw-empty" style="display:flex;align-items:center;justify-content:center;gap:8px">${renderSpinner(14)}<span>${esc(t('sw.skillsRepoScanning'))}</span></div>` : (
                 state.repoBrowse ? `
                   <div style="font-size:12px;color:var(--text-secondary)">
                     ${esc(t('sw.skillsRepoSummary', { owner: state.repoBrowse.owner, repo: state.repoBrowse.repo, branch: state.repoBrowse.branch, count: state.repoBrowse.count || 0 }))}
                   </div>
-                  <div class="sw-catalog-list" style="max-height:320px;overflow:auto">
+                  <div class="sw-catalog-list" style="max-height:320px;overflow:auto;margin-top:8px">
                     ${(state.repoBrowse.skills || []).map(sk => `
                       <div class="sw-catalog-row">
                         <div style="min-width:0;flex:1">
@@ -691,6 +695,7 @@ function renderSkillsTab(state) {
                   </div>
                 ` : `<div style="font-size:12px;color:var(--text-tertiary)">${esc(t('sw.skillsRepoHint'))}</div>`
               )}
+              </div>
             </div>
           ` : `
             <div style="display:flex;flex-direction:column;gap:12px">
@@ -779,7 +784,7 @@ function renderSkillsTab(state) {
                       <button type="button" class="sw-chip-toggle ${isOn ? 'is-on' : ''}"
                         style="${!isReady && !isOn ? 'opacity:0.65' : ''}"
                         data-skill-toggle-slug="${esc(sk.slug)}" data-skill-toggle-app="${esc(a.id)}">
-                        <span class="sw-chip-glyph">${esc(a.glyph || 'AI')}</span>
+                        ${renderAppIcon(a.id, a.glyph, 14)}
                         <span>${esc(a.name)}</span>
                       </button>
                     `
@@ -862,22 +867,45 @@ function renderBody(page, state) {
   enhanceSwSelects(page)
 }
 
-async function runMcpDiffSync(page, state) {
+async function runMcpDiffSync(page, state, triggerBtn = null) {
   try {
-    const plan = await api.switchMcpPlanSync()
-    const ok = await showConfigDiffModal({ files: plan?.files || [], warnings: [] })
-    if (!ok) return
-    const res = await api.switchMcpSync()
-    state.mcpDirty = false
-    const count = res?.filesWritten?.length || 0
-    toast(count ? t('sw.mcpSyncWritten', { count }) : t('sw.mcpSyncUpToDate'), 'success')
-    await loadData(page, state)
+    const plan = await withButtonLoading(triggerBtn, () => api.switchMcpPlanSync())
+    if (!plan) return
+    await showConfigDiffModal(
+      { files: plan?.files || [], warnings: [] },
+      {
+        onConfirm: async () => {
+          try {
+            const res = await api.switchMcpSync()
+            state.mcpDirty = false
+            const count = res?.filesWritten?.length || 0
+            toast(count ? t('sw.mcpSyncWritten', { count }) : t('sw.mcpSyncUpToDate'), 'success')
+            await loadData(page, state)
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+            return false
+          }
+        },
+      },
+    )
   } catch (err) {
     toast(err?.message || String(err), 'error')
   }
 }
 
 function bindEvents(page, state) {
+  const opQueues = new Map()
+  let pendingMatrixSyncs = 0
+  function enqueueAssetOp(key, task) {
+    const prev = opQueues.get(key) || Promise.resolve()
+    const next = prev.then(task, task)
+    opQueues.set(key, next)
+    next.finally(() => {
+      if (opQueues.get(key) === next) opQueues.delete(key)
+    })
+    return next
+  }
+
   page.addEventListener('compositionstart', e => {
     if (e.target.id === 'sk-discover-search') state.discoveredComposing = true
   })
@@ -898,14 +926,17 @@ function bindEvents(page, state) {
     if (e.target.id === 'sk-zip-file' && e.target.files?.[0]) {
       const file = e.target.files[0]
       e.target.value = ''
-      try {
-        const zipBase64 = await readFileAsBase64(file)
-        const res = await api.switchSkillsInstallZip({ filename: file.name, zipBase64 })
-        toast(t('sw.skillsZipImported', { file: file.name, count: res?.count || 0 }), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      const zipLabel = e.target.closest('label')
+      await withButtonLoading(zipLabel, async () => {
+        try {
+          const zipBase64 = await readFileAsBase64(file)
+          const res = await api.switchSkillsInstallZip({ filename: file.name, zipBase64 })
+          toast(t('sw.skillsZipImported', { file: file.name, count: res?.count || 0 }), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
     if (e.target.id === 'sk-install-mode') {
@@ -951,14 +982,17 @@ function bindEvents(page, state) {
     if (e.target.id === 'prompt-import-app' && e.target.value) {
       const appId = e.target.value
       e.target.value = ''
-      try {
-        const res = await api.switchPromptsImportFromApp({ appId })
-        if (res?.preset) selectPrompt(state, res.preset)
-        toast(t('sw.promptsImportedToast'), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      const trigger = page.querySelector('[data-sw-for="prompt-import-app"] .sw-cselect-trigger')
+      await withButtonLoading(trigger, async () => {
+        try {
+          const res = await api.switchPromptsImportFromApp({ appId })
+          if (res?.preset) selectPrompt(state, res.preset)
+          toast(t('sw.promptsImportedToast'), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
     }
   })
 
@@ -988,10 +1022,13 @@ function bindEvents(page, state) {
   })
 
   page.addEventListener('click', async e => {
-    if (e.target.closest('#btn-node-back-local')) {
-      setActiveSwitchNode('local')
-      toast(t('sw.switchedBackLocal'), 'success')
-      await loadData(page, state)
+    const backLocalBtn = e.target.closest('#btn-node-back-local')
+    if (backLocalBtn) {
+      await withButtonLoading(backLocalBtn, async () => {
+        setActiveSwitchNode('local')
+        toast(t('sw.switchedBackLocal'), 'success')
+        await loadData(page, state)
+      })
       return
     }
 
@@ -1041,7 +1078,8 @@ function bindEvents(page, state) {
       renderBody(page, state)
       return
     }
-    if (e.target.closest('#btn-mcp-save') && state.editingMcp) {
+    const saveMcpBtn = e.target.closest('#btn-mcp-save')
+    if (saveMcpBtn && state.editingMcp) {
       const transport = page.querySelector('#mcp-transport')?.value || 'stdio'
       const argsRaw = (page.querySelector('#mcp-args')?.value || '').trim()
       const payload = {
@@ -1056,15 +1094,17 @@ function bindEvents(page, state) {
         headers: transport !== 'stdio' ? parseKvLines(page.querySelector('#mcp-headers')?.value) : {},
         enabledApps: state.editingMcp.enabledApps || [],
       }
-      try {
-        await api.switchMcpSave(payload, false)
-        state.editingMcp = null
-        state.mcpDirty = true
-        toast(t('sw.mcpSavedCenter'), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(saveMcpBtn, async () => {
+        try {
+          await api.switchMcpSave(payload, false)
+          state.editingMcp = null
+          state.mcpDirty = true
+          toast(t('sw.mcpSavedCenter'), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
     const editMcpBtn = e.target.closest('[data-mcp-edit]')
@@ -1080,45 +1120,63 @@ function bindEvents(page, state) {
     if (delMcpBtn) {
       const id = delMcpBtn.dataset.mcpDel
       if (!await showConfirm(t('sw.mcpDeleteConfirm', { id }))) return
-      try {
-        await api.switchMcpDelete(id, true)
-        toast(t('sw.mcpDeletedSynced'), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(delMcpBtn, async () => {
+        try {
+          await api.switchMcpDelete(id, true)
+          toast(t('sw.mcpDeletedSynced'), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
     const toggleMcpBtn = e.target.closest('[data-mcp-toggle-srv]')
     if (toggleMcpBtn) {
       const srvId = toggleMcpBtn.dataset.mcpToggleSrv
       const appId = toggleMcpBtn.dataset.mcpToggleApp
-      const srv = state.mcpServers.find(s => s.id === srvId)
-      if (!srv) return
-      const nextApps = new Set(srv.enabledApps || [])
-      if (nextApps.has(appId)) nextApps.delete(appId)
-      else nextApps.add(appId)
-      try {
-        await api.switchMcpSave({ ...srv, enabledApps: Array.from(nextApps) }, false)
-        state.mcpDirty = true
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      pendingMatrixSyncs++
+      await withButtonLoading(toggleMcpBtn, async () => {
+        try {
+          await enqueueAssetOp(`mcp:${srvId}`, async () => {
+            const srv = state.mcpServers.find(s => s.id === srvId)
+            if (!srv) return
+            const nextApps = new Set(srv.enabledApps || [])
+            if (nextApps.has(appId)) nextApps.delete(appId)
+            else nextApps.add(appId)
+            const updatedApps = Array.from(nextApps)
+            await api.switchMcpSave({ ...srv, enabledApps: updatedApps }, false)
+            srv.enabledApps = updatedApps
+            state.mcpDirty = true
+            toggleMcpBtn.classList.toggle('is-on', nextApps.has(appId))
+          })
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          pendingMatrixSyncs--
+          if (pendingMatrixSyncs === 0) {
+            await loadData(page, state)
+          }
+        }
+      }, { compact: true })
       return
     }
-    if (e.target.closest('#btn-mcp-import') || e.target.closest('#btn-mcp-import-empty')) {
-      try {
-        const res = await api.switchMcpImportFromApps()
-        toast(t('sw.mcpImportSummary', { imported: res?.imported || 0, merged: res?.merged || 0 }), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+    const mcpImportBtn = e.target.closest('#btn-mcp-import') || e.target.closest('#btn-mcp-import-empty')
+    if (mcpImportBtn) {
+      await withButtonLoading(mcpImportBtn, async () => {
+        try {
+          const res = await api.switchMcpImportFromApps()
+          toast(t('sw.mcpImportSummary', { imported: res?.imported || 0, merged: res?.merged || 0 }), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
-    if (e.target.closest('#btn-mcp-sync') || e.target.closest('#btn-mcp-sync-2')) {
-      await runMcpDiffSync(page, state)
+    const mcpSyncBtn = e.target.closest('#btn-mcp-sync') || e.target.closest('#btn-mcp-sync-2')
+    if (mcpSyncBtn) {
+      await runMcpDiffSync(page, state, mcpSyncBtn)
       return
     }
 
@@ -1156,69 +1214,90 @@ function bindEvents(page, state) {
       renderBody(page, state)
       return
     }
-    if (e.target.closest('#btn-pr-save') && state.promptDraft) {
-      try {
-        const res = await api.switchPromptsSave({
-          ...state.promptDraft,
-          targetApps: Array.from(state.promptTargetApps),
-        })
-        if (res?.preset) selectPrompt(state, res.preset)
-        toast(t('sw.promptsSavedToast'), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+    const savePrBtn = e.target.closest('#btn-pr-save')
+    if (savePrBtn && state.promptDraft) {
+      await withButtonLoading(savePrBtn, async () => {
+        try {
+          const res = await api.switchPromptsSave({
+            ...state.promptDraft,
+            targetApps: Array.from(state.promptTargetApps),
+          })
+          if (res?.preset) selectPrompt(state, res.preset)
+          toast(t('sw.promptsSavedToast'), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
-    if (e.target.closest('#btn-pr-apply') && state.promptDraft) {
+    const applyPrBtn = e.target.closest('#btn-pr-apply')
+    if (applyPrBtn && state.promptDraft) {
       const targets = Array.from(state.promptTargetApps)
       if (!targets.length) {
         toast(t('sw.promptsNeedTarget'), 'warning')
         return
       }
-      try {
-        const cleanSaved = isPromptDraftClean(state)
-        let plan
-        if (cleanSaved) {
-          plan = await api.switchPromptsApply({
-            presetId: state.promptDraft.id,
-            appIds: targets,
-            dryRun: true,
-          })
-        } else {
-          // 未保存草稿在弹窗预览阶段绝不提前写入数据库；仅当用户明确点击确认后才保存并落盘
-          plan = buildUnsavedPromptDiffPlan(state, targets)
+      const draftSnapshot = { ...state.promptDraft }
+      let plan
+      await withButtonLoading(applyPrBtn, async () => {
+        try {
+          const cleanSaved = isPromptDraftClean(state)
+          if (cleanSaved) {
+            plan = await api.switchPromptsApply({
+              presetId: draftSnapshot.id,
+              appIds: targets,
+              dryRun: true,
+            })
+          } else {
+            // 未保存草稿在弹窗预览阶段绝不提前写入数据库；仅当用户明确点击确认后才保存并落盘
+            plan = buildUnsavedPromptDiffPlan(state, targets)
+          }
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
         }
-        const ok = await showConfigDiffModal({
+      })
+      if (!plan) return
+
+      await showConfigDiffModal(
+        {
           files: plan?.files || [],
           warnings: plan?.warnings || [],
-        })
-        if (!ok) return
-
-        const saved = await api.switchPromptsSave({
-          ...state.promptDraft,
-          targetApps: targets,
-        })
-        const presetId = saved?.preset?.id
-        await api.switchPromptsApply({ presetId, appIds: targets, dryRun: false })
-        selectPrompt(state, saved.preset)
-        toast(t('sw.promptsAppliedToast'), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+        },
+        {
+          onConfirm: async () => {
+            try {
+              const saved = await api.switchPromptsSave({
+                ...draftSnapshot,
+                targetApps: targets,
+              })
+              const presetId = saved?.preset?.id
+              await api.switchPromptsApply({ presetId, appIds: targets, dryRun: false })
+              selectPrompt(state, saved.preset)
+              toast(t('sw.promptsAppliedToast'), 'success')
+              await loadData(page, state)
+            } catch (err) {
+              toast(err?.message || String(err), 'error')
+              return false
+            }
+          },
+        },
+      )
       return
     }
-    if (e.target.closest('#btn-pr-delete') && state.promptDraft?.id) {
+    const delPrBtn = e.target.closest('#btn-pr-delete')
+    if (delPrBtn && state.promptDraft?.id) {
       if (!await showConfirm(t('sw.promptsDeleteConfirm', { name: state.promptDraft.name }))) return
-      try {
-        await api.switchPromptsDelete(state.promptDraft.id)
-        selectPrompt(state, null)
-        toast(t('sw.promptsDeletedToast'), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(delPrBtn, async () => {
+        try {
+          await api.switchPromptsDelete(state.promptDraft.id)
+          selectPrompt(state, null)
+          toast(t('sw.promptsDeletedToast'), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
@@ -1243,155 +1322,200 @@ function bindEvents(page, state) {
     if (browseBtn) {
       const repo = state.skillRepos[Number(browseBtn.dataset.browseRepoIdx)]
       if (!repo) return
+      const reqSeq = ++state.repoReqSeq
       state.repoLoading = true
-      renderBody(page, state)
-      try {
-        state.repoBrowse = await api.switchSkillsBrowseRepo({
-          owner: repo.owner,
-          repo: repo.repo,
-          branch: repo.branch || 'main',
-          subpath: repo.subpath || '',
-        })
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      } finally {
-        state.repoLoading = false
-        renderBody(page, state)
+      const browseBody = page.querySelector('#sk-repo-browse-body')
+      if (browseBody) {
+        browseBody.innerHTML = `<div class="sw-empty" style="display:flex;align-items:center;justify-content:center;gap:8px">${renderSpinner(14)}<span>${esc(t('sw.skillsRepoScanning'))}</span></div>`
       }
+      await withButtonLoading(browseBtn, async () => {
+        try {
+          const res = await api.switchSkillsBrowseRepo({
+            owner: repo.owner,
+            repo: repo.repo,
+            branch: repo.branch || 'main',
+            subpath: repo.subpath || '',
+          })
+          if (reqSeq === state.repoReqSeq) state.repoBrowse = res
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          if (reqSeq === state.repoReqSeq) {
+            state.repoLoading = false
+            renderBody(page, state)
+          }
+        }
+      }, { compact: true })
       return
     }
-    if (e.target.closest('#btn-sk-repo-add')) {
+    const repoAddBtn = e.target.closest('#btn-sk-repo-add')
+    if (repoAddBtn) {
       const owner = page.querySelector('#sk-repo-owner')?.value?.trim() || ''
       const repo = page.querySelector('#sk-repo-name')?.value?.trim() || ''
       const branch = page.querySelector('#sk-repo-branch')?.value?.trim() || 'main'
       const subpath = page.querySelector('#sk-repo-sub')?.value?.trim() || ''
       if (!owner || !repo) { toast(t('sw.skillsRepoNeedInput'), 'warning'); return }
+      const reqSeq = ++state.repoReqSeq
       state.repoLoading = true
-      renderBody(page, state)
-      try {
-        const nextRepos = [
-          ...state.skillRepos.filter(r => !(r.owner === owner && r.repo === repo && (r.subpath || '') === subpath)),
-          { owner, repo, branch, subpath, name: subpath ? `${owner}/${repo}/${subpath}` : `${owner}/${repo}` },
-        ]
-        const saved = await api.switchSkillsSaveRepos(nextRepos)
-        state.skillRepos = saved?.repos || nextRepos
-        state.repoBrowse = await api.switchSkillsBrowseRepo({ owner, repo, branch, subpath })
-        toast(t('sw.skillsRepoScanned', { owner, repo }), 'success')
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      } finally {
-        state.repoLoading = false
-        renderBody(page, state)
+      const browseBody = page.querySelector('#sk-repo-browse-body')
+      if (browseBody) {
+        browseBody.innerHTML = `<div class="sw-empty" style="display:flex;align-items:center;justify-content:center;gap:8px">${renderSpinner(14)}<span>${esc(t('sw.skillsRepoScanning'))}</span></div>`
       }
+      await withButtonLoading(repoAddBtn, async () => {
+        try {
+          const nextRepos = [
+            ...state.skillRepos.filter(r => !(r.owner === owner && r.repo === repo && (r.subpath || '') === subpath)),
+            { owner, repo, branch, subpath, name: subpath ? `${owner}/${repo}/${subpath}` : `${owner}/${repo}` },
+          ]
+          const saved = await api.switchSkillsSaveRepos(nextRepos)
+          if (reqSeq === state.repoReqSeq) state.skillRepos = saved?.repos || nextRepos
+          const res = await api.switchSkillsBrowseRepo({ owner, repo, branch, subpath })
+          if (reqSeq === state.repoReqSeq) {
+            state.repoBrowse = res
+            toast(t('sw.skillsRepoScanned', { owner, repo }), 'success')
+          }
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          if (reqSeq === state.repoReqSeq) {
+            state.repoLoading = false
+            renderBody(page, state)
+          }
+        }
+      })
       return
     }
     const instRepoBtn = e.target.closest('[data-install-repo-skill]')
     if (instRepoBtn) {
-      try {
-        const res = await api.switchSkillsInstallRepoSkill({
-          owner: instRepoBtn.dataset.repoOwner,
-          repo: instRepoBtn.dataset.repoName,
-          branch: instRepoBtn.dataset.repoBranch || 'main',
-          skillDir: instRepoBtn.dataset.installRepoSkill,
-        })
-        toast(t('sw.skillsRepoInstalled', { slug: res?.skill?.slug || 'Skill', count: res?.filesCount || 1 }), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(instRepoBtn, async () => {
+        try {
+          const res = await api.switchSkillsInstallRepoSkill({
+            owner: instRepoBtn.dataset.repoOwner,
+            repo: instRepoBtn.dataset.repoName,
+            branch: instRepoBtn.dataset.repoBranch || 'main',
+            skillDir: instRepoBtn.dataset.installRepoSkill,
+          })
+          toast(t('sw.skillsRepoInstalled', { slug: res?.skill?.slug || 'Skill', count: res?.filesCount || 1 }), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
-    if (e.target.closest('#btn-sk-submit')) {
-      try {
-        const installMode = page.querySelector('#sk-install-mode')?.value || state.skillDistributeMode || 'symlink'
-        let payload
-        if (state.skillInstallMode === 'local') {
-          payload = {
-            sourceType: 'local',
-            sourcePath: page.querySelector('#sk-local-path')?.value?.trim() || '',
-            installMode,
-          }
-        } else if (state.skillInstallMode === 'skillhub') {
-          payload = {
-            sourceType: 'skillhub',
-            slug: page.querySelector('#sk-hub-slug')?.value?.trim() || '',
-            installMode,
-          }
-        } else {
-          payload = {
-            sourceType: 'custom',
-            slug: page.querySelector('#sk-slug')?.value?.trim() || '',
-            name: page.querySelector('#sk-name')?.value?.trim() || '',
-            description: page.querySelector('#sk-desc')?.value?.trim() || '',
-            content: page.querySelector('#sk-content')?.value || '',
-            installMode,
-          }
+    const skSubmitBtn = e.target.closest('#btn-sk-submit')
+    if (skSubmitBtn) {
+      const installMode = page.querySelector('#sk-install-mode')?.value || state.skillDistributeMode || 'symlink'
+      let payload
+      if (state.skillInstallMode === 'local') {
+        payload = {
+          sourceType: 'local',
+          sourcePath: page.querySelector('#sk-local-path')?.value?.trim() || '',
+          installMode,
         }
-        await api.switchSkillsInstall(payload)
-        state.showSkillInstall = false
-        toast(t('sw.skillsAddedToast'), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
+      } else if (state.skillInstallMode === 'skillhub') {
+        payload = {
+          sourceType: 'skillhub',
+          slug: page.querySelector('#sk-hub-slug')?.value?.trim() || '',
+          installMode,
+        }
+      } else {
+        payload = {
+          sourceType: 'custom',
+          slug: page.querySelector('#sk-slug')?.value?.trim() || '',
+          name: page.querySelector('#sk-name')?.value?.trim() || '',
+          description: page.querySelector('#sk-desc')?.value?.trim() || '',
+          content: page.querySelector('#sk-content')?.value || '',
+          installMode,
+        }
       }
+      await withButtonLoading(skSubmitBtn, async () => {
+        try {
+          await api.switchSkillsInstall(payload)
+          state.showSkillInstall = false
+          toast(t('sw.skillsAddedToast'), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
     const adoptBtn = e.target.closest('[data-skill-adopt-path]')
     if (adoptBtn) {
-      try {
-        await api.switchSkillsScanImport({
-          sourcePath: adoptBtn.dataset.skillAdoptPath,
-          sourceAppId: adoptBtn.dataset.skillAdoptApp || '',
-        })
-        toast(t('sw.skillsAdoptedToast'), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(adoptBtn, async () => {
+        try {
+          await api.switchSkillsScanImport({
+            sourcePath: adoptBtn.dataset.skillAdoptPath,
+            sourceAppId: adoptBtn.dataset.skillAdoptApp || '',
+          })
+          toast(t('sw.skillsAdoptedToast'), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
     const skToggleBtn = e.target.closest('[data-skill-toggle-slug]')
     if (skToggleBtn) {
       const slug = skToggleBtn.dataset.skillToggleSlug
       const appId = skToggleBtn.dataset.skillToggleApp
-      const sk = state.skills.find(s => s.slug === slug)
-      if (!sk) return
-      const next = new Set(sk.enabledApps || [])
-      if (next.has(appId)) next.delete(appId)
-      else next.add(appId)
-      try {
-        const res = await api.switchSkillsToggle({ slug, enabledApps: Array.from(next) })
-        if (res?.warnings?.length) toast(res.warnings[0], 'warning')
-        else toast(t('sw.skillsTargetsUpdated', { slug }), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      pendingMatrixSyncs++
+      await withButtonLoading(skToggleBtn, async () => {
+        try {
+          await enqueueAssetOp(`skill:${slug}`, async () => {
+            const sk = state.skills.find(s => s.slug === slug)
+            if (!sk) return
+            const next = new Set(sk.enabledApps || [])
+            if (next.has(appId)) next.delete(appId)
+            else next.add(appId)
+            const updatedApps = Array.from(next)
+            const res = await api.switchSkillsToggle({ slug, enabledApps: updatedApps })
+            sk.enabledApps = updatedApps
+            skToggleBtn.classList.toggle('is-on', next.has(appId))
+            if (res?.warnings?.length) toast(res.warnings[0], 'warning')
+            else toast(t('sw.skillsTargetsUpdated', { slug }), 'success')
+          })
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          pendingMatrixSyncs--
+          if (pendingMatrixSyncs === 0) {
+            await loadData(page, state)
+          }
+        }
+      }, { compact: true })
       return
     }
     const skDelBtn = e.target.closest('[data-skill-del]')
     if (skDelBtn) {
       const slug = skDelBtn.dataset.skillDel
       if (!await showConfirm(t('sw.skillsDeleteConfirm', { slug }))) return
-      try {
-        await api.switchSkillsDelete(slug)
-        toast(t('sw.skillsDeletedToast'), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(skDelBtn, async () => {
+        try {
+          await api.switchSkillsDelete(slug)
+          toast(t('sw.skillsDeletedToast'), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
     // --- 快照事件 ---
-    if (e.target.closest('#btn-snap-refresh')) {
-      try {
-        const snapRes = await api.switchSnapshotsList(state.appFilter, 60)
-        state.snapshots = Array.isArray(snapRes?.snapshots) ? snapRes.snapshots : []
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+    const snapRefreshBtn = e.target.closest('#btn-snap-refresh')
+    if (snapRefreshBtn) {
+      await withButtonLoading(snapRefreshBtn, async () => {
+        try {
+          const snapRes = await api.switchSnapshotsList(state.appFilter, 60)
+          state.snapshots = Array.isArray(snapRes?.snapshots) ? snapRes.snapshots : []
+          renderBody(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
     const restoreBtn = e.target.closest('[data-restore-snap]')
@@ -1400,13 +1524,15 @@ function bindEvents(page, state) {
       const file = restoreBtn.dataset.restoreFile
       const ok = await showConfirm(t('sw.restoreConfirm', { file }))
       if (!ok) return
-      try {
-        await api.switchSnapshotRestore(id)
-        toast(t('sw.restoredOk'), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(restoreBtn, async () => {
+        try {
+          await api.switchSnapshotRestore(id)
+          toast(t('sw.restoredOk'), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
     }
   })
 }

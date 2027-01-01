@@ -15,6 +15,7 @@ import { toast } from './toast.js'
 import { showConfirm } from './modal.js'
 import { enhanceSwSelects } from './sw-select.js'
 import { showDeeplinkImportModal } from './deeplink-import-modal.js'
+import { withButtonLoading } from '../lib/sw-loading.js'
 import { t } from '../lib/i18n.js'
 
 function esc(s) {
@@ -47,7 +48,6 @@ export async function mountSwitchSyncPanel(container) {
     lastSyncAt: '',
   }
   let termInfo = { terminals: [], preferred: '' }
-  let testingWebdav = false
 
   const refresh = async () => {
     const [wdRes, tmRes] = await Promise.all([
@@ -137,7 +137,7 @@ export async function mountSwitchSyncPanel(container) {
               </div>
             </div>
             <div class="sw-head-actions">
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-wd-test" ${testingWebdav ? 'disabled' : ''}>${esc(t('sw.webdavTestBtn'))}</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-wd-test">${esc(t('sw.webdavTestBtn'))}</button>
               <button type="button" class="btn btn-secondary btn-sm" id="btn-wd-pull">${esc(t('sw.webdavPullBtn'))}</button>
               <button type="button" class="btn btn-primary btn-sm" id="btn-wd-push">${esc(t('sw.webdavPushBtn'))}</button>
             </div>
@@ -227,44 +227,53 @@ export async function mountSwitchSyncPanel(container) {
     if (e.target.id === 'px-terminal') {
       const chosenTerm = e.target.value || ''
       if (chosenTerm) {
-        try {
-          await persistPreferredTerminal(chosenTerm)
-        } catch (err) {
-          toast(err?.message || String(err), 'error')
-        }
+        const trigger = container.querySelector('[data-sw-for="px-terminal"] .sw-cselect-trigger')
+        await withButtonLoading(trigger, async () => {
+          try {
+            await persistPreferredTerminal(chosenTerm)
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          }
+        })
       }
       return
     }
     if (e.target.id === 'bk-import-file' && e.target.files?.[0]) {
       const file = e.target.files[0]
       e.target.value = ''
+      const importBtn = e.target.closest('label')
       const passphrase = container.querySelector('#bk-pass')?.value || ''
-      try {
-        const bundleText = await file.text()
-        const res = await api.switchBundleImport({ bundleText, passphrase })
-        toast(t('sw.backupImported', {
-          providers: res?.imported?.providers || 0,
-          mcp: res?.imported?.mcpServers || 0,
-          prompts: res?.imported?.promptPresets || 0,
-        }), 'success')
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(importBtn, async () => {
+        try {
+          const bundleText = await file.text()
+          const res = await api.switchBundleImport({ bundleText, passphrase })
+          toast(t('sw.backupImported', {
+            providers: res?.imported?.providers || 0,
+            mcp: res?.imported?.mcpServers || 0,
+            prompts: res?.imported?.promptPresets || 0,
+          }), 'success')
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
     }
   })
 
   container.addEventListener('click', async e => {
-    if (e.target.closest('#btn-px-save')) {
-      try {
-        const chosenTerm = container.querySelector('#px-terminal')?.value || ''
-        if (chosenTerm) {
-          await persistPreferredTerminal(chosenTerm)
-        } else {
-          toast(t('sw.termNotFound'), 'warning')
+    const pxSaveBtn = e.target.closest('#btn-px-save')
+    if (pxSaveBtn) {
+      await withButtonLoading(pxSaveBtn, async () => {
+        try {
+          const chosenTerm = container.querySelector('#px-terminal')?.value || ''
+          if (chosenTerm) {
+            await persistPreferredTerminal(chosenTerm)
+          } else {
+            toast(t('sw.termNotFound'), 'warning')
+          }
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
         }
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      })
       return
     }
     if (e.target.closest('#sw-sync-deeplink')) {
@@ -273,9 +282,13 @@ export async function mountSwitchSyncPanel(container) {
     }
     const selNode = e.target.closest('[data-node-select]')
     if (selNode) {
-      setActiveSwitchNode(selNode.dataset.nodeSelect)
-      toast(t('sw.nodesSwitched', { name: getActiveSwitchNode().name }), 'success')
-      await refresh()
+      const chip = selNode.closest('.sw-chip-toggle') || selNode
+      const nodeId = selNode.dataset.nodeSelect
+      await withButtonLoading(chip, async () => {
+        setActiveSwitchNode(nodeId)
+        toast(t('sw.nodesSwitched', { name: getActiveSwitchNode().name }), 'success')
+        await refresh()
+      }, { compact: true })
       return
     }
     const delNode = e.target.closest('[data-node-del]')
@@ -299,66 +312,75 @@ export async function mountSwitchSyncPanel(container) {
       }
       return
     }
-    if (e.target.closest('#btn-wd-test')) {
-      testingWebdav = true
-      const btn = e.target.closest('#btn-wd-test')
-      if (btn) btn.disabled = true
-      try {
-        const res = await api.switchTestWebdav({ config: readWebdavForm() })
-        toast(res?.message || t('sw.webdavTestOk'), 'success')
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      } finally {
-        testingWebdav = false
-        if (btn) btn.disabled = false
-      }
+    const wdTestBtn = e.target.closest('#btn-wd-test')
+    if (wdTestBtn) {
+      await withButtonLoading(wdTestBtn, async () => {
+        try {
+          const res = await api.switchTestWebdav({ config: readWebdavForm() })
+          toast(res?.message || t('sw.webdavTestOk'), 'success')
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
-    if (e.target.closest('#btn-wd-save')) {
-      try {
-        webdav = await api.switchWebdavConfigSave(readWebdavForm())
-        toast(t('sw.webdavSaved'), 'success')
-        renderInner()
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+    const wdSaveBtn = e.target.closest('#btn-wd-save')
+    if (wdSaveBtn) {
+      await withButtonLoading(wdSaveBtn, async () => {
+        try {
+          webdav = await api.switchWebdavConfigSave(readWebdavForm())
+          toast(t('sw.webdavSaved'), 'success')
+          renderInner()
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
-    if (e.target.closest('#btn-wd-push')) {
-      try {
-        await api.switchWebdavPush()
-        toast(t('sw.webdavPushed'), 'success')
-        await refresh()
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+    const wdPushBtn = e.target.closest('#btn-wd-push')
+    if (wdPushBtn) {
+      await withButtonLoading(wdPushBtn, async () => {
+        try {
+          await api.switchWebdavPush()
+          toast(t('sw.webdavPushed'), 'success')
+          await refresh()
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
-    if (e.target.closest('#btn-wd-pull')) {
+    const wdPullBtn = e.target.closest('#btn-wd-pull')
+    if (wdPullBtn) {
       if (!await showConfirm(t('sw.webdavPullConfirm'))) return
-      try {
-        const res = await api.switchWebdavPull()
-        toast(t('sw.webdavPulled', {
-          providers: res?.imported?.providers || 0,
-          mcp: res?.imported?.mcpServers || 0,
-          prompts: res?.imported?.promptPresets || 0,
-        }), 'success')
-        await refresh()
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(wdPullBtn, async () => {
+        try {
+          const res = await api.switchWebdavPull()
+          toast(t('sw.webdavPulled', {
+            providers: res?.imported?.providers || 0,
+            mcp: res?.imported?.mcpServers || 0,
+            prompts: res?.imported?.promptPresets || 0,
+          }), 'success')
+          await refresh()
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
-    if (e.target.closest('#btn-bk-export')) {
-      const passphrase = container.querySelector('#bk-pass')?.value || ''
-      try {
-        const res = await api.switchBundleExport({ passphrase, includeSecrets: false })
-        const name = `clawpanel-switch-backup-${new Date().toISOString().slice(0, 10)}.json`
-        downloadJsonFile(name, res.bundleText)
-        toast(passphrase ? t('sw.backupExportedEncrypted') : t('sw.backupExportedSanitized'), 'success')
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+    const bkExportBtn = e.target.closest('#btn-bk-export')
+    if (bkExportBtn) {
+      await withButtonLoading(bkExportBtn, async () => {
+        const passphrase = container.querySelector('#bk-pass')?.value || ''
+        try {
+          const res = await api.switchBundleExport({ passphrase, includeSecrets: false })
+          const name = `clawpanel-switch-backup-${new Date().toISOString().slice(0, 10)}.json`
+          downloadJsonFile(name, res.bundleText)
+          toast(passphrase ? t('sw.backupExportedEncrypted') : t('sw.backupExportedSanitized'), 'success')
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
     }
   })
 

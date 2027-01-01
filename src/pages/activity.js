@@ -12,6 +12,7 @@ import { showConfirm } from '../components/modal.js'
 import { enhanceSwSelects } from '../components/sw-select.js'
 import { openAIDrawerWithError } from '../components/ai-drawer.js'
 import { enhanceModelCallError } from '../lib/model-error-diagnosis.js'
+import { withButtonLoading, SW_SPINNER_SVG } from '../lib/sw-loading.js'
 import { t } from '../lib/i18n.js'
 
 function esc(s) {
@@ -218,6 +219,7 @@ export async function render() {
     selectedSession: null,
     selectedMessages: [],
     sessLoading: false,
+    sessDetailLoading: false,
   }
 
   page.innerHTML = `
@@ -444,7 +446,9 @@ function renderSessionsTab(state) {
           </select>
           <input class="sw-input" id="sess-search" style="width:240px" value="${esc(state.sessQuery)}" placeholder="${esc(t('sw.sessSearchPh'))}">
         </div>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-sess-refresh">${esc(t('common.refresh'))}</button>
+        <button type="button" class="btn btn-secondary btn-sm ${state.sessLoading ? 'is-loading' : ''}" id="btn-sess-refresh" ${state.sessLoading ? 'disabled' : ''}>
+          ${state.sessLoading ? `${SW_SPINNER_SVG}<span>${esc(t('common.refresh'))}</span>` : esc(t('common.refresh'))}
+        </button>
       </div>
 
       ${state.sessLoading ? '<div class="stat-card loading-placeholder" style="height:120px"></div>' : (
@@ -481,12 +485,16 @@ function renderSessionsTab(state) {
                   </div>
                 </div>
                 <div style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow:auto;padding-top:8px;border-top:1px solid var(--border-secondary)">
-                  ${state.selectedMessages.map(m => `
+                  ${state.sessDetailLoading ? `
+                    <div class="sw-empty" style="display:flex;align-items:center;justify-content:center;gap:8px">
+                      ${SW_SPINNER_SVG}<span>${esc(t('common.loading'))}</span>
+                    </div>
+                  ` : (state.selectedMessages.map(m => `
                     <div style="padding:10px 12px;border-radius:var(--radius-sm);background:var(--bg-primary);border:1px solid var(--border-secondary)">
                       <div class="sw-mono" style="font-size:11px;font-weight:600;color:${m.role === 'user' ? 'var(--accent)' : 'var(--success)'};margin-bottom:4px">${esc(m.role)}</div>
                       <div style="font-size:12.5px;white-space:pre-wrap;word-break:break-word;line-height:1.55">${esc(m.text)}</div>
                     </div>
-                  `).join('') || `<div class="sw-empty">${esc(t('sw.sessNoMessages'))}</div>`}
+                  `).join('') || `<div class="sw-empty">${esc(t('sw.sessNoMessages'))}</div>`)}
                 </div>
               ` : `<div class="sw-empty">${esc(t('sw.sessSelectHint'))}</div>`}
             </div>
@@ -537,10 +545,13 @@ function bindEvents(page, state) {
   })
 
   page.addEventListener('click', async e => {
-    if (e.target.closest('#btn-node-back-local')) {
-      setActiveSwitchNode('local')
-      toast(t('sw.switchedBackLocal'), 'success')
-      await loadTraffic(page, state)
+    const backLocalBtn = e.target.closest('#btn-node-back-local')
+    if (backLocalBtn) {
+      await withButtonLoading(backLocalBtn, async () => {
+        setActiveSwitchNode('local')
+        toast(t('sw.switchedBackLocal'), 'success')
+        await loadTraffic(page, state)
+      })
       return
     }
 
@@ -554,18 +565,29 @@ function bindEvents(page, state) {
       }
       return
     }
-    if (e.target.closest('#btn-act-refresh')) { loadTraffic(page, state); return }
-    if (e.target.closest('#btn-sess-refresh')) { loadSessions(page, state); return }
+    const actRefreshBtn = e.target.closest('#btn-act-refresh')
+    if (actRefreshBtn) {
+      await withButtonLoading(actRefreshBtn, () => loadTraffic(page, state))
+      return
+    }
+    const sessRefreshBtn = e.target.closest('#btn-sess-refresh')
+    if (sessRefreshBtn) {
+      await withButtonLoading(sessRefreshBtn, () => loadSessions(page, state))
+      return
+    }
 
-    if (e.target.closest('#btn-act-export-csv')) {
-      const header = 'time,app,provider,model,inbound,upstream,status,ttfb_ms,total_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_usd'
-      const rows = state.items.map(i => [
-        i.createdAt, i.appId, i.providerName || i.providerId, i.modelId,
-        i.inboundProto, i.upstreamProto, i.statusCode, i.ttfbMs, i.totalMs,
-        i.inputTokens, i.outputTokens, i.cacheReadTokens || 0, i.cacheWriteTokens || 0, i.estimatedCostUsd,
-      ].map(v => JSON.stringify(v ?? '')).join(','))
-      downloadText(`clawpanel-traffic-${new Date().toISOString().slice(0, 10)}.csv`, [header, ...rows].join('\n'), 'text/csv;charset=utf-8')
-      toast(t('sw.actCsvExported'), 'success')
+    const exportCsvBtn = e.target.closest('#btn-act-export-csv')
+    if (exportCsvBtn) {
+      await withButtonLoading(exportCsvBtn, async () => {
+        const header = 'time,app,provider,model,inbound,upstream,status,ttfb_ms,total_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_usd'
+        const rows = state.items.map(i => [
+          i.createdAt, i.appId, i.providerName || i.providerId, i.modelId,
+          i.inboundProto, i.upstreamProto, i.statusCode, i.ttfbMs, i.totalMs,
+          i.inputTokens, i.outputTokens, i.cacheReadTokens || 0, i.cacheWriteTokens || 0, i.estimatedCostUsd,
+        ].map(v => JSON.stringify(v ?? '')).join(','))
+        downloadText(`clawpanel-traffic-${new Date().toISOString().slice(0, 10)}.csv`, [header, ...rows].join('\n'), 'text/csv;charset=utf-8')
+        toast(t('sw.actCsvExported'), 'success')
+      })
       return
     }
 
@@ -592,27 +614,35 @@ function bindEvents(page, state) {
       if (!s) return
       state.selectedSession = s
       state.selectedMessages = []
+      state.sessDetailLoading = true
       renderBody(page, state)
       try {
         const detail = await api.switchSessionsDetail(s.filePath)
-        state.selectedMessages = Array.isArray(detail?.messages) ? detail.messages : []
-        renderBody(page, state)
+        if (state.selectedSession?.filePath === s.filePath) {
+          state.selectedMessages = Array.isArray(detail?.messages) ? detail.messages : []
+        }
       } catch (err) {
         toast(err?.message || String(err), 'error')
+      } finally {
+        state.sessDetailLoading = false
+        renderBody(page, state)
       }
       return
     }
 
-    if (e.target.closest('#btn-sess-resume-term') && state.selectedSession) {
-      try {
-        const res = await api.switchOpenTerminal({
-          command: state.selectedSession.resumeCmd,
-          cwd: state.selectedSession.cwd || '',
-        })
-        toast(t('sw.sessResumed', { terminal: res?.terminal || 'default' }), 'success')
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+    const resumeBtn = e.target.closest('#btn-sess-resume-term')
+    if (resumeBtn && state.selectedSession) {
+      await withButtonLoading(resumeBtn, async () => {
+        try {
+          const res = await api.switchOpenTerminal({
+            command: state.selectedSession.resumeCmd,
+            cwd: state.selectedSession.cwd || '',
+          })
+          toast(t('sw.sessResumed', { terminal: res?.terminal || 'default' }), 'success')
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
@@ -622,18 +652,21 @@ function bindEvents(page, state) {
       return
     }
 
-    if (e.target.closest('#btn-sess-delete') && state.selectedSession) {
+    const delSessBtn = e.target.closest('#btn-sess-delete')
+    if (delSessBtn && state.selectedSession) {
       const ok = await showConfirm(t('sw.sessDeleteConfirm', { path: state.selectedSession.filePath }))
       if (!ok) return
-      try {
-        await api.switchSessionsDelete(state.selectedSession.filePath)
-        state.selectedSession = null
-        state.selectedMessages = []
-        toast(t('sw.sessDeleted'), 'success')
-        await loadSessions(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(delSessBtn, async () => {
+        try {
+          await api.switchSessionsDelete(state.selectedSession.filePath)
+          state.selectedSession = null
+          state.selectedMessages = []
+          toast(t('sw.sessDeleted'), 'success')
+          await loadSessions(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
     }
   })
 }

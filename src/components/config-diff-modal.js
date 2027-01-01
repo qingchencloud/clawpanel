@@ -5,6 +5,8 @@
  * 展示逐文件红绿行级变更并提示自动快照保护，让用户彻底放心。
  */
 import { t } from '../lib/i18n.js'
+import { withButtonLoading } from '../lib/sw-loading.js'
+import { toast } from './toast.js'
 
 function esc(str) {
   return String(str ?? '')
@@ -29,8 +31,9 @@ function renderDiffLines(diffText) {
 
 /**
  * 打开 Diff 预览弹窗，返回 Promise<boolean>（true=确认写入，false=取消）
+ * 若传入 `onConfirm`，则在点击确认按钮后展示加载动画并在完成后自动关闭弹窗。
  */
-export function showConfigDiffModal(plan, { title = '', confirmLabel = '' } = {}) {
+export function showConfigDiffModal(plan, { title = '', confirmLabel = '', onConfirm = null } = {}) {
   return new Promise(resolve => {
     const old = document.getElementById('sw-diff-overlay')
     if (old) old.remove()
@@ -75,6 +78,11 @@ export function showConfigDiffModal(plan, { title = '', confirmLabel = '' } = {}
       </div>
     `
 
+    const confirmBtn = overlay.querySelector('#sw-diff-confirm')
+    const cancelBtn = overlay.querySelector('#sw-diff-cancel')
+    const closeBtn = overlay.querySelector('#sw-diff-close')
+    let confirming = false
+
     const onKeyDown = e => {
       if (e.key === 'Escape') {
         e.preventDefault()
@@ -83,6 +91,7 @@ export function showConfigDiffModal(plan, { title = '', confirmLabel = '' } = {}
     }
 
     const finish = ok => {
+      if (confirming) return
       document.removeEventListener('keydown', onKeyDown)
       overlay.remove()
       resolve(ok)
@@ -90,10 +99,34 @@ export function showConfigDiffModal(plan, { title = '', confirmLabel = '' } = {}
 
     document.addEventListener('keydown', onKeyDown)
     document.body.appendChild(overlay)
-    overlay.querySelector('#sw-diff-cancel')?.addEventListener('click', () => finish(false))
-    overlay.querySelector('#sw-diff-close')?.addEventListener('click', () => finish(false))
-    overlay.querySelector('#sw-diff-confirm')?.addEventListener('click', () => finish(true))
+    cancelBtn?.addEventListener('click', () => finish(false))
+    closeBtn?.addEventListener('click', () => finish(false))
+    confirmBtn?.addEventListener('click', async () => {
+      if (typeof onConfirm !== 'function') {
+        finish(true)
+        return
+      }
+      if (confirming) return
+      confirming = true
+      if (cancelBtn) cancelBtn.disabled = true
+      if (closeBtn) closeBtn.disabled = true
+      try {
+        await withButtonLoading(confirmBtn, async () => {
+          const ok = await onConfirm()
+          if (ok !== false) {
+            confirming = false
+            finish(true)
+          }
+        })
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      } finally {
+        confirming = false
+        if (cancelBtn?.isConnected) cancelBtn.disabled = false
+        if (closeBtn?.isConnected) closeBtn.disabled = false
+      }
+    })
     overlay.addEventListener('click', e => { if (e.target === overlay) finish(false) })
-    overlay.querySelector('#sw-diff-confirm')?.focus()
+    confirmBtn?.focus()
   })
 }

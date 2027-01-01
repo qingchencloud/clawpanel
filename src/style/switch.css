@@ -2241,3 +2241,95 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* 按钮 / 芯片异步加载反馈动效（sw-loading.js） */
+@keyframes sw-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes sw-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.sw-spinner-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 0;
+}
+
+.sw-spinner {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  display: block;
+  animation: sw-spin 0.72s linear infinite;
+}
+
+.is-loading {
+  pointer-events: none;
+  opacity: 0.82;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.sw-chip.is-loading,
+.sw-chip-toggle.is-loading,
+.sw-target-chip.is-loading {
+  opacity: 0.78;
+  border-color: var(--accent);
+  background: var(--accent-muted);
+  color: var(--accent);
+}
+
+.sw-chip-toggle .sw-brand-badge {
+  border-radius: 4px;
+  font-size: 8px;
+  line-height: 1;
+}
+
+.sw-saving-bar {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.sw-saving-bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 38%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: sw-shimmer 1.15s var(--sw-ease) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sw-spinner {
+    animation-duration: 1.8s;
+  }
+
+  .sw-saving-bar::after {
+    animation: none;
+    width: 100%;
+    opacity: 0.55;
+  }
+
+  .sw-cselect-menu,
+  .sw-mpicker-menu {
+    animation: none;
+  }
+}
