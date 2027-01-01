@@ -347,11 +347,12 @@
   border-radius: 13px;
   background: var(--sw-surface);
   box-shadow: var(--sw-shadow-card);
+  cursor: pointer;
   transition: border-color 160ms var(--sw-ease), box-shadow 180ms var(--sw-ease), transform 160ms var(--sw-ease);
 }
 
 .sw-app-card:hover {
-  border-color: var(--sw-border-strong);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--sw-border-strong));
   box-shadow: var(--sw-shadow-hover);
   transform: translateY(-1px);
 }
@@ -360,6 +361,10 @@
   background: var(--bg-card);
   box-shadow: none;
   opacity: 0.84;
+}
+
+.sw-app-card.is-uninstalled:hover {
+  opacity: 0.96;
 }
 
 .sw-app-card.is-pinned {
@@ -1176,7 +1181,7 @@
 }
 
 .sw-drawer {
-  width: min(520px, 94vw);
+  width: min(552px, 94vw);
   height: 100%;
   background: var(--sw-surface);
   border-left: 1px solid var(--sw-border);
@@ -1192,12 +1197,42 @@
 }
 
 .sw-drawer-head {
-  padding: 18px 20px;
+  padding: 16px 20px;
   border-bottom: 1px solid var(--sw-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sw-drawer-head-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sw-drawer-quick-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sw-drawer-tabs-bar {
+  padding: 10px 20px 0;
+  border-bottom: 1px solid var(--sw-border);
+  background: var(--sw-surface-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
+}
+
+.sw-drawer-tabs-bar .sw-tabs {
+  margin-bottom: -1px;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  border-bottom: none;
 }
 
 .sw-drawer-body {
@@ -1218,6 +1253,113 @@
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+/* 抽屉内应用详情、路径复制与资产矩阵卡片 */
+.sw-info-card {
+  padding: 12px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--sw-border);
+  background: var(--sw-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.sw-info-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-secondary);
+}
+
+.sw-info-row:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.sw-info-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.sw-info-label {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--text-tertiary);
+  margin-bottom: 2px;
+}
+
+.sw-info-val {
+  font-size: 12px;
+  color: var(--text-primary);
+  word-break: break-all;
+  line-height: 1.45;
+}
+
+.sw-copy-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.sw-drawer-asset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sw-drawer-asset-card {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--sw-border);
+  background: var(--sw-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.sw-drawer-asset-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sw-drawer-path-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--sw-surface);
+  border: 1px solid var(--border-secondary);
+}
+
+.sw-drawer-path-text {
+  font-size: 11px;
+  color: var(--text-secondary);
+  word-break: break-all;
+  line-height: 1.4;
+  flex: 1;
+  min-width: 0;
+}
+
+.sw-drawer-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sw-drawer-dir-row .sw-input {
+  flex: 1 1 180px;
+  min-width: 0;
 }
 
 /* 抽屉内线路选择卡片 */

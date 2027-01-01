@@ -1227,6 +1227,7 @@ export function detectAllApps(store, opts = {}) {
       launchPath,
       configExists,
       configDir: paths.configDir || '',
+      primaryConfig: paths.primaryConfig || '',
       mcpFile: paths.mcpFile || '',
       promptFile: paths.promptFile || '',
       skillsDir: paths.skillsDir || '',

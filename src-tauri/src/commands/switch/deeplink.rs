@@ -131,7 +131,7 @@ pub fn parse_deeplink(raw_url: &str) -> Result<Value, String> {
     let scheme_low = scheme.to_ascii_lowercase();
     if scheme_low != "clawpanel" && scheme_low != "ccswitch" {
         return Err(format!(
-            "不支持的协议头 `{scheme}`，仅允许 clawpanel:// 或 ccswitch://"
+            "不支持的协议头 `{scheme}`，请使用 clawpanel:// 一键配置链接"
         ));
     }
     let (path_part, query_part) = rest

@@ -2185,6 +2185,7 @@ pub fn detect_all_apps_in(
             "launchPath": launch_path,
             "configExists": config_exists,
             "configDir": paths.config_dir.to_string_lossy(),
+            "primaryConfig": paths.primary_config.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
             "mcpFile": paths.mcp_file.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
             "promptFile": paths.prompt_file.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
             "skillsDir": paths.skills_dir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),

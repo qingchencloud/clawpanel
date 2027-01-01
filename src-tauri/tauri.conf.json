@@ -29,7 +29,7 @@
   "plugins": {
     "deep-link": {
       "desktop": {
-        "schemes": ["clawpanel", "ccswitch"]
+        "schemes": ["clawpanel"]
       }
     }
   },

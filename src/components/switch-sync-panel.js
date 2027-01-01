@@ -105,7 +105,7 @@ export async function mountSwitchSyncPanel(container) {
                 ${esc(t('sw.nodesCurrentTarget', { name: active.name }))}${active.url ? `（<span class="sw-mono">${esc(active.url)}</span>）` : esc(t('sw.nodesLocalEnv'))}
               </div>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" id="sw-sync-deeplink">${esc(t('sw.deeplinkImport'))} (ccswitch://)</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="sw-sync-deeplink">${esc(t('sw.deeplinkImport'))}</button>
           </div>
 
           <div class="sw-chip-row" style="margin-bottom:12px">

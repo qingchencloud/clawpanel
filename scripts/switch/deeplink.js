@@ -102,7 +102,7 @@ export function parseDeeplink(rawUrl) {
   if (idx <= 0) throw new Error('无效的深链接格式')
   const scheme = noFrag.slice(0, idx).toLowerCase()
   if (scheme !== 'clawpanel' && scheme !== 'ccswitch') {
-    throw new Error(`不支持的协议头 \`${scheme}\`，仅允许 clawpanel:// 或 ccswitch://`)
+    throw new Error(`不支持的协议头 \`${scheme}\`，请使用 clawpanel:// 一键配置链接`)
   }
   const rest = noFrag.slice(idx + 3)
   const qIdx = rest.indexOf('?')

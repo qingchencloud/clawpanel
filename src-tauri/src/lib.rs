@@ -211,7 +211,7 @@ pub fn run() {
             switch::db::init();
             switch::init_lightweight_mode_cache();
 
-            // 桌面端注册 clawpanel:// 与 ccswitch:// 协议并监听系统唤起深链接
+            // 桌面端仅向系统注册 clawpanel:// 协议，解析层仍静默兼容外部配置链接
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -234,7 +234,7 @@ pub fn run() {
                 });
             }
 
-            // 捕获冷启动命令行中的深链接参数（如系统点击 ccswitch:// 或多参数拉起）
+            // 捕获冷启动命令行中的深链接参数（如系统点击 clawpanel:// 或多参数拉起）
             let cold_args: Vec<String> = std::env::args().skip(1).collect();
             let cold_urls = extract_deeplink_urls(cold_args.iter().map(String::as_str));
             if !cold_urls.is_empty() {

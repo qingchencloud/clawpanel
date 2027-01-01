@@ -1,5 +1,5 @@
 /**
- * DeepLink 安全确认导入弹窗（兼容 `clawpanel://v1/import?...` 与 `ccswitch://v1/import?...`）
+ * DeepLink 安全确认导入弹窗（基于 `clawpanel://v1/import?...` 协议并静默兼容外部配置链接）
  *
  * 强制两段式安全流程：先调用 `switch_deeplink_parse` 脱敏预览全部字段，
  * 经用户明确点击「确认导入」后才调用 `switch_deeplink_apply` 写入数据库。
@@ -69,7 +69,7 @@ export function showDeeplinkImportModal(initialUrl = '') {
             ${esc(t('sw.deeplinkModalDesc'))}
           </p>
           <textarea class="sw-textarea" id="dl-url-input" style="min-height:84px"
-            placeholder="ccswitch://v1/import?resource=provider&name=MyAPI&endpoint=https://api.example.com/v1&apiKey=sk-...">${esc(currentUrl)}</textarea>
+            placeholder="clawpanel://v1/import?resource=provider&name=MyAPI&endpoint=https://api.example.com/v1&apiKey=sk-...">${esc(currentUrl)}</textarea>
           <div style="display:flex;justify-content:flex-end;margin-top:8px">
             <button type="button" class="btn btn-secondary btn-sm" id="dl-btn-parse">${esc(t('sw.deeplinkParseBtn'))}</button>
           </div>

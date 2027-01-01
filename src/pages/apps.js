@@ -16,7 +16,7 @@ import { switchEngine } from '../lib/engine-manager.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
 import { enhanceSwSelects } from '../components/sw-select.js'
-import { openAppConfigDrawer } from '../components/app-config-drawer.js'
+import { isWindowsHost, openAppConfigDrawer, wslSubdirForApp } from '../components/app-config-drawer.js'
 import { showDeeplinkImportModal } from '../components/deeplink-import-modal.js'
 import { t } from '../lib/i18n.js'
 
@@ -26,50 +26,6 @@ function esc(s) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
-}
-
-function isWindowsHost() {
-  return typeof navigator !== 'undefined' && (
-    navigator.platform?.startsWith('Win') || navigator.userAgent?.includes('Windows')
-  )
-}
-
-function wslSubdirForApp(app) {
-  const map = {
-    'claude-code': '.claude',
-    'claude-desktop': '.config/Claude',
-    codex: '.codex',
-    chatgpt: '.codex',
-    'gemini-cli': '.gemini',
-    antigravity: '.gemini',
-    cursor: '.cursor',
-    windsurf: '.codeium/windsurf',
-    'kimi-code': '.kimi-code',
-    'qwen-code': '.qwen',
-    'minimax-code': '.minimax',
-    'copilot-cli': '.copilot',
-    'qoder-cli': '.qoder',
-    openclaw: '.openclaw',
-    hermes: '.hermes',
-    opencode: '.config/opencode',
-    'deepseek-harness': '.deepseek-harness',
-    pi: '.pi',
-    'oh-my-pi': '.omp',
-    cline: '.cline',
-    'roo-code': '.roo-code',
-    kiro: '.kiro',
-    codebuddy: '.codebuddy',
-    'factory-droid': '.factory',
-    aider: '.aider',
-    'grok-build': '.grok',
-    zcode: '.zcode',
-    'step-code': '.step-code',
-  }
-  if (map[app.id]) return map[app.id]
-  const raw = String(app.configDir || '').replace(/\\/g, '/')
-  const homeMatch = raw.match(/\/(?:Users|home)\/[^/]+\/(.+)$/)
-  if (homeMatch) return homeMatch[1].replace(/^\/+|\/+$/g, '')
-  return `.${app.id}`
 }
 
 const SEARCH_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>'
@@ -476,11 +432,9 @@ function renderAppCard(app, state, installed, isRemoteNode) {
               ? `<span class="sw-card-model sw-mono" title="${esc(app.version)}">${esc(cleanVer)}</span>`
               : `<span class="sw-card-host">${esc(t('sw.versionUnknown'))}</span>`}
           </div>
-          ${upd ? `
+          ${upd?.hasUpdate ? `
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              ${upd.hasUpdate
-                ? `<span class="sw-pill is-update">${esc(t('sw.hasUpdateBadge', { version: latestClean }))}</span>`
-                : (latestClean ? `<span class="sw-pill is-ok">${esc(t('sw.latestVersionPill', { version: latestClean }))}</span>` : '')}
+              <span class="sw-pill is-update">${esc(t('sw.cliUpdateFoundBadge', { version: latestClean }))}</span>
             </div>
           ` : ''}
         </div>
@@ -673,6 +627,27 @@ function renderBody(page, state) {
 }
 
 function bindEvents(page, state) {
+  const openCardDrawer = async (targetApp, overrideApp = null) => {
+    const appPayload = overrideApp || targetApp
+    await openAppConfigDrawer({
+      app: appPayload,
+      providers: state.providers,
+      updateInfo: state.updateMap.get(targetApp.id) || null,
+      onUpdateChecked: (appId, upd) => {
+        if (upd) state.updateMap.set(appId, upd)
+        else state.updateMap.delete(appId)
+        renderAppsGridArea(page, state)
+      },
+      onSaved: () => loadData(page, state),
+      onNavigate: async route => {
+        if (['openclaw', 'hermes', 'opencode', 'deepseek-harness', 'pi'].includes(targetApp.id) && route === targetApp.deepRoute) {
+          await switchEngine(targetApp.id).catch(() => {})
+        }
+        navigate(route)
+      },
+    })
+  }
+
   page.addEventListener('compositionstart', e => {
     if (e.target.id === 'sw-apps-search') state.isComposing = true
   })
@@ -736,10 +711,9 @@ function bindEvents(page, state) {
     if (e.target.closest('#btn-apps-zero-official')) {
       const firstProviderApp = state.apps.find(a => Boolean(a.installed) && a.capabilities?.provider)
       if (firstProviderApp) {
-        await openAppConfigDrawer({
-          app: { ...firstProviderApp, binding: { ...(firstProviderApp.binding || {}), activeProviderId: 'clawpanel-official' } },
-          providers: state.providers,
-          onSaved: () => loadData(page, state),
+        await openCardDrawer(firstProviderApp, {
+          ...firstProviderApp,
+          binding: { ...(firstProviderApp.binding || {}), activeProviderId: 'clawpanel-official' },
         })
       } else {
         navigate('/router')
@@ -864,11 +838,7 @@ function bindEvents(page, state) {
     if (cfgBtn) {
       const app = state.apps.find(a => a.id === cfgBtn.dataset.appConfig)
       if (!app) return
-      await openAppConfigDrawer({
-        app,
-        providers: state.providers,
-        onSaved: () => loadData(page, state),
-      })
+      await openCardDrawer(app)
       return
     }
 
@@ -1010,6 +980,13 @@ function bindEvents(page, state) {
         await switchEngine(appId).catch(() => {})
       }
       navigate(targetRoute)
+      return
+    }
+
+    const cardEl = e.target.closest('.sw-app-card[data-app-card]')
+    if (cardEl && !e.target.closest('button, a, input, select, textarea, .sw-cselect, [data-no-card-open]')) {
+      const app = state.apps.find(a => a.id === cardEl.dataset.appCard)
+      if (app) await openCardDrawer(app)
     }
   })
 }

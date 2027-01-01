@@ -1,12 +1,16 @@
 /**
- * 右侧滑出式应用配置抽屉（App Config Drawer）
+ * 右侧滑出式统一应用详情与配置抽屉（Unified App Detail & Config Drawer）
  *
- * 收敛「接入模式 / 官方与第三方主线路 / 模型与分档映射 / 通用配置片段 / Diff 预览 / 快照回滚」，
- * 让 `#/apps` 主工作台卡片保持极简清晰、零表单堆砌。
+ * 兼容全部 4 类卡片入口：
+ * 1. Provider 能力已就绪工具（Tab 1 模型与路由配置 / Tab 2 应用详情与资产）；
+ * 2. 资产同步类 IDE / 扩展（直达应用详情与 MCP/规则/Skills 资产面板，零冗余模型表单）；
+ * 3. L3 桌面套件如心甜Claw（展示运行态、主程序/CLI/数据路径、实时检查更新、启动与产品页）；
+ * 4. 未安装工具（展示安装概览、预期路径、自定义/WSL 目录配置及一键安装/下载入口）。
  */
-import { api, isTauriRuntime } from '../lib/tauri-api.js'
+import { api, getActiveSwitchNode, isTauriRuntime, openExternalUrl } from '../lib/tauri-api.js'
 import { getPlatformAccount } from '../lib/platform-account.js'
 import { renderAppBrandBadge, renderOfficialBrandIcon } from '../lib/switch-app-icons.js'
+import { switchEngine } from '../lib/engine-manager.js'
 import { enhanceSwSelects } from './sw-select.js'
 import { mountModelPicker } from './model-picker.js'
 import { showConfigDiffModal } from './config-diff-modal.js'
@@ -15,12 +19,61 @@ import { toast } from './toast.js'
 import { navigate } from '../router.js'
 import { t } from '../lib/i18n.js'
 
+const TERM_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>'
+const MANAGED_ENGINES = new Set(['openclaw', 'hermes', 'opencode', 'deepseek-harness', 'pi'])
+
 function esc(s) {
   return String(s ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
+}
+
+/** 判断当前浏览器是否运行在 Windows 宿主 */
+export function isWindowsHost() {
+  return typeof navigator !== 'undefined' && (
+    navigator.platform?.startsWith('Win') || navigator.userAgent?.includes('Windows')
+  )
+}
+
+/** 推导各工具在 WSL Linux 主目录下的默认配置子路径 */
+export function wslSubdirForApp(app) {
+  const map = {
+    'claude-code': '.claude',
+    'claude-desktop': '.config/Claude',
+    codex: '.codex',
+    chatgpt: '.codex',
+    'gemini-cli': '.gemini',
+    antigravity: '.gemini',
+    cursor: '.cursor',
+    windsurf: '.codeium/windsurf',
+    'kimi-code': '.kimi-code',
+    'qwen-code': '.qwen',
+    'minimax-code': '.minimax',
+    'copilot-cli': '.copilot',
+    'qoder-cli': '.qoder',
+    openclaw: '.openclaw',
+    hermes: '.hermes',
+    opencode: '.config/opencode',
+    'deepseek-harness': '.deepseek-harness',
+    pi: '.pi',
+    'oh-my-pi': '.omp',
+    cline: '.cline',
+    'roo-code': '.roo-code',
+    kiro: '.kiro',
+    codebuddy: '.codebuddy',
+    'factory-droid': '.factory',
+    aider: '.aider',
+    'grok-build': '.grok',
+    zcode: '.zcode',
+    'step-code': '.step-code',
+  }
+  if (map[app.id]) return map[app.id]
+  const raw = String(app.configDir || '').replace(/\\/g, '/')
+  const homeMatch = raw.match(/\/(?:Users|home)\/[^/]+\/(.+)$/)
+  if (homeMatch) return homeMatch[1].replace(/^\/+|\/+$/g, '')
+  return `.${app.id}`
 }
 
 function getOfficialModels(account) {
@@ -73,17 +126,94 @@ function compatOverallMeta(overall) {
   return { cls: 'is-err', label: t('sw.compatOverallFail') }
 }
 
-export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} }) {
+function getDrawerTier(app) {
+  if (!app?.installed) return 'uninstalled'
+  if (app.capabilities?.versionManage) return 'suite'
+  if (!app.capabilities?.provider) return 'asset'
+  return 'provider'
+}
+
+function headerStatusBadgeHtml(app, tier) {
+  if (tier === 'uninstalled') {
+    return `<span class="sw-pill">${esc(t('sw.drawerBadgeUninstalled'))}</span>`
+  }
+  if (tier === 'suite') {
+    return app.running
+      ? `<span class="sw-pill is-running"><span class="sw-status-dot is-on"></span>${esc(t('sw.badgeSuiteRunning'))}</span>`
+      : `<span class="sw-pill is-ok">${esc(t('sw.badgeSuiteInstalled'))}</span>`
+  }
+  if (tier === 'asset') {
+    return `<span class="sw-pill">${esc(t('sw.badgeAssetSync'))}</span>`
+  }
+  if (app.liveMode === 'router') {
+    if (app.binding?.routeMode === 'aggregate') {
+      return `<span class="sw-pill is-router">${esc(t('sw.badgeAggregate'))}</span>`
+    }
+    return `<span class="sw-pill is-router">${esc(t('sw.badgeRouted'))}</span>`
+  }
+  if (app.liveMode === 'direct') return `<span class="sw-pill is-ok">${esc(t('sw.badgeDirect'))}</span>`
+  return `<span class="sw-pill">${esc(t('sw.badgeReadyDefault'))}</span>`
+}
+
+function kindLabel(kind) {
+  if (kind === 'cli') return 'CLI'
+  if (kind === 'ide') return t('sw.kindIdeShort')
+  return t('sw.kindManagedShort')
+}
+
+function renderCopyInfoRow(label, value, { mono = true, emptyText = '' } = {}) {
+  const str = String(value || '').trim()
+  const display = str || emptyText || '—'
+  return `
+    <div class="sw-info-row">
+      <div class="sw-info-main">
+        <div class="sw-info-label">${esc(label)}</div>
+        <div class="sw-info-val ${mono ? 'sw-mono' : ''}" style="${str ? '' : 'color:var(--text-tertiary)'}">${esc(display)}</div>
+      </div>
+      ${str ? `<button type="button" class="btn btn-secondary btn-sm sw-copy-btn" data-dr-copy="${esc(str)}">${esc(t('sw.drawerCopyBtn'))}</button>` : ''}
+    </div>
+  `
+}
+
+function renderAssetPathLine(pathStr) {
+  const str = String(pathStr || '').trim()
+  if (!str) return ''
+  return `
+    <div class="sw-drawer-path-line">
+      <span class="sw-drawer-path-text sw-mono">${esc(str)}</span>
+      <button type="button" class="btn btn-ghost btn-sm sw-copy-btn" data-dr-copy="${esc(str)}">${esc(t('sw.drawerCopyBtn'))}</button>
+    </div>
+  `
+}
+
+function assetCountLabel(total, managed, nativeCount) {
+  if (nativeCount > 0 || total > managed) {
+    return t('sw.drawerAssetCountSummary', { total, managed, native: nativeCount })
+  }
+  return t('sw.drawerAssetEnabledCount', { count: total })
+}
+
+export function openAppConfigDrawer({
+  app,
+  providers = [],
+  updateInfo = null,
+  onUpdateChecked = null,
+  onSaved = () => {},
+  onNavigate = null,
+}) {
   return new Promise(resolve => {
     const binding = app.binding || {}
     const initialProviderId = binding.activeProviderId || ''
     const initialMode = binding.routeMode || (app.liveMode === 'direct' ? 'direct' : 'router')
     const state = {
+      app,
+      activeTab: 'config', // provider 类型下：config | details
       routeMode: initialProviderId === 'clawpanel-official' && initialMode === 'direct' ? 'router' : initialMode,
       providerId: initialProviderId,
       modelId: binding.activeModelId || app.detectedModel || '',
       officialFallback: Boolean(binding.officialFallback),
       tierModels: { ...(binding.tierModels || {}) },
+      customConfigDir: app.preference?.customConfigDir || '',
       snapshots: [],
       commonScope: 'app', // app | global
       commonDoc: { global: {}, apps: {}, snippet: {} },
@@ -93,6 +223,10 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
       commonSaving: false,
       compatBusy: false,
       compatResult: null,
+      updateInfo: updateInfo || null,
+      checkingUpdate: false,
+      actionBusy: false,
+      savingDir: false,
       busy: false,
     }
     let closed = false
@@ -122,15 +256,536 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
     }
     document.addEventListener('keydown', onKey)
 
+    const goRoute = async route => {
+      if (!route) return
+      if (typeof onNavigate === 'function') {
+        await onNavigate(route, state.app)
+        return
+      }
+      if (MANAGED_ENGINES.has(state.app.id) && route === state.app.deepRoute) {
+        await switchEngine(state.app.id).catch(() => {})
+      }
+      navigate(route)
+    }
+
+    const copyText = async raw => {
+      const val = String(raw || '').trim()
+      if (!val) return
+      try {
+        await navigator.clipboard.writeText(val)
+        toast(t('sw.drawerCopiedToast', { value: val }), 'success')
+      } catch {
+        toast(t('sw.drawerCopyFailedToast'), 'error')
+      }
+    }
+
+    const refreshCurrentApp = async () => {
+      const fresh = await api.switchAppsStatus().catch(() => null)
+      const hit = fresh?.apps?.find(a => a.id === state.app.id)
+      if (hit) {
+        state.app = hit
+        state.customConfigDir = hit.preference?.customConfigDir || ''
+      }
+    }
+
     const modeHintText = mode => {
       if (mode === 'aggregate') return t('sw.drawerHintAggregate')
       if (mode === 'direct') return t('sw.drawerHintDirect')
       return t('sw.drawerHintRouter')
     }
 
-    const isTomlCommonApp = state.commonScope === 'app' && ['codex', 'chatgpt', 'kimi-code'].includes(app.id)
+    const renderSnapshotsSection = () => {
+      if (!state.snapshots.length) return ''
+      return `
+        <div>
+          <label class="sw-field-label">${esc(t('sw.drawerSnapshotsTitle'))}</label>
+          <div style="display:flex;flex-direction:column;gap:6px">
+            ${state.snapshots.slice(0, 3).map(s => `
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;background:var(--sw-surface-subtle);border:1px solid var(--sw-border)">
+                <div style="min-width:0;flex:1">
+                  <div class="sw-mono" style="font-size:11px;color:var(--text-primary)">${esc(String(s.createdAt || '').replace('T', ' ').slice(0, 19))}</div>
+                  <div class="sw-mono" style="font-size:10.5px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.reason || s.filePath)}</div>
+                </div>
+                <button type="button" class="btn btn-secondary btn-sm" data-dr-restore="${esc(s.id)}" style="height:26px;font-size:11px">${esc(t('sw.rollbackBtn'))}</button>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `
+    }
+
+    const renderDirOverrideSection = currentApp => {
+      const isWin = isWindowsHost()
+      const pref = currentApp.preference || {}
+      return `
+        <div>
+          <label class="sw-field-label">${esc(t('sw.drawerSectionDirOverride'))}</label>
+          <div class="sw-info-card">
+            ${Array.isArray(currentApp.editions) && currentApp.editions.length ? `
+              <div>
+                <div class="sw-info-label">${esc(t('sw.drawerEditionLabel'))}</div>
+                <select class="sw-select" id="dr-edition">
+                  ${currentApp.editions.map(ed => `<option value="${esc(ed.id)}" ${(pref.edition || currentApp.editions[0].id) === ed.id ? 'selected' : ''}>${esc(ed.label)}</option>`).join('')}
+                </select>
+              </div>
+            ` : ''}
+            <div>
+              <div class="sw-info-label">${esc(t('sw.drawerLabelConfigDir'))}</div>
+              <div class="sw-drawer-dir-row">
+                <input class="sw-input sw-mono" id="dr-custom-dir" value="${esc(state.customConfigDir)}" placeholder="${esc(t('sw.customConfigDirPlaceholder'))}">
+                ${isWin ? `<button type="button" class="btn btn-ghost btn-sm" id="dr-wsl-fill" title="\\\\wsl.localhost\\Ubuntu\\home\\...">${esc(t('sw.wslPickBtn'))}</button>` : ''}
+                <button type="button" class="btn btn-secondary btn-sm" id="dr-save-custom-dir" ${state.savingDir ? 'disabled' : ''}>${esc(t('sw.drawerSavePathBtn'))}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `
+    }
+
+    const renderDetailsAndAssetsBody = (currentApp, { showLiveSection, showSnapshots }) => {
+      const caps = currentApp.capabilities || {}
+      const primaryConfigPath = currentApp.primaryConfig || (!caps.provider ? currentApp.mcpFile : '') || ''
+      const mcpTotal = currentApp.mcpTotalCount ?? currentApp.mcpEnabledCount ?? 0
+      const mcpManaged = currentApp.mcpEnabledCount ?? 0
+      const mcpNative = currentApp.nativeMcpCount ?? 0
+      const skillsTotal = currentApp.skillsTotalCount ?? currentApp.skillsEnabledCount ?? 0
+      const skillsManaged = currentApp.skillsEnabledCount ?? 0
+      const skillsNative = currentApp.nativeSkillsCount ?? 0
+      const activePromptName = String(currentApp.activePromptName || '').trim()
+      const promptStatusText = activePromptName
+        ? t('sw.pillGlobalRules', { name: activePromptName })
+        : (currentApp.promptExists ? t('sw.pillGlobalRulesDetected') : t('sw.pillGlobalRulesEmpty'))
+      const liveModeLabel = currentApp.liveMode === 'router'
+        ? t('sw.liveRouter')
+        : (currentApp.liveMode === 'direct' ? t('sw.liveDirect') : t('sw.badgeReadyDefault'))
+      const resolvedModel = currentApp.detectedModel || currentApp.binding?.activeModelId || ''
+
+      return `
+        <div>
+          <label class="sw-field-label">${esc(t('sw.drawerSectionPaths'))}</label>
+          <div class="sw-info-card">
+            ${renderCopyInfoRow(t('sw.drawerLabelBinaryPath'), currentApp.binaryPath, { emptyText: t('sw.drawerNotDetected') })}
+            ${renderCopyInfoRow(t('sw.drawerLabelConfigDir'), currentApp.configDir)}
+            ${primaryConfigPath && primaryConfigPath !== currentApp.configDir
+              ? renderCopyInfoRow(t('sw.drawerLabelPrimaryConfig'), primaryConfigPath)
+              : ''}
+          </div>
+        </div>
+
+        ${showLiveSection ? `
+          <div>
+            <label class="sw-field-label">${esc(t('sw.drawerSectionLive'))}</label>
+            <div class="sw-info-card">
+              <div class="sw-info-row">
+                <div class="sw-info-main">
+                  <div class="sw-info-label">${esc(t('sw.drawerLabelLiveMode'))}</div>
+                  <div style="margin-top:2px">
+                    <span class="sw-pill ${currentApp.liveMode === 'router' ? 'is-router' : (currentApp.liveMode === 'direct' ? 'is-ok' : '')}">${esc(liveModeLabel)}</span>
+                  </div>
+                </div>
+              </div>
+              ${renderCopyInfoRow(t('sw.drawerLabelLiveEndpoint'), currentApp.detectedBaseUrl, { emptyText: '—' })}
+              <div class="sw-info-row">
+                <div class="sw-info-main">
+                  <div class="sw-info-label">${esc(t('sw.drawerLabelLiveModel'))}</div>
+                  <div class="sw-info-val sw-mono" style="${resolvedModel ? '' : 'color:var(--text-tertiary)'}">${esc(resolvedModel || t('sw.modelUnspecified'))}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        ` : ''}
+
+        <div>
+          <label class="sw-field-label">${esc(t('sw.drawerSectionAssets'))}</label>
+          <div class="sw-drawer-asset-list">
+            <div class="sw-drawer-asset-card">
+              <div class="sw-drawer-asset-top">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <strong style="font-size:12.5px">MCP</strong>
+                  ${caps.mcp
+                    ? `<span class="sw-pill is-ok">${esc(assetCountLabel(mcpTotal, mcpManaged, mcpNative))}</span>`
+                    : `<span class="sw-pill">${esc(t('sw.drawerAssetNotSupported'))}</span>`}
+                </div>
+                ${caps.mcp ? `<button type="button" class="btn btn-secondary btn-sm" data-dr-asset-tab="mcp">${esc(t('sw.drawerGoManageMcp'))} →</button>` : ''}
+              </div>
+              ${caps.mcp ? renderAssetPathLine(currentApp.mcpFile) : ''}
+            </div>
+
+            <div class="sw-drawer-asset-card">
+              <div class="sw-drawer-asset-top">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <strong style="font-size:12.5px">${esc(t('sw.drawerAssetRulesTitle'))}</strong>
+                  ${caps.prompt
+                    ? `<span class="sw-pill ${currentApp.promptExists || activePromptName ? 'is-ok' : ''}">${esc(promptStatusText)}</span>`
+                    : `<span class="sw-pill">${esc(t('sw.drawerAssetNotSupported'))}</span>`}
+                </div>
+                ${caps.prompt ? `<button type="button" class="btn btn-secondary btn-sm" data-dr-asset-tab="prompts">${esc(t('sw.drawerGoEditRules'))} →</button>` : ''}
+              </div>
+              ${caps.prompt ? renderAssetPathLine(currentApp.promptFile) : ''}
+            </div>
+
+            <div class="sw-drawer-asset-card">
+              <div class="sw-drawer-asset-top">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <strong style="font-size:12.5px">Skills</strong>
+                  ${caps.skills
+                    ? `<span class="sw-pill is-ok">${esc(assetCountLabel(skillsTotal, skillsManaged, skillsNative))}</span>`
+                    : `<span class="sw-pill">${esc(t('sw.drawerAssetNotSupported'))}</span>`}
+                </div>
+                ${caps.skills ? `<button type="button" class="btn btn-secondary btn-sm" data-dr-asset-tab="skills">${esc(t('sw.drawerGoManageSkills'))} →</button>` : ''}
+              </div>
+              ${caps.skills ? renderAssetPathLine(currentApp.skillsDir) : ''}
+            </div>
+          </div>
+        </div>
+
+        ${renderDirOverrideSection(currentApp)}
+        ${showSnapshots ? renderSnapshotsSection() : ''}
+      `
+    }
+
+    const renderSuiteBody = (currentApp, upd, latestClean) => {
+      const cleanVer = currentApp.version ? `v${String(currentApp.version).replace(/^v/i, '')}` : ''
+      return `
+        <div>
+          <label class="sw-field-label">${esc(t('sw.drawerSuiteDetailsTitle'))}</label>
+          <div class="sw-info-card">
+            <div class="sw-info-row">
+              <div class="sw-info-main">
+                <div class="sw-info-label">${esc(t('sw.drawerLabelRunningStatus'))}</div>
+                <div style="display:flex;align-items:center;gap:7px;margin-top:2px">
+                  <span class="sw-status-dot ${currentApp.running ? 'is-on' : ''}"></span>
+                  <strong style="font-size:12.5px">${esc(currentApp.running ? t('sw.drawerStatusRunning') : t('sw.drawerStatusStandby'))}</strong>
+                </div>
+              </div>
+              <div style="text-align:right">
+                <div class="sw-info-label">${esc(t('sw.drawerLabelClientVersion'))}</div>
+                <div class="sw-info-val sw-mono">${esc(cleanVer || t('sw.versionUnknown'))}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <label class="sw-field-label">${esc(t('sw.drawerSectionPaths'))}</label>
+          <div class="sw-info-card">
+            ${renderCopyInfoRow(t('sw.drawerLabelLaunchPath'), currentApp.launchPath, { emptyText: t('sw.drawerNotDetected') })}
+            ${renderCopyInfoRow(t('sw.drawerLabelBinaryPath'), currentApp.binaryPath, { emptyText: t('sw.drawerNotDetected') })}
+            ${renderCopyInfoRow(t('sw.drawerLabelConfigDir'), currentApp.configDir)}
+          </div>
+        </div>
+
+        <div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+            <label class="sw-field-label" style="margin:0">${esc(t('sw.drawerUpdateSectionTitle'))}</label>
+            <button type="button" class="btn btn-secondary btn-sm" id="dr-check-update" ${state.checkingUpdate ? 'disabled' : ''}>
+              ${esc(state.checkingUpdate ? t('sw.checkingUpdateBtn') : t('sw.btnCheckUpdate'))}
+            </button>
+          </div>
+          <div class="sw-info-card">
+            ${upd ? `
+              <div class="sw-info-row">
+                <div class="sw-info-main">
+                  <div class="sw-info-label">${esc(t('sw.drawerCurrentVersionLabel'))} / ${esc(t('sw.drawerLatestVersionLabel'))}</div>
+                  <div class="sw-info-val sw-mono">${esc(cleanVer || '—')} → ${esc(latestClean ? `v${latestClean}` : '—')}</div>
+                </div>
+                <span class="sw-pill ${upd.hasUpdate ? 'is-update' : 'is-ok'}">
+                  ${esc(upd.hasUpdate ? t('sw.cliUpdateFoundBadge', { version: latestClean }) : t('sw.upToDateShort'))}
+                </span>
+              </div>
+              ${(upd.hasUpdate && (upd.downloadUrl || currentApp.downloadUrl)) ? `
+                <div style="display:flex;justify-content:flex-end">
+                  <button type="button" class="btn btn-primary btn-sm" data-dr-download="${esc(upd.downloadUrl || currentApp.downloadUrl)}">
+                    ${esc(t('sw.downloadUpdateBtn'))} →
+                  </button>
+                </div>
+              ` : ''}
+            ` : `
+              <div style="font-size:12px;color:var(--text-secondary);line-height:1.5">
+                ${esc(t('sw.drawerUpdateNotChecked'))}
+              </div>
+            `}
+          </div>
+        </div>
+      `
+    }
+
+    const renderUninstalledBody = currentApp => {
+      const caps = currentApp.capabilities || {}
+      const primaryConfigPath = currentApp.primaryConfig || currentApp.mcpFile || ''
+      return `
+        <div>
+          <label class="sw-field-label">${esc(t('sw.drawerInstallOverviewTitle'))}</label>
+          <div class="sw-info-card">
+            <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.55">
+              ${esc(currentApp.description)}
+            </div>
+            <div style="font-size:12px;color:var(--text-tertiary);line-height:1.5">
+              ${esc(t('sw.drawerUninstalledHint'))}
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="sw-pill">${esc(kindLabel(currentApp.kind))}</span>
+              ${caps.provider ? `<span class="sw-pill">${esc(t('sw.drawerCapabilityModel'))}</span>` : ''}
+              ${caps.versionManage ? `<span class="sw-pill">${esc(t('sw.drawerCapabilityVersion'))}</span>` : ''}
+              ${caps.mcp ? '<span class="sw-pill">MCP</span>' : ''}
+              ${caps.skills ? '<span class="sw-pill">Skills</span>' : ''}
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <label class="sw-field-label">${esc(t('sw.drawerSectionPaths'))}</label>
+          <div class="sw-info-card">
+            ${renderCopyInfoRow(t('sw.drawerLabelConfigDir'), currentApp.configDir)}
+            ${primaryConfigPath && primaryConfigPath !== currentApp.configDir
+              ? renderCopyInfoRow(t('sw.drawerLabelPrimaryConfig'), primaryConfigPath)
+              : ''}
+            ${currentApp.installPkg ? renderCopyInfoRow(t('sw.drawerLabelInstallPkg'), currentApp.installPkg) : ''}
+            ${currentApp.downloadUrl ? renderCopyInfoRow(t('sw.drawerLabelDownloadUrl'), currentApp.downloadUrl) : ''}
+          </div>
+        </div>
+
+        ${renderDirOverrideSection(currentApp)}
+      `
+    }
+
+    const renderProviderConfigBody = (currentApp, account, officialBound, officialModels, isOfficialSelected, selectedProv, modelSuggestions, compatMeta, isTomlCommonApp) => `
+      <div>
+        <label class="sw-field-label">${esc(t('sw.fieldMode'))}</label>
+        <div class="sw-segmented">
+          <button type="button" class="sw-seg-btn ${state.routeMode === 'router' ? 'is-active' : ''}" data-dr-mode="router">${esc(t('sw.drawerModeRouter'))}</button>
+          <button type="button" class="sw-seg-btn ${state.routeMode === 'aggregate' ? 'is-active' : ''}" data-dr-mode="aggregate">${esc(t('sw.drawerModeAggregate'))}</button>
+          <button type="button" class="sw-seg-btn ${state.routeMode === 'direct' ? 'is-active' : ''}" data-dr-mode="direct">${esc(t('sw.drawerModeDirect'))}</button>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-secondary);margin-top:6px;line-height:1.5">
+          ${esc(modeHintText(state.routeMode))}
+        </div>
+      </div>
+
+      <div>
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+          <label class="sw-field-label" style="margin:0">${esc(t('sw.drawerSelectPrimary'))}</label>
+          <button type="button" class="btn btn-ghost btn-sm" id="dr-add-third" style="height:24px;padding:0 8px;font-size:11.5px">${esc(t('sw.drawerQuickAddThird'))}</button>
+        </div>
+
+        <div class="sw-choice-list">
+          <button type="button" class="sw-choice-card is-official ${isOfficialSelected ? 'is-selected' : ''}" data-dr-prov="clawpanel-official">
+            <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1">
+              ${renderOfficialBrandIcon(28)}
+              <div style="min-width:0;flex:1">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <strong style="font-size:12.5px">${esc(t('sw.providerOfficialName'))}</strong>
+                  <span class="sw-pill is-router">${esc(t('sw.officialBuiltInBadge'))}</span>
+                  ${officialBound ? `<span class="sw-pill is-ok">${esc(account.member?.email_masked || t('sw.officialBoundBadge'))}</span>` : ''}
+                </div>
+                <div style="font-size:11px;color:var(--text-secondary);margin-top:2px;line-height:1.45">
+                  ${esc(isOfficialSelected
+                    ? t('sw.officialDrawerSelectedDesc')
+                    : (officialBound ? t('sw.officialDrawerReadyDesc') : t('sw.officialDrawerGuestDesc')))}
+                </div>
+              </div>
+            </div>
+            <span style="font-size:12px;color:${isOfficialSelected ? 'var(--accent)' : 'var(--text-tertiary)'};font-weight:600;flex-shrink:0">
+              ${esc(isOfficialSelected ? t('sw.selectedCheck') : t('sw.selectAction'))}
+            </span>
+          </button>
+
+          ${isTauriRuntime() ? (
+            officialBound ? (!isOfficialSelected ? `
+              <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-secondary);padding:2px 4px;cursor:pointer">
+                <input type="checkbox" id="dr-official-fb" ${state.officialFallback ? 'checked' : ''}>
+                <span>${esc(t('sw.officialFallbackToggle'))}</span>
+              </label>
+            ` : '') : `
+              <div style="display:flex;justify-content:flex-end">
+                <button type="button" class="btn btn-secondary btn-sm" id="dr-go-account" style="height:26px;font-size:11.5px">${esc(t('sw.goLoginBtn'))} →</button>
+              </div>
+            `
+          ) : `
+            <div style="display:flex;justify-content:flex-end">
+              <a class="btn btn-secondary btn-sm" href="https://claw.qt.cool" target="_blank" rel="noopener" style="height:26px;font-size:11.5px">${esc(t('sw.officialWebsiteBtn'))} →</a>
+            </div>
+          `}
+
+          ${providers.length ? providers.map(p => {
+            const selected = state.providerId === p.id
+            const isDisabled = p.enabled === false
+            return `
+              <button type="button" class="sw-choice-card ${selected ? 'is-selected' : ''}" style="${isDisabled ? 'opacity:0.65' : ''}" data-dr-prov="${esc(p.id)}">
+                <div style="min-width:0;flex:1">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <strong style="font-size:12.5px">${esc(p.name)}</strong>
+                    <span class="sw-pill sw-mono">${esc(p.protocol)}</span>
+                    ${isDisabled ? `<span class="sw-pill is-warn">${esc(t('sw.disabledLabel'))}</span>` : ''}
+                    ${p.providerConfig?.balanceSnapshot?.summary ? `<span class="sw-pill is-ok sw-mono">${esc(p.providerConfig.balanceSnapshot.summary)}</span>` : ''}
+                  </div>
+                  <div class="sw-mono" style="font-size:11px;color:var(--text-tertiary);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.baseUrl)}</div>
+                </div>
+                <span style="font-size:12px;color:${selected ? 'var(--accent)' : 'var(--text-tertiary)'};font-weight:600;flex-shrink:0">
+                  ${esc(selected ? t('sw.selectedCheck') : t('sw.selectAction'))}
+                </span>
+              </button>
+            `
+          }).join('') : `
+            <div class="sw-empty" style="padding:16px 14px;font-size:12px">
+              ${esc(t('sw.drawerEmptyProviders'))}
+            </div>
+          `}
+        </div>
+      </div>
+
+      <div>
+        <label class="sw-field-label">${esc(t('sw.fieldModel'))}</label>
+        <div id="dr-model-host"></div>
+      </div>
+
+      <div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+          <label class="sw-field-label" style="margin:0">${esc(t('sw.compatTitle'))}</label>
+          <button type="button" class="btn btn-secondary btn-sm" id="dr-compat-check" ${state.compatBusy ? 'disabled' : ''}>
+            ${esc(state.compatBusy ? t('sw.compatCheckingBtn') : t('sw.compatCheckBtn'))}
+          </button>
+        </div>
+        ${state.compatResult ? `
+          <div class="sw-compat-panel">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+              <span class="sw-pill ${compatMeta.cls}">${esc(compatMeta.label)}</span>
+              ${state.compatResult.modelId ? `<span class="sw-mono" style="font-size:11px;color:var(--text-tertiary)">${esc(state.compatResult.modelId)}</span>` : ''}
+            </div>
+            ${(state.compatResult.checks || []).map(chk => `
+              <div class="sw-compat-row">
+                <span class="sw-compat-dot ${compatDotClass(chk.status)}"></span>
+                <div style="min-width:0;flex:1">
+                  <div style="font-size:12px;font-weight:600;color:var(--text-primary)">${esc(chk.label || chk.id)}</div>
+                  ${chk.detail ? `<div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;line-height:1.4">${esc(chk.detail)}</div>` : ''}
+                </div>
+                ${chk.fixAction === 'switch_to_router' ? (
+                  state.routeMode !== 'router'
+                    ? `<button type="button" class="btn btn-secondary btn-sm" data-dr-fix-router style="height:24px;padding:0 8px;font-size:11px;flex-shrink:0">${esc(t('sw.compatSwitchToRouterBtn'))}</button>`
+                    : `<span class="sw-pill is-ok" style="flex-shrink:0">${esc(t('sw.compatFixedBadge'))}</span>`
+                ) : ''}
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+      </div>
+
+      ${currentApp.id === 'claude-code' ? `
+        <div>
+          <label class="sw-field-label">${esc(t('sw.drawerTierTitle'))}</label>
+          <div class="sw-grid-3">
+            <div>
+              <span style="font-size:11px;color:var(--text-tertiary)">Haiku</span>
+              <input class="sw-input sw-mono" id="dr-tier-haiku" value="${esc(state.tierModels.haiku || '')}" placeholder="${esc(t('sw.tierFastPlaceholder'))}">
+            </div>
+            <div>
+              <span style="font-size:11px;color:var(--text-tertiary)">Sonnet</span>
+              <input class="sw-input sw-mono" id="dr-tier-sonnet" value="${esc(state.tierModels.sonnet || '')}" placeholder="${esc(t('sw.tierMainPlaceholder'))}">
+            </div>
+            <div>
+              <span style="font-size:11px;color:var(--text-tertiary)">Opus</span>
+              <input class="sw-input sw-mono" id="dr-tier-opus" value="${esc(state.tierModels.opus || '')}" placeholder="${esc(t('sw.tierFlagshipPlaceholder'))}">
+            </div>
+          </div>
+        </div>
+      ` : ''}
+
+      <details id="dr-common-details" ${state.commonExpanded ? 'open' : ''}>
+        <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-secondary);user-select:none">
+          ${esc(t('sw.drawerCommonConfigTitle'))}
+        </summary>
+        <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:8px;border:1px solid var(--sw-border);background:var(--sw-surface-subtle)">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div class="sw-tabs">
+              <button type="button" class="sw-tab ${state.commonScope === 'app' ? 'is-active' : ''}" data-dr-common-scope="app">${esc(t('sw.drawerCommonScopeApp', { app: currentApp.name }))}</button>
+              <button type="button" class="sw-tab ${state.commonScope === 'global' ? 'is-active' : ''}" data-dr-common-scope="global">${esc(t('sw.drawerCommonScopeGlobal'))}</button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="dr-common-save" ${state.commonSaving ? 'disabled' : ''}>${esc(t('sw.drawerCommonSaveBtn'))}</button>
+          </div>
+          <textarea class="sw-textarea sw-mono" id="dr-common-snippet" style="min-height:92px"
+            placeholder="${esc(isTomlCommonApp ? '# TOML or JSON\n[features]\n...' : '{\n  "env": {}\n}')}">${esc(state.commonDraftText)}</textarea>
+          <div style="font-size:11px;color:var(--text-tertiary)">
+            ${esc(isTomlCommonApp ? t('sw.drawerCommonHintToml') : t('sw.drawerCommonHintJson'))}
+          </div>
+        </div>
+      </details>
+
+      ${renderSnapshotsSection()}
+    `
+
+    const renderDrawerFooter = (currentApp, tier, canHotSwitch) => {
+      if (tier === 'provider' && state.activeTab === 'config') {
+        return `
+          <button type="button" class="btn btn-ghost btn-sm" id="dr-cancel">${esc(t('common.cancel'))}</button>
+          <div style="display:flex;gap:8px">
+            ${canHotSwitch ? `<button type="button" class="btn btn-secondary btn-sm" id="dr-hotswitch" ${state.busy ? 'disabled' : ''}>${esc(t('sw.hotSwitchOnlyBtn'))}</button>` : ''}
+            <button type="button" class="btn btn-primary btn-sm" id="dr-apply" ${state.busy ? 'disabled' : ''}>${esc(t('sw.previewApply'))}</button>
+          </div>
+        `
+      }
+      if (tier === 'provider' && state.activeTab === 'details') {
+        return `
+          <button type="button" class="btn btn-ghost btn-sm" id="dr-cancel">${esc(t('common.close'))}</button>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn btn-secondary btn-sm" id="dr-back-config">${esc(t('sw.drawerBackToConfigTab'))}</button>
+            <button type="button" class="btn btn-primary btn-sm" data-dr-asset-tab="mcp">${esc(t('sw.drawerGoAssetsCenter'))}</button>
+          </div>
+        `
+      }
+      if (tier === 'asset') {
+        return `
+          <button type="button" class="btn btn-ghost btn-sm" id="dr-cancel">${esc(t('common.close'))}</button>
+          <button type="button" class="btn btn-primary btn-sm" data-dr-asset-tab="mcp">${esc(t('sw.drawerGoAssetsCenter'))}</button>
+        `
+      }
+      if (tier === 'suite') {
+        const isRemoteNode = getActiveSwitchNode().id !== 'local'
+        return `
+          <button type="button" class="btn btn-ghost btn-sm" id="dr-cancel">${esc(t('common.close'))}</button>
+          <div style="display:flex;gap:8px">
+            ${currentApp.deepRoute ? `<button type="button" class="btn btn-secondary btn-sm" id="dr-deep-route">${esc(t('sw.drawerOpenProductPage'))}</button>` : ''}
+            <button type="button" class="btn btn-primary btn-sm" id="dr-launch"
+              ${isRemoteNode || state.actionBusy || currentApp.capabilities?.launchable === false ? 'disabled' : ''}
+              title="${esc(isRemoteNode ? t('sw.remoteTerminalUnsupported') : '')}">
+              ${esc(t('sw.btnLaunchClient'))}
+            </button>
+          </div>
+        `
+      }
+      // uninstalled
+      return `
+        <button type="button" class="btn btn-ghost btn-sm" id="dr-cancel">${esc(t('common.close'))}</button>
+        <div style="display:flex;gap:8px">
+          ${currentApp.installPkg ? `
+            <button type="button" class="btn btn-primary btn-sm" id="dr-install" ${state.actionBusy ? 'disabled' : ''}>
+              ${esc(state.actionBusy ? t('sw.installing') : t('sw.installBtn'))}
+            </button>
+          ` : (currentApp.setupRoute ? `
+            <button type="button" class="btn btn-primary btn-sm" id="dr-setup-route">
+              ${esc(currentApp.capabilities?.versionManage ? t('sw.btnLearnDownload') : t('sw.installWizard'))} →
+            </button>
+          ` : (currentApp.downloadUrl ? `
+            <button type="button" class="btn btn-primary btn-sm" data-dr-download="${esc(currentApp.downloadUrl)}">
+              ${esc(t('sw.drawerOpenDownloadPage'))} →
+            </button>
+          ` : ''))}
+        </div>
+      `
+    }
 
     const renderDrawer = () => {
+      const currentApp = state.app
+      const tier = getDrawerTier(currentApp)
+      const isSuite = Boolean(currentApp.capabilities?.versionManage)
+      const isRemoteNode = getActiveSwitchNode().id !== 'local'
+      const upd = state.updateInfo
+      const latestClean = upd?.latestVersion ? String(upd.latestVersion).replace(/^v/i, '') : ''
+      const cleanVer = currentApp.version ? `v${String(currentApp.version).replace(/^v/i, '')}` : ''
+      const hasBinaryPath = Boolean(String(currentApp.binaryPath || '').trim())
+      const canOpenTerminal = Boolean(currentApp.installed && hasBinaryPath && !isSuite)
+      const canCheckUpdate = Boolean(currentApp.installed && (isSuite || currentApp.installPkg))
+      const showQuickActions = currentApp.installed && (isSuite || canCheckUpdate || canOpenTerminal || Boolean(currentApp.deepRoute))
+
       const account = isTauriRuntime() ? getPlatformAccount() : null
       const officialBound = account?.phase === 'bound'
       const officialModels = getOfficialModels(account)
@@ -138,210 +793,104 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
       const selectedProv = isOfficialSelected ? null : providers.find(p => p.id === state.providerId)
       const modelSuggestions = buildDrawerModelList(selectedProv, isOfficialSelected, officialModels, state.modelId)
       const usesRouter = state.routeMode === 'router' || state.routeMode === 'aggregate'
-      const canHotSwitch = app.liveMode === 'router' && usesRouter && state.routeMode === (binding.routeMode || 'router')
+      const canHotSwitch = currentApp.liveMode === 'router' && usesRouter && state.routeMode === (binding.routeMode || 'router')
       const compatMeta = state.compatResult ? compatOverallMeta(state.compatResult.overall) : null
+      const isTomlCommonApp = state.commonScope === 'app' && ['codex', 'chatgpt', 'kimi-code'].includes(currentApp.id)
+
       modelPicker?.destroy?.()
       modelPicker = null
 
+      let bodyHtml = ''
+      if (tier === 'uninstalled') {
+        bodyHtml = renderUninstalledBody(currentApp)
+      } else if (tier === 'suite') {
+        bodyHtml = renderSuiteBody(currentApp, upd, latestClean)
+      } else if (tier === 'asset') {
+        bodyHtml = renderDetailsAndAssetsBody(currentApp, { showLiveSection: false, showSnapshots: true })
+      } else if (state.activeTab === 'details') {
+        bodyHtml = renderDetailsAndAssetsBody(currentApp, { showLiveSection: true, showSnapshots: false })
+      } else {
+        bodyHtml = renderProviderConfigBody(
+          currentApp,
+          account,
+          officialBound,
+          officialModels,
+          isOfficialSelected,
+          selectedProv,
+          modelSuggestions,
+          compatMeta,
+          isTomlCommonApp
+        )
+      }
+
       drawer.innerHTML = `
         <div class="sw-drawer-head">
-          <div style="display:flex;align-items:center;gap:11px;min-width:0">
-            ${renderAppBrandBadge(app, 36)}
-            <div style="min-width:0">
-              <div style="font-size:15px;font-weight:700;color:var(--text-primary)">${esc(app.name)}</div>
-              <div class="sw-mono" style="font-size:11px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(app.configDir || app.description)}</div>
-            </div>
-          </div>
-          <button type="button" class="btn btn-ghost btn-sm" id="dr-close" aria-label="${esc(t('common.close'))}">✕</button>
-        </div>
-
-        <div class="sw-drawer-body">
-          <div>
-            <label class="sw-field-label">${esc(t('sw.fieldMode'))}</label>
-            <div class="sw-segmented">
-              <button type="button" class="sw-seg-btn ${state.routeMode === 'router' ? 'is-active' : ''}" data-dr-mode="router">${esc(t('sw.drawerModeRouter'))}</button>
-              <button type="button" class="sw-seg-btn ${state.routeMode === 'aggregate' ? 'is-active' : ''}" data-dr-mode="aggregate">${esc(t('sw.drawerModeAggregate'))}</button>
-              <button type="button" class="sw-seg-btn ${state.routeMode === 'direct' ? 'is-active' : ''}" data-dr-mode="direct">${esc(t('sw.drawerModeDirect'))}</button>
-            </div>
-            <div style="font-size:11.5px;color:var(--text-secondary);margin-top:6px;line-height:1.5">
-              ${esc(modeHintText(state.routeMode))}
-            </div>
-          </div>
-
-          <div>
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
-              <label class="sw-field-label" style="margin:0">${esc(t('sw.drawerSelectPrimary'))}</label>
-              <button type="button" class="btn btn-ghost btn-sm" id="dr-add-third" style="height:24px;padding:0 8px;font-size:11.5px">${esc(t('sw.drawerQuickAddThird'))}</button>
-            </div>
-
-            <div class="sw-choice-list">
-              <button type="button" class="sw-choice-card is-official ${isOfficialSelected ? 'is-selected' : ''}" data-dr-prov="clawpanel-official">
-                <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1">
-                  ${renderOfficialBrandIcon(28)}
-                  <div style="min-width:0;flex:1">
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      <strong style="font-size:12.5px">${esc(t('sw.providerOfficialName'))}</strong>
-                      <span class="sw-pill is-router">${esc(t('sw.officialBuiltInBadge'))}</span>
-                      ${officialBound ? `<span class="sw-pill is-ok">${esc(account.member?.email_masked || t('sw.officialBoundBadge'))}</span>` : ''}
-                    </div>
-                    <div style="font-size:11px;color:var(--text-secondary);margin-top:2px;line-height:1.45">
-                      ${esc(isOfficialSelected
-                        ? t('sw.officialDrawerSelectedDesc')
-                        : (officialBound ? t('sw.officialDrawerReadyDesc') : t('sw.officialDrawerGuestDesc')))}
-                    </div>
-                  </div>
+          <div class="sw-drawer-head-top">
+            <div style="display:flex;align-items:center;gap:11px;min-width:0;flex:1">
+              ${renderAppBrandBadge(currentApp, 36)}
+              <div style="min-width:0;flex:1">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <span style="font-size:15px;font-weight:700;color:var(--text-primary)">${esc(currentApp.name)}</span>
+                  ${cleanVer ? `<span class="sw-pill sw-mono">${esc(cleanVer)}</span>` : ''}
+                  ${headerStatusBadgeHtml(currentApp, tier)}
                 </div>
-                <span style="font-size:12px;color:${isOfficialSelected ? 'var(--accent)' : 'var(--text-tertiary)'};font-weight:600;flex-shrink:0">
-                  ${esc(isOfficialSelected ? t('sw.selectedCheck') : t('sw.selectAction'))}
-                </span>
-              </button>
-
-              ${isTauriRuntime() ? (
-                officialBound ? (!isOfficialSelected ? `
-                  <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-secondary);padding:2px 4px;cursor:pointer">
-                    <input type="checkbox" id="dr-official-fb" ${state.officialFallback ? 'checked' : ''}>
-                    <span>${esc(t('sw.officialFallbackToggle'))}</span>
-                  </label>
-                ` : '') : `
-                  <div style="display:flex;justify-content:flex-end">
-                    <button type="button" class="btn btn-secondary btn-sm" id="dr-go-account" style="height:26px;font-size:11.5px">${esc(t('sw.goLoginBtn'))} →</button>
-                  </div>
-                `
-              ) : `
-                <div style="display:flex;justify-content:flex-end">
-                  <a class="btn btn-secondary btn-sm" href="https://claw.qt.cool" target="_blank" rel="noopener" style="height:26px;font-size:11.5px">${esc(t('sw.officialWebsiteBtn'))} →</a>
+                <div style="font-size:11.5px;color:var(--text-tertiary);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(currentApp.description || currentApp.configDir)}">
+                  ${esc(currentApp.description || currentApp.configDir)}
                 </div>
-              `}
-
-              ${providers.length ? providers.map(p => {
-                const selected = state.providerId === p.id
-                const isDisabled = p.enabled === false
-                return `
-                  <button type="button" class="sw-choice-card ${selected ? 'is-selected' : ''}" style="${isDisabled ? 'opacity:0.65' : ''}" data-dr-prov="${esc(p.id)}">
-                    <div style="min-width:0;flex:1">
-                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                        <strong style="font-size:12.5px">${esc(p.name)}</strong>
-                        <span class="sw-pill sw-mono">${esc(p.protocol)}</span>
-                        ${isDisabled ? `<span class="sw-pill is-warn">${esc(t('sw.disabledLabel'))}</span>` : ''}
-                        ${p.providerConfig?.balanceSnapshot?.summary ? `<span class="sw-pill is-ok sw-mono">${esc(p.providerConfig.balanceSnapshot.summary)}</span>` : ''}
-                      </div>
-                      <div class="sw-mono" style="font-size:11px;color:var(--text-tertiary);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.baseUrl)}</div>
-                    </div>
-                    <span style="font-size:12px;color:${selected ? 'var(--accent)' : 'var(--text-tertiary)'};font-weight:600;flex-shrink:0">
-                      ${esc(selected ? t('sw.selectedCheck') : t('sw.selectAction'))}
-                    </span>
+              </div>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="dr-close" aria-label="${esc(t('common.close'))}">✕</button>
+          </div>
+          ${showQuickActions ? `
+            <div class="sw-drawer-quick-actions">
+              ${isSuite ? `
+                <button type="button" class="btn btn-primary btn-sm" id="dr-launch"
+                  ${isRemoteNode || state.actionBusy || currentApp.capabilities?.launchable === false ? 'disabled' : ''}
+                  title="${esc(isRemoteNode ? t('sw.remoteTerminalUnsupported') : '')}">
+                  ${esc(t('sw.btnLaunchClient'))}
+                </button>
+              ` : ''}
+              ${canCheckUpdate ? (
+                upd?.hasUpdate ? (
+                  !isSuite && currentApp.installPkg
+                    ? `<button type="button" class="btn btn-secondary btn-sm" id="dr-install" ${state.actionBusy ? 'disabled' : ''}>${esc(state.actionBusy ? t('sw.upgradingBtn') : `v${latestClean} ${t('sw.oneClickUpgradeBtn')}`)}</button>`
+                    : `<button type="button" class="btn btn-secondary btn-sm" data-dr-download="${esc(upd.downloadUrl || currentApp.downloadUrl)}">${esc(`v${latestClean} ${t('sw.downloadUpdateBtn')}`)}</button>`
+                ) : `
+                  <button type="button" class="btn btn-secondary btn-sm" id="dr-check-update" ${state.checkingUpdate ? 'disabled' : ''}>
+                    ${esc(state.checkingUpdate ? t('sw.checkingUpdateBtn') : (upd ? t('sw.upToDateShort') : t('sw.btnCheckUpdate')))}
                   </button>
                 `
-              }).join('') : `
-                <div class="sw-empty" style="padding:16px 14px;font-size:12px">
-                  ${esc(t('sw.drawerEmptyProviders'))}
-                </div>
-              `}
-            </div>
-          </div>
-
-          <div>
-            <label class="sw-field-label">${esc(t('sw.fieldModel'))}</label>
-            <div id="dr-model-host"></div>
-          </div>
-
-          <div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
-              <label class="sw-field-label" style="margin:0">${esc(t('sw.compatTitle'))}</label>
-              <button type="button" class="btn btn-secondary btn-sm" id="dr-compat-check" ${state.compatBusy ? 'disabled' : ''}>
-                ${esc(state.compatBusy ? t('sw.compatCheckingBtn') : t('sw.compatCheckBtn'))}
-              </button>
-            </div>
-            ${state.compatResult ? `
-              <div class="sw-compat-panel">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
-                  <span class="sw-pill ${compatMeta.cls}">${esc(compatMeta.label)}</span>
-                  ${state.compatResult.modelId ? `<span class="sw-mono" style="font-size:11px;color:var(--text-tertiary)">${esc(state.compatResult.modelId)}</span>` : ''}
-                </div>
-                ${(state.compatResult.checks || []).map(chk => `
-                  <div class="sw-compat-row">
-                    <span class="sw-compat-dot ${compatDotClass(chk.status)}"></span>
-                    <div style="min-width:0;flex:1">
-                      <div style="font-size:12px;font-weight:600;color:var(--text-primary)">${esc(chk.label || chk.id)}</div>
-                      ${chk.detail ? `<div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;line-height:1.4">${esc(chk.detail)}</div>` : ''}
-                    </div>
-                    ${chk.fixAction === 'switch_to_router' ? (
-                      state.routeMode !== 'router'
-                        ? `<button type="button" class="btn btn-secondary btn-sm" data-dr-fix-router style="height:24px;padding:0 8px;font-size:11px;flex-shrink:0">${esc(t('sw.compatSwitchToRouterBtn'))}</button>`
-                        : `<span class="sw-pill is-ok" style="flex-shrink:0">${esc(t('sw.compatFixedBadge'))}</span>`
-                    ) : ''}
-                  </div>
-                `).join('')}
-              </div>
-            ` : ''}
-          </div>
-
-          ${app.id === 'claude-code' ? `
-            <div>
-              <label class="sw-field-label">${esc(t('sw.drawerTierTitle'))}</label>
-              <div class="sw-grid-3">
-                <div>
-                  <span style="font-size:11px;color:var(--text-tertiary)">Haiku</span>
-                  <input class="sw-input sw-mono" id="dr-tier-haiku" value="${esc(state.tierModels.haiku || '')}" placeholder="${esc(t('sw.tierFastPlaceholder'))}">
-                </div>
-                <div>
-                  <span style="font-size:11px;color:var(--text-tertiary)">Sonnet</span>
-                  <input class="sw-input sw-mono" id="dr-tier-sonnet" value="${esc(state.tierModels.sonnet || '')}" placeholder="${esc(t('sw.tierMainPlaceholder'))}">
-                </div>
-                <div>
-                  <span style="font-size:11px;color:var(--text-tertiary)">Opus</span>
-                  <input class="sw-input sw-mono" id="dr-tier-opus" value="${esc(state.tierModels.opus || '')}" placeholder="${esc(t('sw.tierFlagshipPlaceholder'))}">
-                </div>
-              </div>
-            </div>
-          ` : ''}
-
-          <details id="dr-common-details" ${state.commonExpanded ? 'open' : ''}>
-            <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-secondary);user-select:none">
-              ${esc(t('sw.drawerCommonConfigTitle'))}
-            </summary>
-            <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:8px;border:1px solid var(--sw-border);background:var(--sw-surface-subtle)">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                <div class="sw-tabs">
-                  <button type="button" class="sw-tab ${state.commonScope === 'app' ? 'is-active' : ''}" data-dr-common-scope="app">${esc(t('sw.drawerCommonScopeApp', { app: app.name }))}</button>
-                  <button type="button" class="sw-tab ${state.commonScope === 'global' ? 'is-active' : ''}" data-dr-common-scope="global">${esc(t('sw.drawerCommonScopeGlobal'))}</button>
-                </div>
-                <button type="button" class="btn btn-secondary btn-sm" id="dr-common-save" ${state.commonSaving ? 'disabled' : ''}>${esc(t('sw.drawerCommonSaveBtn'))}</button>
-              </div>
-              <textarea class="sw-textarea sw-mono" id="dr-common-snippet" style="min-height:92px"
-                placeholder="${esc(isTomlCommonApp ? '# TOML or JSON\n[features]\n...' : '{\n  "env": {}\n}')}">${esc(state.commonDraftText)}</textarea>
-              <div style="font-size:11px;color:var(--text-tertiary)">
-                ${esc(isTomlCommonApp ? t('sw.drawerCommonHintToml') : t('sw.drawerCommonHintJson'))}
-              </div>
-            </div>
-          </details>
-
-          ${state.snapshots.length ? `
-            <div>
-              <label class="sw-field-label">${esc(t('sw.drawerSnapshotsTitle'))}</label>
-              <div style="display:flex;flex-direction:column;gap:6px">
-                ${state.snapshots.slice(0, 3).map(s => `
-                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;background:var(--sw-surface-subtle);border:1px solid var(--sw-border)">
-                    <div style="min-width:0;flex:1">
-                      <div class="sw-mono" style="font-size:11px;color:var(--text-primary)">${esc(String(s.createdAt || '').replace('T', ' ').slice(0, 19))}</div>
-                      <div class="sw-mono" style="font-size:10.5px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.reason || s.filePath)}</div>
-                    </div>
-                    <button type="button" class="btn btn-secondary btn-sm" data-dr-restore="${esc(s.id)}" style="height:26px;font-size:11px">${esc(t('sw.rollbackBtn'))}</button>
-                  </div>
-                `).join('')}
-              </div>
+              ) : ''}
+              ${canOpenTerminal ? `
+                <button type="button" class="btn btn-secondary btn-sm" id="dr-terminal"
+                  ${isRemoteNode ? 'disabled' : ''}
+                  title="${esc(isRemoteNode ? t('sw.remoteTerminalUnsupported') : t('sw.btnTerminalTitle', { bin: currentApp.binary || currentApp.binaryPath }))}"
+                  style="display:inline-flex;align-items:center;gap:4px">
+                  ${TERM_SVG}<span>${esc(t('sw.btnTerminal'))}</span>
+                </button>
+              ` : ''}
+              ${currentApp.deepRoute ? `
+                <button type="button" class="btn btn-ghost btn-sm" id="dr-deep-route">
+                  ${esc(isSuite ? t('sw.drawerOpenProductPage') : t('sw.btnWorkbench'))}
+                </button>
+              ` : ''}
             </div>
           ` : ''}
         </div>
 
-        <div class="sw-drawer-foot">
-          <button type="button" class="btn btn-ghost btn-sm" id="dr-cancel">${esc(t('common.cancel'))}</button>
-          <div style="display:flex;gap:8px">
-            ${canHotSwitch ? `<button type="button" class="btn btn-secondary btn-sm" id="dr-hotswitch" ${state.busy ? 'disabled' : ''}>${esc(t('sw.hotSwitchOnlyBtn'))}</button>` : ''}
-            <button type="button" class="btn btn-primary btn-sm" id="dr-apply" ${state.busy ? 'disabled' : ''}>${esc(t('sw.previewApply'))}</button>
+        ${tier === 'provider' ? `
+          <div class="sw-drawer-tabs-bar">
+            <div class="sw-tabs">
+              <button type="button" class="sw-tab ${state.activeTab === 'config' ? 'is-active' : ''}" data-dr-tab="config">${esc(t('sw.drawerTabModelConfig'))}</button>
+              <button type="button" class="sw-tab ${state.activeTab === 'details' ? 'is-active' : ''}" data-dr-tab="details">${esc(t('sw.drawerTabDetailsAssets'))}</button>
+            </div>
           </div>
-        </div>
+        ` : ''}
+
+        <div class="sw-drawer-body">${bodyHtml}</div>
+        <div class="sw-drawer-foot">${renderDrawerFooter(currentApp, tier, canHotSwitch)}</div>
       `
+
       const modelHost = drawer.querySelector('#dr-model-host')
       if (modelHost) {
         modelPicker = mountModelPicker(modelHost, {
@@ -365,7 +914,9 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
       if (commonDetails) state.commonExpanded = commonDetails.open
       const commonTextEl = drawer.querySelector('#dr-common-snippet')
       if (commonTextEl) state.commonDraftText = commonTextEl.value
-      if (app.id === 'claude-code') {
+      const customDirEl = drawer.querySelector('#dr-custom-dir')
+      if (customDirEl) state.customConfigDir = customDirEl.value
+      if (state.app.id === 'claude-code' && drawer.querySelector('#dr-tier-haiku')) {
         const next = {}
         const h = drawer.querySelector('#dr-tier-haiku')?.value.trim()
         const s = drawer.querySelector('#dr-tier-sonnet')?.value.trim()
@@ -377,20 +928,205 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
       }
     }
 
+    backdrop.addEventListener('change', async e => {
+      if (e.target.id === 'dr-edition') {
+        try {
+          await api.switchAppPrefsSave({ appId: state.app.id, edition: e.target.value })
+          toast(t('sw.editionSaved'), 'success')
+          await refreshCurrentApp()
+          await onSaved()
+          renderDrawer()
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      }
+    })
+
     backdrop.addEventListener('click', async e => {
       if (e.target === backdrop || e.target.closest('#dr-close') || e.target.closest('#dr-cancel')) {
         close(null)
         return
       }
+
+      const copyBtn = e.target.closest('[data-dr-copy]')
+      if (copyBtn) {
+        await copyText(copyBtn.dataset.drCopy)
+        return
+      }
+
+      const tabBtn = e.target.closest('[data-dr-tab]')
+      if (tabBtn) {
+        const nextTab = tabBtn.dataset.drTab
+        if (nextTab && nextTab !== state.activeTab) {
+          syncInputsFromDom()
+          state.activeTab = nextTab
+          renderDrawer()
+        }
+        return
+      }
+
+      if (e.target.closest('#dr-back-config')) {
+        syncInputsFromDom()
+        state.activeTab = 'config'
+        renderDrawer()
+        return
+      }
+
+      const assetTabBtn = e.target.closest('[data-dr-asset-tab]')
+      if (assetTabBtn) {
+        sessionStorage.setItem('clawpanel_assets_tab', assetTabBtn.dataset.drAssetTab)
+        close(null)
+        await goRoute('/assets')
+        return
+      }
+
+      if (e.target.closest('#dr-deep-route')) {
+        const target = state.app.deepRoute
+        if (target) {
+          close(null)
+          await goRoute(target)
+        }
+        return
+      }
+
+      if (e.target.closest('#dr-setup-route')) {
+        const target = state.app.setupRoute
+        if (target) {
+          close(null)
+          await goRoute(target)
+        }
+        return
+      }
+
+      const dlBtn = e.target.closest('[data-dr-download]')
+      if (dlBtn) {
+        const url = dlBtn.dataset.drDownload
+        if (url) openExternalUrl(url).catch(() => window.open(url, '_blank', 'noopener,noreferrer'))
+        return
+      }
+
+      if (e.target.closest('#dr-wsl-fill')) {
+        const inp = drawer.querySelector('#dr-custom-dir')
+        if (inp) {
+          const sub = wslSubdirForApp(state.app).replace(/\//g, '\\')
+          const tpl = `\\\\wsl.localhost\\Ubuntu\\home\\<user>\\${sub}`
+          inp.value = tpl
+          state.customConfigDir = tpl
+          inp.focus()
+          const startIdx = tpl.indexOf('<user>')
+          if (startIdx >= 0) inp.setSelectionRange(startIdx, startIdx + 6)
+          toast(t('sw.wslPromptHint'), 'info')
+        }
+        return
+      }
+
+      if (e.target.closest('#dr-save-custom-dir')) {
+        syncInputsFromDom()
+        state.savingDir = true
+        renderDrawer()
+        try {
+          await api.switchAppPrefsSave({
+            appId: state.app.id,
+            customConfigDir: state.customConfigDir.trim(),
+          })
+          toast(t('sw.customDirSaved'), 'success')
+          await refreshCurrentApp()
+          await onSaved()
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.savingDir = false
+          if (!closed) renderDrawer()
+        }
+        return
+      }
+
+      if (e.target.closest('#dr-check-update')) {
+        state.checkingUpdate = true
+        renderDrawer()
+        try {
+          const res = await api.switchAppCheckUpdate({ appId: state.app.id })
+          if (res) {
+            state.updateInfo = res
+            onUpdateChecked?.(state.app.id, res)
+          }
+          const latestVer = String(res?.latestVersion || res?.currentVersion || '').replace(/^v/i, '')
+          if (!res?.hasUpdate) {
+            toast(t('sw.upToDateToast', {
+              name: state.app.name,
+              version: latestVer ? `v${latestVer}` : (state.app.version || '—'),
+            }), 'info')
+          }
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.checkingUpdate = false
+          if (!closed) renderDrawer()
+        }
+        return
+      }
+
+      if (e.target.closest('#dr-launch')) {
+        state.actionBusy = true
+        renderDrawer()
+        try {
+          await api.switchAppLaunch({ appId: state.app.id })
+          toast(t('sw.suiteLaunched', { name: state.app.name }), 'success')
+          await refreshCurrentApp()
+          await onSaved()
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.actionBusy = false
+          if (!closed) renderDrawer()
+        }
+        return
+      }
+
+      if (e.target.closest('#dr-install')) {
+        const wasInstalled = Boolean(state.app.installed)
+        state.actionBusy = true
+        renderDrawer()
+        try {
+          await api.switchAppInstall(state.app.id)
+          state.updateInfo = null
+          onUpdateChecked?.(state.app.id, null)
+          toast(wasInstalled
+            ? t('sw.cliUpgradedToast', { name: state.app.name })
+            : t('sw.drawerInstalledToast', { name: state.app.name }), 'success')
+          await refreshCurrentApp()
+          await onSaved()
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.actionBusy = false
+          if (!closed) renderDrawer()
+        }
+        return
+      }
+
+      if (e.target.closest('#dr-terminal')) {
+        if (state.app.capabilities?.versionManage || !String(state.app.binaryPath || '').trim()) return
+        const cwd = String(state.app.configDir || '').trim()
+        try {
+          const binCmd = state.app.binary || state.app.binaryPath
+          const res = await api.switchOpenTerminal({ command: binCmd, cwd })
+          toast(t('sw.terminalLaunched', { terminal: res?.terminal || 'default', bin: binCmd }), 'success')
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+        return
+      }
+
       if (e.target.closest('#dr-go-account')) {
         close(null)
-        navigate('/account')
+        await goRoute('/account')
         return
       }
       if (e.target.closest('#dr-add-third')) {
         close(null)
         sessionStorage.setItem('clawpanel_router_open_add', '1')
-        navigate('/router')
+        await goRoute('/router')
         return
       }
       const commonScopeBtn = e.target.closest('[data-dr-common-scope]')
@@ -400,7 +1136,7 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
         state.commonExpanded = true
         const raw = state.commonScope === 'global'
           ? state.commonDoc.global
-          : (state.commonDoc.apps?.[app.id] ?? {})
+          : (state.commonDoc.apps?.[state.app.id] ?? {})
         state.commonDraftText = formatSnippetText(raw)
         renderDrawer()
         return
@@ -411,20 +1147,20 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
         state.commonExpanded = true
         renderDrawer()
         try {
-          const scopeAppId = state.commonScope === 'global' ? '' : app.id
+          const scopeAppId = state.commonScope === 'global' ? '' : state.app.id
           const res = await api.switchSaveCommonConfig({
             appId: scopeAppId,
             snippet: state.commonDraftText,
           })
           state.commonDoc = res || state.commonDoc
-          const savedVal = state.commonScope === 'global' ? res?.global : res?.apps?.[app.id]
+          const savedVal = state.commonScope === 'global' ? res?.global : res?.apps?.[state.app.id]
           state.commonDraftText = formatSnippetText(savedVal)
           toast(t('sw.drawerCommonSaved'), 'success')
         } catch (err) {
           toast(err?.message || String(err), 'error')
         } finally {
           state.commonSaving = false
-          renderDrawer()
+          if (!closed) renderDrawer()
         }
         return
       }
@@ -434,7 +1170,7 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
         renderDrawer()
         try {
           state.compatResult = await api.switchAppCompatCheck({
-            appId: app.id,
+            appId: state.app.id,
             providerId: state.providerId,
             modelId: state.modelId,
             routeMode: state.routeMode,
@@ -443,7 +1179,7 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
           toast(err?.message || String(err), 'error')
         } finally {
           state.compatBusy = false
-          renderDrawer()
+          if (!closed) renderDrawer()
         }
         return
       }
@@ -509,19 +1245,19 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
         renderDrawer()
         try {
           await api.switchAppUpdateRouting({
-            appId: app.id,
+            appId: state.app.id,
             activeProviderId: state.providerId,
             activeModelId: state.modelId,
             tierModels: state.tierModels,
             officialFallback: state.officialFallback,
           })
-          toast(t('sw.hotSwitchAppSuccess', { name: app.name }), 'success')
+          toast(t('sw.hotSwitchAppSuccess', { name: state.app.name }), 'success')
           await onSaved()
           close({ hotSwitched: true })
         } catch (err) {
           toast(err?.message || String(err), 'error')
           state.busy = false
-          renderDrawer()
+          if (!closed) renderDrawer()
         }
         return
       }
@@ -535,7 +1271,7 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
         renderDrawer()
         try {
           const payload = {
-            appId: app.id,
+            appId: state.app.id,
             routeMode: state.routeMode,
             providerId: state.providerId,
             modelId: state.modelId,
@@ -546,12 +1282,12 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
           const ok = await showConfigDiffModal(plan)
           if (!ok) {
             state.busy = false
-            renderDrawer()
+            if (!closed) renderDrawer()
             return
           }
           await api.switchAppApply(payload)
-          toast(t('sw.appliedAppSuccess', { name: app.name }), 'success')
-          if (app.id === 'openclaw') {
+          toast(t('sw.appliedAppSuccess', { name: state.app.name }), 'success')
+          if (state.app.id === 'openclaw') {
             const wantReload = await showConfirm(t('sw.openclawReloadConfirm'))
             if (wantReload) {
               await api.reloadGateway().then(() => {
@@ -566,7 +1302,7 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
         } catch (err) {
           toast(err?.message || String(err), 'error')
           state.busy = false
-          renderDrawer()
+          if (!closed) renderDrawer()
         }
       }
     })
@@ -574,7 +1310,7 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
     renderDrawer()
     Promise.all([
       api.switchSnapshotsList(app.id, 6).catch(() => null),
-      api.switchGetCommonConfig(app.id).catch(() => null),
+      app.capabilities?.provider ? api.switchGetCommonConfig(app.id).catch(() => null) : Promise.resolve(null),
     ]).then(([snapRes, commonRes]) => {
       if (closed) return
       if (snapRes) state.snapshots = Array.isArray(snapRes?.snapshots) ? snapRes.snapshots : []
