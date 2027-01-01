@@ -492,6 +492,10 @@ fn read_windows_exe_version_fast(exe_path: &Path) -> String {
 }
 
 pub(super) fn read_version_fast(bin_path: &str) -> String {
+    read_version_fast_with_timeout(bin_path, VERSION_PROBE_TIMEOUT)
+}
+
+pub(super) fn read_version_fast_with_timeout(bin_path: &str, timeout: Duration) -> String {
     if bin_path.trim().is_empty() {
         return String::new();
     }
@@ -506,7 +510,7 @@ pub(super) fn read_version_fast(bin_path: &str) -> String {
         }
     }
 
-    let res = probe_command_output(bin_path, &["--version"], VERSION_PROBE_TIMEOUT, None);
+    let res = probe_command_output(bin_path, &["--version"], timeout, None);
     // 严格仅接受退出码为 0 的输出，拒绝诸如 qoder.cmd exit 127 或损坏 shim exit 103 的错误信息
     let version = if res.ok {
         let first = res
@@ -3511,9 +3515,15 @@ pub async fn check_app_update_in(
         .map_err(|e| format!("读取本地版本失败: {e}"))?
     };
 
+    // PyPI 包元数据体量较大（如 aider-chat 约 300KB+），弱网下将超时放宽至 10 秒
+    let http_timeout_secs = if meta.install_method() == InstallMethod::Pip {
+        10
+    } else {
+        6
+    };
     let client = {
         let conn = super::db::open_db_at(&real_dir)?;
-        get_cached_http_client(&conn, Some(6))?
+        get_cached_http_client(&conn, Some(http_timeout_secs))?
     };
 
     if id == "xintian-claw" {

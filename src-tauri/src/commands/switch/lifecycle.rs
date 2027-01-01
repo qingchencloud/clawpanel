@@ -7,7 +7,8 @@
 //! 4. 只动包管理器，永不删除用户配置目录（~/.claude、~/.codex、~/.openclaw 等）。
 
 use super::adapters::{
-    clear_version_cache, extract_semver, find_binary_in, probe_succeeds, read_version_fast,
+    clear_version_cache, extract_semver, find_binary_in, probe_succeeds,
+    read_version_fast_with_timeout,
 };
 use super::catalog::{find_catalog_app, CatalogApp, InstallMethod};
 use regex::Regex;
@@ -19,6 +20,7 @@ use std::time::Duration;
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const RUNNER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const POST_LIFECYCLE_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PIP_RUNNERS: [&str; 4] = ["uv", "python3", "python", "py"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,10 +355,11 @@ fn probe_installed_version(meta: &CatalogApp) -> (String, String) {
     let binary_path = isolated
         .or_else(|| find_binary_in(&meta.binary, Path::new(&home)))
         .unwrap_or_default();
+    // 刚完成安装/重装后（尤其是 uv/Python 虚拟环境首次冷启动）--version 耗时常超过 2.5s，此处放宽到 10s
     let raw = if binary_path.is_empty() {
         String::new()
     } else {
-        read_version_fast(&binary_path)
+        read_version_fast_with_timeout(&binary_path, POST_LIFECYCLE_VERSION_PROBE_TIMEOUT)
     };
     let parsed = extract_semver(&raw, false);
     (binary_path, if parsed.is_empty() { raw } else { parsed })
@@ -376,10 +379,9 @@ fn describe_failure(action: LifecycleAction, plan: &LifecyclePlan, r: &StepOutco
         &plan.spec
     };
     let mut msg = format!("{} {target} 失败 (exit {code}): {detail}", action.label());
-    if detail
-        .to_ascii_lowercase()
-        .contains("externally-managed-environment")
-    {
+    // 必须对截断前的完整 stderr/stdout 匹配 PEP 668（Ubuntu/Debian 的完整提示超过 1000 字符，头部标记会被末尾 600 字符切掉）
+    let raw_lower = format!("{}\n{}", r.stderr, r.stdout).to_ascii_lowercase();
+    if raw_lower.contains("externally-managed-environment") || raw_lower.contains("pep 668") {
         msg.push_str("\n当前系统 Python 禁止全局 pip 安装，建议先安装 uv（https://docs.astral.sh/uv/）后重试");
     }
     msg
@@ -747,6 +749,57 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("建议先安装 uv"), "{err}");
+
+        // 真实 Ubuntu 24.04 PEP 668 完整 stderr（>1019 字符）：头部标记超出末尾 600 字符截断窗口时仍需触发 uv 提示
+        let ubuntu_pep668 = concat!(
+            "error: externally-managed-environment\n\n",
+            "× This environment is externally managed\n",
+            "╰─> To install Python packages system-wide, try apt install\n",
+            "    python3-xyz, where xyz is the package you are trying to\n",
+            "    install.\n    \n",
+            "    If you wish to install a non-Debian-packaged Python package,\n",
+            "    create a virtual environment using python3 -m venv path/to/venv.\n",
+            "    Then use path/to/venv/bin/python and path/to/venv/bin/pip. Make\n",
+            "    sure you have python3-full installed.\n    \n",
+            "    If you wish to install a non-Debian packaged Python application,\n",
+            "    it may be easiest to use pipx install xyz, which will manage a\n",
+            "    virtual environment for you. Make sure you have pipx installed.\n    \n",
+            "    See /usr/share/doc/python3.12/README.venv for more information.\n\n",
+            "note: If you believe this is a mistake, please contact your Python installation or OS distribution provider. You can override this, at the risk of breaking your Python installation or OS distribution provider's OS packages.\n",
+            "hint: See PEP 668 for the detailed specification.\n",
+        );
+        assert!(
+            ubuntu_pep668.len() >= 1019,
+            "Ubuntu 24.04 PEP 668 样例长度不足: {}",
+            ubuntu_pep668.len()
+        );
+        assert!(
+            !tail_chars(ubuntu_pep668.trim(), 600).contains("externally-managed-environment"),
+            "末尾 600 字符应已截断头部标记"
+        );
+        let err = execute_lifecycle(
+            "aider",
+            Install,
+            "",
+            |_| fail_step(ubuntu_pep668),
+            || "python3".into(),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert!(err.contains("uv") && err.contains("建议先安装 uv"), "{err}");
+
+        // 即使尾部不含 PEP 668 字样，也应基于未截断原文识别头部的 externally-managed-environment
+        let head_only = format!("error: externally-managed-environment\n{}", "x".repeat(750));
+        let err = execute_lifecycle(
+            "aider",
+            Install,
+            "",
+            |_| fail_step(&head_only),
+            || "python3".into(),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert!(err.contains("uv") && err.contains("建议先安装 uv"), "{err}");
     }
 
     #[tokio::test]

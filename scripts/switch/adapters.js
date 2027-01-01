@@ -258,7 +258,7 @@ function readWindowsExeVersionFast(exePath) {
   return version
 }
 
-export function readVersionFast(binPath, args = ['--version']) {
+export function readVersionFast(binPath, args = ['--version'], timeoutMs = VERSION_PROBE_TIMEOUT_MS) {
   if (!binPath) return ''
   const cacheKey = buildVersionCacheKey(binPath)
   const argsKey = `${cacheKey}|${args.join('\0')}`
@@ -268,8 +268,9 @@ export function readVersionFast(binPath, args = ['--version']) {
     return cached.version
   }
 
+  const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : VERSION_PROBE_TIMEOUT_MS
   let version = ''
-  const r = probeCommandOutput(binPath, args, VERSION_PROBE_TIMEOUT_MS)
+  const r = probeCommandOutput(binPath, args, effectiveTimeout)
   // 严格仅接受退出码为 0 的输出，拒绝诸如 qoder.cmd exit 127 或损坏 Python shim exit 103 的报错文本
   if (r.ok) {
     const first = r.stdout.trim().split(/\r?\n/).map(s => s.trim()).find(Boolean) || ''
@@ -1960,7 +1961,7 @@ export async function checkAppUpdate(store, { appId } = {}, opts = {}) {
       const resp = await proxyAwareRequest(store, url, {
         method: 'GET',
         headers: { accept: 'application/json' },
-        timeoutMs: 6000,
+        timeoutMs: 10000,
       })
       if (resp.status >= 400) {
         lastErr = `HTTP ${resp.status}`

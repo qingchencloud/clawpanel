@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 
 import { openSwitchStore } from '../scripts/switch/db.js'
 import { APP_CATALOG, appLifecycleFlags, findCatalogApp, resolveInstallMethod } from '../scripts/switch/catalog.js'
-import { checkAppUpdate, detectAllApps } from '../scripts/switch/adapters.js'
+import { checkAppUpdate, clearVersionCache, detectAllApps, readVersionFast } from '../scripts/switch/adapters.js'
 import {
   buildLifecyclePlan,
   isolatedBinDirs,
@@ -173,6 +173,52 @@ test('执行器：重装容忍预卸载失败，必需步骤失败即中止，uv
     runAppLifecycle('aider', 'install', fakeDeps(async () => fail('error: externally-managed-environment'), 'python3')),
     /建议先安装 uv/,
   )
+
+  // 真实 Ubuntu 24.04 PEP 668 完整 stderr（>1019 字符）：头部标记超出末尾 600 字符截断窗口时仍需触发 uv 提示
+  const ubuntuPep668 = [
+    'error: externally-managed-environment',
+    '',
+    '× This environment is externally managed',
+    '╰─> To install Python packages system-wide, try apt install',
+    '    python3-xyz, where xyz is the package you are trying to',
+    '    install.',
+    '    ',
+    '    If you wish to install a non-Debian-packaged Python package,',
+    '    create a virtual environment using python3 -m venv path/to/venv.',
+    '    Then use path/to/venv/bin/python and path/to/venv/bin/pip. Make',
+    '    sure you have python3-full installed.',
+    '    ',
+    '    If you wish to install a non-Debian packaged Python application,',
+    '    it may be easiest to use pipx install xyz, which will manage a',
+    '    virtual environment for you. Make sure you have pipx installed.',
+    '    ',
+    '    See /usr/share/doc/python3.12/README.venv for more information.',
+    '',
+    'note: If you believe this is a mistake, please contact your Python installation or OS distribution provider. You can override this, at the risk of breaking your Python installation or OS distribution provider\'s OS packages.',
+    'hint: See PEP 668 for the detailed specification.',
+    '',
+  ].join('\n')
+  assert.ok(Buffer.byteLength(ubuntuPep668, 'utf8') >= 1019, `长度应 >= 1019，实际 ${Buffer.byteLength(ubuntuPep668, 'utf8')}`)
+  assert.equal(ubuntuPep668.trim().slice(-600).includes('externally-managed-environment'), false)
+  await assert.rejects(
+    runAppLifecycle('aider', 'install', fakeDeps(async () => fail(ubuntuPep668), 'python3')),
+    /uv/,
+  )
+
+  // 即使尾部不含 PEP 668 字样，也应基于未截断原文识别头部的 externally-managed-environment
+  const headOnlyPep668 = `error: externally-managed-environment\n${'x'.repeat(750)}`
+  await assert.rejects(
+    runAppLifecycle('aider', 'install', fakeDeps(async () => fail(headOnlyPep668), 'python3')),
+    /建议先安装 uv/,
+  )
+})
+
+test('readVersionFast 支持自定义超时（用于生命周期操作后的慢启动冷探测）', () => {
+  clearVersionCache()
+  const slowArgs = ['-e', 'setTimeout(() => console.log("0.86.2"), 250)']
+  assert.equal(readVersionFast(process.execPath, slowArgs, 40), '')
+  clearVersionCache()
+  assert.equal(readVersionFast(process.execPath, slowArgs, 10_000), '0.86.2')
 })
 
 test('执行器：并发请求串行排队，互不交叠', async () => {

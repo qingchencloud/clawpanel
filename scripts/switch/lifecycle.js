@@ -18,6 +18,7 @@ const ACTION_LABEL = { install: '安装', upgrade: '升级', reinstall: '重新�
 const PIP_RUNNERS = ['uv', 'python3', 'python', 'py']
 const OUTPUT_LIMIT = 64 * 1024
 const RUNNER_PROBE_TIMEOUT_MS = 5000
+const POST_LIFECYCLE_VERSION_PROBE_TIMEOUT_MS = 10_000
 
 /** 自定义 npm 镜像仅接受 http(s)://主机[:端口][/路径]，拒绝空白、查询串与一切 shell 元字符 */
 export function sanitizeNpmRegistry(raw) {
@@ -168,15 +169,20 @@ export function probeInstalledVersion(meta, env = process.env) {
   if (!binaryPath) {
     binaryPath = findBinaryInPath(meta.binary, { homeDir: env.HOME || env.USERPROFILE || undefined }) || ''
   }
-  const raw = binaryPath ? readVersionFast(binaryPath) : ''
+  // 刚完成安装/重装后（尤其是 uv/Python 虚拟环境首次冷启动）--version 耗时常超过 2.5s，此处放宽到 10s
+  const raw = binaryPath ? readVersionFast(binaryPath, ['--version'], POST_LIFECYCLE_VERSION_PROBE_TIMEOUT_MS) : ''
   return { binaryPath, version: extractSemver(raw) || raw }
 }
 
 function describeFailure(action, plan, r) {
-  const detail = String(r.stderr || r.stdout || '').trim().slice(-600)
+  const rawStderr = String(r.stderr || '')
+  const rawStdout = String(r.stdout || '')
+  const raw = (rawStderr.trim() ? rawStderr : rawStdout).trim()
+  const detail = raw.slice(-600)
   const target = action === 'uninstall' ? plan.package : plan.spec
   let msg = `${ACTION_LABEL[action]} ${target} 失败 (exit ${r.code ?? '?'}): ${detail}`
-  if (/externally-managed-environment/i.test(detail)) {
+  // 必须对截断前的完整 stderr/stdout 匹配 PEP 668（Ubuntu/Debian 的完整提示超过 1000 字符，头部标记会被末尾 600 字符切掉）
+  if (/externally-managed-environment|pep 668/i.test(`${rawStderr}\n${rawStdout}`)) {
     msg += '\n当前系统 Python 禁止全局 pip 安装，建议先安装 uv（https://docs.astral.sh/uv/）后重试'
   }
   return msg
