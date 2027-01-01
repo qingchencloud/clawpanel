@@ -59,12 +59,156 @@ export function canAutoManage(meta) {
   return Boolean(meta?.installPkg) && (method === 'npm' || method === 'pip')
 }
 
+/** 返回应用声明的全部受托管包名（主包 installPkg + 备选发行版 altInstallPkgs，去重并去掉 @latest） */
+export function allInstallPkgs(meta) {
+  const out = []
+  const pushPkg = raw => {
+    const clean = String(raw || '').trim().replace(/@latest$/, '')
+    if (clean && !out.includes(clean)) out.push(clean)
+  }
+  pushPkg(meta?.installPkg)
+  if (Array.isArray(meta?.altInstallPkgs)) {
+    for (const alt of meta.altInstallPkgs) pushPkg(alt)
+  }
+  return out
+}
+
+/** 根据可执行文件路径与目录元数据分类安装来源（Node 与 Rust catalog.rs 100% 对等） */
+export function detectInstallSource(binaryPath, meta = null, opts = {}) {
+  const env = opts.env || process.env
+  const raw = String(binaryPath || '').trim()
+  if (!raw) {
+    if (meta && (meta.kind === 'ide' || meta.capabilities?.versionManage)) {
+      return { source: 'desktop-app', label: '桌面应用' }
+    }
+    if (meta && meta.kind === 'managed') {
+      return { source: 'managed-runtime', label: 'ClawPanel 受管运行时' }
+    }
+    return { source: 'unknown', label: '未知来源' }
+  }
+  const norm = raw.replace(/\\/g, '/').toLowerCase()
+  const lastSlash = norm.lastIndexOf('/')
+  const dirNorm = lastSlash >= 0 ? norm.slice(0, lastSlash) : ''
+  const normEnvDir = key => String(env[key] || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+
+  if (
+    norm.includes('/.openclaw/clawpanel/')
+    || norm.includes('/clawpanel/opencode/runtime')
+    || norm.includes('/clawpanel/pi/runtime')
+    || norm.includes('/clawpanel/deepseek-harness/')
+  ) {
+    return { source: 'managed-runtime', label: 'ClawPanel 受管运行时' }
+  }
+  if (norm.includes('/windowsapps/') || norm.includes('/microsoft/windowsapps/')) {
+    return { source: 'windows-store', label: 'Microsoft Store' }
+  }
+  if (
+    norm.includes('/microsoft/winget/')
+    || norm.includes('/winget/links/')
+    || norm.includes('/winget/packages/')
+  ) {
+    return { source: 'winget', label: 'WinGet' }
+  }
+  if (
+    norm.startsWith('/opt/homebrew/')
+    || norm.startsWith('/usr/local/cellar/')
+    || norm.includes('/homebrew/')
+    || norm.includes('/linuxbrew/')
+  ) {
+    return { source: 'homebrew', label: 'Homebrew' }
+  }
+  if (
+    norm.includes('/pnpm/')
+    || norm.includes('/.pnpm/')
+    || norm.includes('/pnpm-global/')
+    || norm.includes('/.local/share/pnpm/')
+    || norm.includes('/appdata/local/pnpm')
+    || norm.includes('/library/pnpm/')
+  ) {
+    return { source: 'pnpm', label: 'pnpm 全局' }
+  }
+  if (norm.includes('/.bun/bin/') || norm.includes('/.bun/') || norm.includes('/bun/bin/')) {
+    return { source: 'bun', label: 'Bun 全局' }
+  }
+  if (norm.includes('/pipx/') || norm.includes('/.local/pipx/')) {
+    return { source: 'pipx', label: 'pipx' }
+  }
+  const uvBinEnv = normEnvDir('UV_TOOL_BIN_DIR')
+  if (
+    norm.includes('/uv/tools/')
+    || norm.includes('/uv/bin/')
+    || norm.includes('/.local/share/uv/')
+    || norm.includes('/appdata/roaming/uv/')
+    || norm.includes('/appdata/local/uv/')
+    || (uvBinEnv && (dirNorm === uvBinEnv || norm.startsWith(`${uvBinEnv}/`)))
+  ) {
+    return { source: 'uv', label: 'uv tool' }
+  }
+  if (
+    (norm.includes('/python') && (norm.includes('/scripts/') || norm.includes('/bin/')))
+    || norm.includes('/site-packages/')
+    || norm.includes('/.venv/')
+    || norm.includes('/venv/')
+    || norm.includes('/conda/')
+    || norm.includes('/miniconda')
+    || norm.includes('/anaconda')
+    || norm.includes('/pyenv/')
+    || norm.includes('/poetry/')
+  ) {
+    return { source: 'pip', label: 'pip / Python' }
+  }
+  const npmPrefixEnv = normEnvDir('NPM_CONFIG_PREFIX') || normEnvDir('npm_config_prefix')
+  if (
+    norm.includes('/appdata/roaming/npm/')
+    || norm.includes('/npm-global/')
+    || norm.includes('/.npm-global/')
+    || norm.includes('/.npm/')
+    || norm.includes('/node_modules/.bin/')
+    || norm.includes('/nvm/')
+    || norm.includes('/.nvm/')
+    || norm.includes('/fnm/')
+    || norm.includes('/.fnm/')
+    || norm.includes('/volta/')
+    || norm.includes('/.volta/')
+    || norm.includes('/nodist/')
+    || norm.includes('/nodejs/')
+    || norm.includes('/npm/')
+    || (npmPrefixEnv && (dirNorm === npmPrefixEnv || norm.startsWith(`${npmPrefixEnv}/`)))
+  ) {
+    return { source: 'npm', label: 'npm 全局' }
+  }
+  if (
+    norm.includes('.app/contents/')
+    || norm.includes('/applications/')
+    || norm.includes('/appdata/local/programs/')
+    || norm.includes('/program files/')
+    || norm.includes('/program files (x86)/')
+    || norm.includes('/appdata/local/心甜claw/')
+  ) {
+    return { source: 'desktop-app', label: '桌面应用' }
+  }
+  if (
+    norm.includes('/.local/bin/')
+    || norm.includes('/.cargo/bin/')
+    || norm.includes('/scoop/shims/')
+    || norm.includes('/scoop/apps/')
+    || norm.includes('/chocolatey/bin/')
+    || norm.startsWith('/usr/local/bin/')
+    || norm.startsWith('/usr/bin/')
+    || norm.endsWith('.exe')
+  ) {
+    return { source: 'standalone', label: '独立可执行文件' }
+  }
+  return { source: 'unknown', label: '未知来源' }
+}
+
 /** 应用生命周期能力位（switch_apps_status 每一项都携带，Rust 端同名同值） */
 export function appLifecycleFlags(meta) {
   const auto = canAutoManage(meta)
   return {
     installMethod: resolveInstallMethod(meta),
     downloadUrl: String(meta?.downloadUrl || ''),
+    altInstallPkgs: Array.isArray(meta?.altInstallPkgs) ? meta.altInstallPkgs : [],
     canAutoInstall: auto,
     canAutoUpgrade: auto,
     canAutoReinstall: auto,

@@ -7137,6 +7137,8 @@
     "uninstallConfirm": "{name}을(를) 제거할까요? 프로그램만 삭제되며 로컬 설정과 키는 유지되어 언제든 재설치할 수 있습니다.",
     "lcReinstalledToast": "{name} 재설치 완료 — 로컬 설정 유지됨",
     "lcUninstalledToast": "{name} 제거 완료 — 로컬 설정과 키 유지됨",
+    "uninstallPartialTitle": "다른 경로의 프로그램 사본이 남아 있어 완전히 제거되지 않았습니다",
+    "uninstallPartialToast": "{name} 패키지 관리자 제거를 실행했지만 다른 사본이 남아 있습니다: {path}",
     "lcUnavailable": "현재 버전에서는 이 작업을 지원하지 않습니다. ClawPanel을 업데이트한 후 다시 시도하세요",
     "justInstalledBadge": "방금 설치됨",
     "pinBtnTitle": "상단에 고정",

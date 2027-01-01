@@ -10,6 +10,7 @@ use super::adapters::{
     clear_version_cache, extract_semver, find_binary_in, probe_succeeds,
     read_version_fast_with_timeout,
 };
+pub use super::catalog::detect_install_source;
 use super::catalog::{app_catalog, find_catalog_app, CatalogApp, InstallMethod};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -530,23 +531,128 @@ pub fn lifecycle_unsupported_message(meta: &CatalogApp, action: LifecycleAction)
     )
 }
 
-/// 纯函数：把「应用 + 操作 + 环境事实」翻译为待执行的步骤清单
+#[derive(Debug, Clone, Default)]
+pub struct LifecyclePlanOpts<'a> {
+    pub pip_runner: &'a str,
+    pub pip_runners: &'a [String],
+    pub target_pkg: &'a str,
+    pub extra_npm_managers: &'a [String],
+}
+
+/// 检测当前机器已安装的 OpenClaw 是否为中文版（@qingchencloud/openclaw-zh）
+pub fn is_openclaw_zh_installed(version: &str, binary_path: &str) -> bool {
+    if version.to_ascii_lowercase().contains("-zh") {
+        return true;
+    }
+    let bin_norm = binary_path.trim().replace('\\', "/").to_ascii_lowercase();
+    if bin_norm.contains("@qingchencloud/openclaw-zh") {
+        return true;
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let push_prefix = |out: &mut Vec<PathBuf>, p: PathBuf| {
+        out.push(
+            p.join("node_modules")
+                .join("@qingchencloud")
+                .join("openclaw-zh"),
+        );
+        out.push(
+            p.join("lib")
+                .join("node_modules")
+                .join("@qingchencloud")
+                .join("openclaw-zh"),
+        );
+    };
+    if let Some(prefix) =
+        env_trimmed("NPM_CONFIG_PREFIX").or_else(|| env_trimmed("npm_config_prefix"))
+    {
+        push_prefix(&mut candidates, PathBuf::from(prefix));
+    }
+    if !binary_path.trim().is_empty() {
+        if let Some(bin_dir) = Path::new(binary_path).parent() {
+            candidates.push(
+                bin_dir
+                    .join("node_modules")
+                    .join("@qingchencloud")
+                    .join("openclaw-zh"),
+            );
+            candidates.push(
+                bin_dir
+                    .join("..")
+                    .join("lib")
+                    .join("node_modules")
+                    .join("@qingchencloud")
+                    .join("openclaw-zh"),
+            );
+        }
+    }
+    if let Some(appdata) = env_trimmed("APPDATA") {
+        push_prefix(&mut candidates, PathBuf::from(appdata).join("npm"));
+    }
+    if let Some(home) = env_trimmed("HOME")
+        .or_else(|| env_trimmed("USERPROFILE"))
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+    {
+        push_prefix(&mut candidates, home.join(".npm-global"));
+    }
+    #[cfg(not(windows))]
+    {
+        candidates.push(PathBuf::from(
+            "/usr/local/lib/node_modules/@qingchencloud/openclaw-zh",
+        ));
+        candidates.push(PathBuf::from(
+            "/opt/homebrew/lib/node_modules/@qingchencloud/openclaw-zh",
+        ));
+    }
+    candidates.iter().any(|p| p.exists())
+}
+
+/// 纯函数：把「应用 + 操作 + 环境事实」翻译为待执行的步骤清单（简写入口）
+#[cfg(test)]
 pub fn build_lifecycle_plan(
     meta: &CatalogApp,
     action: LifecycleAction,
     registry: &str,
     pip_runner: &str,
 ) -> Result<LifecyclePlan, String> {
+    build_lifecycle_plan_with_opts(
+        meta,
+        action,
+        registry,
+        &LifecyclePlanOpts {
+            pip_runner,
+            ..Default::default()
+        },
+    )
+}
+
+/// 支持扩展选项（备选发行版包名、多管理器卸载）的纯函数步骤清单构建器
+pub fn build_lifecycle_plan_with_opts(
+    meta: &CatalogApp,
+    action: LifecycleAction,
+    registry: &str,
+    opts: &LifecyclePlanOpts<'_>,
+) -> Result<LifecyclePlan, String> {
     use LifecycleAction::*;
     if !meta.can_auto_manage() {
         return Err(lifecycle_unsupported_message(meta, action));
     }
     let method = meta.install_method();
-    let pkg = meta
-        .install_pkg
+    let all_pkgs = meta.all_install_pkgs();
+    let clean_override = opts
+        .target_pkg
+        .trim()
         .strip_suffix("@latest")
-        .unwrap_or(&meta.install_pkg)
-        .to_string();
+        .unwrap_or(opts.target_pkg.trim());
+    let pkg = if !clean_override.is_empty() && all_pkgs.iter().any(|p| p == clean_override) {
+        clean_override.to_string()
+    } else {
+        meta.install_pkg
+            .strip_suffix("@latest")
+            .unwrap_or(&meta.install_pkg)
+            .to_string()
+    };
     let p = pkg.as_str();
 
     if method == InstallMethod::Npm {
@@ -560,13 +666,40 @@ pub fn build_lifecycle_plan(
             }
             step("npm", &args)
         };
+        if action == Uninstall {
+            let mut extra_mgrs: Vec<&str> = Vec::new();
+            for m in opts.extra_npm_managers {
+                let s = m.as_str();
+                if (s == "pnpm" || s == "bun") && !extra_mgrs.contains(&s) {
+                    extra_mgrs.push(s);
+                }
+            }
+            let multi = all_pkgs.len() * (1 + extra_mgrs.len()) > 1;
+            let mut steps = Vec::new();
+            for candidate in &all_pkgs {
+                let s = step("npm", &["uninstall", "-g", candidate.as_str()]);
+                steps.push(if multi { tolerated(s) } else { s });
+            }
+            for mgr in extra_mgrs {
+                for candidate in &all_pkgs {
+                    steps.push(tolerated(step(mgr, &["remove", "-g", candidate.as_str()])));
+                }
+            }
+            return Ok(LifecyclePlan {
+                method,
+                package: pkg,
+                spec,
+                runner: "npm".into(),
+                steps,
+            });
+        }
         let steps = match action {
             Install | Upgrade => vec![install(&[])],
             Reinstall => vec![
                 tolerated(step("npm", &["uninstall", "-g", p])),
                 install(&["--force"]),
             ],
-            Uninstall => vec![step("npm", &["uninstall", "-g", p])],
+            Uninstall => unreachable!(),
         };
         return Ok(LifecyclePlan {
             method,
@@ -577,6 +710,55 @@ pub fn build_lifecycle_plan(
         });
     }
 
+    if action == Uninstall {
+        let mut runners: Vec<String> = Vec::new();
+        if !opts.pip_runners.is_empty() {
+            for r in opts.pip_runners {
+                let clean = r.trim();
+                if !clean.is_empty() && !runners.iter().any(|x| x == clean) {
+                    runners.push(clean.to_string());
+                }
+            }
+        } else if !opts.pip_runner.trim().is_empty() {
+            runners.push(opts.pip_runner.trim().to_string());
+        }
+        if runners.is_empty() {
+            return Err(format!(
+                "未检测到 uv 或 Python 3（python3 / python / py），无法自动{} {pkg}：请先安装 uv 或 Python 3，或参考 {}",
+                action.label(),
+                if meta.download_url.is_empty() {
+                    "https://docs.astral.sh/uv/"
+                } else {
+                    meta.download_url.as_str()
+                }
+            ));
+        }
+        let multi = runners.len() > 1;
+        let steps = runners
+            .iter()
+            .map(|r| {
+                let s = match r.as_str() {
+                    "uv" => step("uv", &["tool", "uninstall", p]),
+                    "pipx" => step("pipx", &["uninstall", p]),
+                    other => step(other, &["-m", "pip", "uninstall", "-y", p]),
+                };
+                if multi {
+                    tolerated(s)
+                } else {
+                    s
+                }
+            })
+            .collect();
+        return Ok(LifecyclePlan {
+            method,
+            package: pkg.clone(),
+            spec: pkg,
+            runner: runners[0].clone(),
+            steps,
+        });
+    }
+
+    let pip_runner = opts.pip_runner;
     if pip_runner.is_empty() {
         return Err(format!(
             "未检测到 uv 或 Python 3（python3 / python / py），无法自动{} {pkg}：请先安装 uv 或 Python 3，或参考 {}",
@@ -607,7 +789,7 @@ pub fn build_lifecycle_plan(
                 fallback(with_py(&["tool", "install", "--upgrade"])),
             ],
             Reinstall => vec![with_py(&["tool", "install", "--reinstall"])],
-            Uninstall => vec![step("uv", &["tool", "uninstall", p])],
+            Uninstall => unreachable!(),
         }
     } else {
         let pip = |args: &[&str]| {
@@ -618,7 +800,7 @@ pub fn build_lifecycle_plan(
         match action {
             Install | Upgrade => vec![pip(&["install", "--upgrade", p])],
             Reinstall => vec![pip(&["install", "--force-reinstall", "--no-cache-dir", p])],
-            Uninstall => vec![pip(&["uninstall", "-y", p])],
+            Uninstall => unreachable!(),
         }
     };
     Ok(LifecyclePlan {
@@ -644,6 +826,127 @@ pub fn detect_pip_runner() -> String {
         })
         .map(|s| s.to_string())
         .unwrap_or_default()
+}
+
+/// 卸载 pip 应用时探测本机全部可用 Python 工具管理器（uv + pipx + 首个可用 python -m pip）
+pub fn detect_all_pip_runners() -> Vec<String> {
+    let mut runners = Vec::new();
+    if probe_succeeds("uv", &["--version"], RUNNER_PROBE_TIMEOUT) {
+        runners.push("uv".to_string());
+    }
+    if probe_succeeds("pipx", &["--version"], RUNNER_PROBE_TIMEOUT) {
+        runners.push("pipx".to_string());
+    }
+    for py in ["python3", "python", "py"] {
+        if probe_succeeds(py, &["-m", "pip", "--version"], RUNNER_PROBE_TIMEOUT) {
+            runners.push(py.to_string());
+            break;
+        }
+    }
+    runners
+}
+
+fn probe_npm_tool_exists(tool: &str) -> bool {
+    #[cfg(windows)]
+    if tool == "pnpm" {
+        return probe_succeeds(
+            "cmd.exe",
+            &["/d", "/c", "pnpm", "--version"],
+            RUNNER_PROBE_TIMEOUT,
+        );
+    }
+    probe_succeeds(tool, &["--version"], RUNNER_PROBE_TIMEOUT)
+}
+
+/// 根据当前 binaryPath 探测是否需要追加 pnpm / bun 全局卸载步骤
+pub fn detect_extra_npm_managers(binary_path: &str, meta: &CatalogApp) -> Vec<String> {
+    let (src, _) = detect_install_source(binary_path, Some(meta));
+    if src == "pnpm" && probe_npm_tool_exists("pnpm") {
+        return vec!["pnpm".to_string()];
+    }
+    if src == "bun" && probe_npm_tool_exists("bun") {
+        return vec!["bun".to_string()];
+    }
+    Vec::new()
+}
+
+/// Windows 专属安全兜底：npm uninstall 后若 node_modules/<pkg> 已删除但 npm 前缀目录内仍残留孤立 shim，安全清理
+#[cfg(windows)]
+fn cleanup_orphaned_windows_npm_shims(meta: &CatalogApp, pre_binary_path: &str) -> Vec<PathBuf> {
+    if meta.binary.is_empty() || pre_binary_path.trim().is_empty() {
+        return Vec::new();
+    }
+    let Some(bin_dir) = Path::new(pre_binary_path).parent() else {
+        return Vec::new();
+    };
+    let norm_dir = bin_dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+
+    let mut known_prefixes: Vec<String> = Vec::new();
+    for key in ["NPM_CONFIG_PREFIX", "npm_config_prefix"] {
+        if let Some(v) = env_trimmed(key) {
+            known_prefixes.push(
+                v.replace('\\', "/")
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase(),
+            );
+        }
+    }
+    if let Some(appdata) = env_trimmed("APPDATA") {
+        known_prefixes.push(
+            PathBuf::from(appdata)
+                .join("npm")
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase(),
+        );
+    }
+
+    let node_modules = bin_dir.join("node_modules");
+    let (src, _) = detect_install_source(pre_binary_path, Some(meta));
+    let is_npm_prefix =
+        known_prefixes.iter().any(|p| p == &norm_dir) || (src == "npm" && node_modules.is_dir());
+    if !is_npm_prefix {
+        return Vec::new();
+    }
+
+    for pkg in meta.all_install_pkgs() {
+        let mut pkg_dir = node_modules.clone();
+        for seg in pkg.split('/') {
+            pkg_dir = pkg_dir.join(seg);
+        }
+        if pkg_dir.exists() {
+            return Vec::new();
+        }
+    }
+
+    let mut removed = Vec::new();
+    for ext in [".cmd", ".ps1"] {
+        let candidate = bin_dir.join(format!("{}{ext}", meta.binary));
+        if candidate.is_file() && std::fs::remove_file(&candidate).is_ok() {
+            removed.push(candidate);
+        }
+    }
+    let posix_shim = bin_dir.join(&meta.binary);
+    if let Ok(md) = std::fs::metadata(&posix_shim) {
+        if md.is_file() && md.len() <= 8192 {
+            if let Ok(text) = std::fs::read_to_string(&posix_shim) {
+                if text.contains("node_modules") && std::fs::remove_file(&posix_shim).is_ok() {
+                    removed.push(posix_shim);
+                }
+            }
+        }
+    }
+    removed
+}
+
+#[cfg(not(windows))]
+fn cleanup_orphaned_windows_npm_shims(_meta: &CatalogApp, _pre_binary_path: &str) -> Vec<PathBuf> {
+    Vec::new()
 }
 
 fn keep_tail(buf: &mut String, chunk: &str) {
@@ -701,9 +1004,9 @@ fn stream_pipe_lines<R: Read>(mut reader: R, task_id: Option<String>) -> String 
 
 /// 真实执行单个步骤（并发流式读取 stdout/stderr，绝不等待进程退出再更新进度）
 fn run_step_streaming(s: &LifecycleStep, task_id: Option<&str>) -> StepOutcome {
-    let mut cmd = if cfg!(windows) && s.program == "npm" {
+    let mut cmd = if cfg!(windows) && (s.program == "npm" || s.program == "pnpm") {
         let mut c = crate::utils::background_command("cmd");
-        c.args(["/C", "npm"]);
+        c.args(["/d", "/c", s.program.as_str()]);
         c
     } else {
         crate::utils::background_command(&s.program)
@@ -848,7 +1151,7 @@ fn describe_failure(action: LifecycleAction, plan: &LifecyclePlan, r: &StepOutco
 }
 
 fn is_uninstall_step(s: &LifecycleStep) -> bool {
-    s.args.iter().any(|a| a == "uninstall")
+    s.args.iter().any(|a| a == "uninstall" || a == "remove")
 }
 
 /// 可注入执行器的核心流程（测试用假执行器验证，绝不真装）
@@ -857,8 +1160,40 @@ pub(crate) fn execute_lifecycle(
     app_id: &str,
     action: LifecycleAction,
     registry: &str,
-    mut run: impl FnMut(&LifecycleStep) -> StepOutcome,
+    run: impl FnMut(&LifecycleStep) -> StepOutcome,
     detect_runner: impl FnOnce() -> String,
+    probe: impl FnOnce(&CatalogApp) -> (String, String),
+) -> Result<Value, String> {
+    let single_runner = detect_runner;
+    execute_lifecycle_with_hooks(
+        app_id,
+        action,
+        registry,
+        run,
+        || {
+            let r = single_runner();
+            if r.is_empty() {
+                Vec::new()
+            } else {
+                vec![r]
+            }
+        },
+        |_| (String::new(), String::new()),
+        |_, _| Vec::new(),
+        probe,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_lifecycle_with_hooks(
+    app_id: &str,
+    action: LifecycleAction,
+    registry: &str,
+    mut run: impl FnMut(&LifecycleStep) -> StepOutcome,
+    detect_pip_runners: impl FnOnce() -> Vec<String>,
+    pre_probe: impl FnOnce(&CatalogApp) -> (String, String),
+    detect_extra_npm: impl FnOnce(&str, &CatalogApp) -> Vec<String>,
     probe: impl FnOnce(&CatalogApp) -> (String, String),
 ) -> Result<Value, String> {
     execute_lifecycle_tracked(
@@ -878,18 +1213,23 @@ pub(crate) fn execute_lifecycle(
             }
             r
         },
-        detect_runner,
+        detect_pip_runners,
+        pre_probe,
+        detect_extra_npm,
         probe,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_lifecycle_tracked(
     app_id: &str,
     action: LifecycleAction,
     registry: &str,
     existing_task_id: Option<String>,
     mut run: impl FnMut(&LifecycleStep, Option<&str>) -> StepOutcome,
-    detect_runner: impl FnOnce() -> String,
+    detect_pip_runners: impl FnOnce() -> Vec<String>,
+    pre_probe: impl FnOnce(&CatalogApp) -> (String, String),
+    detect_extra_npm: impl FnOnce(&str, &CatalogApp) -> Vec<String>,
     probe: impl FnOnce(&CatalogApp) -> (String, String),
 ) -> Result<Value, String> {
     let id = app_id.trim();
@@ -900,7 +1240,8 @@ fn execute_lifecycle_tracked(
 
     let task_id = existing_task_id
         .unwrap_or_else(|| create_progress_task_at(id, &meta.name, action, now_epoch_ms()));
-    let needs_pip = meta.install_method() == InstallMethod::Pip;
+    let method = meta.install_method();
+    let needs_pip = method == InstallMethod::Pip;
     set_progress_phase_at(
         &task_id,
         "running",
@@ -915,12 +1256,46 @@ fn execute_lifecycle_tracked(
         now_epoch_ms(),
     );
 
-    let runner = if needs_pip {
-        detect_runner()
+    let (pre_binary_path, pre_version) = if action != LifecycleAction::Install {
+        pre_probe(meta)
     } else {
-        String::new()
+        (String::new(), String::new())
     };
-    let plan = match build_lifecycle_plan(meta, action, registry, &runner) {
+    let target_pkg = if method == InstallMethod::Npm
+        && id == "openclaw"
+        && matches!(
+            action,
+            LifecycleAction::Upgrade | LifecycleAction::Reinstall
+        )
+        && is_openclaw_zh_installed(&pre_version, &pre_binary_path)
+    {
+        "@qingchencloud/openclaw-zh"
+    } else {
+        ""
+    };
+    let extra_npm = if method == InstallMethod::Npm && action == LifecycleAction::Uninstall {
+        detect_extra_npm(&pre_binary_path, meta)
+    } else {
+        Vec::new()
+    };
+
+    let pip_runners = if needs_pip {
+        detect_pip_runners()
+    } else {
+        Vec::new()
+    };
+    let primary_pip = pip_runners.first().map(String::as_str).unwrap_or("");
+    let plan = match build_lifecycle_plan_with_opts(
+        meta,
+        action,
+        registry,
+        &LifecyclePlanOpts {
+            pip_runner: primary_pip,
+            pip_runners: &pip_runners,
+            target_pkg,
+            extra_npm_managers: &extra_npm,
+        },
+    ) {
         Ok(p) => p,
         Err(err) => {
             finish_progress_task_at(&task_id, false, "", &err, now_epoch_ms());
@@ -940,7 +1315,9 @@ fn execute_lifecycle_tracked(
 
     let mut output = String::new();
     let mut prev_ok = true;
+    let mut any_step_ok = false;
     let mut failure = None;
+    let mut first_tolerated_err: Option<String> = None;
     for s in &plan.steps {
         if s.only_if_prev_failed && prev_ok {
             continue;
@@ -954,7 +1331,7 @@ fn execute_lifecycle_tracked(
             let lbl = if action == LifecycleAction::Reinstall {
                 format!("正在卸载旧版本 {}…", plan.package)
             } else {
-                format!("正在通过 {} 卸载 {}…", plan.runner, plan.package)
+                format!("正在通过 {} 卸载 {}…", s.program, plan.package)
             };
             set_progress_phase_at(
                 &task_id,
@@ -995,9 +1372,13 @@ fn execute_lifecycle_tracked(
             ),
         );
         prev_ok = r.ok;
-        if !r.ok && !s.tolerate_failure {
+        if r.ok {
+            any_step_ok = true;
+        } else if !s.tolerate_failure {
             failure = Some(describe_failure(action, &plan, &r));
             break;
+        } else if first_tolerated_err.is_none() {
+            first_tolerated_err = Some(describe_failure(action, &plan, &r));
         }
     }
     // 无论成败都清空版本缓存：失败的安装也可能已改动全局目录
@@ -1005,6 +1386,13 @@ fn execute_lifecycle_tracked(
     if let Some(err) = failure {
         finish_progress_task_at(&task_id, false, "", &err, now_epoch_ms());
         return Err(err);
+    }
+
+    if action == LifecycleAction::Uninstall
+        && method == InstallMethod::Npm
+        && !pre_binary_path.is_empty()
+    {
+        let _ = cleanup_orphaned_windows_npm_shims(meta, &pre_binary_path);
     }
 
     set_progress_phase_at(
@@ -1017,7 +1405,37 @@ fn execute_lifecycle_tracked(
         now_epoch_ms(),
     );
     let (binary_path, version) = probe(meta);
-    finish_progress_task_at(&task_id, true, &version, "", now_epoch_ms());
+    if action == LifecycleAction::Uninstall && !any_step_ok && !binary_path.is_empty() {
+        if let Some(err) = first_tolerated_err {
+            finish_progress_task_at(&task_id, false, "", &err, now_epoch_ms());
+            return Err(err);
+        }
+    }
+
+    let remaining_binary_path = if action == LifecycleAction::Uninstall {
+        binary_path.clone()
+    } else {
+        String::new()
+    };
+    let fully_removed = action == LifecycleAction::Uninstall && remaining_binary_path.is_empty();
+    let (remaining_source, remaining_source_label, remaining_hint) = if !remaining_binary_path
+        .is_empty()
+    {
+        let (src, label) = detect_install_source(&remaining_binary_path, Some(meta));
+        let hint = format!(
+                "已执行包管理器卸载，但本机仍检测到其他来源的程序副本：{remaining_binary_path}（{label}），因此该工具仍处于可用状态；请通过对应安装方式或系统应用管理彻底卸载。"
+            );
+        (src.to_string(), label.to_string(), hint)
+    } else {
+        (String::new(), String::new(), String::new())
+    };
+
+    let done_ver = if action == LifecycleAction::Uninstall {
+        ""
+    } else {
+        version.as_str()
+    };
+    finish_progress_task_at(&task_id, true, done_ver, "", now_epoch_ms());
 
     Ok(json!({
         "ok": true,
@@ -1030,6 +1448,11 @@ fn execute_lifecycle_tracked(
         "configPreserved": true,
         "version": version,
         "binaryPath": binary_path,
+        "fullyRemoved": fully_removed,
+        "remainingBinaryPath": remaining_binary_path,
+        "remainingSource": remaining_source,
+        "remainingSourceLabel": remaining_source_label,
+        "remainingHint": remaining_hint,
         "output": tail_chars(&output, 2000),
     }))
 }
@@ -1058,7 +1481,20 @@ pub async fn run_app_lifecycle(app_id: String, action: LifecycleAction) -> Resul
             &registry,
             queued_task_id,
             run_step_streaming,
-            detect_pip_runner,
+            move || {
+                if action == LifecycleAction::Uninstall {
+                    detect_all_pip_runners()
+                } else {
+                    let r = detect_pip_runner();
+                    if r.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![r]
+                    }
+                }
+            },
+            probe_installed_version,
+            detect_extra_npm_managers,
             probe_installed_version,
         )
     })
@@ -1630,5 +2066,270 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn openclaw_zh_edition_upgrade_reinstall_uninstall_and_config_only_guard() {
+        use super::super::adapters::{check_app_update_in, detect_all_apps_in};
+        use super::super::db::open_db_at;
+        use axum::{routing::get, Router};
+        use std::net::Ipv4Addr;
+        use tokio::net::TcpListener;
+
+        let oc_meta = app("openclaw");
+        assert_eq!(
+            oc_meta.alt_install_pkgs,
+            vec!["@qingchencloud/openclaw-zh".to_string()]
+        );
+
+        // 1. OpenClaw 中文版升级 -> 目标为 @qingchencloud/openclaw-zh@latest
+        let mut up_seen = Vec::new();
+        let up_res = execute_lifecycle_with_hooks(
+            "openclaw",
+            Upgrade,
+            "",
+            |s| {
+                up_seen.push(format!("{} {}", s.program, s.args.join(" ")));
+                ok_step()
+            },
+            Vec::new,
+            |_| {
+                (
+                    r"C:\Users\u\AppData\Roaming\npm\openclaw.cmd".into(),
+                    "OpenClaw 2026.7.1-zh.2 (2d2ddc4)".into(),
+                )
+            },
+            |_, _| Vec::new(),
+            |_| {
+                (
+                    r"C:\Users\u\AppData\Roaming\npm\openclaw.cmd".into(),
+                    "2026.7.2-zh.1".into(),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            up_seen,
+            ["npm install -g @qingchencloud/openclaw-zh@latest"]
+        );
+        assert_eq!(up_res["package"], "@qingchencloud/openclaw-zh");
+
+        // 2. OpenClaw 中文版重装 -> 卸载并强制重装 @qingchencloud/openclaw-zh@latest
+        let mut re_seen = Vec::new();
+        execute_lifecycle_with_hooks(
+            "openclaw",
+            Reinstall,
+            "",
+            |s| {
+                re_seen.push(format!("{} {}", s.program, s.args.join(" ")));
+                ok_step()
+            },
+            Vec::new,
+            |_| ("/usr/local/bin/openclaw".into(), "2026.7.1-ZH.2".into()),
+            |_, _| Vec::new(),
+            |_| ("/usr/local/bin/openclaw".into(), "2026.7.2-zh.1".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            re_seen,
+            [
+                "npm uninstall -g @qingchencloud/openclaw-zh",
+                "npm install -g @qingchencloud/openclaw-zh@latest --force"
+            ]
+        );
+
+        // 3. OpenClaw 卸载 -> 同时移除 openclaw 与 @qingchencloud/openclaw-zh（并支持 pnpm/bun 附加清理）
+        let mut un_seen = Vec::new();
+        let un_res = execute_lifecycle_with_hooks(
+            "openclaw",
+            Uninstall,
+            "",
+            |s| {
+                un_seen.push(format!("{} {}", s.program, s.args.join(" ")));
+                ok_step()
+            },
+            Vec::new,
+            |_| {
+                (
+                    r"C:\Users\u\AppData\Local\pnpm\openclaw.cmd".into(),
+                    "2026.7.1-zh.2".into(),
+                )
+            },
+            |_, _| vec!["pnpm".into()],
+            |_| (String::new(), String::new()),
+        )
+        .unwrap();
+        assert_eq!(
+            un_seen,
+            [
+                "npm uninstall -g openclaw",
+                "npm uninstall -g @qingchencloud/openclaw-zh",
+                "pnpm remove -g openclaw",
+                "pnpm remove -g @qingchencloud/openclaw-zh",
+            ]
+        );
+        assert_eq!(un_res["fullyRemoved"], true);
+        assert_eq!(un_res["remainingBinaryPath"], "");
+        assert_eq!(un_res["remainingHint"], "");
+
+        // 4. 仅存在 openclaw.json / kimi config.toml 而无二进制时，installed 必须为 false，configExists 为 true
+        let home = std::env::temp_dir().join(format!(
+            "clawpanel-rs-oc-zh-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let openclaw_dir = home.join(".openclaw");
+        std::fs::create_dir_all(&openclaw_dir).unwrap();
+        std::fs::write(
+            openclaw_dir.join("openclaw.json"),
+            r#"{"agents":{"defaults":{"model":{"primary":"openai/gpt-5"}}}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".kimi-code")).unwrap();
+        std::fs::write(
+            home.join(".kimi-code").join("config.toml"),
+            "default_model = \"kimi-code/k3-256k\"\n",
+        )
+        .unwrap();
+        let conn = open_db_at(&openclaw_dir).unwrap();
+        let apps = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
+        drop(conn);
+        let oc = apps.iter().find(|a| a["id"] == "openclaw").unwrap();
+        assert_eq!(oc["installed"], false);
+        assert_eq!(oc["configExists"], true);
+        let kimi = apps.iter().find(|a| a["id"] == "kimi-code").unwrap();
+        assert_eq!(kimi["installed"], false);
+        assert_eq!(kimi["configExists"], true);
+
+        // 5. check_app_update_in 对 -zh 版本查询 @qingchencloud/openclaw-zh/latest
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = Router::new().route(
+            "/@qingchencloud/openclaw-zh/latest",
+            get(|| async { axum::Json(json!({ "version": "2026.7.5-zh.1" })) }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let upd = check_app_update_in(
+            Some(&openclaw_dir),
+            &home,
+            "openclaw".into(),
+            Some("OpenClaw 2026.7.1-zh.2 (2d2ddc4)".into()),
+            Some(format!("http://127.0.0.1:{port}")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(upd["packageName"], "@qingchencloud/openclaw-zh");
+        assert_eq!(upd["latestVersion"], "2026.7.5-zh.1");
+        assert_eq!(upd["hasUpdate"], true);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn pip_multi_manager_uninstall_and_honest_remaining_binary_report() {
+        // 1. aider 卸载同时尝试 uv + pipx + python3 -m pip，任一成功即完成
+        let mut seen = Vec::new();
+        let res = execute_lifecycle_with_hooks(
+            "aider",
+            Uninstall,
+            "",
+            |s| {
+                seen.push(format!("{} {}", s.program, s.args.join(" ")));
+                if s.program == "python3" {
+                    ok_step()
+                } else {
+                    fail_step("not installed")
+                }
+            },
+            || vec!["uv".into(), "pipx".into(), "python3".into()],
+            |_| {
+                (
+                    r"C:\Users\u\AppData\Local\Programs\Python\Python312\Scripts\aider.exe".into(),
+                    "0.86.0".into(),
+                )
+            },
+            |_, _| Vec::new(),
+            |_| (String::new(), String::new()),
+        )
+        .unwrap();
+        assert_eq!(
+            seen,
+            [
+                "uv tool uninstall aider-chat",
+                "pipx uninstall aider-chat",
+                "python3 -m pip uninstall -y aider-chat",
+            ]
+        );
+        assert_eq!(res["fullyRemoved"], true);
+        assert_eq!(res["remainingBinaryPath"], "");
+
+        // 2. 外部影子副本残留时，诚实返回 fullyRemoved=false + remainingBinaryPath + remainingSource + remainingHint
+        let shadow = r"C:\Users\u\AppData\Local\Microsoft\WinGet\Links\claude.exe";
+        let partial = execute_lifecycle_with_hooks(
+            "claude-code",
+            Uninstall,
+            "",
+            |_| ok_step(),
+            Vec::new,
+            |_| {
+                (
+                    r"C:\Users\u\AppData\Roaming\npm\claude.cmd".into(),
+                    "2.1.0".into(),
+                )
+            },
+            |_, _| Vec::new(),
+            |_| (shadow.into(), "2.1.0".into()),
+        )
+        .unwrap();
+        assert_eq!(partial["fullyRemoved"], false);
+        assert_eq!(partial["remainingBinaryPath"], shadow);
+        assert_eq!(partial["remainingSource"], "winget");
+        assert_eq!(partial["remainingSourceLabel"], "WinGet");
+        let hint = partial["remainingHint"].as_str().unwrap();
+        assert!(hint.contains("仍检测到其他来源的程序副本"), "{hint}");
+        assert!(hint.contains(shadow), "{hint}");
+    }
+
+    #[test]
+    fn detect_install_source_classifies_all_managers() {
+        let cases = [
+            (r"C:\Users\u\AppData\Roaming\npm\openclaw.cmd", "npm"),
+            (r"D:\AIData\Dev\npm-global\codex.cmd", "npm"),
+            (r"C:\Users\u\AppData\Local\pnpm\openclaw.cmd", "pnpm"),
+            (r"C:\Users\u\.bun\bin\openclaw.exe", "bun"),
+            (
+                r"C:\Users\u\AppData\Roaming\uv\tools\aider-chat\Scripts\aider.exe",
+                "uv",
+            ),
+            ("/Users/u/.local/pipx/venvs/aider-chat/bin/aider", "pipx"),
+            (
+                r"C:\Users\u\AppData\Local\Programs\Python\Python312\Scripts\aider.exe",
+                "pip",
+            ),
+            ("/opt/homebrew/bin/claude", "homebrew"),
+            (
+                r"C:\Users\u\AppData\Local\Microsoft\WinGet\Links\claude.exe",
+                "winget",
+            ),
+            (
+                r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\python3.exe",
+                "windows-store",
+            ),
+            (r"C:\Users\u\.local\bin\claude.exe", "standalone"),
+            (
+                "/Applications/Claude.app/Contents/MacOS/Claude",
+                "desktop-app",
+            ),
+            (
+                r"C:\Users\u\.openclaw\clawpanel\opencode\runtime\bin\opencode",
+                "managed-runtime",
+            ),
+        ];
+        for (p, expected) in cases {
+            let (src, label) = detect_install_source(p, None);
+            assert_eq!(src, expected, "{p} -> got {src}, want {expected}");
+            assert!(!label.is_empty(), "{p} 缺少中文来源标签");
+        }
     }
 }

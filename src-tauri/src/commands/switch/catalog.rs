@@ -55,6 +55,8 @@ pub struct CatalogApp {
     pub install_method: String,
     #[serde(default)]
     pub install_pkg: String,
+    #[serde(default)]
+    pub alt_install_pkgs: Vec<String>,
     /// 仅 pip 应用使用：uv 安装时固定的 Python 版本（如 aider-chat 仅支持 3.12 及以下）
     #[serde(default)]
     pub python_version: String,
@@ -125,18 +127,179 @@ impl CatalogApp {
             )
     }
 
+    /// 返回应用声明的全部受托管包名（主包 installPkg + 备选发行版 altInstallPkgs，去重并去掉 @latest）
+    pub fn all_install_pkgs(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_pkg = |raw: &str| {
+            let trimmed = raw.trim();
+            let clean = trimmed.strip_suffix("@latest").unwrap_or(trimmed);
+            if !clean.is_empty() && !out.iter().any(|p| p == clean) {
+                out.push(clean.to_string());
+            }
+        };
+        push_pkg(&self.install_pkg);
+        for alt in &self.alt_install_pkgs {
+            push_pkg(alt);
+        }
+        out
+    }
+
     /// 应用生命周期能力位（switch_apps_status 每一项都携带，Node 端 appLifecycleFlags 同名同值）
     pub fn lifecycle_flags(&self) -> serde_json::Value {
         let auto = self.can_auto_manage();
         serde_json::json!({
             "installMethod": self.install_method().as_str(),
             "downloadUrl": self.download_url,
+            "altInstallPkgs": self.alt_install_pkgs,
             "canAutoInstall": auto,
             "canAutoUpgrade": auto,
             "canAutoReinstall": auto,
             "canAutoUninstall": auto,
         })
     }
+}
+
+/// 根据可执行文件路径与目录元数据分类安装来源（与 Node 端 `detectInstallSource` 100% 对等）
+pub fn detect_install_source(
+    binary_path: &str,
+    meta: Option<&CatalogApp>,
+) -> (&'static str, &'static str) {
+    let raw = binary_path.trim();
+    if raw.is_empty() {
+        if let Some(m) = meta {
+            if m.kind == "ide" || m.capabilities.version_manage {
+                return ("desktop-app", "桌面应用");
+            }
+            if m.kind == "managed" {
+                return ("managed-runtime", "ClawPanel 受管运行时");
+            }
+        }
+        return ("unknown", "未知来源");
+    }
+
+    let norm = raw.replace('\\', "/").to_lowercase();
+    let dir_norm = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let norm_env_dir = |key: &str| -> String {
+        std::env::var(key)
+            .ok()
+            .map(|s| {
+                s.trim()
+                    .replace('\\', "/")
+                    .trim_end_matches('/')
+                    .to_lowercase()
+            })
+            .unwrap_or_default()
+    };
+
+    if norm.contains("/.openclaw/clawpanel/")
+        || norm.contains("/clawpanel/opencode/runtime")
+        || norm.contains("/clawpanel/pi/runtime")
+        || norm.contains("/clawpanel/deepseek-harness/")
+    {
+        return ("managed-runtime", "ClawPanel 受管运行时");
+    }
+    if norm.contains("/windowsapps/") || norm.contains("/microsoft/windowsapps/") {
+        return ("windows-store", "Microsoft Store");
+    }
+    if norm.contains("/microsoft/winget/")
+        || norm.contains("/winget/links/")
+        || norm.contains("/winget/packages/")
+    {
+        return ("winget", "WinGet");
+    }
+    if norm.starts_with("/opt/homebrew/")
+        || norm.starts_with("/usr/local/cellar/")
+        || norm.contains("/homebrew/")
+        || norm.contains("/linuxbrew/")
+    {
+        return ("homebrew", "Homebrew");
+    }
+    if norm.contains("/pnpm/")
+        || norm.contains("/.pnpm/")
+        || norm.contains("/pnpm-global/")
+        || norm.contains("/.local/share/pnpm/")
+        || norm.contains("/appdata/local/pnpm")
+        || norm.contains("/library/pnpm/")
+    {
+        return ("pnpm", "pnpm 全局");
+    }
+    if norm.contains("/.bun/bin/") || norm.contains("/.bun/") || norm.contains("/bun/bin/") {
+        return ("bun", "Bun 全局");
+    }
+    if norm.contains("/pipx/") || norm.contains("/.local/pipx/") {
+        return ("pipx", "pipx");
+    }
+    let uv_bin_env = norm_env_dir("UV_TOOL_BIN_DIR");
+    if norm.contains("/uv/tools/")
+        || norm.contains("/uv/bin/")
+        || norm.contains("/.local/share/uv/")
+        || norm.contains("/appdata/roaming/uv/")
+        || norm.contains("/appdata/local/uv/")
+        || (!uv_bin_env.is_empty()
+            && (dir_norm == uv_bin_env || norm.starts_with(&format!("{uv_bin_env}/"))))
+    {
+        return ("uv", "uv tool");
+    }
+    if (norm.contains("/python") && (norm.contains("/scripts/") || norm.contains("/bin/")))
+        || norm.contains("/site-packages/")
+        || norm.contains("/.venv/")
+        || norm.contains("/venv/")
+        || norm.contains("/conda/")
+        || norm.contains("/miniconda")
+        || norm.contains("/anaconda")
+        || norm.contains("/pyenv/")
+        || norm.contains("/poetry/")
+    {
+        return ("pip", "pip / Python");
+    }
+    let npm_prefix_env = {
+        let upper = norm_env_dir("NPM_CONFIG_PREFIX");
+        if upper.is_empty() {
+            norm_env_dir("npm_config_prefix")
+        } else {
+            upper
+        }
+    };
+    if norm.contains("/appdata/roaming/npm/")
+        || norm.contains("/npm-global/")
+        || norm.contains("/.npm-global/")
+        || norm.contains("/.npm/")
+        || norm.contains("/node_modules/.bin/")
+        || norm.contains("/nvm/")
+        || norm.contains("/.nvm/")
+        || norm.contains("/fnm/")
+        || norm.contains("/.fnm/")
+        || norm.contains("/volta/")
+        || norm.contains("/.volta/")
+        || norm.contains("/nodist/")
+        || norm.contains("/nodejs/")
+        || norm.contains("/npm/")
+        || (!npm_prefix_env.is_empty()
+            && (dir_norm == npm_prefix_env || norm.starts_with(&format!("{npm_prefix_env}/"))))
+    {
+        return ("npm", "npm 全局");
+    }
+    if norm.contains(".app/contents/")
+        || norm.contains("/applications/")
+        || norm.contains("/appdata/local/programs/")
+        || norm.contains("/program files/")
+        || norm.contains("/program files (x86)/")
+        || norm.contains("/appdata/local/心甜claw/")
+    {
+        return ("desktop-app", "桌面应用");
+    }
+    if norm.contains("/.local/bin/")
+        || norm.contains("/.cargo/bin/")
+        || norm.contains("/scoop/shims/")
+        || norm.contains("/scoop/apps/")
+        || norm.contains("/chocolatey/bin/")
+        || norm.starts_with("/usr/local/bin/")
+        || norm.starts_with("/usr/bin/")
+        || norm.ends_with(".exe")
+    {
+        return ("standalone", "独立可执行文件");
+    }
+    ("unknown", "未知来源")
 }
 
 fn default_tier() -> u8 {

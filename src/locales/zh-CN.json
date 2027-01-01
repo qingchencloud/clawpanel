@@ -7137,6 +7137,8 @@
     "uninstallConfirm": "确定卸载 {name} 吗？仅移除程序本体，本地配置与密钥会保留，可随时重新安装。",
     "lcReinstalledToast": "{name} 已重新安装，本地配置已保留",
     "lcUninstalledToast": "{name} 已卸载，本地配置与密钥已保留",
+    "uninstallPartialTitle": "检测到其他来源的程序副本，尚未完全移除",
+    "uninstallPartialToast": "{name} 包管理器已执行卸载，但仍检测到残留副本：{path}",
     "lcUnavailable": "当前版本暂不支持该操作，请更新 ClawPanel 后重试",
     "justInstalledBadge": "刚刚安装",
     "pinBtnTitle": "置顶到靠前位置",

@@ -7137,6 +7137,8 @@
     "uninstallConfirm": "Desinstalar {name}? Apenas o programa é removido — configuração local e chaves são mantidas para reinstalar quando quiser.",
     "lcReinstalledToast": "{name} reinstalado — configuração local mantida",
     "lcUninstalledToast": "{name} desinstalado — configuração local e chaves mantidas",
+    "uninstallPartialTitle": "Outra cópia do programa ainda existe neste computador",
+    "uninstallPartialToast": "O gerenciador de pacotes removeu {name}, mas resta outra cópia em: {path}",
     "lcUnavailable": "A versão atual não suporta esta ação — atualize o ClawPanel e tente novamente",
     "justInstalledBadge": "Recém-instalado",
     "pinBtnTitle": "Fixar no topo",

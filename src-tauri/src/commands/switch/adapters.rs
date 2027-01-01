@@ -4,8 +4,9 @@
 //! 严格遵循「Dry-run Diff 预览 -> 原子快照备份 -> 精准 Patch -> 回读校验 -> 失败自动回滚」。
 
 use super::catalog::{
-    app_catalog, canonical_app_id, detect_desktop_app_installed, find_catalog_app,
-    legacy_app_aliases, resolve_app_paths, CatalogApp, InstallMethod, ResolvedAppPaths,
+    app_catalog, canonical_app_id, detect_desktop_app_installed, detect_install_source,
+    find_catalog_app, legacy_app_aliases, resolve_app_paths, CatalogApp, InstallMethod,
+    ResolvedAppPaths,
 };
 use super::db::{
     get_app_binding_conn, get_app_preference_conn, get_meta_json_conn, get_provider_private_conn,
@@ -1811,10 +1812,7 @@ pub fn detect_all_apps_in(
                             .into();
                     }
                 }
-                // Kimi Code 允许在用户确实已配置有效 default_model 或端点时视为已就绪
-                if !detected_model.is_empty() || !detected_base_url.is_empty() {
-                    installed = true;
-                }
+                // 严禁仅凭 config.toml 内容将 CLI 工具判为已安装，必须检测到真实二进制或桌面客户端本体
             }
             "minimax-code" => {
                 let p = paths.primary_config.as_ref().unwrap();
@@ -1892,9 +1890,7 @@ pub fn detect_all_apps_in(
             "openclaw" => {
                 let p = paths.primary_config.as_ref().unwrap();
                 config_exists = p.is_file();
-                if config_exists {
-                    installed = true;
-                }
+                // OpenClaw 是 npm CLI 工具：卸载后保留 ~/.openclaw/openclaw.json 时不得误判为已安装
                 let cfg = read_json_object_best_effort(p);
                 let primary = cfg
                     .pointer("/agents/defaults/model/primary")
@@ -1957,7 +1953,7 @@ pub fn detect_all_apps_in(
                     .as_ref()
                     .is_some_and(|r| r.join("runtime").exists());
                 config_exists = p.is_file();
-                if runtime_exists || config_exists {
+                if runtime_exists {
                     installed = true;
                 }
                 let cfg = read_json_object_best_effort(p);
@@ -2220,6 +2216,11 @@ pub fn detect_all_apps_in(
                     ))));
 
         let binary_path_str = bin_path.unwrap_or_default();
+        let (install_source, install_source_label) = if installed {
+            detect_install_source(&binary_path_str, Some(meta))
+        } else {
+            ("", "")
+        };
         let installed_at = if !pref.installed_at.trim().is_empty() {
             pref.installed_at.trim().to_string()
         } else if installed {
@@ -2276,9 +2277,19 @@ pub fn detect_all_apps_in(
             "promptExists": prompt_exists,
             "activePromptName": active_prompt_name,
         });
-        // 生命周期能力位与 Node 端 appLifecycleFlags 同名同值
-        if let (Some(obj), Value::Object(flags)) = (item.as_object_mut(), meta.lifecycle_flags()) {
-            obj.extend(flags);
+        // 生命周期能力位与安装来源（与 Node 端同名同值）
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert(
+                "installSource".to_string(),
+                Value::String(install_source.to_string()),
+            );
+            obj.insert(
+                "installSourceLabel".to_string(),
+                Value::String(install_source_label.to_string()),
+            );
+            if let Value::Object(flags) = meta.lifecycle_flags() {
+                obj.extend(flags);
+            }
         }
         out.push(item);
     }
@@ -3522,8 +3533,8 @@ pub async fn check_app_update_in(
     let id_for_ver = id.clone();
     let dir_for_ver = real_dir.clone();
 
-    let current_version = if let Some(ov) = current_version_override {
-        extract_semver(&ov, false)
+    let current_version = if let Some(ref ov) = current_version_override {
+        extract_semver(ov, false)
     } else {
         tokio::task::spawn_blocking(move || {
             let conn = super::db::open_db_at(&dir_for_ver).ok();
@@ -3705,10 +3716,21 @@ pub async fn check_app_update_in(
         }
     }
 
+    let target_npm_pkg = if id == "openclaw"
+        && (current_version.to_ascii_lowercase().contains("-zh")
+            || current_version_override
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("-zh")))
+    {
+        "@qingchencloud/openclaw-zh"
+    } else {
+        meta.install_pkg.as_str()
+    };
+
     let mut latest_version = String::new();
     let mut last_err = String::new();
     for reg in &registries {
-        let url = format!("{reg}/{}/latest", meta.install_pkg);
+        let url = format!("{reg}/{target_npm_pkg}/latest");
         if let Err(err) = validate_outbound_url(&url) {
             last_err = err;
             continue;
@@ -3769,7 +3791,7 @@ pub async fn check_app_update_in(
         "currentVersion": current_version,
         "latestVersion": latest_version,
         "hasUpdate": has_update,
-        "packageName": meta.install_pkg,
+        "packageName": target_npm_pkg,
         "installMethod": "npm",
         "canAutoUpgrade": true,
         "downloadUrl": "",

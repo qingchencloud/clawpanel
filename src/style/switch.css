@@ -2970,10 +2970,41 @@
   min-width: 0;
 }
 
+.sw-lifecycle-source-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
 .sw-lifecycle-source .sw-info-val {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.sw-lifecycle-warning {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sw-lifecycle-warning-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--warning);
+}
+
+.sw-lifecycle-warning-body {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  word-break: break-word;
 }
 
 .sw-lifecycle-next {

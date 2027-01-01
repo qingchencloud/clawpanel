@@ -261,6 +261,13 @@ export function resolveAppLifecycle(app) {
   }
 }
 
+/** 格式化版本号徽章：仅当版本号以数字开头时前置 `v`（避免 `vOpenClaw 2026.7.1-zh.2` 双前缀） */
+export function formatVersionBadge(raw) {
+  const str = String(raw || '').trim()
+  if (!str) return ''
+  return /^\d/.test(str) ? `v${str}` : str
+}
+
 /** 安装来源短标签：`npm · @google/gemini-cli` / `pip · aider-chat` / 桌面客户端 */
 export function appSourceLabel(app) {
   const lc = resolveAppLifecycle(app)
@@ -351,6 +358,8 @@ export function openAppConfigDrawer({
       updateInfo: updateInfo || null,
       checkingUpdate: false,
       actionBusy: false,
+      uninstallWarning: '',
+      uninstallRemainingPath: '',
       savingDir: false,
       busy: false,
     }
@@ -518,8 +527,11 @@ export function openAppConfigDrawer({
       const busy = state.actionBusy
       const upd = state.updateInfo
       const latestClean = upd?.latestVersion ? String(upd.latestVersion).replace(/^v/i, '') : ''
-      const cleanVer = currentApp.version ? `v${String(currentApp.version).replace(/^v/i, '')}` : ''
+      const cleanVer = formatVersionBadge(currentApp.version)
       const sourceText = lc.pkg ? `${lc.method === 'pip' ? 'pip' : 'npm'}: ${lc.pkg}` : t('sw.lcSourceDesktop')
+      const sourcePill = installed && currentApp.installSourceLabel
+        ? `<span class="sw-pill">${esc(currentApp.installSourceLabel)}</span>`
+        : ''
       const statusPill = !installed
         ? `<span class="sw-pill">${esc(t('sw.drawerBadgeUninstalled'))}</span>`
         : (currentApp.running
@@ -580,12 +592,27 @@ export function openAppConfigDrawer({
                 ` : ''}
                 <div class="sw-lifecycle-source">
                   <div class="sw-info-label">${esc(t('sw.lcLabelSource'))}</div>
-                  <div class="sw-info-val ${lc.pkg ? 'sw-mono' : ''}" title="${esc(sourceText)}">${esc(sourceText)}</div>
+                  <div class="sw-lifecycle-source-row">
+                    ${sourcePill}
+                    <div class="sw-info-val ${lc.pkg ? 'sw-mono' : ''}" title="${esc(sourceText)}">${esc(sourceText)}</div>
+                  </div>
                 </div>
               </div>
             ` : ''}
             ${actions.trim() ? `<div class="sw-lifecycle-actions">${actions}</div>` : ''}
             <div class="sw-drawer-progress-slot" data-dr-progress-slot="${esc(currentApp.id)}">${renderInlineLifecycleProgress(swProgress.getLifecycleTask(currentApp.id))}</div>
+            ${state.uninstallWarning ? `
+              <div class="sw-lifecycle-warning" role="alert">
+                <div class="sw-lifecycle-warning-title">${esc(t('sw.uninstallPartialTitle'))}</div>
+                <div class="sw-lifecycle-warning-body">${esc(state.uninstallWarning)}</div>
+                ${state.uninstallRemainingPath ? `
+                  <div class="sw-drawer-path-line" style="margin-top:6px">
+                    <span class="sw-drawer-path-text sw-mono">${esc(state.uninstallRemainingPath)}</span>
+                    <button type="button" class="btn btn-secondary btn-sm sw-copy-btn" data-dr-copy="${esc(state.uninstallRemainingPath)}">${esc(t('sw.drawerCopyBtn'))}</button>
+                  </div>
+                ` : ''}
+              </div>
+            ` : ''}
             ${note ? `<div class="sw-lifecycle-note">${esc(note)}</div>` : ''}
           </div>
         </div>
@@ -697,7 +724,7 @@ export function openAppConfigDrawer({
     }
 
     const renderSuiteBody = (currentApp, upd, latestClean) => {
-      const cleanVer = currentApp.version ? `v${String(currentApp.version).replace(/^v/i, '')}` : ''
+      const cleanVer = formatVersionBadge(currentApp.version)
       return `
         <div>
           <label class="sw-field-label">${esc(t('sw.drawerSuiteDetailsTitle'))}</label>
@@ -1020,7 +1047,7 @@ export function openAppConfigDrawer({
       const isRemoteNode = getActiveSwitchNode().id !== 'local'
       const upd = state.updateInfo
       const latestClean = upd?.latestVersion ? String(upd.latestVersion).replace(/^v/i, '') : ''
-      const cleanVer = currentApp.version ? `v${String(currentApp.version).replace(/^v/i, '')}` : ''
+      const cleanVer = formatVersionBadge(currentApp.version)
       const hasBinaryPath = Boolean(String(currentApp.binaryPath || '').trim())
       const canOpenTerminal = Boolean(currentApp.installed && hasBinaryPath && !isSuite)
       const canCheckUpdate = Boolean(currentApp.installed && (isSuite || currentApp.installPkg))
@@ -1385,24 +1412,36 @@ export function openAppConfigDrawer({
         if (action === 'uninstall' && !await showConfirm(t('sw.uninstallConfirm', { name }))) return
         if (closed || state.actionBusy) return
         state.actionBusy = true
-        let done = false
+        state.uninstallWarning = ''
+        state.uninstallRemainingPath = ''
+        let shouldClose = false
         await withButtonLoading(lcBtn, async () => {
           try {
-            await runAppLifecycle(action, appId, { appName: name, glyph: state.app.glyph })
-            done = true
+            const res = await runAppLifecycle(action, appId, { appName: name, glyph: state.app.glyph })
             state.updateInfo = null
             onUpdateChecked?.(appId, null)
-            toast(lifecycleToast(action, name), 'success')
-            if (action !== 'install' && action !== 'uninstall') await refreshCurrentApp()
-            await onSaved({ action, appId })
+            if (action === 'uninstall' && (res?.fullyRemoved === false || res?.remainingBinaryPath)) {
+              const remPath = String(res.remainingBinaryPath || '').trim()
+              const hint = res.remainingHint || t('sw.uninstallPartialToast', { name, path: remPath })
+              state.uninstallWarning = hint
+              state.uninstallRemainingPath = remPath
+              toast(hint, 'warning')
+              await refreshCurrentApp()
+              await onSaved({ action, appId, partial: true })
+            } else {
+              shouldClose = action === 'install' || action === 'uninstall'
+              toast(lifecycleToast(action, name), 'success')
+              if (!shouldClose) await refreshCurrentApp()
+              await onSaved({ action, appId })
+            }
           } catch (err) {
             toast(err?.message || String(err), 'error')
           } finally {
             state.actionBusy = false
           }
         }, { skipDock: true })
-        // 安装 / 卸载改变了工具所属分组：关闭抽屉，让用户直接看到工具台上的最新卡片
-        if (done && (action === 'install' || action === 'uninstall')) close({ lifecycle: action, appId })
+        // 安装 / 彻底卸载改变了工具所属分组：关闭抽屉，让用户直接看到工具台上的最新卡片
+        if (shouldClose) close({ lifecycle: action, appId })
         else if (!closed) renderDrawer()
         return
       }

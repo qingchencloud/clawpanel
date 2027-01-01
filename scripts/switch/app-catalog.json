@@ -250,6 +250,7 @@
       "binary": "openclaw",
       "installMethod": "npm",
       "installPkg": "openclaw",
+      "altInstallPkgs": ["@qingchencloud/openclaw-zh"],
       "deepRoute": "/dashboard",
       "setupRoute": "/setup",
       "downloadUrl": "https://www.npmjs.com/package/openclaw",

@@ -7137,6 +7137,8 @@
     "uninstallConfirm": "Uninstall {name}? Only the program is removed — local config and keys are kept, so you can reinstall anytime.",
     "lcReinstalledToast": "{name} reinstalled — local config kept",
     "lcUninstalledToast": "{name} uninstalled — local config and keys kept",
+    "uninstallPartialTitle": "Another installation copy still exists on this machine",
+    "uninstallPartialToast": "Package manager uninstalled {name}, but another copy remains at: {path}",
     "lcUnavailable": "This action is not supported by the current version — please update ClawPanel and try again",
     "justInstalledBadge": "Just Installed",
     "pinBtnTitle": "Pin to top",

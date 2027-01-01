@@ -7137,6 +7137,8 @@
     "uninstallConfirm": "確定解除安裝 {name} 嗎？僅移除程式本體，本機設定與金鑰會保留，可隨時重新安裝。",
     "lcReinstalledToast": "{name} 已重新安裝，本機設定已保留",
     "lcUninstalledToast": "{name} 已解除安裝，本機設定與金鑰已保留",
+    "uninstallPartialTitle": "偵測到其他來源的程式副本，尚未完全移除",
+    "uninstallPartialToast": "{name} 套件管理員已執行解除安裝，但仍偵測到殘留副本：{path}",
     "lcUnavailable": "目前版本暫不支援此操作，請更新 ClawPanel 後重試",
     "justInstalledBadge": "剛剛安裝",
     "pinBtnTitle": "釘選至靠前位置",

@@ -7137,6 +7137,8 @@
     "uninstallConfirm": "{name} をアンインストールしますか？プログラム本体のみ削除し、ローカル設定とキーは保持されるため、いつでも再インストールできます。",
     "lcReinstalledToast": "{name} を再インストールしました（ローカル設定は保持）",
     "lcUninstalledToast": "{name} をアンインストールしました（ローカル設定とキーは保持）",
+    "uninstallPartialTitle": "別のソースからのプログラムコピーが残っています",
+    "uninstallPartialToast": "{name} のパッケージマネージャー削除を実行しましたが、別のコピーが残っています: {path}",
     "lcUnavailable": "現在のバージョンではこの操作に対応していません。ClawPanel を更新してから再試行してください",
     "justInstalledBadge": "インストール直後",
     "pinBtnTitle": "上部に固定",

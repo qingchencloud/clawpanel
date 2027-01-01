@@ -288,18 +288,22 @@ test('严格安装态检测：拒绝空目录/桌面空壳/残留 package.json �
       assert.equal(appsBare.find(a => a.id === id)?.installed, false, `${id} 不应仅因配置目录或空壳误报 installed=true`)
     }
 
-    // 补齐真实可运行产物与显式 default_model 后应精确转为已安装
+    // 补齐真实可运行产物后受管运行时精确转为已安装；仅含配置文件（openclaw.json / kimi config.toml）的 CLI 绝不误判为已安装
     fs.mkdirSync(path.join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh', 'lib'), { recursive: true })
     fs.writeFileSync(path.join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'), 'console.log("ok")\n', 'utf8')
     fs.mkdirSync(path.join(piRoot, 'runtime', 'node_modules', '@earendil-works', 'pi-coding-agent'), { recursive: true })
     fs.writeFileSync(path.join(piRoot, 'config.json'), '{"allowTools":false}\n', 'utf8')
     fs.writeFileSync(path.join(homeDir, '.kimi-code', 'config.toml'), 'default_model = "kimi-code/k3-256k"\n', 'utf8')
+    fs.writeFileSync(path.join(openclawDir, 'openclaw.json'), '{"agents":{"defaults":{"model":{"primary":"openai/gpt-4o"}}}}\n', 'utf8')
 
     const appsReady = detectAllApps(store, { homeDir, openclawDir, detectBinaries: false })
     assert.equal(appsReady.find(a => a.id === 'deepseek-harness')?.installed, true)
     assert.equal(appsReady.find(a => a.id === 'pi')?.installed, true)
     assert.equal(appsReady.find(a => a.id === 'oh-my-pi')?.installed, false)
-    assert.equal(appsReady.find(a => a.id === 'kimi-code')?.installed, true)
+    assert.equal(appsReady.find(a => a.id === 'kimi-code')?.installed, false)
+    assert.equal(appsReady.find(a => a.id === 'kimi-code')?.configExists, true)
+    assert.equal(appsReady.find(a => a.id === 'openclaw')?.installed, false)
+    assert.equal(appsReady.find(a => a.id === 'openclaw')?.configExists, true)
   } finally {
     store.close()
     fs.rmSync(homeDir, { recursive: true, force: true })

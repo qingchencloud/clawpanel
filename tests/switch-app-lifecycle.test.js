@@ -12,7 +12,10 @@ import { checkAppUpdate, clearVersionCache, detectAllApps, readVersionFast } fro
 import {
   appendProgressLogLines,
   buildLifecyclePlan,
+  cleanupOrphanedWindowsNpmShims,
+  detectInstallSource,
   getLifecycleProgress,
+  isOpenClawZhInstalled,
   isolatedBinDirs,
   resetLifecycleProgressForTest,
   runAppLifecycle,
@@ -538,4 +541,189 @@ test('实时流式进度：ANSI 清理、30 行环形日志上限、阶段流转
   assert.equal(capped.tasks.length, 16)
   appendProgressLogLines(capped.tasks[0].id, '\x1b[35mextra\x1b[0m')
   resetLifecycleProgressForTest()
+})
+
+test('OpenClaw 中文版（@qingchencloud/openclaw-zh）：升级/重装保留中文版，卸载双包全清，版本检查命中 zh 包', async () => {
+  const meta = findCatalogApp('openclaw')
+  assert.deepEqual(meta.altInstallPkgs, ['@qingchencloud/openclaw-zh'])
+
+  // 1. 升级中文版 -> 目标为 @qingchencloud/openclaw-zh@latest
+  const upSteps = []
+  const upRes = await runAppLifecycle('openclaw', 'upgrade', {
+    preProbe: () => ({ binaryPath: 'C:\\Users\\u\\AppData\\Roaming\\npm\\openclaw.cmd', version: 'OpenClaw 2026.7.1-zh.2 (2d2ddc4)' }),
+    probeVersion: () => ({ binaryPath: 'C:\\Users\\u\\AppData\\Roaming\\npm\\openclaw.cmd', version: '2026.7.2-zh.1' }),
+    runStep: async s => { upSteps.push(`${s.program} ${s.args.join(' ')}`); return ok() },
+  })
+  assert.deepEqual(upSteps, ['npm install -g @qingchencloud/openclaw-zh@latest'])
+  assert.equal(upRes.package, '@qingchencloud/openclaw-zh')
+
+  // 2. 重装中文版 -> 卸载并强制安装 @qingchencloud/openclaw-zh@latest
+  const reSteps = []
+  await runAppLifecycle('openclaw', 'reinstall', {
+    preProbe: () => ({ binaryPath: '/usr/local/bin/openclaw', version: '2026.7.1-ZH.2' }),
+    probeVersion: () => ({ binaryPath: '/usr/local/bin/openclaw', version: '2026.7.2-zh.1' }),
+    runStep: async s => { reSteps.push(`${s.program} ${s.args.join(' ')}`); return ok() },
+  })
+  assert.deepEqual(reSteps, [
+    'npm uninstall -g @qingchencloud/openclaw-zh',
+    'npm install -g @qingchencloud/openclaw-zh@latest --force',
+  ])
+
+  // 3. 卸载 OpenClaw -> 同时卸载 openclaw 与 @qingchencloud/openclaw-zh（含 pnpm 附加卸载测试）
+  const unSteps = []
+  const unRes = await runAppLifecycle('openclaw', 'uninstall', {
+    preProbe: () => ({ binaryPath: 'C:\\Users\\u\\AppData\\Local\\pnpm\\openclaw.cmd', version: '2026.7.1-zh.2' }),
+    detectExtraManagers: () => ['pnpm'],
+    probeVersion: () => ({ binaryPath: '', version: '' }),
+    runStep: async s => { unSteps.push(`${s.program} ${s.args.join(' ')}`); return ok() },
+  })
+  assert.deepEqual(unSteps, [
+    'npm uninstall -g openclaw',
+    'npm uninstall -g @qingchencloud/openclaw-zh',
+    'pnpm remove -g openclaw',
+    'pnpm remove -g @qingchencloud/openclaw-zh',
+  ])
+  assert.equal(unRes.fullyRemoved, true)
+  assert.equal(unRes.remainingBinaryPath, '')
+  assert.equal(unRes.remainingHint, '')
+
+  // 4. 通过 node_modules/@qingchencloud/openclaw-zh 目录也能识别中文版
+  const fakePrefix = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-oc-zh-'))
+  try {
+    fs.mkdirSync(path.join(fakePrefix, 'node_modules', '@qingchencloud', 'openclaw-zh'), { recursive: true })
+    assert.equal(isOpenClawZhInstalled({ version: '2026.7.1', binaryPath: '', env: { NPM_CONFIG_PREFIX: fakePrefix } }), true)
+  } finally {
+    fs.rmSync(fakePrefix, { recursive: true, force: true })
+  }
+
+  // 5. checkAppUpdate 对 -zh 版本查询 @qingchencloud/openclaw-zh/latest
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-oc-upd-'))
+  const openclawDir = path.join(homeDir, '.openclaw')
+  fs.mkdirSync(openclawDir, { recursive: true })
+  const store = await openSwitchStore(openclawDir)
+  const hitUrls = []
+  const server = http.createServer((req, res) => {
+    hitUrls.push(req.url)
+    res.setHeader('content-type', 'application/json')
+    if (req.url === '/@qingchencloud/openclaw-zh/latest') {
+      res.end(JSON.stringify({ version: '2026.7.5-zh.1' }))
+    } else if (req.url === '/openclaw/latest') {
+      res.end(JSON.stringify({ version: '2026.7.9' }))
+    } else {
+      res.statusCode = 404
+      res.end('{}')
+    }
+  })
+  await new Promise(r => server.listen(0, '127.0.0.1', r))
+  try {
+    const regUrl = `http://127.0.0.1:${server.address().port}`
+    const zhUpd = await checkAppUpdate(store, { appId: 'openclaw' }, {
+      currentVersion: 'OpenClaw 2026.7.1-zh.2 (2d2ddc4)',
+      npmRegistry: regUrl,
+    })
+    assert.equal(zhUpd.packageName, '@qingchencloud/openclaw-zh')
+    assert.equal(zhUpd.latestVersion, '2026.7.5-zh.1')
+    assert.equal(zhUpd.hasUpdate, true)
+    assert.ok(hitUrls.includes('/@qingchencloud/openclaw-zh/latest'))
+
+    // 仅存在 openclaw.json 无二进制时，openclaw 必须是 installed: false
+    fs.writeFileSync(path.join(openclawDir, 'openclaw.json'), '{"agents":{"defaults":{"model":{"primary":"openai/gpt-5"}}}}\n', 'utf8')
+    const apps = detectAllApps(store, { homeDir, openclawDir, detectBinaries: false })
+    const oc = apps.find(a => a.id === 'openclaw')
+    assert.equal(oc.installed, false)
+    assert.equal(oc.configExists, true)
+  } finally {
+    await new Promise(r => server.close(r))
+    store.close()
+    fs.rmSync(homeDir, { recursive: true, force: true })
+  }
+})
+
+test('pip（aider）多管理器彻底卸载：依次尝试 uv + pipx + pip，且诚实报告残留副本与来源', async () => {
+  const seen = []
+  const res = await runAppLifecycle('aider', 'uninstall', {
+    detectPipRunners: () => ['uv', 'pipx', 'python3'],
+    preProbe: () => ({ binaryPath: 'C:\\Users\\u\\AppData\\Local\\Programs\\Python\\Python312\\Scripts\\aider.exe', version: '0.86.0' }),
+    probeVersion: () => ({ binaryPath: '', version: '' }),
+    runStep: async s => {
+      seen.push(`${s.program} ${s.args.join(' ')}`)
+      // 模拟 uv 与 pipx 均未安装该包，仅 python3 -m pip 成功卸载
+      return s.program === 'python3' ? ok() : fail('not installed')
+    },
+  })
+  assert.deepEqual(seen, [
+    'uv tool uninstall aider-chat',
+    'pipx uninstall aider-chat',
+    'python3 -m pip uninstall -y aider-chat',
+  ])
+  assert.equal(res.ok, true)
+  assert.equal(res.fullyRemoved, true)
+  assert.equal(res.remainingBinaryPath, '')
+
+  // 卸载后外部影子副本仍存在时，诚实返回 fullyRemoved: false + remainingBinaryPath + remainingHint
+  const shadowPath = 'C:\\Users\\u\\AppData\\Local\\Microsoft\\WinGet\\Links\\claude.exe'
+  const partial = await runAppLifecycle('claude-code', 'uninstall', {
+    preProbe: () => ({ binaryPath: 'C:\\Users\\u\\AppData\\Roaming\\npm\\claude.cmd', version: '2.1.0' }),
+    probeVersion: () => ({ binaryPath: shadowPath, version: '2.1.0' }),
+    runStep: async () => ok(),
+  })
+  assert.equal(partial.ok, true)
+  assert.equal(partial.fullyRemoved, false)
+  assert.equal(partial.remainingBinaryPath, shadowPath)
+  assert.equal(partial.remainingSource, 'winget')
+  assert.equal(partial.remainingSourceLabel, 'WinGet')
+  assert.match(partial.remainingHint, /仍检测到其他来源的程序副本/)
+  assert.ok(partial.remainingHint.includes(shadowPath))
+})
+
+test('detectInstallSource 精确分类全部安装来源，且 Windows 孤立 npm shim 清理仅作用于 npm 前缀目录', () => {
+  const cases = [
+    ['C:\\Users\\u\\AppData\\Roaming\\npm\\openclaw.cmd', 'npm'],
+    ['D:\\AIData\\Dev\\npm-global\\codex.cmd', 'npm'],
+    ['C:\\Users\\u\\AppData\\Local\\pnpm\\openclaw.cmd', 'pnpm'],
+    ['C:\\Users\\u\\.bun\\bin\\openclaw.exe', 'bun'],
+    ['C:\\Users\\u\\AppData\\Roaming\\uv\\tools\\aider-chat\\Scripts\\aider.exe', 'uv'],
+    ['/Users/u/.local/pipx/venvs/aider-chat/bin/aider', 'pipx'],
+    ['C:\\Users\\u\\AppData\\Local\\Programs\\Python\\Python312\\Scripts\\aider.exe', 'pip'],
+    ['/opt/homebrew/bin/claude', 'homebrew'],
+    ['C:\\Users\\u\\AppData\\Local\\Microsoft\\WinGet\\Links\\claude.exe', 'winget'],
+    ['C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe', 'windows-store'],
+    ['C:\\Users\\u\\.local\\bin\\claude.exe', 'standalone'],
+    ['/Applications/Claude.app/Contents/MacOS/Claude', 'desktop-app'],
+    ['C:\\Users\\u\\.openclaw\\clawpanel\\opencode\\runtime\\bin\\opencode', 'managed-runtime'],
+  ]
+  for (const [binPath, expected] of cases) {
+    const res = detectInstallSource(binPath)
+    assert.equal(res.source, expected, `${binPath} -> got ${res.source}, want ${expected}`)
+    assert.ok(res.label, `${binPath} 缺少中文来源标签`)
+  }
+
+  // 验证 Windows 孤立 shim 清理（仅当 node_modules/<pkg> 已不存在且位于 npm 前缀内才清理）
+  const tmpPrefix = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-npm-shim-'))
+  try {
+    fs.mkdirSync(path.join(tmpPrefix, 'node_modules'), { recursive: true })
+    const cmdShim = path.join(tmpPrefix, 'openclaw.cmd')
+    const ps1Shim = path.join(tmpPrefix, 'openclaw.ps1')
+    fs.writeFileSync(cmdShim, '@echo off\r\n', 'utf8')
+    fs.writeFileSync(ps1Shim, '# shim\n', 'utf8')
+    const meta = findCatalogApp('openclaw')
+    const removed = cleanupOrphanedWindowsNpmShims(meta, cmdShim, { NPM_CONFIG_PREFIX: tmpPrefix }, 'win32')
+    assert.equal(removed.length, 2)
+    assert.equal(fs.existsSync(cmdShim), false)
+    assert.equal(fs.existsSync(ps1Shim), false)
+
+    // 若位于非 npm 前缀目录，绝不误删
+    const externalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-ext-bin-'))
+    try {
+      const extCmd = path.join(externalDir, 'openclaw.cmd')
+      fs.writeFileSync(extCmd, '@echo off\r\n', 'utf8')
+      const untouched = cleanupOrphanedWindowsNpmShims(meta, extCmd, { NPM_CONFIG_PREFIX: tmpPrefix }, 'win32')
+      assert.equal(untouched.length, 0)
+      assert.equal(fs.existsSync(extCmd), true)
+    } finally {
+      fs.rmSync(externalDir, { recursive: true, force: true })
+    }
+  } finally {
+    fs.rmSync(tmpPrefix, { recursive: true, force: true })
+  }
 })

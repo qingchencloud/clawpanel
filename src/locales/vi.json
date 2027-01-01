@@ -7137,6 +7137,8 @@
     "uninstallConfirm": "Gỡ cài đặt {name}? Chỉ chương trình bị gỡ — cấu hình và khóa cục bộ được giữ lại, có thể cài lại bất cứ lúc nào.",
     "lcReinstalledToast": "Đã cài lại {name} — giữ nguyên cấu hình cục bộ",
     "lcUninstalledToast": "Đã gỡ {name} — giữ nguyên cấu hình và khóa cục bộ",
+    "uninstallPartialTitle": "Vẫn còn bản sao chương trình từ nguồn khác trên máy",
+    "uninstallPartialToast": "Đã gỡ {name} qua trình quản lý gói nhưng vẫn còn bản sao tại: {path}",
     "lcUnavailable": "Phiên bản hiện tại chưa hỗ trợ thao tác này — hãy cập nhật ClawPanel rồi thử lại",
     "justInstalledBadge": "Vừa cài đặt",
     "pinBtnTitle": "Ghim lên đầu",

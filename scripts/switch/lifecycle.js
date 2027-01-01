@@ -8,10 +8,20 @@
  * 4. 只动包管理器，永不删除用户配置目录（~/.claude、~/.codex、~/.openclaw 等）。
  */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
-import { APP_CATALOG, canAutoManage, findCatalogApp, resolveInstallMethod } from './catalog.js'
+import {
+  APP_CATALOG,
+  allInstallPkgs,
+  canAutoManage,
+  detectInstallSource,
+  findCatalogApp,
+  resolveInstallMethod,
+} from './catalog.js'
 import { clearVersionCache, extractSemver, findBinaryInPath, readVersionFast } from './adapters.js'
+
+export { detectInstallSource }
 
 export const LIFECYCLE_ACTIONS = Object.freeze(['install', 'upgrade', 'reinstall', 'uninstall'])
 const ACTION_LABEL = { install: '安装', upgrade: '升级', reinstall: '重新安装', uninstall: '卸载' }
@@ -304,29 +314,112 @@ function step(program, args, { tolerateFailure = false, onlyIfPrevFailed = false
   return { program, args, tolerateFailure, onlyIfPrevFailed }
 }
 
+/** 检测当前机器已安装的 OpenClaw 是否为中文版（@qingchencloud/openclaw-zh） */
+export function isOpenClawZhInstalled({ version = '', binaryPath = '', env = process.env } = {}) {
+  if (String(version || '').toLowerCase().includes('-zh')) return true
+  const binNorm = String(binaryPath || '').trim().replace(/\\/g, '/').toLowerCase()
+  if (binNorm.includes('@qingchencloud/openclaw-zh')) return true
+
+  const candidates = []
+  const pushPrefix = p => {
+    const clean = String(p || '').trim()
+    if (!clean) return
+    candidates.push(path.join(clean, 'node_modules', '@qingchencloud', 'openclaw-zh'))
+    candidates.push(path.join(clean, 'lib', 'node_modules', '@qingchencloud', 'openclaw-zh'))
+  }
+  pushPrefix(env.NPM_CONFIG_PREFIX || env.npm_config_prefix)
+  if (binaryPath) {
+    const binDir = path.dirname(binaryPath)
+    candidates.push(path.join(binDir, 'node_modules', '@qingchencloud', 'openclaw-zh'))
+    candidates.push(path.join(binDir, '..', 'lib', 'node_modules', '@qingchencloud', 'openclaw-zh'))
+  }
+  if (env.APPDATA) {
+    pushPrefix(path.join(env.APPDATA, 'npm'))
+  }
+  const home = env.HOME || env.USERPROFILE || os.homedir()
+  if (home) {
+    pushPrefix(path.join(home, '.npm-global'))
+  }
+  if (process.platform !== 'win32') {
+    candidates.push('/usr/local/lib/node_modules/@qingchencloud/openclaw-zh')
+    candidates.push('/opt/homebrew/lib/node_modules/@qingchencloud/openclaw-zh')
+  }
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(dir)) return true
+    } catch {}
+  }
+  return false
+}
+
 /**
  * 纯函数：把「应用 + 操作 + 环境事实」翻译为待执行的步骤清单。
- * - tolerateFailure：本步失败不中断（如重装前的预卸载）
+ * - tolerateFailure：本步失败不中断（如重装前的预卸载、多管理器兜底卸载）
  * - onlyIfPrevFailed：仅当上一步失败时才执行（如 uv tool upgrade 失败后回退 install --upgrade）
  */
-export function buildLifecyclePlan(meta, action, { registry = '', pipRunner = '' } = {}) {
+export function buildLifecyclePlan(
+  meta,
+  action,
+  {
+    registry = '',
+    pipRunner = '',
+    pipRunners = null,
+    targetPkg = '',
+    extraNpmManagers = null,
+  } = {},
+) {
   if (!LIFECYCLE_ACTIONS.includes(action)) throw new Error(`未知生命周期操作: ${action}`)
   if (!meta || !canAutoManage(meta)) throw new Error(lifecycleUnsupportedMessage(meta, action))
   const method = resolveInstallMethod(meta)
-  const pkg = meta.installPkg.replace(/@latest$/, '')
+  const allPkgs = allInstallPkgs(meta)
+  const cleanOverride = String(targetPkg || '').trim().replace(/@latest$/, '')
+  const pkg = (cleanOverride && allPkgs.includes(cleanOverride))
+    ? cleanOverride
+    : meta.installPkg.replace(/@latest$/, '')
 
   if (method === 'npm') {
     const spec = `${pkg}@latest`
     const reg = sanitizeNpmRegistry(registry)
     const regArgs = reg ? ['--registry', reg] : []
     const install = extra => step('npm', ['install', '-g', spec, ...extra, ...regArgs])
+    if (action === 'uninstall') {
+      const extraMgrs = Array.isArray(extraNpmManagers)
+        ? Array.from(new Set(extraNpmManagers.filter(m => m === 'pnpm' || m === 'bun')))
+        : []
+      const multi = allPkgs.length * (1 + extraMgrs.length) > 1
+      const steps = []
+      for (const p of allPkgs) {
+        steps.push(step('npm', ['uninstall', '-g', p], { tolerateFailure: multi }))
+      }
+      for (const mgr of extraMgrs) {
+        for (const p of allPkgs) {
+          steps.push(step(mgr, ['remove', '-g', p], { tolerateFailure: true }))
+        }
+      }
+      return { method, package: pkg, spec, runner: 'npm', steps }
+    }
     const steps = {
       install: [install([])],
       upgrade: [install([])],
       reinstall: [step('npm', ['uninstall', '-g', pkg], { tolerateFailure: true }), install(['--force'])],
-      uninstall: [step('npm', ['uninstall', '-g', pkg])],
     }[action]
     return { method, package: pkg, spec, runner: 'npm', steps }
+  }
+
+  if (action === 'uninstall') {
+    const runners = (Array.isArray(pipRunners) && pipRunners.length)
+      ? Array.from(new Set(pipRunners.map(r => String(r || '').trim()).filter(Boolean)))
+      : (pipRunner ? [pipRunner] : [])
+    if (!runners.length) {
+      throw new Error(`未检测到 uv 或 Python 3（python3 / python / py），无法自动${ACTION_LABEL[action]} ${pkg}：请先安装 uv 或 Python 3，或参考 ${meta.downloadUrl || 'https://docs.astral.sh/uv/'}`)
+    }
+    const multi = runners.length > 1
+    const steps = runners.map(r => {
+      if (r === 'uv') return step('uv', ['tool', 'uninstall', pkg], { tolerateFailure: multi })
+      if (r === 'pipx') return step('pipx', ['uninstall', pkg], { tolerateFailure: multi })
+      return step(r, ['-m', 'pip', 'uninstall', '-y', pkg], { tolerateFailure: multi })
+    })
+    return { method, package: pkg, spec: pkg, runner: runners[0], steps }
   }
 
   if (!pipRunner) {
@@ -341,7 +434,6 @@ export function buildLifecyclePlan(meta, action, { registry = '', pipRunner = ''
         step('uv', ['tool', 'install', '--upgrade', ...py, pkg], { onlyIfPrevFailed: true }),
       ],
       reinstall: [step('uv', ['tool', 'install', '--reinstall', ...py, pkg])],
-      uninstall: [step('uv', ['tool', 'uninstall', pkg])],
     }[action]
     return { method, package: pkg, spec: pkg, runner: 'uv', steps }
   }
@@ -350,26 +442,110 @@ export function buildLifecyclePlan(meta, action, { registry = '', pipRunner = ''
     install: [pip(['install', '--upgrade', pkg])],
     upgrade: [pip(['install', '--upgrade', pkg])],
     reinstall: [pip(['install', '--force-reinstall', '--no-cache-dir', pkg])],
-    uninstall: [pip(['uninstall', '-y', pkg])],
   }[action]
   return { method, package: pkg, spec: pkg, runner: pipRunner, steps }
+}
+
+function probeToolExists(bin, args = ['--version'], env = process.env) {
+  try {
+    const viaCmd = process.platform === 'win32' && (bin === 'npm' || bin === 'pnpm')
+    const file = viaCmd ? (env.ComSpec || process.env.ComSpec || 'cmd.exe') : bin
+    const cmdArgs = viaCmd ? ['/d', '/c', bin, ...args] : args
+    const r = spawnSync(file, cmdArgs, {
+      env,
+      stdio: 'ignore',
+      timeout: RUNNER_PROBE_TIMEOUT_MS,
+      windowsHide: true,
+    })
+    return !r.error && r.status === 0
+  } catch {
+    return false
+  }
 }
 
 /** 按 uv → python3 → python → py 顺序探测可用的 pip 执行器（Python 需确认 pip 模块可用） */
 export function detectPipRunner(env = process.env) {
   for (const bin of PIP_RUNNERS) {
     const args = bin === 'uv' ? ['--version'] : ['-m', 'pip', '--version']
-    try {
-      const r = spawnSync(bin, args, {
-        env,
-        stdio: 'ignore',
-        timeout: RUNNER_PROBE_TIMEOUT_MS,
-        windowsHide: true,
-      })
-      if (!r.error && r.status === 0) return bin
-    } catch {}
+    if (probeToolExists(bin, args, env)) return bin
   }
   return ''
+}
+
+/** 卸载 pip 应用时探测本机全部可用 Python 工具管理器（uv + pipx + 首个可用 python -m pip） */
+export function detectAllPipRunners(env = process.env) {
+  const runners = []
+  if (probeToolExists('uv', ['--version'], env)) runners.push('uv')
+  if (probeToolExists('pipx', ['--version'], env)) runners.push('pipx')
+  for (const py of ['python3', 'python', 'py']) {
+    if (probeToolExists(py, ['-m', 'pip', '--version'], env)) {
+      runners.push(py)
+      break
+    }
+  }
+  return runners
+}
+
+/** 根据当前 binaryPath 探测是否需要追加 pnpm / bun 全局卸载步骤 */
+export function detectExtraNpmManagers(binaryPath, meta, env = process.env) {
+  const src = detectInstallSource(binaryPath, meta, { env }).source
+  if (src === 'pnpm' && probeToolExists('pnpm', ['--version'], env)) return ['pnpm']
+  if (src === 'bun' && probeToolExists('bun', ['--version'], env)) return ['bun']
+  return []
+}
+
+/** Windows 专属安全兜底：npm uninstall 后若 node_modules/<pkg> 已删除但 npm 前缀目录内仍残留孤立 shim，安全清理 */
+export function cleanupOrphanedWindowsNpmShims(meta, preBinaryPath, env = process.env, platform = process.platform) {
+  if (platform !== 'win32' || !meta?.binary || !preBinaryPath) return []
+  const binDir = path.dirname(preBinaryPath)
+  const normDir = binDir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const knownPrefixes = [
+    env.NPM_CONFIG_PREFIX,
+    env.npm_config_prefix,
+    env.APPDATA ? path.join(env.APPDATA, 'npm') : '',
+  ]
+    .map(p => String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase())
+    .filter(Boolean)
+
+  const nodeModulesDir = path.join(binDir, 'node_modules')
+  let hasNodeModules = false
+  try {
+    hasNodeModules = fs.statSync(nodeModulesDir).isDirectory()
+  } catch {}
+  const isNpmPrefix = knownPrefixes.includes(normDir)
+    || (detectInstallSource(preBinaryPath, meta, { env }).source === 'npm' && hasNodeModules)
+  if (!isNpmPrefix) return []
+
+  // 若任一受托管包仍存在于 node_modules，则绝不删除 shim
+  for (const pkg of allInstallPkgs(meta)) {
+    const pkgDir = path.join(nodeModulesDir, ...pkg.split('/'))
+    try {
+      if (fs.existsSync(pkgDir)) return []
+    } catch {}
+  }
+
+  const removed = []
+  for (const ext of ['.cmd', '.ps1']) {
+    const candidate = path.join(binDir, `${meta.binary}${ext}`)
+    try {
+      if (fs.statSync(candidate).isFile()) {
+        fs.unlinkSync(candidate)
+        removed.push(candidate)
+      }
+    } catch {}
+  }
+  const posixShim = path.join(binDir, meta.binary)
+  try {
+    const st = fs.statSync(posixShim)
+    if (st.isFile() && st.size <= 8192) {
+      const text = fs.readFileSync(posixShim, 'utf8')
+      if (text.includes('node_modules')) {
+        fs.unlinkSync(posixShim)
+        removed.push(posixShim)
+      }
+    }
+  } catch {}
+  return removed
 }
 
 function keepTail(buf, chunk) {
@@ -377,12 +553,12 @@ function keepTail(buf, chunk) {
   return next.length > OUTPUT_LIMIT ? next.slice(-OUTPUT_LIMIT) : next
 }
 
-/** 真实执行单个步骤；Windows 上 npm 是 npm.cmd，经 cmd.exe /d /c 启动（参数均来自静态目录与已校验镜像，不含空格与元字符） */
+/** 真实执行单个步骤；Windows 上 npm / pnpm 是 .cmd 脚本，经 cmd.exe /d /c 启动（参数均来自静态目录与已校验镜像，不含空格与元字符） */
 export function runLifecycleStep(s, { env = process.env, onLine = null } = {}) {
   return new Promise(resolve => {
-    const viaCmd = process.platform === 'win32' && s.program === 'npm'
+    const viaCmd = process.platform === 'win32' && (s.program === 'npm' || s.program === 'pnpm')
     const file = viaCmd ? (process.env.ComSpec || 'cmd.exe') : s.program
-    const args = viaCmd ? ['/d', '/c', 'npm', ...s.args] : s.args
+    const args = viaCmd ? ['/d', '/c', s.program, ...s.args] : s.args
     let stdout = ''
     let stderr = ''
     let outPending = ''
@@ -484,7 +660,7 @@ function describeFailure(action, plan, r) {
 }
 
 function isUninstallStep(s) {
-  return Array.isArray(s?.args) && s.args.includes('uninstall')
+  return Array.isArray(s?.args) && (s.args.includes('uninstall') || s.args.includes('remove'))
 }
 
 async function executeLifecycle(appId, action, opts, existingTaskId = null) {
@@ -493,6 +669,9 @@ async function executeLifecycle(appId, action, opts, existingTaskId = null) {
     env = process.env,
     runStep = runLifecycleStep,
     detectRunner = detectPipRunner,
+    detectPipRunners = null,
+    detectExtraManagers = null,
+    preProbe = null,
     probeVersion = probeInstalledVersion,
     store = null,
   } = opts
@@ -513,11 +692,49 @@ async function executeLifecycle(appId, action, opts, existingTaskId = null) {
     stepLabel: `正在准备 ${needsPip ? 'Python / uv' : 'npm'} 运行环境…`,
   })
 
+  const pre = action !== 'install'
+    ? (typeof preProbe === 'function' ? preProbe(meta, env) : probeVersion(meta, env))
+    : { binaryPath: '', version: '' }
+  const preBinaryPath = String(pre?.binaryPath || '')
+  const preVersion = String(pre?.version || '')
+
+  let targetPkg = ''
+  if (method === 'npm' && id === 'openclaw' && (action === 'upgrade' || action === 'reinstall')) {
+    if (isOpenClawZhInstalled({ version: preVersion, binaryPath: preBinaryPath, env })) {
+      targetPkg = '@qingchencloud/openclaw-zh'
+    }
+  }
+  const extraNpmManagers = (method === 'npm' && action === 'uninstall')
+    ? (typeof detectExtraManagers === 'function'
+      ? detectExtraManagers(preBinaryPath, meta, env)
+      : detectExtraNpmManagers(preBinaryPath, meta, env))
+    : []
+
+  let pipRunner = ''
+  let pipRunners = null
+  if (needsPip) {
+    if (action === 'uninstall') {
+      if (typeof detectPipRunners === 'function') {
+        pipRunners = detectPipRunners(env)
+      } else if (opts.detectRunner) {
+        const single = detectRunner(env)
+        pipRunners = single ? [single] : []
+      } else {
+        pipRunners = detectAllPipRunners(env)
+      }
+    } else {
+      pipRunner = detectRunner(env)
+    }
+  }
+
   let plan
   try {
     plan = buildLifecyclePlan(meta, action, {
       registry: npmRegistry,
-      pipRunner: needsPip ? detectRunner(env) : '',
+      pipRunner,
+      pipRunners,
+      targetPkg,
+      extraNpmManagers,
     })
   } catch (err) {
     finishProgressTask(taskId, { ok: false, error: err?.message || String(err) })
@@ -534,6 +751,8 @@ async function executeLifecycle(appId, action, opts, existingTaskId = null) {
 
   let output = ''
   let prevOk = true
+  let anyStepSucceeded = false
+  let firstToleratedError = ''
   try {
     for (const s of plan.steps) {
       if (s.onlyIfPrevFailed && prevOk) continue
@@ -546,7 +765,7 @@ async function executeLifecycle(appId, action, opts, existingTaskId = null) {
           basePercent: base,
           stepLabel: action === 'reinstall'
             ? `正在卸载旧版本 ${plan.package}…`
-            : `正在通过 ${plan.runner} 卸载 ${plan.package}…`,
+            : `正在通过 ${s.program} 卸载 ${plan.package}…`,
         })
       } else {
         const base = action === 'reinstall' ? 30 : 25
@@ -571,15 +790,23 @@ async function executeLifecycle(appId, action, opts, existingTaskId = null) {
       }
       output = keepTail(output, `$ ${s.program} ${s.args.join(' ')}\n${r.stdout}${r.stderr}\n`)
       prevOk = r.ok
-      if (!r.ok && !s.tolerateFailure) {
+      if (r.ok) {
+        anyStepSucceeded = true
+      } else if (!s.tolerateFailure) {
         const errMsg = describeFailure(action, plan, r)
         finishProgressTask(taskId, { ok: false, error: errMsg })
         throw new Error(errMsg)
+      } else if (!firstToleratedError) {
+        firstToleratedError = describeFailure(action, plan, r)
       }
     }
   } finally {
     // 无论成败都清空版本缓存：失败的安装也可能已改动全局目录
     clearVersionCache()
+  }
+
+  if (action === 'uninstall' && method === 'npm' && preBinaryPath) {
+    cleanupOrphanedWindowsNpmShims(meta, preBinaryPath, env)
   }
 
   setProgressPhase(taskId, {
@@ -590,8 +817,24 @@ async function executeLifecycle(appId, action, opts, existingTaskId = null) {
     stepLabel: '正在校验可执行文件与版本号…',
   })
   const probed = probeVersion(meta, env)
+  if (action === 'uninstall' && !anyStepSucceeded && firstToleratedError && probed.binaryPath) {
+    finishProgressTask(taskId, { ok: false, error: firstToleratedError })
+    throw new Error(firstToleratedError)
+  }
+
+  const remainingBinaryPath = action === 'uninstall' ? String(probed.binaryPath || '') : ''
+  const fullyRemoved = action === 'uninstall' ? !remainingBinaryPath : false
+  const remSrc = remainingBinaryPath
+    ? detectInstallSource(remainingBinaryPath, meta, { env })
+    : { source: '', label: '' }
+  const remainingSource = remainingBinaryPath ? remSrc.source : ''
+  const remainingSourceLabel = remainingBinaryPath ? remSrc.label : ''
+  const remainingHint = remainingBinaryPath
+    ? `已执行包管理器卸载，但本机仍检测到其他来源的程序副本：${remainingBinaryPath}（${remSrc.label}），因此该工具仍处于可用状态；请通过对应安装方式或系统应用管理彻底卸载。`
+    : ''
+
   recordLifecycleInstalledAt(store, id, action, probed.binaryPath)
-  finishProgressTask(taskId, { ok: true, version: probed.version })
+  finishProgressTask(taskId, { ok: true, version: action === 'uninstall' ? '' : probed.version })
 
   return {
     ok: true,
@@ -604,6 +847,11 @@ async function executeLifecycle(appId, action, opts, existingTaskId = null) {
     configPreserved: true,
     version: probed.version,
     binaryPath: probed.binaryPath,
+    fullyRemoved,
+    remainingBinaryPath,
+    remainingSource,
+    remainingSourceLabel,
+    remainingHint,
     output: output.slice(-2000),
   }
 }

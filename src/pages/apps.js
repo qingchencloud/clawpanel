@@ -17,7 +17,7 @@ import { switchEngine } from '../lib/engine-manager.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
 import { enhanceSwSelects } from '../components/sw-select.js'
-import { appSourceLabel, getRecentInstalledMap, isWindowsHost, openAppConfigDrawer, recordRecentInstalled, resolveAppLifecycle, runAppLifecycle, wslSubdirForApp } from '../components/app-config-drawer.js'
+import { appSourceLabel, formatVersionBadge, getRecentInstalledMap, isWindowsHost, openAppConfigDrawer, recordRecentInstalled, resolveAppLifecycle, runAppLifecycle, wslSubdirForApp } from '../components/app-config-drawer.js'
 import { showDeeplinkImportModal } from '../components/deeplink-import-modal.js'
 import { swProgress } from '../components/sw-progress-tray.js'
 import { withButtonLoading } from '../lib/sw-loading.js'
@@ -527,7 +527,7 @@ function renderAppCard(app, state, installed, isRemoteNode, { index = 0, total =
   const upd = state.updateMap.get(app.id) || null
   const latestClean = upd?.latestVersion ? String(upd.latestVersion).replace(/^v/i, '') : ''
   const isSuite = Boolean(app.capabilities?.versionManage)
-  const cleanVer = app.version ? `v${String(app.version).replace(/^v/i, '')}` : ''
+  const cleanVer = formatVersionBadge(app.version)
   const supportsProvider = Boolean(app.capabilities?.provider)
   const matched = supportsProvider ? matchProvider(app, state.providers) : null
   const modelLabel = app.liveMode === 'router'

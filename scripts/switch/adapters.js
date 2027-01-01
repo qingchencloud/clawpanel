@@ -32,6 +32,7 @@ import {
   appLifecycleFlags,
   canonicalAppId,
   detectDesktopAppInstalled,
+  detectInstallSource,
   findCatalogApp,
   legacyAppAliases,
   resolveAppPaths,
@@ -1055,8 +1056,7 @@ export function detectAllApps(store, opts = {}) {
       detectedModel = String(toml.root.default_model || '')
       const provKey = String(toml.sections[`models.${detectedModel}`]?.provider || '')
       if (provKey) detectedBaseUrl = String(toml.sections[`providers.${provKey}`]?.base_url || '')
-      // Kimi Code 允许在用户确实已配置有效 default_model 或端点时视为已就绪
-      if (detectedModel || detectedBaseUrl) installed = true
+      // 严禁仅凭 config.toml 内容将 CLI 工具判为已安装，必须检测到真实二进制或桌面客户端本体
     } else if (meta.id === 'minimax-code') {
       configExists = isRegularFile(paths.configYaml) || Boolean(paths.mcpFile && isRegularFile(paths.mcpFile))
       const yaml = readTextOrEmpty(paths.configYaml)
@@ -1096,7 +1096,7 @@ export function detectAllApps(store, opts = {}) {
       detectedModel = mModel ? mModel[1].trim().replace(/^['"]|['"]$/g, '') : ''
     } else if (meta.id === 'openclaw') {
       configExists = isRegularFile(paths.config)
-      if (configExists) installed = true
+      // OpenClaw 是 npm CLI 工具：卸载后保留 ~/.openclaw/openclaw.json 时不得误判为已安装
       const cfg = readJsonObjectBestEffort(paths.config)
       const primary = String(cfg?.agents?.defaults?.model?.primary || '')
       detectedModel = primary
@@ -1128,7 +1128,7 @@ export function detectAllApps(store, opts = {}) {
       }
     } else if (meta.id === 'opencode') {
       configExists = isRegularFile(paths.config)
-      if (fs.existsSync(path.join(paths.managedRoot, 'runtime')) || configExists) installed = true
+      if (fs.existsSync(path.join(paths.managedRoot, 'runtime'))) installed = true
       const cfg = readJsonObjectBestEffort(paths.config)
       detectedModel = String(cfg?.model || '')
       const modelProv = detectedModel.includes('/') ? detectedModel.split('/')[0] : ''
@@ -1256,12 +1256,15 @@ export function detectAllApps(store, opts = {}) {
 
     const installedAt = String(pref.installedAt || '').trim()
       || (installed ? (fileMtimeIso(binPath) || fileMtimeIso(launchPath)) : '')
+    const srcInfo = installed ? detectInstallSource(binPath || '', meta) : { source: '', label: '' }
 
     return {
       ...meta,
       ...appLifecycleFlags(meta),
       installed,
       installedAt,
+      installSource: srcInfo.source,
+      installSourceLabel: srcInfo.label,
       binaryPath: binPath || '',
       version,
       running,
@@ -2029,10 +2032,20 @@ export async function checkAppUpdate(store, { appId } = {}, opts = {}) {
     if (clean && !registries.includes(clean)) registries.push(clean)
   }
 
+  const rawCurrentVersion = opts.currentVersion !== undefined
+    ? String(opts.currentVersion || '')
+    : currentVersion
+  const targetNpmPkg = (
+    id === 'openclaw'
+    && (currentVersion.toLowerCase().includes('-zh') || rawCurrentVersion.toLowerCase().includes('-zh'))
+  )
+    ? '@qingchencloud/openclaw-zh'
+    : meta.installPkg
+
   let latestVersion = ''
   let lastErr = ''
   for (const reg of registries) {
-    const url = `${reg}/${meta.installPkg}/latest`
+    const url = `${reg}/${targetNpmPkg}/latest`
     try {
       validateOutboundUrl(url)
       const resp = await proxyAwareRequest(store, url, {
@@ -2066,7 +2079,7 @@ export async function checkAppUpdate(store, { appId } = {}, opts = {}) {
     currentVersion,
     latestVersion,
     hasUpdate,
-    packageName: meta.installPkg,
+    packageName: targetNpmPkg,
     installMethod: 'npm',
     canAutoUpgrade: true,
     downloadUrl: '',
