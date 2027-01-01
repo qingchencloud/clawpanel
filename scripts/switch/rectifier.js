@@ -11,6 +11,7 @@ export const DEFAULT_RECTIFIER_CONFIG = Object.freeze({
   mergeSystemMessages: true,
   detectFake200Error: true,
   normalizeRoleAlternation: true,
+  stripImages: false,
   streamIdleTimeoutSecs: 90,
 })
 
@@ -22,6 +23,7 @@ export function normalizeRectifierConfig(raw) {
     mergeSystemMessages: src.mergeSystemMessages !== false,
     detectFake200Error: src.detectFake200Error !== false,
     normalizeRoleAlternation: src.normalizeRoleAlternation !== false,
+    stripImages: Boolean(src.stripImages),
     streamIdleTimeoutSecs: Math.min(600, Math.max(10, Number(src.streamIdleTimeoutSecs) || 90)),
   }
 }
@@ -110,6 +112,20 @@ export function rectifyRequest(protocol, body, rawCfg = DEFAULT_RECTIFIER_CONFIG
     if (filtered.length !== doc.messages.length) {
       doc.messages = filtered
       changed = true
+    }
+  }
+
+  // 可选图片块安全降级占位：防止纯文本模型或中转站收到图片块后整段对话报错
+  if (cfg.stripImages && Array.isArray(doc.messages)) {
+    for (const msg of doc.messages) {
+      if (!msg || !Array.isArray(msg.content)) continue
+      for (let i = 0; i < msg.content.length; i++) {
+        const blk = msg.content[i]
+        if (blk && typeof blk === 'object' && (blk.type === 'image' || blk.type === 'image_url' || blk.type === 'input_image')) {
+          msg.content[i] = { type: 'text', text: '[Unsupported Image]' }
+          changed = true
+        }
+      }
     }
   }
 

@@ -310,7 +310,7 @@ function renderSessionsTab(state) {
             <div class="sw-panel" style="display:flex;flex-direction:column;gap:8px;padding:12px;max-height:560px;overflow:auto">
               <div class="sw-section-title">发现 ${state.sessions.length} 条本地会话</div>
               ${state.sessions.map((s, idx) => `
-                <button type="button" class="sw-preset-item ${state.selectedSession?.filePath === s.filePath ? 'is-active' : ''}" data-sess-idx="${idx}" style="width:100%;min-width:0;overflow:hidden;text-align:left">
+                <button type="button" class="sw-preset-item ${state.selectedSession?.filePath === s.filePath ? 'is-active' : ''}" data-sess-idx="${idx}" style="width:100%;min-width:0;flex-shrink:0;text-align:left">
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0">
                     <span class="sw-pill">${esc(s.appName)}</span>
                     <span class="sw-mono" style="font-size:10.5px;color:var(--text-tertiary);flex-shrink:0">${esc(String(s.updatedAt || '').slice(0, 10))}</span>
@@ -329,7 +329,8 @@ function renderSessionsTab(state) {
                     <div class="sw-mono" style="font-size:11.5px;color:var(--text-tertiary);margin-top:3px;word-break:break-all">${esc(state.selectedSession.resumeCmd)}</div>
                   </div>
                   <div class="sw-head-actions">
-                    <button type="button" class="btn btn-primary btn-sm" id="btn-sess-copy">复制 Resume 命令</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-sess-resume-term">在终端 Resume</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-sess-copy">复制 Resume 命令</button>
                     <button type="button" class="btn btn-ghost btn-sm" style="color:var(--error)" id="btn-sess-delete">清理此会话</button>
                   </div>
                 </div>
@@ -429,6 +430,19 @@ function bindEvents(page, state) {
         const detail = await api.switchSessionsDetail(s.filePath)
         state.selectedMessages = Array.isArray(detail?.messages) ? detail.messages : []
         renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-sess-resume-term') && state.selectedSession) {
+      try {
+        const res = await api.switchOpenTerminal({
+          command: state.selectedSession.resumeCmd,
+          cwd: state.selectedSession.project || '',
+        })
+        toast(`已在终端 (${res?.terminal || '默认'}) 启动恢复会话`, 'success')
       } catch (err) {
         toast(err?.message || String(err), 'error')
       }

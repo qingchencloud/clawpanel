@@ -223,7 +223,8 @@ function renderAppCard(app, state, installed) {
   const draft = state.drafts.get(app.id) || { routeMode: 'router', providerId: '', modelId: '' }
   const busy = state.busyApp === app.id
   const supportsProvider = Boolean(app.capabilities?.provider)
-  const canHotSwitch = supportsProvider && app.liveMode === 'router' && draft.routeMode === 'router'
+  const usesRouterMode = draft.routeMode === 'router' || draft.routeMode === 'aggregate'
+  const canHotSwitch = supportsProvider && app.liveMode === 'router' && usesRouterMode && draft.routeMode === (app.binding?.routeMode || 'router')
   const selectedProvider = state.providers.find(p => p.id === draft.providerId)
   const modelSuggestions = (selectedProvider?.models || []).map(m => m.id).filter(Boolean)
   const pinned = Boolean(app.preference?.pinned)
@@ -249,6 +250,7 @@ function renderAppCard(app, state, installed) {
             <label class="sw-field-label">${esc(t('sw.fieldMode'))}</label>
             <select class="sw-select" data-draft-field="routeMode" data-app-id="${esc(app.id)}">
               <option value="router" ${draft.routeMode === 'router' ? 'selected' : ''}>${esc(t('sw.modeRouter'))}</option>
+              <option value="aggregate" ${draft.routeMode === 'aggregate' ? 'selected' : ''}>聚合模式（全模型池）</option>
               <option value="direct" ${draft.routeMode === 'direct' ? 'selected' : ''}>${esc(t('sw.modeDirect'))}</option>
             </select>
           </div>
@@ -304,6 +306,9 @@ function renderAppCard(app, state, installed) {
               ${esc(t('sw.installWizard'))} →
             </button>
           ` : '')))}
+          ${installed && app.binary ? `
+            <button type="button" class="btn btn-ghost btn-sm" data-app-terminal="${esc(app.id)}" title="在系统终端中启动 ${esc(app.binary)}">终端</button>
+          ` : ''}
           ${app.deepRoute && installed ? `
             <button type="button" class="btn btn-ghost btn-sm" data-app-deep="${esc(app.id)}" data-deep-route="${esc(app.deepRoute)}">
               ${esc(t('sw.deepManage'))} →
@@ -636,6 +641,19 @@ function bindEvents(page, state) {
       } finally {
         state.busyApp = ''
         renderBody(page, state)
+      }
+      return
+    }
+
+    const termBtn = e.target.closest('[data-app-terminal]')
+    if (termBtn) {
+      const appObj = state.apps.find(a => a.id === termBtn.dataset.appTerminal)
+      if (!appObj?.binary) return
+      try {
+        const res = await api.switchOpenTerminal({ command: appObj.binary })
+        toast(`已在终端 (${res?.terminal || '默认'}) 启动 ${appObj.binary}`, 'success')
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
       }
       return
     }

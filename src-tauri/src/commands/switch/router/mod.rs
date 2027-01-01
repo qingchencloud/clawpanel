@@ -271,6 +271,12 @@ impl LocalRouter {
                     push_by_id(id);
                 }
             }
+            // 聚合模式（aggregate）：把全部已启用渠道并入候选池，支持统一 /v1/models 列表与按模型名动态路由
+            if b.route_mode == "aggregate" {
+                for p in &all {
+                    push_by_id(&p.id);
+                }
+            }
         }
         drop(push_by_id);
         if ordered.is_empty() {
@@ -386,8 +392,8 @@ impl LocalRouter {
         if let Err(resp) = self.check_auth(headers, query) {
             return *resp;
         }
-        let candidates = match self.resolve_candidates(app_id) {
-            Ok((_, c)) => c,
+        let (binding, candidates) = match self.resolve_candidates(app_id) {
+            Ok(pair) => pair,
             Err(e) => {
                 return json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -396,13 +402,33 @@ impl LocalRouter {
                 )
             }
         };
+        let is_aggregate = binding
+            .as_ref()
+            .is_some_and(|b| b.route_mode == "aggregate");
         let mut models = Vec::new();
         let mut seen = HashSet::new();
         for p in candidates {
-            for m in p.models {
-                if let Some(id) = m.get("id").and_then(Value::as_str) {
-                    if seen.insert(id.to_string()) {
-                        models.push(json!({"id": id, "object": "model", "owned_by": p.name}));
+            let mut ids: Vec<String> = p
+                .models
+                .iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect();
+            if ids.is_empty() && !p.default_model.is_empty() {
+                ids.push(p.default_model.clone());
+            }
+            for id in ids {
+                if seen.insert(id.clone()) {
+                    models.push(json!({"id": id, "object": "model", "owned_by": p.name}));
+                }
+                if is_aggregate {
+                    let qualified = format!("{}/{}", p.id, id);
+                    if seen.insert(qualified.clone()) {
+                        models.push(json!({
+                            "id": qualified,
+                            "object": "model",
+                            "owned_by": p.name,
+                            "provider_id": p.id,
+                        }));
                     }
                 }
             }
@@ -504,22 +530,47 @@ impl LocalRouter {
                     .map(str::to_string)
             })
             .unwrap_or_default();
+        let is_aggregate = binding
+            .as_ref()
+            .is_some_and(|b| b.route_mode == "aggregate");
+        let (effective_requested_model, ordered_candidates) =
+            if is_aggregate && !requested_model.is_empty() {
+                select_aggregate_candidates(&requested_model, &candidates)
+            } else {
+                (requested_model.clone(), candidates)
+            };
         let started_at = Instant::now();
 
         let attempt_list: Vec<ProviderRecord> = {
             let mut cb = self.breakers.lock().await;
             let now = now_ms();
-            let avail: Vec<ProviderRecord> = candidates
+            let avail: Vec<ProviderRecord> = ordered_candidates
                 .iter()
                 .filter(|p| cb.can_attempt(&p.id, now))
                 .cloned()
                 .collect();
             if avail.is_empty() {
-                vec![candidates[0].clone()]
+                vec![ordered_candidates[0].clone()]
             } else {
                 avail
             }
         };
+
+        let outbound_client = self
+            .open_db()
+            .ok()
+            .and_then(|c| {
+                let enabled = crate::commands::switch::db::get_outbound_proxy_conn(&c)
+                    .ok()
+                    .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                if enabled {
+                    crate::commands::switch::db::build_http_client_with_proxy(&c, 180).ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| self.client.clone());
 
         let failover_enabled = binding.as_ref().is_none_or(|b| b.failover_enabled);
         let rectifier_cfg: RectifierConfig = self
@@ -547,8 +598,11 @@ impl LocalRouter {
             } else {
                 provider.protocol.as_str()
             };
-            let mapped_model =
-                resolve_mapped_model(&requested_model, binding.as_ref(), Some(provider));
+            let mapped_model = if is_aggregate && !effective_requested_model.is_empty() {
+                effective_requested_model.clone()
+            } else {
+                resolve_mapped_model(&effective_requested_model, binding.as_ref(), Some(provider))
+            };
             last_provider = provider.clone();
             last_up_proto = upstream_proto.to_string();
 
@@ -588,7 +642,7 @@ impl LocalRouter {
                 use_live_sse_translation
             };
             let (url, req_builder) = build_upstream_request(
-                &self.client,
+                &outbound_client,
                 provider,
                 upstream_proto,
                 &upstream_payload,
@@ -951,6 +1005,45 @@ impl LocalRouter {
             &[],
         )
     }
+}
+
+/// 聚合模式模型路由解析：优先 `<provider_id>/<model>` 显式前缀，其次精确模型匹配，最后兜底原候选顺序
+fn select_aggregate_candidates(
+    requested_model: &str,
+    candidates: &[ProviderRecord],
+) -> (String, Vec<ProviderRecord>) {
+    if let Some((pid, real_model)) = requested_model.split_once('/') {
+        if let Some(pos) = candidates.iter().position(|p| p.id == pid) {
+            let mut out = vec![candidates[pos].clone()];
+            for (i, p) in candidates.iter().enumerate() {
+                if i != pos {
+                    out.push(p.clone());
+                }
+            }
+            return (real_model.to_string(), out);
+        }
+    }
+    let req_low = requested_model.trim().to_ascii_lowercase();
+    let mut exact = Vec::new();
+    let mut rest = Vec::new();
+    for p in candidates {
+        let owns_exact = p.default_model.eq_ignore_ascii_case(&req_low)
+            || p.models.iter().any(|m| {
+                m.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&req_low))
+            });
+        if owns_exact {
+            exact.push(p.clone());
+        } else {
+            rest.push(p.clone());
+        }
+    }
+    if !exact.is_empty() {
+        exact.extend(rest);
+        return (requested_model.to_string(), exact);
+    }
+    (requested_model.to_string(), candidates.to_vec())
 }
 
 fn build_upstream_request(

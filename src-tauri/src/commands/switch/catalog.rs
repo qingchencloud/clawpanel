@@ -575,6 +575,42 @@ pub fn resolve_app_paths(
                 ..Default::default()
             }
         }
+        "oh-my-pi" => {
+            let dir = custom.unwrap_or_else(|| home_dir.join(".omp"));
+            let models = dir.join("models.json");
+            ResolvedAppPaths {
+                primary_config: Some(models),
+                mcp_file: Some(dir.join("mcp.json")),
+                prompt_file: Some(dir.join("AGENTS.md")),
+                skills_dir: Some(dir.join("skills")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
+        "zcode" => {
+            let dir = custom.unwrap_or_else(|| home_dir.join(".zcode"));
+            let settings = dir.join("settings.json");
+            ResolvedAppPaths {
+                primary_config: Some(settings),
+                mcp_file: Some(dir.join("mcp.json")),
+                prompt_file: Some(dir.join("AGENTS.md")),
+                skills_dir: Some(dir.join("skills")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
+        "step-code" => {
+            let dir = custom.unwrap_or_else(|| home_dir.join(".step-code"));
+            let settings = dir.join("settings.json");
+            ResolvedAppPaths {
+                primary_config: Some(settings),
+                mcp_file: Some(dir.join("mcp.json")),
+                prompt_file: Some(dir.join("AGENTS.md")),
+                skills_dir: Some(dir.join("skills")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
         other => return Err(format!("未知工具: {other}")),
     };
     Ok(resolved)

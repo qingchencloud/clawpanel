@@ -36,5 +36,32 @@
       "{\"id\":\"msg_123\",\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}",
       "{\"id\":\"chatcmpl-1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}"
     ]
+  },
+  "stripImagesFallback": {
+    "anthropicInput": {
+      "model": "claude-sonnet-4-5",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            { "type": "text", "text": "describe this" },
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" } }
+          ]
+        }
+      ]
+    },
+    "openaiInput": {
+      "model": "deepseek-chat",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            { "type": "text", "text": "describe this" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+          ]
+        }
+      ]
+    },
+    "expectedPlaceholder": "[Unsupported Image]"
   }
 }

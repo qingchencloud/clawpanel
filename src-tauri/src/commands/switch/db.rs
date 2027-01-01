@@ -171,6 +171,19 @@ CREATE TABLE IF NOT EXISTS model_pricing (
   cache_write_per_mtok REAL NOT NULL DEFAULT 1.0,
   updated_at TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS official_accounts (
+  id TEXT PRIMARY KEY,
+  service TEXT NOT NULL,
+  label TEXT NOT NULL,
+  handle TEXT NOT NULL DEFAULT '',
+  credential_path TEXT NOT NULL DEFAULT '',
+  snapshot_json TEXT NOT NULL DEFAULT '{}',
+  is_active INTEGER NOT NULL DEFAULT 0,
+  notes TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_official_accounts_service ON official_accounts(service, updated_at DESC);
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1944,6 +1957,192 @@ pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Valu
         "currency": prefs.get("currency").and_then(Value::as_str).unwrap_or("USD"),
         "cnyRate": prefs.get("cnyRate").and_then(Value::as_f64).unwrap_or(7.25),
     }))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialAccountRecord {
+    pub id: String,
+    pub service: String,
+    pub label: String,
+    pub handle: String,
+    pub credential_path: String,
+    pub snapshot_json: Value,
+    pub is_active: bool,
+    pub notes: String,
+    pub updated_at: String,
+}
+
+pub fn list_official_accounts_conn(
+    conn: &Connection,
+    service: Option<&str>,
+) -> Result<Vec<OfficialAccountRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, service, label, handle, credential_path, snapshot_json, is_active, notes, updated_at
+             FROM official_accounts
+             WHERE (?1 = '' OR service = ?1)
+             ORDER BY is_active DESC, updated_at DESC",
+        )
+        .map_err(|e| format!("查询官方账号列表失败: {e}"))?;
+    let filter = service.unwrap_or("").trim();
+    let rows = stmt
+        .query_map(params![filter], |r| {
+            let snap_raw: String = r.get(5)?;
+            Ok(OfficialAccountRecord {
+                id: r.get(0)?,
+                service: r.get(1)?,
+                label: r.get(2)?,
+                handle: r.get(3)?,
+                credential_path: r.get(4)?,
+                snapshot_json: serde_json::from_str(&snap_raw).unwrap_or_else(|_| json!({})),
+                is_active: r.get::<_, i64>(6)? != 0,
+                notes: r.get(7)?,
+                updated_at: r.get(8)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+pub fn get_official_account_conn(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<OfficialAccountRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, service, label, handle, credential_path, snapshot_json, is_active, notes, updated_at
+             FROM official_accounts WHERE id = ?1",
+        )
+        .map_err(|e| format!("读取官方账号失败: {e}"))?;
+    stmt.query_row(params![id], |r| {
+        let snap_raw: String = r.get(5)?;
+        Ok(OfficialAccountRecord {
+            id: r.get(0)?,
+            service: r.get(1)?,
+            label: r.get(2)?,
+            handle: r.get(3)?,
+            credential_path: r.get(4)?,
+            snapshot_json: serde_json::from_str(&snap_raw).unwrap_or_else(|_| json!({})),
+            is_active: r.get::<_, i64>(6)? != 0,
+            notes: r.get(7)?,
+            updated_at: r.get(8)?,
+        })
+    })
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+pub fn upsert_official_account_conn(
+    conn: &Connection,
+    rec: &OfficialAccountRecord,
+) -> Result<(), String> {
+    let ts = if rec.updated_at.is_empty() {
+        now_iso()
+    } else {
+        rec.updated_at.clone()
+    };
+    let snap_str = serde_json::to_string(&rec.snapshot_json).unwrap_or_else(|_| "{}".into());
+    conn.execute(
+        "INSERT INTO official_accounts (id, service, label, handle, credential_path, snapshot_json, is_active, notes, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+           service=excluded.service,
+           label=excluded.label,
+           handle=excluded.handle,
+           credential_path=excluded.credential_path,
+           snapshot_json=excluded.snapshot_json,
+           is_active=excluded.is_active,
+           notes=excluded.notes,
+           updated_at=excluded.updated_at",
+        params![
+            rec.id,
+            rec.service,
+            rec.label,
+            rec.handle,
+            rec.credential_path,
+            snap_str,
+            if rec.is_active { 1 } else { 0 },
+            rec.notes,
+            ts
+        ],
+    )
+    .map_err(|e| format!("保存官方账号失败: {e}"))?;
+    Ok(())
+}
+
+pub fn set_active_official_account_conn(
+    conn: &Connection,
+    service: &str,
+    active_id: &str,
+) -> Result<(), String> {
+    let ts = now_iso();
+    conn.execute(
+        "UPDATE official_accounts SET is_active = CASE WHEN id = ?2 THEN 1 ELSE 0 END, updated_at = ?3 WHERE service = ?1",
+        params![service, active_id, ts],
+    )
+    .map_err(|e| format!("更新官方账号激活态失败: {e}"))?;
+    Ok(())
+}
+
+pub fn delete_official_account_conn(conn: &Connection, id: &str) -> Result<bool, String> {
+    let n = conn
+        .execute("DELETE FROM official_accounts WHERE id = ?1", params![id])
+        .map_err(|e| format!("删除官方账号失败: {e}"))?;
+    Ok(n > 0)
+}
+
+/// 读取全局出站代理配置，并构建遵循代理策略的 reqwest 客户端
+pub fn get_outbound_proxy_conn(conn: &Connection) -> Result<Value, String> {
+    Ok(
+        get_meta_json_conn(conn, "outbound_proxy")?.unwrap_or_else(|| {
+            json!({
+                "enabled": false,
+                "url": "",
+                "noProxy": "localhost,127.0.0.1,::1",
+            })
+        }),
+    )
+}
+
+pub fn build_http_client_with_proxy(
+    conn: &Connection,
+    timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(12))
+        .timeout(std::time::Duration::from_secs(timeout_secs.max(5)));
+    if let Ok(cfg) = get_outbound_proxy_conn(conn) {
+        let enabled = cfg.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+        let url = cfg
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if enabled && !url.is_empty() {
+            if url.starts_with("socks5://") || url.starts_with("socks5h://") {
+                return Err(
+                    "桌面端 Rust 传输层当前原生支持 http:// 与 https:// 出站代理；若使用 Clash/V2Ray 请填写其 HTTP 代理端口（如 http://127.0.0.1:7890）"
+                        .into(),
+                );
+            }
+            let mut proxy =
+                reqwest::Proxy::all(&url).map_err(|e| format!("出站代理地址无效: {e}"))?;
+            if let Some(no_proxy) = cfg
+                .get("noProxy")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                proxy = proxy.no_proxy(reqwest::NoProxy::from_string(no_proxy));
+            }
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))
 }
 
 #[cfg(test)]

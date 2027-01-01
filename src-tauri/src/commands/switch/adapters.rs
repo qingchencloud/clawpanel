@@ -660,7 +660,7 @@ pub fn detect_all_apps_in(
                         .into();
                 }
             }
-            "qoder-cli" => {
+            "qoder-cli" | "zcode" | "step-code" => {
                 let p = paths.primary_config.as_ref().unwrap();
                 config_exists = p.is_file() || paths.config_dir.exists();
                 let cfg = read_json_or_empty(p);
@@ -764,13 +764,13 @@ pub fn detect_all_apps_in(
                     config_exists = true;
                 }
             }
-            "pi" => {
+            "pi" | "oh-my-pi" => {
                 let models_p = paths.primary_config.as_ref().unwrap();
                 let runtime_exists = paths
                     .managed_root
                     .as_ref()
                     .is_some_and(|r| r.join("runtime").exists());
-                config_exists = models_p.is_file();
+                config_exists = models_p.is_file() || paths.config_dir.exists();
                 if runtime_exists || config_exists {
                     installed = true;
                 }
@@ -870,11 +870,12 @@ pub fn plan_app_apply_in(
     active_router_port: Option<u16>,
 ) -> Result<ApplyPlan, String> {
     let app_id = intent.app_id.trim();
-    let route_mode = if intent.route_mode == "router" {
-        "router"
-    } else {
-        "direct"
+    let route_mode = match intent.route_mode.as_str() {
+        "router" => "router",
+        "aggregate" => "aggregate",
+        _ => "direct",
     };
+    let uses_router = route_mode == "router" || route_mode == "aggregate";
     let provider = if intent.provider_id.trim().is_empty() {
         None
     } else {
@@ -926,7 +927,7 @@ pub fn plan_app_apply_in(
                 *env_val = json!({});
             }
             let env = env_val.as_object_mut().expect("env object");
-            if route_mode == "router" {
+            if uses_router {
                 env.insert(
                     "ANTHROPIC_BASE_URL".into(),
                     json!(format!("http://127.0.0.1:{port}/app/claude-code")),
@@ -970,7 +971,7 @@ pub fn plan_app_apply_in(
                 after,
                 format!(
                     "更新 Claude Code {}配置",
-                    if route_mode == "router" {
+                    if uses_router {
                         "本地路由"
                     } else {
                         "直连"
@@ -981,7 +982,7 @@ pub fn plan_app_apply_in(
         "codex" | "chatgpt" => {
             let toml_p = resolved_paths.primary_config.clone().unwrap();
             let before_toml = read_text_or_empty(&toml_p);
-            let (prov_key, prov_name, base_url, wire_api, key_val) = if route_mode == "router" {
+            let (prov_key, prov_name, base_url, wire_api, key_val) = if uses_router {
                 (
                     "clawpanel".to_string(),
                     "ClawPanel Smart Router".to_string(),
@@ -1041,7 +1042,7 @@ pub fn plan_app_apply_in(
         "gemini-cli" => {
             let env_p = resolved_paths.primary_config.clone().unwrap();
             let before_env = read_text_or_empty(&env_p);
-            let (base_url, api_key) = if route_mode == "router" {
+            let (base_url, api_key) = if uses_router {
                 (
                     format!("http://127.0.0.1:{port}/app/gemini-cli"),
                     router.token.clone(),
@@ -1092,7 +1093,7 @@ pub fn plan_app_apply_in(
         "qwen-code" => {
             let env_p = resolved_paths.primary_config.clone().unwrap();
             let before_env = read_text_or_empty(&env_p);
-            let (base_url, api_key) = if route_mode == "router" {
+            let (base_url, api_key) = if uses_router {
                 (
                     format!("http://127.0.0.1:{port}/app/qwen-code/v1"),
                     router.token.clone(),
@@ -1149,7 +1150,7 @@ pub fn plan_app_apply_in(
         "kimi-code" => {
             let toml_p = resolved_paths.primary_config.clone().unwrap();
             let before_toml = read_text_or_empty(&toml_p);
-            let (prov_key, base_url, api_key) = if route_mode == "router" {
+            let (prov_key, base_url, api_key) = if uses_router {
                 (
                     "clawpanel".to_string(),
                     format!("http://127.0.0.1:{port}/app/kimi-code/v1"),
@@ -1175,7 +1176,7 @@ pub fn plan_app_apply_in(
         "minimax-code" => {
             let yaml_p = resolved_paths.primary_config.clone().unwrap();
             let before_yaml = read_text_or_empty(&yaml_p);
-            let (base_url, api_key, proto) = if route_mode == "router" {
+            let (base_url, api_key, proto) = if uses_router {
                 (
                     format!("http://127.0.0.1:{port}/app/minimax-code"),
                     router.token.clone(),
@@ -1211,13 +1212,13 @@ pub fn plan_app_apply_in(
                 "更新 MiniMax Code config.yaml 自定义渠道".into(),
             );
         }
-        "qoder-cli" => {
+        "qoder-cli" | "zcode" | "step-code" => {
             let set_p = resolved_paths.primary_config.clone().unwrap();
             let before = read_text_or_empty(&set_p);
             let mut doc = read_json_or_empty(&set_p);
-            let (base_url, api_key, prov_name) = if route_mode == "router" {
+            let (base_url, api_key, prov_name) = if uses_router {
                 (
-                    format!("http://127.0.0.1:{port}/app/qoder-cli/v1"),
+                    format!("http://127.0.0.1:{port}/app/{app_id}/v1"),
                     router.token.clone(),
                     "ClawPanel Smart Router".to_string(),
                 )
@@ -1257,7 +1258,7 @@ pub fn plan_app_apply_in(
         "aider" => {
             let p = resolved_paths.primary_config.clone().unwrap();
             let before = read_text_or_empty(&p);
-            let (base_url, api_key) = if route_mode == "router" {
+            let (base_url, api_key) = if uses_router {
                 (
                     format!("http://127.0.0.1:{port}/app/aider/v1"),
                     router.token.clone(),
@@ -1298,7 +1299,7 @@ pub fn plan_app_apply_in(
             let p = resolved_paths.primary_config.clone().unwrap();
             let before = read_text_or_empty(&p);
             let mut doc = read_json_or_empty(&p);
-            let prov_key = if route_mode == "router" {
+            let prov_key = if uses_router {
                 "clawpanel-router".to_string()
             } else {
                 slugify_provider(provider.as_ref().unwrap())
@@ -1334,7 +1335,7 @@ pub fn plan_app_apply_in(
             if !doc["models"].get("providers").is_some_and(Value::is_object) {
                 doc["models"]["providers"] = json!({});
             }
-            let entry = if route_mode == "router" {
+            let entry = if uses_router {
                 json!({
                     "baseUrl": format!("http://127.0.0.1:{port}/app/openclaw/v1"),
                     "api": "openai-completions",
@@ -1395,7 +1396,7 @@ pub fn plan_app_apply_in(
             let env_p = resolved_paths.secondary_file.clone().unwrap();
             let before_env = read_text_or_empty(&env_p);
             let router_url = format!("http://127.0.0.1:{port}/app/hermes/v1");
-            let (after_env, target_prov) = if route_mode == "router" {
+            let (after_env, target_prov) = if uses_router {
                 (
                     patch_env_file(
                         &before_env,
@@ -1449,7 +1450,7 @@ pub fn plan_app_apply_in(
             let p = resolved_paths.primary_config.clone().unwrap();
             let before = read_text_or_empty(&p);
             let mut doc = read_json_or_empty(&p);
-            let prov_key = if route_mode == "router" {
+            let prov_key = if uses_router {
                 "clawpanel-router".to_string()
             } else {
                 slugify_provider(provider.as_ref().unwrap())
@@ -1469,7 +1470,7 @@ pub fn plan_app_apply_in(
             if !doc.get("provider").is_some_and(Value::is_object) {
                 doc["provider"] = json!({});
             }
-            let (name, base_url, api_key) = if route_mode == "router" {
+            let (name, base_url, api_key) = if uses_router {
                 (
                     "ClawPanel Router".to_string(),
                     format!("http://127.0.0.1:{port}/app/opencode/v1"),
@@ -1499,11 +1500,11 @@ pub fn plan_app_apply_in(
                 format!("更新 OpenCode 配置「{prov_key}」"),
             );
         }
-        "pi" => {
+        "pi" | "oh-my-pi" => {
             let p = resolved_paths.primary_config.clone().unwrap();
             let before = read_text_or_empty(&p);
             let mut doc = read_json_or_empty(&p);
-            let prov_key = if route_mode == "router" {
+            let prov_key = if uses_router {
                 "clawpanel-router".to_string()
             } else {
                 slugify_provider(provider.as_ref().unwrap())
@@ -1511,9 +1512,9 @@ pub fn plan_app_apply_in(
             if !doc.get("providers").is_some_and(Value::is_object) {
                 doc["providers"] = json!({});
             }
-            let (base_url, api, api_key) = if route_mode == "router" {
+            let (base_url, api, api_key) = if uses_router {
                 (
-                    format!("http://127.0.0.1:{port}/app/pi/v1"),
+                    format!("http://127.0.0.1:{port}/app/{app_id}/v1"),
                     "openai-completions".to_string(),
                     router.token.clone(),
                 )
@@ -1833,7 +1834,7 @@ mod tests {
         );
 
         let apps = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
-        assert_eq!(apps.len(), 25);
+        assert_eq!(apps.len(), 28);
 
         let _ = std::fs::remove_dir_all(&home);
     }

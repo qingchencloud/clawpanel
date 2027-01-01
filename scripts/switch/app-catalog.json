@@ -404,6 +404,54 @@
       "capabilities": { "provider": false, "mcp": true, "prompt": true, "skills": false, "sessions": false },
       "mcpFormat": "json-mcp-servers",
       "defaultVisible": true
+    },
+    {
+      "id": "oh-my-pi",
+      "name": "Oh My Pi",
+      "glyph": "MP",
+      "kind": "cli",
+      "tier": 2,
+      "nativeProtocol": "openai-completions",
+      "description": "Oh My Pi 增强编码框架（共享 models.json / MCP / AGENTS.md / Skills）",
+      "binary": "omp",
+      "installPkg": "",
+      "deepRoute": "",
+      "setupRoute": "",
+      "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": false },
+      "mcpFormat": "json-mcp-servers",
+      "defaultVisible": true
+    },
+    {
+      "id": "zcode",
+      "name": "ZCode",
+      "glyph": "ZC",
+      "kind": "cli",
+      "tier": 2,
+      "nativeProtocol": "openai-completions",
+      "description": "ZCode AI 编程 CLI（JSON 渠道热切 / MCP / 全局规则 / Skills）",
+      "binary": "zcode",
+      "installPkg": "",
+      "deepRoute": "",
+      "setupRoute": "",
+      "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": false },
+      "mcpFormat": "json-mcp-servers",
+      "defaultVisible": true
+    },
+    {
+      "id": "step-code",
+      "name": "Step Code",
+      "glyph": "SC",
+      "kind": "cli",
+      "tier": 2,
+      "nativeProtocol": "openai-completions",
+      "description": "阶跃星辰 Step Code CLI（JSON 渠道热切 / MCP / 全局规则 / Skills）",
+      "binary": "step-code",
+      "installPkg": "",
+      "deepRoute": "",
+      "setupRoute": "",
+      "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": false },
+      "mcpFormat": "json-mcp-servers",
+      "defaultVisible": true
     }
   ]
 }

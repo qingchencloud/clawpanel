@@ -103,8 +103,11 @@ export async function render() {
     discoveredSkills: [],
     discoveredQuery: '',
     skillApps: [],
+    skillRepos: [],
+    repoBrowse: null,
+    repoLoading: false,
     showSkillInstall: false,
-    skillInstallMode: 'custom',
+    skillInstallMode: 'github',
     // Snapshots
     appFilter: '',
     snapshots: [],
@@ -135,13 +138,15 @@ export async function render() {
 
 async function loadData(page, state) {
   try {
-    const [appsRes, mcpRes, promptsRes, skillsRes, snapsRes] = await Promise.all([
+    const [appsRes, mcpRes, promptsRes, skillsRes, snapsRes, reposRes] = await Promise.all([
       api.switchAppsStatus().catch(() => ({ apps: [] })),
       api.switchMcpList().catch(() => ({ servers: [], supportedApps: [], templates: [] })),
       api.switchPromptsList().catch(() => ({ presets: [], liveApps: [], templates: [] })),
       api.switchSkillsList().catch(() => ({ skills: [], discovered: [], supportedApps: [] })),
       api.switchSnapshotsList(state.appFilter, 60).catch(() => ({ snapshots: [] })),
+      api.switchSkillsListRepos().catch(() => ({ repos: [] })),
     ])
+    state.skillRepos = Array.isArray(reposRes?.repos) ? reposRes.repos : []
     state.apps = Array.isArray(appsRes?.apps) ? appsRes.apps : []
     state.mcpServers = Array.isArray(mcpRes?.servers) ? mcpRes.servers : []
     state.mcpApps = Array.isArray(mcpRes?.supportedApps) ? mcpRes.supportedApps : []
@@ -473,6 +478,10 @@ function renderSkillsTab(state) {
           </div>
         </div>
         <div class="sw-head-actions">
+          <label class="btn btn-secondary btn-sm" style="cursor:pointer;margin:0">
+            导入 .zip 技能包
+            <input type="file" id="sk-zip-file" accept=".zip,application/zip" style="display:none">
+          </label>
           <button type="button" class="btn btn-secondary btn-sm" data-go-asset="/skills">OpenClaw Skills →</button>
           <button type="button" class="btn btn-secondary btn-sm" data-go-asset="/h/skills">Hermes Skills →</button>
           <button type="button" class="btn btn-primary btn-sm" id="btn-skill-install-toggle">+ ${esc(t('sw.skillsNew'))}</button>
@@ -484,12 +493,53 @@ function renderSkillsTab(state) {
           <div class="sw-panel-head">
             <span class="sw-panel-title">${esc(t('sw.skillsNew'))}</span>
             <div class="sw-tabs">
+              <button type="button" class="sw-tab ${state.skillInstallMode === 'github' ? 'is-active' : ''}" data-sk-mode="github">GitHub 仓库发现</button>
               <button type="button" class="sw-tab ${state.skillInstallMode === 'custom' ? 'is-active' : ''}" data-sk-mode="custom">自定义编写</button>
               <button type="button" class="sw-tab ${state.skillInstallMode === 'local' ? 'is-active' : ''}" data-sk-mode="local">本地目录导入</button>
               <button type="button" class="sw-tab ${state.skillInstallMode === 'skillhub' ? 'is-active' : ''}" data-sk-mode="skillhub">SkillHub Slug</button>
             </div>
           </div>
-          ${state.skillInstallMode === 'custom' ? `
+          ${state.skillInstallMode === 'github' ? `
+            <div style="display:flex;flex-direction:column;gap:10px">
+              <div class="sw-chip-row">
+                ${state.skillRepos.map((r, idx) => `
+                  <button type="button" class="sw-chip-toggle ${state.repoBrowse?.owner === r.owner && state.repoBrowse?.repo === r.repo ? 'is-on' : ''}"
+                    data-browse-repo-idx="${idx}">
+                    <span>${esc(r.name || `${r.owner}/${r.repo}`)}</span>
+                  </button>
+                `).join('')}
+              </div>
+              <div class="sw-form-grid" style="grid-template-columns:1fr 1fr 0.7fr 0.8fr auto">
+                <input class="sw-input sw-mono" id="sk-repo-owner" placeholder="owner (如 anthropics)">
+                <input class="sw-input sw-mono" id="sk-repo-name" placeholder="repo (如 skills)">
+                <input class="sw-input sw-mono" id="sk-repo-branch" value="main" placeholder="分支">
+                <input class="sw-input sw-mono" id="sk-repo-sub" placeholder="子目录(可选)">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-sk-repo-add">添加并浏览</button>
+              </div>
+              ${state.repoLoading ? '<div class="sw-empty">正在通过 GitHub API（遵循出站代理）扫描仓库 SKILL.md…</div>' : (
+                state.repoBrowse ? `
+                  <div style="font-size:12px;color:var(--text-secondary)">
+                    仓库 <span class="sw-mono">${esc(state.repoBrowse.owner)}/${esc(state.repoBrowse.repo)}@${esc(state.repoBrowse.branch)}</span> 共发现 <strong>${state.repoBrowse.count || 0}</strong> 个技能：
+                  </div>
+                  <div class="sw-catalog-list" style="max-height:280px;overflow:auto">
+                    ${(state.repoBrowse.skills || []).map(sk => `
+                      <div class="sw-catalog-row">
+                        <div style="min-width:0;flex:1">
+                          <strong style="font-size:13px">${esc(sk.name)}</strong>
+                          <span class="sw-pill sw-mono" style="margin-left:6px">${esc(sk.skillDir || '/')}</span>
+                        </div>
+                        <button type="button" class="btn ${sk.installed ? 'btn-secondary' : 'btn-primary'} btn-sm"
+                          data-install-repo-skill="${esc(sk.skillDir)}"
+                          data-repo-owner="${esc(sk.owner)}" data-repo-name="${esc(sk.repo)}" data-repo-branch="${esc(sk.branch)}">
+                          ${sk.installed ? '重新下载覆盖' : '一键安装到中心仓'}
+                        </button>
+                      </div>
+                    `).join('') || '<div class="sw-empty">该仓库路径下未找到 SKILL.md</div>'}
+                  </div>
+                ` : '<div style="font-size:12px;color:var(--text-tertiary)">点击上方任意预设仓库卡片，或在输入框添加自定义 GitHub 技能仓库即可一键浏览安装。</div>'
+              )}
+            </div>
+          ` : (state.skillInstallMode === 'custom' ? `
             <div class="sw-form-grid">
               <div>
                 <label class="sw-field-label">Skill 标识（slug）</label>
@@ -518,10 +568,10 @@ function renderSkillsTab(state) {
               <label class="sw-field-label">SkillHub 技能 Slug</label>
               <input class="sw-input sw-mono" id="sk-hub-slug" placeholder="例如 github-pr-reviewer">
             </div>
-          `)}
+          `))}
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
             <button type="button" class="btn btn-secondary btn-sm" id="btn-sk-cancel">${esc(t('common.cancel'))}</button>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-sk-submit">添加到中心仓</button>
+            ${state.skillInstallMode !== 'github' ? '<button type="button" class="btn btn-primary btn-sm" id="btn-sk-submit">添加到中心仓</button>' : ''}
           </div>
         </div>
       ` : ''}
@@ -687,6 +737,22 @@ async function runMcpDiffSync(page, state) {
 
 function bindEvents(page, state) {
   page.addEventListener('change', async e => {
+    if (e.target.id === 'sk-zip-file' && e.target.files?.[0]) {
+      const file = e.target.files[0]
+      e.target.value = ''
+      try {
+        const buf = new Uint8Array(await file.arrayBuffer())
+        let bin = ''
+        for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i])
+        const zipBase64 = btoa(bin)
+        const res = await api.switchSkillsInstallZip({ filename: file.name, zipBase64 })
+        toast(`已从 ${file.name} 导入 ${res?.count || 0} 个 Skill 至中心仓`, 'success')
+        await loadData(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
     if (e.target.id === 'snap-app-filter') {
       state.appFilter = e.target.value
       loadData(page, state)
@@ -983,6 +1049,65 @@ function bindEvents(page, state) {
     if (skModeBtn) {
       state.skillInstallMode = skModeBtn.dataset.skMode
       renderBody(page, state)
+      return
+    }
+    const browseBtn = e.target.closest('[data-browse-repo-idx]')
+    if (browseBtn) {
+      const repo = state.skillRepos[Number(browseBtn.dataset.browseRepoIdx)]
+      if (!repo) return
+      state.repoLoading = true
+      renderBody(page, state)
+      try {
+        state.repoBrowse = await api.switchSkillsBrowseRepo({
+          owner: repo.owner,
+          repo: repo.repo,
+          branch: repo.branch || 'main',
+          subpath: repo.subpath || '',
+        })
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      } finally {
+        state.repoLoading = false
+        renderBody(page, state)
+      }
+      return
+    }
+    if (e.target.closest('#btn-sk-repo-add')) {
+      const owner = page.querySelector('#sk-repo-owner')?.value?.trim() || ''
+      const repo = page.querySelector('#sk-repo-name')?.value?.trim() || ''
+      const branch = page.querySelector('#sk-repo-branch')?.value?.trim() || 'main'
+      const subpath = page.querySelector('#sk-repo-sub')?.value?.trim() || ''
+      if (!owner || !repo) { toast('请填写 GitHub owner 与 repo', 'warning'); return }
+      state.repoLoading = true
+      renderBody(page, state)
+      try {
+        const nextRepos = [...state.skillRepos.filter(r => !(r.owner === owner && r.repo === repo)), { owner, repo, branch, subpath, name: `${owner}/${repo}` }]
+        const saved = await api.switchSkillsSaveRepos(nextRepos)
+        state.skillRepos = saved?.repos || nextRepos
+        state.repoBrowse = await api.switchSkillsBrowseRepo({ owner, repo, branch, subpath })
+        toast(`已添加并扫描 ${owner}/${repo}`, 'success')
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      } finally {
+        state.repoLoading = false
+        renderBody(page, state)
+      }
+      return
+    }
+    const instRepoBtn = e.target.closest('[data-install-repo-skill]')
+    if (instRepoBtn) {
+      try {
+        const res = await api.switchSkillsInstallRepoSkill({
+          owner: instRepoBtn.dataset.repoOwner,
+          repo: instRepoBtn.dataset.repoName,
+          branch: instRepoBtn.dataset.repoBranch || 'main',
+          skillDir: instRepoBtn.dataset.installRepoSkill,
+        })
+        toast(`已安装 ${res?.skill?.slug || 'Skill'} 到中心仓（${res?.filesCount || 1} 个文件）`, 'success')
+        await loadData(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
       return
     }
     if (e.target.closest('#btn-sk-submit')) {

@@ -34,6 +34,10 @@ export async function render() {
     selectedAppId: 'claude-code',
     rectifier: null,
     pricing: { rules: [], prefs: { currency: 'USD', cnyRate: 7.25 } },
+    presetsDoc: { presets: [], balanceTemplates: [] },
+    accountsData: { services: [], accounts: [], live: {} },
+    speedResults: null,
+    showAccountAdd: false,
   }
 
   page.innerHTML = `
@@ -60,21 +64,26 @@ export async function render() {
 
 async function loadAll(page, state) {
   try {
-    const [provRes, appsRes, rectRes, priceRes] = await Promise.all([
+    const [provRes, appsRes, rectRes, priceRes, presetsRes, accRes] = await Promise.all([
       api.switchProvidersList(),
       api.switchAppsStatus(),
       api.switchRectifierGet().catch(() => null),
       api.switchPricingList().catch(() => ({ rules: [], prefs: { currency: 'USD', cnyRate: 7.25 } })),
+      api.switchListProviderPresets().catch(() => ({ presets: [], balanceTemplates: [] })),
+      api.switchAccountsList().catch(() => ({ services: [], accounts: [], live: {} })),
     ])
     state.providers = Array.isArray(provRes?.providers) ? provRes.providers : []
     state.apps = Array.isArray(appsRes?.apps) ? appsRes.apps : []
     state.router = appsRes?.router || null
+    state.presetsDoc = presetsRes || { presets: [], balanceTemplates: [] }
+    state.accountsData = accRes || { services: [], accounts: [], live: {} }
     state.rectifier = rectRes || {
       enabled: true,
       fixThinkingSignature: true,
       mergeSystemMessages: true,
       detectFake200Error: true,
       normalizeRoleAlternation: true,
+      stripImages: false,
       streamIdleTimeoutSecs: 90,
     }
     state.pricing = priceRes || { rules: [], prefs: { currency: 'USD', cnyRate: 7.25 } }
@@ -101,8 +110,14 @@ function renderHealthBadge(p, probe) {
   return `<span class="sw-pill is-ok">${esc(t('sw.healthClosed'))}</span>`
 }
 
-function renderEditor(draft) {
+function renderEditor(draft, state) {
   const modelText = (draft.models || []).map(m => (typeof m === 'string' ? m : m.id)).filter(Boolean).join('\n')
+  const presets = state.presetsDoc?.presets?.length ? state.presetsDoc.presets : PROVIDER_PRESETS.map(p => ({ id: p.key, name: p.label, baseUrl: p.baseUrl, protocol: p.api, category: 'official', models: [] }))
+  const balTemplates = state.presetsDoc?.balanceTemplates || []
+  const endpoints = Array.isArray(draft.providerConfig?.endpoints) ? draft.providerConfig.endpoints : []
+  const endpointsText = endpoints.map(e => (typeof e === 'string' ? e : e.url)).filter(Boolean).join('\n')
+  const balCfg = draft.providerConfig?.balanceConfig || {}
+
   return `
     <div class="sw-panel" id="sw-provider-editor">
       <div class="sw-panel-head">
@@ -111,10 +126,10 @@ function renderEditor(draft) {
       </div>
       <div class="sw-form-grid">
         <div>
-          <label class="sw-field-label">${esc(t('modelChannels.preset'))}</label>
+          <label class="sw-field-label">厂商预设模板（${presets.length} 款一键填充）</label>
           <select class="sw-select" id="ed-preset">
             <option value="">${esc(t('modelChannels.presetCustom'))}</option>
-            ${PROVIDER_PRESETS.map(p => `<option value="${esc(p.key)}" ${p.key === draft.presetKey ? 'selected' : ''}>${esc(p.label)}</option>`).join('')}
+            ${presets.map(p => `<option value="${esc(p.id)}" ${p.id === draft.presetKey ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
           </select>
         </div>
         <div>
@@ -146,6 +161,33 @@ function renderEditor(draft) {
           </div>
           <textarea class="sw-textarea" id="ed-models" placeholder="gpt-4o&#10;claude-sonnet-4-5&#10;deepseek-chat">${esc(modelText)}</textarea>
         </div>
+        <div class="wide">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+            <label class="sw-field-label" style="margin:0">多备用端点线路（每行一个 URL，支持一键并行测速优选）</label>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-ed-speedtest">并行测速并选用最快</button>
+          </div>
+          <textarea class="sw-textarea" id="ed-endpoints" style="min-height:64px" placeholder="https://mirror-1.example.com/v1&#10;https://mirror-2.example.com/v1">${esc(endpointsText)}</textarea>
+          ${state.speedResults ? `
+            <div class="sw-chip-row" style="margin-top:6px">
+              ${state.speedResults.map(r => `
+                <span class="sw-pill sw-mono ${r.ok ? 'is-ok' : (r.reachable ? 'is-warn' : 'is-err')}">
+                  ${esc(r.url)} · ${r.reachable ? `${r.latencyMs}ms (HTTP ${r.status})` : esc(r.error || '不可达')}
+                </span>
+              `).join('')}
+            </div>
+          ` : ''}
+        </div>
+        <div>
+          <label class="sw-field-label">余额 / 额度查询模板</label>
+          <select class="sw-select" id="ed-bal-tpl">
+            <option value="">自动匹配 / OneAPI 标准</option>
+            ${balTemplates.map(bt => `<option value="${esc(bt.id)}" ${bt.id === balCfg.templateId ? 'selected' : ''}>${esc(bt.name)}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label class="sw-field-label">自定义余额接口 URL（可选，支持 {{origin}}）</label>
+          <input class="sw-input sw-mono" id="ed-bal-url" value="${esc(balCfg.customUrl || '')}" placeholder="留空使用内置模板">
+        </div>
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
         <button type="button" class="btn btn-secondary btn-sm" id="btn-editor-cancel-2">${esc(t('common.cancel'))}</button>
@@ -167,7 +209,7 @@ function renderBody(page, state) {
 
   root.innerHTML = `
     <div style="display:flex;flex-direction:column;gap:16px">
-      ${state.editing ? renderEditor(state.editing) : ''}
+      ${state.editing ? renderEditor(state.editing, state) : ''}
 
       <div class="sw-panel">
         <div class="sw-panel-head">
@@ -233,10 +275,13 @@ function renderBody(page, state) {
                   <span class="sw-pill sw-mono">${esc(p.protocol)}</span>
                   <span class="sw-pill sw-mono">${esc(p.apiKeySaved ? p.apiKeyMask : t('modelChannels.keyMissing'))}</span>
                   <span class="sw-pill">${esc(t('modelChannels.modelCount', { count: (p.models || []).length }))}</span>
+                  ${p.providerConfig?.balanceSnapshot?.summary ? `<span class="sw-pill is-ok sw-mono" title="最近查询：${esc(p.providerConfig.balanceSnapshot.checkedAt || '')}">余额 ${esc(p.providerConfig.balanceSnapshot.summary)}</span>` : ''}
+                  ${Array.isArray(p.providerConfig?.endpoints) && p.providerConfig.endpoints.length ? `<span class="sw-pill">${p.providerConfig.endpoints.length + 1} 端点</span>` : ''}
                 </div>
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;padding-top:8px;border-top:1px solid var(--border-secondary)">
                   <span class="sw-mono" style="font-size:11px;color:var(--text-tertiary)">ID: ${esc(p.id)}</span>
                   <div style="display:flex;gap:6px">
+                    <button type="button" class="btn btn-ghost btn-sm" data-bal-prov="${esc(p.id)}" title="查询该渠道实时余额 / 额度">查余额</button>
                     <button type="button" class="btn btn-secondary btn-sm" data-edit-prov="${esc(p.id)}">${esc(t('common.edit'))}</button>
                     <button type="button" class="btn btn-ghost btn-sm" data-del-prov="${esc(p.id)}" style="color:var(--error)">${esc(t('common.delete'))}</button>
                   </div>
@@ -343,6 +388,10 @@ function renderBody(page, state) {
             <input type="checkbox" id="rect-role" ${state.rectifier?.normalizeRoleAlternation !== false ? 'checked' : ''}>
             合并连续同角色消息并清理空内容块
           </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+            <input type="checkbox" id="rect-strip-images" ${state.rectifier?.stripImages ? 'checked' : ''}>
+            图片块降级为 [Unsupported Image]（防纯文本中转报错）
+          </label>
           <div>
             <label class="sw-field-label">流式空闲超时（秒）</label>
             <input class="sw-input sw-mono" type="number" id="rect-idle" value="${esc(state.rectifier?.streamIdleTimeoutSecs || 90)}" min="10" max="600">
@@ -403,6 +452,71 @@ function renderBody(page, state) {
           </div>
         ` : ''}
       </div>
+
+      <div class="sw-panel">
+        <div class="sw-panel-head">
+          <div>
+            <span class="sw-panel-title">官方多账号中心（Claude / ChatGPT Codex / Gemini / Copilot / xAI）</span>
+            <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
+              捕获本机已登录的官方订阅凭证为独立槽位，支持多号一键切换（切换前自动生成 SHA-256 快照可回滚）。
+            </div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-acc-toggle-add">${state.showAccountAdd ? '收起添加' : '+ 手动添加槽位'}</button>
+        </div>
+        <div class="sw-chip-row" style="margin-bottom:10px">
+          ${(state.accountsData?.services || []).map(svc => {
+            const live = state.accountsData?.live?.[svc.id] || {}
+            return `
+              <span class="sw-pill ${live.exists ? 'is-ok' : ''}" style="display:inline-flex;align-items:center;gap:6px">
+                <span>${esc(svc.name)}</span>
+                ${live.exists ? `<button type="button" class="btn btn-ghost btn-sm" style="height:20px;padding:0 6px;font-size:11px" data-acc-capture="${esc(svc.id)}">捕获当前登录</button>` : '<span style="opacity:0.6">未登录</span>'}
+              </span>
+            `
+          }).join('')}
+        </div>
+        ${state.showAccountAdd ? `
+          <div class="sw-form-grid" style="margin-bottom:10px">
+            <div>
+              <label class="sw-field-label">服务类型</label>
+              <select class="sw-select" id="acc-service">
+                ${(state.accountsData?.services || []).map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="sw-field-label">槽位备注名称</label>
+              <input class="sw-input" id="acc-label" placeholder="如：个人 Claude Max / 公司 Codex">
+            </div>
+            <div class="wide">
+              <label class="sw-field-label">API Token 或完整凭证 JSON（本地落盘，绝不回传明文）</label>
+              <input class="sw-input sw-mono" type="password" id="acc-token" placeholder="粘贴 Token 或 {\"OPENAI_API_KEY\":\"...\"}">
+            </div>
+            <div class="wide" style="display:flex;justify-content:flex-end">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-acc-save">保存官方账号槽位</button>
+            </div>
+          </div>
+        ` : ''}
+        ${(state.accountsData?.accounts || []).length ? `
+          <div class="sw-catalog-list">
+            ${state.accountsData.accounts.map(acc => `
+              <div class="sw-catalog-row">
+                <div style="min-width:0;flex:1">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <strong style="font-size:13px">${esc(acc.label)}</strong>
+                    <span class="sw-pill">${esc(acc.service)}</span>
+                    ${acc.isActive ? '<span class="sw-pill is-ok">当前激活</span>' : ''}
+                    <span class="sw-pill sw-mono">${esc(acc.credentialMask || '已加密存储')}</span>
+                  </div>
+                  ${acc.handle ? `<div class="sw-mono" style="font-size:11px;color:var(--text-tertiary);margin-top:2px">${esc(acc.handle)}</div>` : ''}
+                </div>
+                <div style="display:flex;gap:6px">
+                  <button type="button" class="btn ${acc.isActive ? 'btn-secondary' : 'btn-primary'} btn-sm" data-acc-activate="${esc(acc.id)}">${acc.isActive ? '重新写入' : '切换生效'}</button>
+                  <button type="button" class="btn btn-ghost btn-sm" style="color:var(--error)" data-acc-del="${esc(acc.id)}">删除</button>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        ` : '<div style="font-size:12px;color:var(--text-tertiary)">暂无已保存的官方多账号槽位；点击上方「捕获当前登录」或「手动添加槽位」即可建立多号切换库。</div>'}
+      </div>
     </div>
   `
 }
@@ -410,14 +524,24 @@ function renderBody(page, state) {
 function bindEvents(page, state) {
   page.addEventListener('change', e => {
     if (e.target.id === 'ed-preset') {
-      const preset = PROVIDER_PRESETS.find(p => p.key === e.target.value)
+      const presets = state.presetsDoc?.presets || []
+      const preset = presets.find(p => p.id === e.target.value)
+        || PROVIDER_PRESETS.find(p => p.key === e.target.value)
       if (preset) {
         const nameEl = page.querySelector('#ed-name')
         const urlEl = page.querySelector('#ed-url')
         const protoEl = page.querySelector('#ed-proto')
-        if (nameEl && !nameEl.value.trim()) nameEl.value = preset.label
-        if (urlEl) urlEl.value = preset.baseUrl
-        if (protoEl) protoEl.value = preset.api
+        const defEl = page.querySelector('#ed-default-model')
+        const modelsEl = page.querySelector('#ed-models')
+        const balTplEl = page.querySelector('#ed-bal-tpl')
+        if (nameEl) nameEl.value = preset.name || preset.label || ''
+        if (urlEl) urlEl.value = preset.baseUrl || ''
+        if (protoEl) protoEl.value = preset.protocol || preset.api || 'openai-completions'
+        if (defEl && preset.defaultModel) defEl.value = preset.defaultModel
+        if (modelsEl && Array.isArray(preset.models) && preset.models.length) {
+          modelsEl.value = preset.models.join('\n')
+        }
+        if (balTplEl && preset.balanceTemplateId) balTplEl.value = preset.balanceTemplateId
       }
       return
     }
@@ -444,9 +568,82 @@ function bindEvents(page, state) {
           mergeSystemMessages: Boolean(page.querySelector('#rect-system')?.checked),
           detectFake200Error: Boolean(page.querySelector('#rect-fake200')?.checked),
           normalizeRoleAlternation: Boolean(page.querySelector('#rect-role')?.checked),
+          stripImages: Boolean(page.querySelector('#rect-strip-images')?.checked),
           streamIdleTimeoutSecs: parseInt(page.querySelector('#rect-idle')?.value, 10) || 90,
         })
         toast('协议整流器设置已生效', 'success')
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-acc-toggle-add')) {
+      state.showAccountAdd = !state.showAccountAdd
+      renderBody(page, state)
+      return
+    }
+    const accCapBtn = e.target.closest('[data-acc-capture]')
+    if (accCapBtn) {
+      const service = accCapBtn.dataset.accCapture
+      try {
+        const res = await api.switchAccountsCapture({ service })
+        toast(`已捕获 ${service} 登录凭证为槽位「${res?.account?.label || service}」`, 'success')
+        await loadAll(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+    if (e.target.closest('#btn-acc-save')) {
+      const service = page.querySelector('#acc-service')?.value || 'claude'
+      const label = page.querySelector('#acc-label')?.value?.trim() || ''
+      const raw = page.querySelector('#acc-token')?.value?.trim() || ''
+      if (!label || !raw) { toast('请填写槽位名称与凭证', 'warning'); return }
+      try {
+        const payload = raw.startsWith('{')
+          ? { service, label, credentialJson: raw }
+          : { service, label, token: raw }
+        await api.switchAccountsSave(payload)
+        state.showAccountAdd = false
+        toast('官方账号槽位已保存', 'success')
+        await loadAll(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+    const accActBtn = e.target.closest('[data-acc-activate]')
+    if (accActBtn) {
+      try {
+        const res = await api.switchAccountsActivate(accActBtn.dataset.accActivate)
+        toast(`已切换生效（旧凭证已快照 ${res?.snapshotId || ''}）`, 'success')
+        await loadAll(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+    const accDelBtn = e.target.closest('[data-acc-del]')
+    if (accDelBtn) {
+      if (!await showConfirm('确定删除该官方账号槽位？不会删除本机当前登录文件。')) return
+      try {
+        await api.switchAccountsDelete(accDelBtn.dataset.accDel)
+        toast('已删除槽位', 'success')
+        await loadAll(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    const balBtn = e.target.closest('[data-bal-prov]')
+    if (balBtn) {
+      const pid = balBtn.dataset.balProv
+      try {
+        const res = await api.switchQueryProviderBalance({ providerId: pid })
+        toast(`实时余额：${res?.summary || '查询完成'}`, 'success')
+        await loadAll(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
       }
@@ -512,19 +709,54 @@ function bindEvents(page, state) {
 
     if (e.target.closest('#btn-ed-fetch')) {
       const baseUrl = page.querySelector('#ed-url')?.value.trim() || ''
-      const apiKey = page.querySelector('#ed-key')?.value.trim() || ''
-      const apiType = page.querySelector('#ed-proto')?.value || 'openai-completions'
+      const apiKey = page.querySelector('#ed-key')?.value.trim() || '__KEEP__'
+      const protocol = page.querySelector('#ed-proto')?.value || 'openai-completions'
       if (!baseUrl) { toast(t('modelChannels.fetchNeedInput'), 'warning'); return }
       try {
-        const realKey = apiKey || (state.editing?.id ? await api.revealModelChannelKey(state.editing.id).catch(() => '') : '')
-        const list = await api.listRemoteModels(baseUrl, realKey, apiType)
-        const ids = (Array.isArray(list) ? list : []).map(m => (typeof m === 'string' ? m : m.id)).filter(Boolean)
+        const res = await api.switchFetchProviderModels({
+          providerId: state.editing?.id || '',
+          baseUrl,
+          apiKey,
+          protocol,
+        })
+        const ids = (res?.models || []).map(m => (typeof m === 'string' ? m : m.id)).filter(Boolean)
         if (!ids.length) { toast(t('modelChannels.fetchEmpty'), 'warning'); return }
         const area = page.querySelector('#ed-models')
         const existing = (area?.value || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
         const merged = Array.from(new Set([...existing, ...ids]))
         if (area) area.value = merged.join('\n')
-        toast(t('modelChannels.fetchOk', { count: ids.length }), 'success')
+        toast(`已拉取 ${ids.length} 个模型 (${res?.latencyMs || 0}ms)`, 'success')
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-ed-speedtest')) {
+      const mainUrl = page.querySelector('#ed-url')?.value.trim() || ''
+      const extra = (page.querySelector('#ed-endpoints')?.value || '')
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean)
+      const allUrls = Array.from(new Set([mainUrl, ...extra].filter(Boolean)))
+      if (!allUrls.length) { toast('请至少填写一个端点 URL', 'warning'); return }
+      try {
+        const res = await api.switchTestProviderEndpoints({
+          providerId: state.editing?.id || '',
+          baseUrl: mainUrl,
+          apiKey: page.querySelector('#ed-key')?.value.trim() || '__KEEP__',
+          protocol: page.querySelector('#ed-proto')?.value || 'openai-completions',
+          endpoints: allUrls,
+        })
+        state.speedResults = res?.results || []
+        if (res?.fastestUrl) {
+          const urlEl = page.querySelector('#ed-url')
+          if (urlEl) urlEl.value = res.fastestUrl
+          toast(`测速完成，已选用最快端点：${res.fastestUrl}`, 'success')
+        } else {
+          toast('所有端点均不可达，请检查网络或出站代理', 'warning')
+        }
+        renderBody(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
       }
@@ -543,6 +775,22 @@ function bindEvents(page, state) {
         .map(s => s.trim())
         .filter(Boolean)
         .map(id => ({ id }))
+      const endpoints = (page.querySelector('#ed-endpoints')?.value || '')
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean)
+        .map((url, idx) => ({ url, label: `备用线路 ${idx + 1}` }))
+      const balTpl = page.querySelector('#ed-bal-tpl')?.value || ''
+      const balUrl = page.querySelector('#ed-bal-url')?.value?.trim() || ''
+      const providerConfig = {
+        ...(state.editing?.providerConfig || {}),
+        endpoints,
+        balanceConfig: {
+          ...(state.editing?.providerConfig?.balanceConfig || {}),
+          templateId: balTpl,
+          customUrl: balUrl,
+        },
+      }
       if (!name) { toast(t('modelChannels.nameRequired'), 'warning'); return }
       if (!/^https?:\/\//i.test(baseUrl)) { toast(t('modelChannels.baseUrlRequired'), 'warning'); return }
       try {
@@ -555,9 +803,11 @@ function bindEvents(page, state) {
           apiKey,
           models,
           defaultModel,
+          providerConfig,
           enabled: true,
         })
         state.editing = null
+        state.speedResults = null
         toast(t('modelChannels.saved'), 'success')
         await loadAll(page, state)
       } catch (err) {

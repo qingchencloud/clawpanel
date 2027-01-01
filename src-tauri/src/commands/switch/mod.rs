@@ -8,18 +8,21 @@
 //! - `adapters`：17 大工具统一适配器（Coding CLI / AI IDE / 受管引擎）
 //! - `mcp` / `prompts` / `skills_hub`：跨工具 MCP 矩阵、全局 Prompts 预设与 Skills 中心仓
 
+pub mod accounts;
 pub mod adapters;
 pub mod catalog;
 pub mod db;
 pub mod deeplink;
 pub mod env_check;
 pub mod mcp;
+pub mod presets_net;
 pub mod prompts;
 pub mod router;
 pub mod sessions;
 pub mod skills_hub;
 pub mod snapshot;
 pub mod sync;
+pub mod terminal;
 
 use self::adapters::ApplyIntent;
 use serde_json::{json, Value};
@@ -650,4 +653,166 @@ pub async fn switch_webdav_pull(app: AppHandle) -> Result<Value, String> {
     let res = sync::webdav_pull().await?;
     refresh_tray_best_effort(&app);
     Ok(res)
+}
+
+// === Milestone 5: 厂商预设 / 模型拉取 / 多端点测速 / 余额查询 / 出站代理 / 终端 / Skills 仓库与 ZIP / 官方多账号中心 ===
+
+#[tauri::command]
+pub async fn switch_list_provider_presets() -> Result<Value, String> {
+    Ok(presets_net::provider_presets_doc())
+}
+
+#[tauri::command]
+pub async fn switch_fetch_provider_models(request: Value) -> Result<Value, String> {
+    presets_net::fetch_provider_models(&request).await
+}
+
+#[tauri::command]
+pub async fn switch_test_provider_endpoints(request: Value) -> Result<Value, String> {
+    presets_net::test_provider_endpoints(&request).await
+}
+
+#[tauri::command]
+pub async fn switch_query_provider_balance(
+    app: AppHandle,
+    request: Value,
+) -> Result<Value, String> {
+    let res = presets_net::query_provider_balance(&request).await?;
+    refresh_tray_best_effort(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn switch_get_outbound_proxy() -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    presets_net::get_outbound_proxy(&conn)
+}
+
+#[tauri::command]
+pub async fn switch_save_outbound_proxy(config: Value) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    presets_net::save_outbound_proxy(&conn, &config)
+}
+
+#[tauri::command]
+pub async fn switch_list_terminals() -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    terminal::list_terminals(&conn)
+}
+
+#[tauri::command]
+pub async fn switch_open_terminal(
+    terminal_id: Option<String>,
+    command: Option<String>,
+    cwd: Option<String>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    terminal::open_terminal(
+        &conn,
+        terminal_id.as_deref(),
+        command.as_deref(),
+        cwd.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub async fn switch_skills_list_repos() -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    skills_hub::list_skill_repos(&conn)
+}
+
+#[tauri::command]
+pub async fn switch_skills_save_repos(repos: Value) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    skills_hub::save_skill_repos(&conn, &repos)
+}
+
+#[tauri::command]
+pub async fn switch_skills_browse_repo(
+    owner: String,
+    repo: String,
+    branch: Option<String>,
+    subpath: Option<String>,
+) -> Result<Value, String> {
+    skills_hub::browse_skill_repo(
+        &owner,
+        &repo,
+        branch.as_deref().unwrap_or("main"),
+        subpath.as_deref().unwrap_or(""),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn switch_skills_install_repo_skill(
+    owner: String,
+    repo: String,
+    branch: Option<String>,
+    skill_dir: String,
+    enabled_apps: Option<Vec<String>>,
+) -> Result<Value, String> {
+    skills_hub::install_repo_skill(
+        &owner,
+        &repo,
+        branch.as_deref().unwrap_or("main"),
+        &skill_dir,
+        &enabled_apps.unwrap_or_default(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn switch_skills_install_zip(
+    filename: String,
+    zip_base64: String,
+    enabled_apps: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    skills_hub::install_zip_skills(
+        &conn,
+        &filename,
+        &zip_base64,
+        &enabled_apps.unwrap_or_default(),
+    )
+}
+
+#[tauri::command]
+pub async fn switch_accounts_list(service: Option<String>) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    accounts::list_accounts(&conn, service.as_deref())
+}
+
+#[tauri::command]
+pub async fn switch_accounts_capture(
+    service: String,
+    label: Option<String>,
+    notes: Option<String>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    accounts::capture_current_account(
+        &conn,
+        &service,
+        label.as_deref().unwrap_or(""),
+        notes.as_deref().unwrap_or(""),
+    )
+}
+
+#[tauri::command]
+pub async fn switch_accounts_save(account: Value) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    accounts::save_account(&conn, &account)
+}
+
+#[tauri::command]
+pub async fn switch_accounts_activate(app: AppHandle, id: String) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let res = accounts::activate_account(&conn, &id)?;
+    refresh_tray_best_effort(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn switch_accounts_delete(id: String) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    accounts::delete_account_in(&conn, &id)
 }

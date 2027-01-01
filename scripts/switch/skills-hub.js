@@ -9,7 +9,9 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { APP_CATALOG, findCatalogApp, resolveAppPaths } from './catalog.js'
+import { proxyAwareRequest } from './presets-net.js'
 
 const MANAGED_MARKER = '.clawpanel-managed.json'
 
@@ -309,4 +311,252 @@ export function deleteSkill(store, { slug, homeDir = os.homedir(), openclawDir =
   fs.rmSync(dir, { recursive: true, force: true })
   const deleted = store.deleteSkillRegistry(rec.slug)
   return { ok: true, deleted }
+}
+
+const DEFAULT_SKILL_REPOS = [
+  { id: 'anthropics-skills', name: 'Anthropic Official Skills', owner: 'anthropics', repo: 'skills', branch: 'main', subpath: 'skills' },
+  { id: 'vercel-agent-skills', name: 'Vercel Labs Agent Skills', owner: 'vercel-labs', repo: 'agent-skills', branch: 'main', subpath: 'skills' },
+  { id: 'baoyu-skills', name: 'Baoyu Skills（中文效率技能集）', owner: 'JimLiu', repo: 'baoyu-skills', branch: 'main', subpath: 'skills' },
+]
+
+export function listSkillRepos(store) {
+  const saved = store.getMetaJson('skill_repos')
+  const repos = Array.isArray(saved) && saved.length ? saved : DEFAULT_SKILL_REPOS
+  return { repos }
+}
+
+export function saveSkillRepos(store, repos) {
+  if (!Array.isArray(repos)) throw new Error('仓库列表必须是数组')
+  const cleaned = repos
+    .map(item => {
+      const owner = String(item?.owner || '').trim()
+      const repo = String(item?.repo || '').trim()
+      if (!owner || !repo) return null
+      return {
+        id: String(item?.id || `${owner}-${repo}`).trim().toLowerCase(),
+        name: String(item?.name || `${owner}/${repo}`).trim(),
+        owner,
+        repo,
+        branch: String(item?.branch || 'main').trim() || 'main',
+        subpath: String(item?.subpath || '').trim().replace(/^\/+|\/+$/g, ''),
+      }
+    })
+    .filter(Boolean)
+  store.setMetaJson('skill_repos', cleaned)
+  return { ok: true, repos: cleaned }
+}
+
+export async function browseSkillRepo(store, { owner, repo, branch = 'main', subpath = '' } = {}) {
+  const o = String(owner || '').trim()
+  const r = String(repo || '').trim()
+  const br = String(branch || 'main').trim() || 'main'
+  const sub = String(subpath || '').trim().replace(/^\/+|\/+$/g, '')
+  if (!o || !r) throw new Error('缺少 GitHub 仓库 owner 或 repo')
+
+  const url = `https://api.github.com/repos/${o}/${r}/git/trees/${br}?recursive=1`
+  const resp = await proxyAwareRequest(store, url, {
+    method: 'GET',
+    headers: { 'user-agent': 'ClawPanel-SwitchHub', accept: 'application/vnd.github+json' },
+    timeoutMs: 25000,
+  })
+  if (!resp.ok) throw new Error(`GitHub API 返回 HTTP ${resp.status}: ${resp.text.slice(0, 200)}`)
+  const doc = JSON.parse(resp.text)
+  const tree = Array.isArray(doc?.tree) ? doc.tree : []
+  const installed = new Set(store.listSkillRegistry().map(s => s.slug))
+
+  const skills = []
+  for (const entry of tree) {
+    if (entry?.type !== 'blob') continue
+    const p = String(entry.path || '')
+    if (!(p === 'SKILL.md' || p.endsWith('/SKILL.md'))) continue
+    if (sub && !p.startsWith(`${sub}/`) && p !== `${sub}/SKILL.md`) continue
+    const dir = p.endsWith('/SKILL.md') ? p.slice(0, -'/SKILL.md'.length) : ''
+    const nameCand = (dir.split('/').filter(Boolean).pop()) || r
+    let slug
+    try { slug = sanitizeSlug(nameCand) } catch { slug = nameCand }
+    skills.push({
+      slug,
+      name: nameCand,
+      skillDir: dir,
+      skillMdPath: p,
+      owner: o,
+      repo: r,
+      branch: br,
+      installed: installed.has(slug),
+    })
+  }
+  skills.sort((a, b) => a.slug.localeCompare(b.slug))
+  return { owner: o, repo: r, branch: br, count: skills.length, skills }
+}
+
+export async function installRepoSkill(
+  store,
+  { owner, repo, branch = 'main', skillDir = '', enabledApps = [], homeDir = os.homedir(), openclawDir = store.openclawDir } = {}
+) {
+  const o = String(owner || '').trim()
+  const r = String(repo || '').trim()
+  const br = String(branch || 'main').trim() || 'main'
+  const dirClean = String(skillDir || '').trim().replace(/^\/+|\/+$/g, '')
+  const slug = sanitizeSlug((dirClean.split('/').filter(Boolean).pop()) || r)
+
+  const treeUrl = `https://api.github.com/repos/${o}/${r}/git/trees/${br}?recursive=1`
+  const treeResp = await proxyAwareRequest(store, treeUrl, {
+    method: 'GET',
+    headers: { 'user-agent': 'ClawPanel-SwitchHub', accept: 'application/vnd.github+json' },
+    timeoutMs: 30000,
+  })
+  if (!treeResp.ok) throw new Error(`GitHub API 返回 HTTP ${treeResp.status}`)
+  const doc = JSON.parse(treeResp.text)
+  const prefix = dirClean ? `${dirClean}/` : ''
+  const files = []
+  for (const entry of (Array.isArray(doc?.tree) ? doc.tree : [])) {
+    if (entry?.type !== 'blob') continue
+    const p = String(entry.path || '')
+    const rel = prefix ? (p.startsWith(prefix) ? p.slice(prefix.length) : '') : p
+    if (!rel || rel.includes('..')) continue
+    files.push({ repoPath: p, rel })
+    if (files.length >= 64) break
+  }
+  if (!files.length) throw new Error('目标 Skill 目录中未找到可下载文件')
+
+  const destRoot = path.join(centralSkillsDir(openclawDir), slug)
+  fs.mkdirSync(destRoot, { recursive: true })
+  for (const f of files) {
+    const rawUrl = `https://raw.githubusercontent.com/${o}/${r}/${br}/${f.repoPath}`
+    const resp = await proxyAwareRequest(store, rawUrl, {
+      method: 'GET',
+      headers: { 'user-agent': 'ClawPanel-SwitchHub' },
+      timeoutMs: 30000,
+    })
+    if (!resp.ok) throw new Error(`下载 ${f.rel} 返回 HTTP ${resp.status}`)
+    const outPath = path.join(destRoot, f.rel)
+    fs.mkdirSync(path.dirname(outPath), { recursive: true })
+    fs.writeFileSync(outPath, resp.buffer)
+  }
+
+  const meta = parseSkillFrontmatter(destRoot, slug)
+  const rec = {
+    id: `sk-${slug}`,
+    slug,
+    name: meta.name,
+    description: meta.description,
+    sourceType: 'github',
+    sourceUrl: `https://github.com/${o}/${r}/tree/${br}/${dirClean}`,
+    storeRelPath: `skills/${slug}`,
+    enabledApps: [],
+    installMode: 'symlink',
+    updatedAt: new Date().toISOString(),
+  }
+  store.upsertSkillRegistry(rec)
+  if (Array.isArray(enabledApps) && enabledApps.length) {
+    return toggleSkillApps(store, { slug, enabledApps, homeDir, openclawDir })
+  }
+  return { ok: true, skill: rec, filesCount: files.length, warnings: [] }
+}
+
+/** 零外部依赖解析标准 ZIP 缓冲（支持 Stored=0 与 Deflate=8，严格校验路径穿越） */
+function extractZipEntries(buf) {
+  let eocdOffset = -1
+  const minOffset = Math.max(0, buf.length - 65557)
+  for (let i = buf.length - 22; i >= minOffset; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i
+      break
+    }
+  }
+  if (eocdOffset < 0) throw new Error('无效的 ZIP 压缩包（未找到目录尾）')
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10)
+  let offset = buf.readUInt32LE(eocdOffset + 16)
+  const entries = []
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (offset + 46 > buf.length || buf.readUInt32LE(offset) !== 0x02014b50) {
+      throw new Error('ZIP 中央目录格式损坏')
+    }
+    const method = buf.readUInt16LE(offset + 10)
+    const compSize = buf.readUInt32LE(offset + 20)
+    const nameLen = buf.readUInt16LE(offset + 28)
+    const extraLen = buf.readUInt16LE(offset + 30)
+    const commentLen = buf.readUInt16LE(offset + 32)
+    const localHeaderOffset = buf.readUInt32LE(offset + 42)
+    const name = buf.subarray(offset + 46, offset + 46 + nameLen).toString('utf8')
+    offset += 46 + nameLen + extraLen + commentLen
+
+    const norm = name.replace(/\\/g, '/')
+    if (norm.startsWith('/') || norm.split('/').includes('..') || /^[a-zA-Z]:/.test(norm)) {
+      throw new Error('ZIP 包含非法路径穿越条目，已拒绝导入')
+    }
+    if (norm.endsWith('/')) continue
+
+    if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      throw new Error('ZIP 本地文件头格式损坏')
+    }
+    const lhNameLen = buf.readUInt16LE(localHeaderOffset + 26)
+    const lhExtraLen = buf.readUInt16LE(localHeaderOffset + 28)
+    const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen
+    const slice = buf.subarray(dataStart, dataStart + compSize)
+    let data
+    if (method === 0) data = Buffer.from(slice)
+    else if (method === 8) data = zlib.inflateRawSync(slice)
+    else throw new Error(`不支持的 ZIP 压缩算法: ${method}`)
+    entries.push({ name: norm, data })
+  }
+  return entries
+}
+
+export function installZipSkills(
+  store,
+  { filename = 'skill.zip', zipBase64 = '', enabledApps = [], homeDir = os.homedir(), openclawDir = store.openclawDir } = {}
+) {
+  const rawB64 = String(zipBase64 || '').includes(',')
+    ? String(zipBase64).split(',')[1].trim()
+    : String(zipBase64 || '').trim()
+  const buf = Buffer.from(rawB64, 'base64')
+  if (!buf.length) throw new Error('ZIP 内容为空')
+  if (buf.length > 25 * 1024 * 1024) throw new Error('ZIP 技能包超过 25MB 安全上限')
+
+  const entries = extractZipEntries(buf)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-skill-zip-'))
+  try {
+    for (const e of entries) {
+      const outPath = path.join(tmpDir, e.name)
+      if (!path.resolve(outPath).startsWith(path.resolve(tmpDir))) {
+        throw new Error('ZIP 包含非法路径穿越条目，已拒绝导入')
+      }
+      fs.mkdirSync(path.dirname(outPath), { recursive: true })
+      fs.writeFileSync(outPath, e.data)
+    }
+
+    const skillDirs = []
+    const walk = (dir, depth) => {
+      if (depth <= 0) return
+      if (fs.existsSync(path.join(dir, 'SKILL.md'))) {
+        skillDirs.push(dir)
+        return
+      }
+      for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (d.isDirectory() && !d.name.startsWith('__MACOSX')) {
+          walk(path.join(dir, d.name), depth - 1)
+        }
+      }
+    }
+    walk(tmpDir, 4)
+    if (!skillDirs.length) throw new Error('压缩包中未发现包含 SKILL.md 的有效技能目录')
+
+    const fallbackSlug = path.basename(String(filename || 'zip-skill'), path.extname(String(filename || ''))) || 'zip-skill'
+    const installed = []
+    for (const sdir of skillDirs) {
+      const desiredSlug = sdir === tmpDir ? fallbackSlug : path.basename(sdir)
+      const res = scanImportSkill(store, { sourcePath: sdir, slug: desiredSlug, openclawDir })
+      if (Array.isArray(enabledApps) && enabledApps.length) {
+        const t = toggleSkillApps(store, { slug: res.skill.slug, enabledApps, homeDir, openclawDir })
+        installed.push(t.skill)
+      } else {
+        installed.push(res.skill)
+      }
+    }
+    return { ok: true, count: installed.length, skills: installed }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 }

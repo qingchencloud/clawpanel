@@ -164,6 +164,19 @@ CREATE TABLE IF NOT EXISTS model_pricing (
   cache_write_per_mtok REAL NOT NULL DEFAULT 1.0,
   updated_at TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS official_accounts (
+  id TEXT PRIMARY KEY,
+  service TEXT NOT NULL,
+  label TEXT NOT NULL,
+  handle TEXT NOT NULL DEFAULT '',
+  credential_path TEXT NOT NULL DEFAULT '',
+  snapshot_json TEXT NOT NULL DEFAULT '{}',
+  is_active INTEGER NOT NULL DEFAULT 0,
+  notes TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_official_accounts_service ON official_accounts(service, updated_at DESC);
 `
 
 let _sqliteModule = undefined
@@ -1165,6 +1178,83 @@ export class SwitchStore {
       currency: prefs.currency || 'USD',
       cnyRate: Number(prefs.cnyRate) || 7.25,
     }
+  }
+
+  listOfficialAccounts(service = '') {
+    const filter = String(service || '').trim()
+    const rows = this.db.prepare(
+      `SELECT id, service, label, handle, credential_path, snapshot_json, is_active, notes, updated_at
+       FROM official_accounts
+       WHERE (? = '' OR service = ?)
+       ORDER BY is_active DESC, updated_at DESC`
+    ).all(filter, filter)
+    return rows.map(r => ({
+      id: r.id,
+      service: r.service,
+      label: r.label,
+      handle: r.handle || '',
+      credentialPath: r.credential_path || '',
+      snapshotJson: safeJsonParse(r.snapshot_json, {}),
+      isActive: Boolean(r.is_active),
+      notes: r.notes || '',
+      updatedAt: r.updated_at || '',
+    }))
+  }
+
+  getOfficialAccount(id) {
+    const r = this.db.prepare(
+      `SELECT id, service, label, handle, credential_path, snapshot_json, is_active, notes, updated_at
+       FROM official_accounts WHERE id = ?`
+    ).get(String(id || '').trim())
+    if (!r) return null
+    return {
+      id: r.id,
+      service: r.service,
+      label: r.label,
+      handle: r.handle || '',
+      credentialPath: r.credential_path || '',
+      snapshotJson: safeJsonParse(r.snapshot_json, {}),
+      isActive: Boolean(r.is_active),
+      notes: r.notes || '',
+      updatedAt: r.updated_at || '',
+    }
+  }
+
+  upsertOfficialAccount(rec) {
+    this.db.prepare(
+      `INSERT INTO official_accounts (id, service, label, handle, credential_path, snapshot_json, is_active, notes, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         service = excluded.service,
+         label = excluded.label,
+         handle = excluded.handle,
+         credential_path = excluded.credential_path,
+         snapshot_json = excluded.snapshot_json,
+         is_active = excluded.is_active,
+         notes = excluded.notes,
+         updated_at = excluded.updated_at`
+    ).run(
+      rec.id,
+      rec.service,
+      rec.label,
+      rec.handle || '',
+      rec.credentialPath || '',
+      JSON.stringify(rec.snapshotJson || {}),
+      rec.isActive ? 1 : 0,
+      rec.notes || '',
+      rec.updatedAt || new Date().toISOString()
+    )
+  }
+
+  setActiveOfficialAccount(service, activeId) {
+    this.db.prepare(
+      `UPDATE official_accounts SET is_active = CASE WHEN id = ? THEN 1 ELSE 0 END, updated_at = ? WHERE service = ?`
+    ).run(activeId, new Date().toISOString(), service)
+  }
+
+  deleteOfficialAccount(id) {
+    const info = this.db.prepare('DELETE FROM official_accounts WHERE id = ?').run(String(id || '').trim())
+    return Number(info.changes || 0) > 0
   }
 }
 

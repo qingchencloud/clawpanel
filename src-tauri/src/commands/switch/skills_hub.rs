@@ -639,3 +639,444 @@ pub fn delete_skill(conn: &Connection, slug: &str) -> Result<Value, String> {
         &crate::commands::openclaw_dir(),
     )
 }
+
+fn default_skill_repos() -> Value {
+    json!([
+        {
+            "id": "anthropics-skills",
+            "name": "Anthropic Official Skills",
+            "owner": "anthropics",
+            "repo": "skills",
+            "branch": "main",
+            "subpath": "skills"
+        },
+        {
+            "id": "vercel-agent-skills",
+            "name": "Vercel Labs Agent Skills",
+            "owner": "vercel-labs",
+            "repo": "agent-skills",
+            "branch": "main",
+            "subpath": "skills"
+        },
+        {
+            "id": "baoyu-skills",
+            "name": "Baoyu Skills（中文效率技能集）",
+            "owner": "JimLiu",
+            "repo": "baoyu-skills",
+            "branch": "main",
+            "subpath": "skills"
+        }
+    ])
+}
+
+pub fn list_skill_repos(conn: &Connection) -> Result<Value, String> {
+    let repos = super::db::get_meta_json_conn(conn, "skill_repos")?
+        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        .unwrap_or_else(default_skill_repos);
+    Ok(json!({ "repos": repos }))
+}
+
+pub fn save_skill_repos(conn: &Connection, repos: &Value) -> Result<Value, String> {
+    let arr = repos
+        .as_array()
+        .ok_or_else(|| "仓库列表必须是数组".to_string())?;
+    let mut cleaned = Vec::new();
+    for item in arr {
+        let owner = item
+            .get("owner")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let repo = item
+            .get("repo")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if owner.is_empty() || repo.is_empty() {
+            continue;
+        }
+        let branch = item
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main");
+        let subpath = item
+            .get("subpath")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .trim_matches('/');
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{owner}/{repo}"));
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{owner}-{repo}").to_ascii_lowercase());
+        cleaned.push(json!({
+            "id": id,
+            "name": name,
+            "owner": owner,
+            "repo": repo,
+            "branch": branch,
+            "subpath": subpath,
+        }));
+    }
+    let val = Value::Array(cleaned);
+    super::db::set_meta_json_conn(conn, "skill_repos", &val)?;
+    Ok(json!({ "ok": true, "repos": val }))
+}
+
+/// 浏览 GitHub 仓库中所有包含 `SKILL.md` 的技能目录（遵循全局出站代理）
+pub async fn browse_skill_repo(
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    subpath: &str,
+) -> Result<Value, String> {
+    let owner = owner.trim();
+    let repo = repo.trim();
+    let branch = if branch.trim().is_empty() {
+        "main"
+    } else {
+        branch.trim()
+    };
+    let sub = subpath.trim().trim_matches('/');
+    if owner.is_empty() || repo.is_empty() {
+        return Err("缺少 GitHub 仓库 owner 或 repo".into());
+    }
+    let client = {
+        let conn = super::db::open_default_db()?;
+        super::db::build_http_client_with_proxy(&conn, 25)?
+    };
+    let tree_url =
+        format!("https://api.github.com/repos/{owner}/{repo}/git/trees/{branch}?recursive=1");
+    let resp = client
+        .get(&tree_url)
+        .header("user-agent", "ClawPanel-SwitchHub")
+        .header("accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("访问 GitHub 仓库失败: {e}"))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    if status >= 400 {
+        let preview: String = text.chars().take(200).collect();
+        return Err(format!("GitHub API 返回 HTTP {status}: {preview}"));
+    }
+    let doc: Value = serde_json::from_str(&text).map_err(|e| format!("解析仓库目录失败: {e}"))?;
+    let tree = doc
+        .get("tree")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let installed_slugs: std::collections::HashSet<String> = {
+        let conn = super::db::open_default_db()?;
+        list_skill_registry_conn(&conn)?
+            .into_iter()
+            .map(|r| r.slug)
+            .collect()
+    };
+    let mut skills = Vec::new();
+    for entry in &tree {
+        if entry.get("type").and_then(Value::as_str) != Some("blob") {
+            continue;
+        }
+        let path = entry.get("path").and_then(Value::as_str).unwrap_or("");
+        if !(path == "SKILL.md" || path.ends_with("/SKILL.md")) {
+            continue;
+        }
+        if !sub.is_empty()
+            && !path.starts_with(&format!("{sub}/"))
+            && path != format!("{sub}/SKILL.md")
+        {
+            continue;
+        }
+        let dir = path.strip_suffix("/SKILL.md").unwrap_or("");
+        let slug_candidate = dir
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(repo);
+        let slug = sanitize_slug(slug_candidate).unwrap_or_else(|_| slug_candidate.to_string());
+        skills.push(json!({
+            "slug": slug,
+            "name": slug_candidate,
+            "skillDir": dir,
+            "skillMdPath": path,
+            "owner": owner,
+            "repo": repo,
+            "branch": branch,
+            "installed": installed_slugs.contains(&slug),
+        }));
+    }
+    skills.sort_by(|a, b| {
+        a["slug"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["slug"].as_str().unwrap_or(""))
+    });
+    Ok(json!({
+        "owner": owner,
+        "repo": repo,
+        "branch": branch,
+        "count": skills.len(),
+        "skills": skills,
+    }))
+}
+
+/// 从 GitHub 仓库一键下载指定 Skill 目录到中心仓并注册
+pub async fn install_repo_skill(
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    skill_dir: &str,
+    enabled_apps: &[String],
+) -> Result<Value, String> {
+    let owner = owner.trim();
+    let repo = repo.trim();
+    let branch = if branch.trim().is_empty() {
+        "main"
+    } else {
+        branch.trim()
+    };
+    let dir_clean = skill_dir.trim().trim_matches('/');
+    let slug_raw = dir_clean
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(repo);
+    let slug = sanitize_slug(slug_raw)?;
+
+    let client = {
+        let conn = super::db::open_default_db()?;
+        super::db::build_http_client_with_proxy(&conn, 30)?
+    };
+    let tree_url =
+        format!("https://api.github.com/repos/{owner}/{repo}/git/trees/{branch}?recursive=1");
+    let resp = client
+        .get(&tree_url)
+        .header("user-agent", "ClawPanel-SwitchHub")
+        .header("accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("拉取仓库文件树失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API 返回 HTTP {}", resp.status().as_u16()));
+    }
+    let doc: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析文件树 JSON 失败: {e}"))?;
+    let prefix = if dir_clean.is_empty() {
+        String::new()
+    } else {
+        format!("{dir_clean}/")
+    };
+    let mut files: Vec<(String, String)> = Vec::new();
+    if let Some(tree) = doc.get("tree").and_then(Value::as_array) {
+        for entry in tree {
+            if entry.get("type").and_then(Value::as_str) != Some("blob") {
+                continue;
+            }
+            let p = entry.get("path").and_then(Value::as_str).unwrap_or("");
+            let rel = if prefix.is_empty() {
+                p
+            } else if let Some(r) = p.strip_prefix(&prefix) {
+                r
+            } else {
+                continue;
+            };
+            if rel.is_empty() || rel.contains("..") {
+                continue;
+            }
+            files.push((p.to_string(), rel.to_string()));
+            if files.len() >= 64 {
+                break;
+            }
+        }
+    }
+    if files.is_empty() {
+        return Err("目标 Skill 目录中未找到可下载文件".into());
+    }
+
+    let openclaw_dir = crate::commands::openclaw_dir();
+    let home_dir = default_home_dir();
+    let dest_root = central_skills_dir(&openclaw_dir).join(&slug);
+    std::fs::create_dir_all(&dest_root).map_err(|e| format!("创建 Skill 目录失败: {e}"))?;
+
+    for (repo_path, rel) in &files {
+        let raw_url =
+            format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{repo_path}");
+        let r = client
+            .get(&raw_url)
+            .header("user-agent", "ClawPanel-SwitchHub")
+            .send()
+            .await
+            .map_err(|e| format!("下载 {rel} 失败: {e}"))?;
+        if !r.status().is_success() {
+            return Err(format!("下载 {rel} 返回 HTTP {}", r.status().as_u16()));
+        }
+        let bytes = r.bytes().await.map_err(|e| e.to_string())?;
+        let out_path = dest_root.join(rel);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&out_path, &bytes).map_err(|e| e.to_string())?;
+    }
+
+    let (name, description) = parse_skill_frontmatter(&dest_root, &slug);
+    let rec = SkillRegistryRecord {
+        id: format!("sk-{slug}"),
+        slug: slug.clone(),
+        name,
+        description,
+        source_type: "github".into(),
+        source_url: format!("https://github.com/{owner}/{repo}/tree/{branch}/{dir_clean}"),
+        store_rel_path: format!("skills/{slug}"),
+        enabled_apps: Vec::new(),
+        install_mode: "symlink".into(),
+        updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    };
+    let conn = super::db::open_default_db()?;
+    upsert_skill_registry_conn(&conn, &rec)?;
+    if !enabled_apps.is_empty() {
+        return toggle_skill_apps_in(&conn, &slug, enabled_apps, &home_dir, &openclaw_dir);
+    }
+    Ok(json!({
+        "ok": true,
+        "skill": rec,
+        "filesCount": files.len(),
+        "warnings": [],
+    }))
+}
+
+/// 从本地 `.zip` 压缩包（base64）安全导入 Skill（严格防范 Zip-Slip 路径穿越，递归识别 SKILL.md）
+pub fn install_zip_skills_in(
+    conn: &Connection,
+    filename: &str,
+    zip_base64: &str,
+    enabled_apps: &[String],
+    home_dir: &Path,
+    openclaw_dir: &Path,
+) -> Result<Value, String> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+
+    let raw_b64 = zip_base64
+        .split_once(',')
+        .map(|(_, r)| r)
+        .unwrap_or(zip_base64)
+        .trim();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw_b64)
+        .map_err(|e| format!("ZIP Base64 解码失败: {e}"))?;
+    if bytes.len() > 25 * 1024 * 1024 {
+        return Err("ZIP 技能包超过 25MB 安全上限".into());
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "clawpanel-skill-zip-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_millis()
+    ));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("无效的 ZIP 压缩包: {e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err("ZIP 包含非法路径穿越条目，已拒绝导入".into());
+        };
+        let out_path = tmp_dir.join(&rel_path);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(p) = out_path.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+            std::fs::write(&out_path, buf).map_err(|e| e.to_string())?;
+        }
+    }
+
+    // 递归查找所有包含 SKILL.md 的目录
+    let mut skill_dirs = Vec::new();
+    fn find_skill_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth == 0 {
+            return;
+        }
+        if dir.join("SKILL.md").is_file() {
+            out.push(dir.to_path_buf());
+            return;
+        }
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() && !e.file_name().to_string_lossy().starts_with("__MACOSX") {
+                    find_skill_dirs(&p, depth - 1, out);
+                }
+            }
+        }
+    }
+    find_skill_dirs(&tmp_dir, 4, &mut skill_dirs);
+    if skill_dirs.is_empty() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err("压缩包中未发现包含 SKILL.md 的有效技能目录".into());
+    }
+
+    let fallback_slug = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("zip-skill");
+    let mut installed = Vec::new();
+    for sdir in skill_dirs {
+        let desired = if sdir == tmp_dir {
+            Some(fallback_slug)
+        } else {
+            sdir.file_name().and_then(|s| s.to_str())
+        };
+        let res = scan_import_skill_in(conn, &sdir, desired, home_dir, openclaw_dir)?;
+        let slug = res["skill"]["slug"].as_str().unwrap_or("").to_string();
+        if !enabled_apps.is_empty() && !slug.is_empty() {
+            let toggled = toggle_skill_apps_in(conn, &slug, enabled_apps, home_dir, openclaw_dir)?;
+            installed.push(toggled["skill"].clone());
+        } else {
+            installed.push(res["skill"].clone());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(json!({
+        "ok": true,
+        "count": installed.len(),
+        "skills": installed,
+    }))
+}
+
+pub fn install_zip_skills(
+    conn: &Connection,
+    filename: &str,
+    zip_base64: &str,
+    enabled_apps: &[String],
+) -> Result<Value, String> {
+    install_zip_skills_in(
+        conn,
+        filename,
+        zip_base64,
+        enabled_apps,
+        &default_home_dir(),
+        &crate::commands::openclaw_dir(),
+    )
+}

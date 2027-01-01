@@ -606,6 +606,54 @@ export const api = {
     invalidate()
     return invoke('switch_webdav_pull')
   },
+  // Milestone 5: 厂商预设 / 拉取模型 / 多端点测速 / 余额查询 / 出站代理 / 终端 / Skills 仓库与 ZIP / 官方多账号中心
+  switchListProviderPresets: () => cachedInvoke('switch_list_provider_presets', {}, 60000),
+  switchFetchProviderModels: (request) => invoke('switch_fetch_provider_models', { request }),
+  switchTestProviderEndpoints: (request) => invoke('switch_test_provider_endpoints', { request }),
+  switchQueryProviderBalance: (request) => {
+    invalidate('switch_providers_list')
+    return invoke('switch_query_provider_balance', { request })
+  },
+  switchGetOutboundProxy: () => cachedInvoke('switch_get_outbound_proxy', {}, 5000),
+  switchSaveOutboundProxy: (config) => {
+    invalidate('switch_get_outbound_proxy')
+    return invoke('switch_save_outbound_proxy', { config })
+  },
+  switchListTerminals: () => cachedInvoke('switch_list_terminals', {}, 30000),
+  switchOpenTerminal: ({ terminalId = '', command = '', cwd = '' } = {}) =>
+    invoke('switch_open_terminal', { terminalId: terminalId || null, command: command || null, cwd: cwd || null }),
+  switchSkillsListRepos: () => cachedInvoke('switch_skills_list_repos', {}, 10000),
+  switchSkillsSaveRepos: (repos) => {
+    invalidate('switch_skills_list_repos')
+    return invoke('switch_skills_save_repos', { repos })
+  },
+  switchSkillsBrowseRepo: ({ owner, repo, branch = 'main', subpath = '' }) =>
+    invoke('switch_skills_browse_repo', { owner, repo, branch, subpath }),
+  switchSkillsInstallRepoSkill: ({ owner, repo, branch = 'main', skillDir, enabledApps = [] }) => {
+    invalidate('switch_skills_list', 'switch_apps_status')
+    return invoke('switch_skills_install_repo_skill', { owner, repo, branch, skillDir, enabledApps })
+  },
+  switchSkillsInstallZip: ({ filename, zipBase64, enabledApps = [] }) => {
+    invalidate('switch_skills_list', 'switch_apps_status')
+    return invoke('switch_skills_install_zip', { filename, zipBase64, enabledApps })
+  },
+  switchAccountsList: (service = '') => cachedInvoke('switch_accounts_list', { service: service || null }, 3000),
+  switchAccountsCapture: ({ service, label = '', notes = '' }) => {
+    invalidate('switch_accounts_list')
+    return invoke('switch_accounts_capture', { service, label: label || null, notes: notes || null })
+  },
+  switchAccountsSave: (account) => {
+    invalidate('switch_accounts_list')
+    return invoke('switch_accounts_save', { account })
+  },
+  switchAccountsActivate: (id) => {
+    invalidate('switch_accounts_list', 'switch_snapshots_list', 'switch_apps_status')
+    return invoke('switch_accounts_activate', { id })
+  },
+  switchAccountsDelete: (id) => {
+    invalidate('switch_accounts_list')
+    return invoke('switch_accounts_delete', { id })
+  },
 
   // DeepSeek Harness（回环服务；Web 与 Tauri 使用同名后端命令）
   // 官方模型：作为普通 provider 一键接入引擎配置（凭据仍由本机代理托管）

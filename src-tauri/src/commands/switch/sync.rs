@@ -390,18 +390,15 @@ fn webdav_target_url(cfg: &Value) -> Result<(String, String, String, String), St
 }
 
 pub async fn webdav_push() -> Result<Value, String> {
-    let (full_url, user, pass, body_str) = {
+    let (full_url, user, pass, body_str, client) = {
         let conn = super::db::open_default_db()?;
         let cfg = get_meta_json_conn(&conn, WEBDAV_META_KEY)?.unwrap_or_else(|| json!({}));
         let (full, u, p, enc) = webdav_target_url(&cfg)?;
         let bundle = export_bundle_in(&conn, &enc, false)?;
         let body = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
-        (full, u, p, body)
+        let cli = super::db::build_http_client_with_proxy(&conn, 20)?;
+        (full, u, p, body, cli)
     };
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
     let mut req = client
         .put(&full_url)
         .header("Content-Type", "application/json; charset=utf-8")
@@ -427,15 +424,13 @@ pub async fn webdav_push() -> Result<Value, String> {
 }
 
 pub async fn webdav_pull() -> Result<Value, String> {
-    let (full_url, user, pass, enc) = {
+    let (full_url, user, pass, enc, client) = {
         let conn = super::db::open_default_db()?;
         let cfg = get_meta_json_conn(&conn, WEBDAV_META_KEY)?.unwrap_or_else(|| json!({}));
-        webdav_target_url(&cfg)?
+        let (full, u, p, e) = webdav_target_url(&cfg)?;
+        let cli = super::db::build_http_client_with_proxy(&conn, 20)?;
+        (full, u, p, e, cli)
     };
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
     let mut req = client.get(&full_url);
     if !user.is_empty() || !pass.is_empty() {
         req = req.basic_auth(user, Some(pass));

@@ -352,6 +352,21 @@ export function resolveAppPaths(
       const mcpFile = path.join(dir, 'mcp.json')
       return { configDir: dir, primaryConfig: mcpFile, mcpFile, promptFile: path.join(dir, 'GROK.md'), skillsDir: null, extraSkillsDirs: [] }
     }
+    case 'oh-my-pi': {
+      const dir = custom || path.join(homeDir, '.omp')
+      const modelsJson = path.join(dir, 'models.json')
+      return { configDir: dir, modelsJson, primaryConfig: modelsJson, mcpFile: path.join(dir, 'mcp.json'), promptFile: path.join(dir, 'AGENTS.md'), skillsDir: path.join(dir, 'skills'), extraSkillsDirs: [] }
+    }
+    case 'zcode': {
+      const dir = custom || path.join(homeDir, '.zcode')
+      const settings = path.join(dir, 'settings.json')
+      return { configDir: dir, settings, primaryConfig: settings, mcpFile: path.join(dir, 'mcp.json'), promptFile: path.join(dir, 'AGENTS.md'), skillsDir: path.join(dir, 'skills'), extraSkillsDirs: [] }
+    }
+    case 'step-code': {
+      const dir = custom || path.join(homeDir, '.step-code')
+      const settings = path.join(dir, 'settings.json')
+      return { configDir: dir, settings, primaryConfig: settings, mcpFile: path.join(dir, 'mcp.json'), promptFile: path.join(dir, 'AGENTS.md'), skillsDir: path.join(dir, 'skills'), extraSkillsDirs: [] }
+    }
     default:
       throw new Error(`未知工具: ${appId}`)
   }

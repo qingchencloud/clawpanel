@@ -7,6 +7,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { apiKeyMask, isKeepSentinel, normalizeProviderInput } from './db.js'
+import { proxyAwareRequest } from './presets-net.js'
 
 const BUNDLE_FORMAT = 'clawpanel-switch-bundle-v1'
 const PBKDF2_ITERS = 100_000
@@ -191,10 +192,11 @@ export async function webdavPush(store) {
   if (!cfg.url) throw new Error('请先配置 WebDAV 服务器地址')
   const fullUrl = `${cfg.url.replace(/\/+$/, '')}/${(cfg.remotePath || 'clawpanel-switch-bundle.json').replace(/^\/+/, '')}`
   const bundle = exportBundle(store, { passphrase: cfg.encryptPassphrase || '', includeSecrets: false })
-  const resp = await fetch(fullUrl, {
+  const resp = await proxyAwareRequest(store, fullUrl, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json; charset=utf-8', ...webdavAuthHeaders(cfg) },
     body: JSON.stringify(bundle, null, 2),
+    timeoutMs: 20000,
   })
   if (!resp.ok) throw new Error(`WebDAV 推送失败 (HTTP ${resp.status})`)
   const syncedAt = new Date().toISOString()
@@ -206,9 +208,13 @@ export async function webdavPull(store) {
   const cfg = store.getMetaJson(WEBDAV_META_KEY) || {}
   if (!cfg.url) throw new Error('请先配置 WebDAV 服务器地址')
   const fullUrl = `${cfg.url.replace(/\/+$/, '')}/${(cfg.remotePath || 'clawpanel-switch-bundle.json').replace(/^\/+/, '')}`
-  const resp = await fetch(fullUrl, { method: 'GET', headers: webdavAuthHeaders(cfg) })
+  const resp = await proxyAwareRequest(store, fullUrl, {
+    method: 'GET',
+    headers: webdavAuthHeaders(cfg),
+    timeoutMs: 20000,
+  })
   if (!resp.ok) throw new Error(`WebDAV 拉取失败 (HTTP ${resp.status})`)
-  const text = await resp.text()
+  const text = resp.text
   const res = importBundle(store, { bundleText: text, passphrase: cfg.encryptPassphrase || '' })
   const syncedAt = new Date().toISOString()
   store.setMetaJson(WEBDAV_META_KEY, { ...cfg, lastSyncAt: syncedAt })

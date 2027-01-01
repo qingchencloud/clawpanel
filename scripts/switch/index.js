@@ -25,6 +25,11 @@ import {
   toggleSkillApps,
   installSkill,
   deleteSkill,
+  listSkillRepos,
+  saveSkillRepos,
+  browseSkillRepo,
+  installRepoSkill,
+  installZipSkills,
 } from './skills-hub.js'
 import { normalizeRectifierConfig } from './rectifier.js'
 import { scanEnvConflicts, commentShellEnvLine } from './env-check.js'
@@ -38,6 +43,22 @@ import {
   webdavPush,
   webdavPull,
 } from './sync.js'
+import {
+  providerPresetsDoc,
+  fetchProviderModels,
+  testProviderEndpoints,
+  queryProviderBalance,
+  getOutboundProxy,
+  saveOutboundProxy,
+} from './presets-net.js'
+import { listTerminals, openTerminal } from './terminal.js'
+import {
+  listAccounts,
+  captureCurrentAccount,
+  saveAccount,
+  activateAccount,
+  deleteAccount,
+} from './accounts.js'
 import { restoreSnapshot } from './snapshot.js'
 
 export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
@@ -485,6 +506,96 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
     async switch_webdav_pull() {
       const { store } = await ensureReady()
       return webdavPull(store)
+    },
+
+    // === Milestone 5 ===
+    async switch_list_provider_presets() {
+      return providerPresetsDoc()
+    },
+
+    async switch_fetch_provider_models({ request } = {}) {
+      const { store } = await ensureReady()
+      return fetchProviderModels(store, request || {})
+    },
+
+    async switch_test_provider_endpoints({ request } = {}) {
+      const { store } = await ensureReady()
+      return testProviderEndpoints(store, request || {})
+    },
+
+    async switch_query_provider_balance({ request } = {}) {
+      const { store } = await ensureReady()
+      return queryProviderBalance(store, request || {})
+    },
+
+    async switch_get_outbound_proxy() {
+      const { store } = await ensureReady()
+      return getOutboundProxy(store)
+    },
+
+    async switch_save_outbound_proxy({ config } = {}) {
+      const { store } = await ensureReady()
+      return saveOutboundProxy(store, config || {})
+    },
+
+    async switch_list_terminals() {
+      const { store } = await ensureReady()
+      return listTerminals(store)
+    },
+
+    async switch_open_terminal({ terminalId = '', command = '', cwd = '' } = {}) {
+      const { store } = await ensureReady()
+      return openTerminal(store, { terminalId, command, cwd })
+    },
+
+    async switch_skills_list_repos() {
+      const { store } = await ensureReady()
+      return listSkillRepos(store)
+    },
+
+    async switch_skills_save_repos({ repos } = {}) {
+      const { store } = await ensureReady()
+      return saveSkillRepos(store, repos)
+    },
+
+    async switch_skills_browse_repo({ owner, repo, branch = 'main', subpath = '' } = {}) {
+      const { store } = await ensureReady()
+      return browseSkillRepo(store, { owner, repo, branch, subpath })
+    },
+
+    async switch_skills_install_repo_skill({ owner, repo, branch = 'main', skillDir = '', enabledApps = [] } = {}) {
+      const { store } = await ensureReady()
+      return installRepoSkill(store, { owner, repo, branch, skillDir, enabledApps })
+    },
+
+    async switch_skills_install_zip({ filename = 'skill.zip', zipBase64 = '', enabledApps = [] } = {}) {
+      const { store } = await ensureReady()
+      return installZipSkills(store, { filename, zipBase64, enabledApps })
+    },
+
+    async switch_accounts_list({ service = '' } = {}) {
+      const { store } = await ensureReady()
+      return listAccounts(store, { service })
+    },
+
+    async switch_accounts_capture({ service, label = '', notes = '' } = {}) {
+      const { store } = await ensureReady()
+      return captureCurrentAccount(store, { service, label, notes })
+    },
+
+    async switch_accounts_save({ account } = {}) {
+      const { store } = await ensureReady()
+      return saveAccount(store, account || {})
+    },
+
+    async switch_accounts_activate({ id } = {}) {
+      const { store } = await ensureReady()
+      return activateAccount(store, { id })
+    },
+
+    async switch_accounts_delete({ id } = {}) {
+      const { store } = await ensureReady()
+      return deleteAccount(store, { id })
     },
   }
 

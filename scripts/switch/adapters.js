@@ -252,7 +252,7 @@ export function detectAllApps(store, opts = {}) {
       const yaml = readTextOrEmpty(paths.configYaml)
       detectedBaseUrl = readYamlSimpleValue(yaml, 'custom_provider', 'base_url')
       detectedModel = readYamlSimpleValue(yaml, 'custom_provider', 'model')
-    } else if (meta.id === 'qoder-cli') {
+    } else if (['qoder-cli', 'zcode', 'step-code'].includes(meta.id)) {
       configExists = fs.existsSync(paths.settings) || fs.existsSync(paths.configDir)
       const cfg = readJsonOrEmpty(paths.settings)
       detectedBaseUrl = String(cfg?.baseUrl || cfg?.provider?.baseUrl || '')
@@ -297,9 +297,9 @@ export function detectAllApps(store, opts = {}) {
     } else if (meta.id === 'deepseek-harness') {
       if (fs.existsSync(path.join(paths.managedRoot, 'runtime'))) installed = true
       configExists = installed
-    } else if (meta.id === 'pi') {
-      configExists = fs.existsSync(paths.modelsJson)
-      if (fs.existsSync(path.join(paths.managedRoot, 'runtime')) || configExists) installed = true
+    } else if (meta.id === 'pi' || meta.id === 'oh-my-pi') {
+      configExists = fs.existsSync(paths.modelsJson) || fs.existsSync(paths.configDir)
+      if ((paths.managedRoot && fs.existsSync(path.join(paths.managedRoot, 'runtime'))) || configExists) installed = true
     }
 
     if (detectedBaseUrl.includes(`127.0.0.1:${routerSettings.port}/app/${meta.id}`)) {
@@ -350,7 +350,10 @@ export function detectAllApps(store, opts = {}) {
 /** 计划写入目标工具的精准文件变更（Dry-run，零磁盘副作用） */
 export function planAppApply(store, intent, opts = {}) {
   const appId = String(intent?.appId || '').trim()
-  const routeMode = intent?.routeMode === 'router' ? 'router' : 'direct'
+  const routeMode = intent?.routeMode === 'router'
+    ? 'router'
+    : (intent?.routeMode === 'aggregate' ? 'aggregate' : 'direct')
+  const usesRouter = routeMode === 'router' || routeMode === 'aggregate'
   const providerId = String(intent?.providerId || '').trim()
   const tierModels = intent?.tierModels && typeof intent.tierModels === 'object' ? intent.tierModels : {}
   const homeDir = opts.homeDir || os.homedir()
@@ -385,7 +388,7 @@ export function planAppApply(store, intent, opts = {}) {
     const before = readTextOrEmpty(paths.settings)
     const doc = readJsonOrEmpty(paths.settings)
     const env = doc.env && typeof doc.env === 'object' && !Array.isArray(doc.env) ? { ...doc.env } : {}
-    if (routeMode === 'router') {
+    if (usesRouter) {
       env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${activePort}/app/claude-code`
       env.ANTHROPIC_AUTH_TOKEN = router.token
     } else {
@@ -400,14 +403,14 @@ export function planAppApply(store, intent, opts = {}) {
     if (tierModels.sonnet) env.ANTHROPIC_DEFAULT_SONNET_MODEL = String(tierModels.sonnet)
     if (tierModels.opus) env.ANTHROPIC_DEFAULT_OPUS_MODEL = String(tierModels.opus)
     const nextDoc = { ...doc, env }
-    pushFile(paths.settings, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 Claude Code ${routeMode === 'router' ? '本地路由' : '直连'}配置`)
+    pushFile(paths.settings, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 Claude Code ${usesRouter ? '本地路由' : '直连'}配置`)
   } else if (appId === 'codex' || appId === 'chatgpt') {
     const beforeToml = readTextOrEmpty(paths.configToml)
-    const providerKey = routeMode === 'router' ? 'clawpanel' : slugifyProvider(provider)
-    const baseUrl = routeMode === 'router'
+    const providerKey = usesRouter ? 'clawpanel' : slugifyProvider(provider)
+    const baseUrl = usesRouter
       ? `http://127.0.0.1:${activePort}/app/${appId}/v1`
       : provider.baseUrl
-    const wireApi = routeMode === 'router' || provider.protocol === 'openai-responses' ? 'responses' : 'chat'
+    const wireApi = usesRouter || provider.protocol === 'openai-responses' ? 'responses' : 'chat'
     const nextToml = patchTomlDocument(beforeToml, {
       root: {
         model_provider: providerKey,
@@ -415,7 +418,7 @@ export function planAppApply(store, intent, opts = {}) {
       },
       sections: {
         [`model_providers.${providerKey}`]: {
-          name: routeMode === 'router' ? 'ClawPanel Smart Router' : provider.name,
+          name: usesRouter ? 'ClawPanel Smart Router' : provider.name,
           base_url: baseUrl,
           wire_api: wireApi,
           requires_openai_auth: true,
@@ -435,16 +438,16 @@ export function planAppApply(store, intent, opts = {}) {
     const authDoc = readJsonOrEmpty(paths.authJson)
     const nextAuth = {
       ...authDoc,
-      OPENAI_API_KEY: routeMode === 'router' ? router.token : provider.apiKey,
+      OPENAI_API_KEY: usesRouter ? router.token : provider.apiKey,
     }
     pushFile(paths.authJson, beforeAuth, JSON.stringify(nextAuth, null, 2) + '\n', '更新 Codex auth.json 鉴权密钥（保留其他字段）')
   } else if (appId === 'gemini-cli') {
     const beforeEnv = readTextOrEmpty(paths.envFile)
     const nextEnv = patchEnvFile(beforeEnv, {
-      GOOGLE_GEMINI_BASE_URL: routeMode === 'router'
+      GOOGLE_GEMINI_BASE_URL: usesRouter
         ? `http://127.0.0.1:${activePort}/app/gemini-cli`
         : provider.baseUrl,
-      GEMINI_API_KEY: routeMode === 'router' ? router.token : provider.apiKey,
+      GEMINI_API_KEY: usesRouter ? router.token : provider.apiKey,
       ...(modelId ? { GEMINI_MODEL: modelId } : {}),
     })
     pushFile(paths.envFile, beforeEnv, nextEnv, '精准更新 Gemini CLI .env')
@@ -465,10 +468,10 @@ export function planAppApply(store, intent, opts = {}) {
   } else if (appId === 'qwen-code') {
     const beforeEnv = readTextOrEmpty(paths.envFile)
     const nextEnv = patchEnvFile(beforeEnv, {
-      OPENAI_BASE_URL: routeMode === 'router'
+      OPENAI_BASE_URL: usesRouter
         ? `http://127.0.0.1:${activePort}/app/qwen-code/v1`
         : provider.baseUrl,
-      OPENAI_API_KEY: routeMode === 'router' ? router.token : provider.apiKey,
+      OPENAI_API_KEY: usesRouter ? router.token : provider.apiKey,
       ...(modelId ? { OPENAI_MODEL: modelId } : {}),
     })
     pushFile(paths.envFile, beforeEnv, nextEnv, '精准更新 Qwen Code .env')
@@ -489,11 +492,11 @@ export function planAppApply(store, intent, opts = {}) {
     pushFile(paths.settings, beforeSettings, JSON.stringify(nextSettings, null, 2) + '\n', '更新 Qwen Code settings.json 认证与默认模型')
   } else if (appId === 'kimi-code') {
     const beforeToml = readTextOrEmpty(paths.configToml)
-    const providerKey = routeMode === 'router' ? 'clawpanel' : slugifyProvider(provider)
-    const baseUrl = routeMode === 'router'
+    const providerKey = usesRouter ? 'clawpanel' : slugifyProvider(provider)
+    const baseUrl = usesRouter
       ? `http://127.0.0.1:${activePort}/app/kimi-code/v1`
       : provider.baseUrl
-    const apiKey = routeMode === 'router' ? router.token : provider.apiKey
+    const apiKey = usesRouter ? router.token : provider.apiKey
     const effectiveModel = modelId || 'kimi-k2'
     const nextToml = patchTomlDocument(beforeToml, {
       root: { default_model: effectiveModel },
@@ -512,11 +515,11 @@ export function planAppApply(store, intent, opts = {}) {
     pushFile(paths.configToml, beforeToml, nextToml, '无损更新 Kimi Code config.toml（保留原有注释与模型表）')
   } else if (appId === 'minimax-code') {
     const beforeYaml = readTextOrEmpty(paths.configYaml)
-    const baseUrl = routeMode === 'router'
+    const baseUrl = usesRouter
       ? `http://127.0.0.1:${activePort}/app/minimax-code`
       : provider.baseUrl
-    const apiKey = routeMode === 'router' ? router.token : provider.apiKey
-    const proto = routeMode === 'router' || provider.protocol === 'anthropic-messages' ? 'anthropic' : 'openai'
+    const apiKey = usesRouter ? router.token : provider.apiKey
+    const proto = usesRouter || provider.protocol === 'anthropic-messages' ? 'anthropic' : 'openai'
     const nextYaml = patchYamlSection(beforeYaml, 'custom_provider', {
       base_url: baseUrl,
       api_key: apiKey,
@@ -524,14 +527,14 @@ export function planAppApply(store, intent, opts = {}) {
       protocol: proto,
     })
     pushFile(paths.configYaml, beforeYaml, nextYaml, '更新 MiniMax Code config.yaml 自定义渠道')
-  } else if (appId === 'qoder-cli') {
+  } else if (['qoder-cli', 'zcode', 'step-code'].includes(appId)) {
     const before = readTextOrEmpty(paths.settings)
     const doc = readJsonOrEmpty(paths.settings)
-    const baseUrl = routeMode === 'router'
-      ? `http://127.0.0.1:${activePort}/app/qoder-cli/v1`
+    const baseUrl = usesRouter
+      ? `http://127.0.0.1:${activePort}/app/${appId}/v1`
       : provider.baseUrl
-    const apiKey = routeMode === 'router' ? router.token : provider.apiKey
-    const provName = routeMode === 'router' ? 'ClawPanel Smart Router' : provider.name
+    const apiKey = usesRouter ? router.token : provider.apiKey
+    const provName = usesRouter ? 'ClawPanel Smart Router' : provider.name
     const nextDoc = {
       ...doc,
       baseUrl,
@@ -548,10 +551,10 @@ export function planAppApply(store, intent, opts = {}) {
     pushFile(paths.settings, before, JSON.stringify(nextDoc, null, 2) + '\n', '更新 Qoder CLI settings.json 模型配置')
   } else if (appId === 'aider') {
     const before = readTextOrEmpty(paths.primaryConfig)
-    const baseUrl = routeMode === 'router'
+    const baseUrl = usesRouter
       ? `http://127.0.0.1:${activePort}/app/aider/v1`
       : provider.baseUrl
-    const apiKey = routeMode === 'router' ? router.token : provider.apiKey
+    const apiKey = usesRouter ? router.token : provider.apiKey
     const lines = before ? before.split(/\r?\n/) : []
     const kv = new Map([
       ['openai-api-base', baseUrl],
@@ -576,11 +579,11 @@ export function planAppApply(store, intent, opts = {}) {
   } else if (appId === 'openclaw') {
     const before = readTextOrEmpty(paths.config)
     const doc = readJsonOrEmpty(paths.config)
-    const providerKey = routeMode === 'router' ? 'clawpanel-router' : slugifyProvider(provider)
+    const providerKey = usesRouter ? 'clawpanel-router' : slugifyProvider(provider)
     const models = (provider?.models?.length ? provider.models : (modelId ? [{ id: modelId, name: modelId }] : []))
       .map(m => ({ ...m, id: m.id, name: m.name || m.id }))
     const prevProviders = doc.models?.providers && typeof doc.models.providers === 'object' ? doc.models.providers : {}
-    const providerEntry = routeMode === 'router'
+    const providerEntry = usesRouter
       ? {
           baseUrl: `http://127.0.0.1:${activePort}/app/openclaw/v1`,
           api: 'openai-completions',
@@ -617,7 +620,7 @@ export function planAppApply(store, intent, opts = {}) {
     pushFile(paths.config, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 OpenClaw provider「${providerKey}」`)
   } else if (appId === 'hermes') {
     const beforeEnv = readTextOrEmpty(paths.envFile)
-    const envUpdates = routeMode === 'router'
+    const envUpdates = usesRouter
       ? {
           OPENAI_BASE_URL: `http://127.0.0.1:${activePort}/app/hermes/v1`,
           OPENAI_API_KEY: router.token,
@@ -630,14 +633,14 @@ export function planAppApply(store, intent, opts = {}) {
     pushFile(paths.envFile, beforeEnv, patchEnvFile(beforeEnv, envUpdates), '更新 Hermes .env 凭据与地址')
 
     const beforeYaml = readTextOrEmpty(paths.configYaml)
-    const targetProvider = routeMode === 'router'
+    const targetProvider = usesRouter
       ? 'custom'
       : (provider.protocol === 'anthropic-messages' ? 'anthropic' : (provider.protocol === 'google-generative-ai' ? 'gemini' : 'custom'))
     pushFile(paths.configYaml, beforeYaml, patchHermesModelYaml(beforeYaml, { provider: targetProvider, model: modelId }), '更新 Hermes config.yaml 默认模型')
   } else if (appId === 'opencode') {
     const before = readTextOrEmpty(paths.config)
     const doc = readJsonOrEmpty(paths.config)
-    const providerKey = routeMode === 'router' ? 'clawpanel-router' : slugifyProvider(provider)
+    const providerKey = usesRouter ? 'clawpanel-router' : slugifyProvider(provider)
     const modelMap = {}
     for (const m of provider?.models || []) {
       if (m?.id) modelMap[m.id] = { name: m.name || m.id }
@@ -649,12 +652,12 @@ export function planAppApply(store, intent, opts = {}) {
         ...(doc.provider || {}),
         [providerKey]: {
           npm: '@ai-sdk/openai-compatible',
-          name: routeMode === 'router' ? 'ClawPanel Router' : provider.name,
+          name: usesRouter ? 'ClawPanel Router' : provider.name,
           options: {
-            baseURL: routeMode === 'router'
+            baseURL: usesRouter
               ? `http://127.0.0.1:${activePort}/app/opencode/v1`
               : provider.baseUrl,
-            apiKey: routeMode === 'router' ? router.token : provider.apiKey,
+            apiKey: usesRouter ? router.token : provider.apiKey,
           },
           models: modelMap,
         },
@@ -662,25 +665,25 @@ export function planAppApply(store, intent, opts = {}) {
       ...(modelId ? { model: `${providerKey}/${modelId}` } : {}),
     }
     pushFile(paths.config, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 OpenCode 配置「${providerKey}」`)
-  } else if (appId === 'pi') {
+  } else if (appId === 'pi' || appId === 'oh-my-pi') {
     const before = readTextOrEmpty(paths.modelsJson)
     const doc = readJsonOrEmpty(paths.modelsJson)
-    const providerKey = routeMode === 'router' ? 'clawpanel-router' : slugifyProvider(provider)
+    const providerKey = usesRouter ? 'clawpanel-router' : slugifyProvider(provider)
     const nextDoc = {
       ...doc,
       providers: {
         ...(doc.providers || {}),
         [providerKey]: {
-          baseUrl: routeMode === 'router'
-            ? `http://127.0.0.1:${activePort}/app/pi/v1`
+          baseUrl: usesRouter
+            ? `http://127.0.0.1:${activePort}/app/${appId}/v1`
             : provider.baseUrl,
-          api: routeMode === 'router' ? 'openai-completions' : provider.protocol,
-          apiKey: routeMode === 'router' ? router.token : provider.apiKey,
+          api: usesRouter ? 'openai-completions' : provider.protocol,
+          apiKey: usesRouter ? router.token : provider.apiKey,
           models: (provider?.models || []).map(m => ({ id: m.id, name: m.name || m.id })),
         },
       },
     }
-    pushFile(paths.modelsJson, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 Pi models.json「${providerKey}」`)
+    pushFile(paths.modelsJson, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 ${appId === 'oh-my-pi' ? 'Oh My Pi' : 'Pi'} models.json「${providerKey}」`)
   } else if (appId === 'deepseek-harness') {
     warnings.push('DeepSeek Harness 将记录路由绑定；直连同步请在其工作台或路由页完成回环 RPC 同步')
   }

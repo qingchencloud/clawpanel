@@ -22,6 +22,8 @@ pub struct RectifierConfig {
     pub detect_fake_200_error: bool,
     #[serde(default = "default_true")]
     pub normalize_role_alternation: bool,
+    #[serde(default)]
+    pub strip_images: bool,
     #[serde(default = "default_idle_secs")]
     pub stream_idle_timeout_secs: u64,
 }
@@ -41,6 +43,7 @@ impl Default for RectifierConfig {
             merge_system_messages: true,
             detect_fake_200_error: true,
             normalize_role_alternation: true,
+            strip_images: false,
             stream_idle_timeout_secs: 90,
         }
     }
@@ -215,6 +218,23 @@ pub fn rectify_request(protocol: &str, body: &Value, cfg: &RectifierConfig) -> (
         }
     }
 
+    // 可选图片块安全降级占位：防止纯文本模型或中转站收到图片块后整段对话报错崩溃
+    if cfg.strip_images {
+        if let Some(msgs) = doc.get_mut("messages").and_then(Value::as_array_mut) {
+            for msg in msgs.iter_mut() {
+                if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
+                    for blk in blocks.iter_mut() {
+                        let btype = blk.get("type").and_then(Value::as_str).unwrap_or("");
+                        if btype == "image" || btype == "image_url" || btype == "input_image" {
+                            *blk = json!({ "type": "text", "text": "[Unsupported Image]" });
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     (doc, changed)
 }
 
@@ -366,5 +386,23 @@ mod tests {
                 "误伤合法响应: {ok}"
             );
         }
+
+        let img_fx = &fx["stripImagesFallback"];
+        let placeholder = img_fx["expectedPlaceholder"].as_str().unwrap();
+        let strip_cfg = RectifierConfig {
+            strip_images: true,
+            ..RectifierConfig::default()
+        };
+        let (anth_out, anth_changed) =
+            rectify_request("anthropic-messages", &img_fx["anthropicInput"], &strip_cfg);
+        assert!(anth_changed);
+        assert_eq!(anth_out["messages"][0]["content"][1]["type"], "text");
+        assert_eq!(anth_out["messages"][0]["content"][1]["text"], placeholder);
+
+        let (oai_out, oai_changed) =
+            rectify_request("openai-completions", &img_fx["openaiInput"], &strip_cfg);
+        assert!(oai_changed);
+        assert_eq!(oai_out["messages"][0]["content"][1]["type"], "text");
+        assert_eq!(oai_out["messages"][0]["content"][1]["text"], placeholder);
     }
 }

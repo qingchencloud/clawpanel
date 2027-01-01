@@ -35,11 +35,18 @@ function downloadJsonFile(filename, text) {
 export async function mountSwitchSyncPanel(container) {
   if (!container) return
   let webdav = { url: '', username: '', passwordSaved: false, passwordMask: '', remotePath: 'clawpanel-switch-bundle.json', encryptPassphraseSaved: false, lastSyncAt: '' }
+  let proxyCfg = { enabled: false, url: '', noProxy: 'localhost,127.0.0.1,::1' }
+  let termInfo = { terminals: [], preferred: '' }
 
   const refresh = async () => {
-    try {
-      webdav = await api.switchWebdavConfigGet()
-    } catch {}
+    const [wdRes, pxRes, tmRes] = await Promise.all([
+      api.switchWebdavConfigGet().catch(() => null),
+      api.switchGetOutboundProxy().catch(() => null),
+      api.switchListTerminals().catch(() => null),
+    ])
+    if (wdRes) webdav = wdRes
+    if (pxRes) proxyCfg = pxRes
+    if (tmRes) termInfo = tmRes
     renderInner()
   }
 
@@ -49,6 +56,39 @@ export async function mountSwitchSyncPanel(container) {
 
     container.innerHTML = `
       <div style="display:flex;flex-direction:column;gap:14px">
+        <div class="sw-panel">
+          <div class="sw-panel-head">
+            <div>
+              <span class="sw-panel-title">全局出站代理与默认终端（路由 / 模型拉取 / 余额 / WebDAV / GitHub Skills 共用）</span>
+              <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
+                支持 HTTP / HTTPS 出站代理（如 Clash / V2Ray 本地端口 http://127.0.0.1:7890），并设置一键启动 CLI 的首选终端。
+              </div>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-px-save">保存网络与终端</button>
+          </div>
+          <div class="sw-form-grid" style="grid-template-columns:1.4fr 1.2fr 1fr">
+            <div>
+              <label class="sw-field-label">
+                <input type="checkbox" id="px-enabled" ${proxyCfg.enabled ? 'checked' : ''} style="margin-right:6px">
+                启用全局出站代理（HTTP / HTTPS）
+              </label>
+              <input class="sw-input sw-mono" id="px-url" value="${esc(proxyCfg.url || '')}" placeholder="http://127.0.0.1:7890">
+            </div>
+            <div>
+              <label class="sw-field-label">绕过代理列表 (NO_PROXY)</label>
+              <input class="sw-input sw-mono" id="px-noproxy" value="${esc(proxyCfg.noProxy || 'localhost,127.0.0.1,::1')}" placeholder="localhost,127.0.0.1,::1">
+            </div>
+            <div>
+              <label class="sw-field-label">首选启动终端</label>
+              <select class="sw-select" id="px-terminal">
+                ${(termInfo.terminals || []).length
+                  ? termInfo.terminals.map(t => `<option value="${esc(t.id)}" ${t.id === termInfo.preferred ? 'selected' : ''}>${esc(t.name)}</option>`).join('')
+                  : '<option value="">未检测到桌面终端</option>'}
+              </select>
+            </div>
+          </div>
+        </div>
+
         <div class="sw-panel">
           <div class="sw-panel-head">
             <div>
@@ -148,6 +188,24 @@ export async function mountSwitchSyncPanel(container) {
   }
 
   container.addEventListener('click', async e => {
+    if (e.target.closest('#btn-px-save')) {
+      try {
+        proxyCfg = await api.switchSaveOutboundProxy({
+          enabled: Boolean(container.querySelector('#px-enabled')?.checked),
+          url: container.querySelector('#px-url')?.value?.trim() || '',
+          noProxy: container.querySelector('#px-noproxy')?.value?.trim() || 'localhost,127.0.0.1,::1',
+        })
+        const chosenTerm = container.querySelector('#px-terminal')?.value || ''
+        if (chosenTerm) {
+          termInfo.preferred = chosenTerm
+        }
+        toast('全局出站代理与终端配置已保存', 'success')
+        renderInner()
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
     if (e.target.closest('#sw-sync-deeplink')) {
       await showDeeplinkImportModal()
       return

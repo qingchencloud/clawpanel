@@ -12,6 +12,7 @@
 import http from 'node:http'
 import { CircuitBreakerRegistry, isFailoverStatus, estimateCostUsd } from './circuit-breaker.js'
 import { normalizeRectifierConfig, rectifyRequest, detectFake200Error } from './rectifier.js'
+import { proxyAwareFetch } from './presets-net.js'
 import {
   resolveMappedModel,
   decodeRequestToIr,
@@ -216,6 +217,10 @@ export class LocalRouter {
     if (binding?.failoverEnabled !== false && Array.isArray(binding?.failoverChain)) {
       for (const id of binding.failoverChain) push(id)
     }
+    // 聚合模式（aggregate）：合并全部已启用渠道，支持统一 /v1/models 与按模型名动态路由
+    if (binding?.routeMode === 'aggregate') {
+      for (const p of allProviders) push(p.id)
+    }
     if (!ordered.length) {
       for (const p of allProviders) push(p.id)
     }
@@ -238,14 +243,24 @@ export class LocalRouter {
     }
 
     const { binding, candidates } = this._resolveCandidates(route.appId)
+    const isAggregate = binding?.routeMode === 'aggregate'
     if (route.kind === 'models') {
       const models = []
       const seen = new Set()
       for (const p of candidates) {
-        for (const m of p.models || []) {
-          if (m?.id && !seen.has(m.id)) {
-            seen.add(m.id)
-            models.push({ id: m.id, object: 'model', owned_by: p.name })
+        const ids = (p.models || []).map(m => m?.id).filter(Boolean)
+        if (!ids.length && p.defaultModel) ids.push(p.defaultModel)
+        for (const id of ids) {
+          if (!seen.has(id)) {
+            seen.add(id)
+            models.push({ id, object: 'model', owned_by: p.name })
+          }
+          if (isAggregate) {
+            const qualified = `${p.id}/${id}`
+            if (!seen.has(qualified)) {
+              seen.add(qualified)
+              models.push({ id: qualified, object: 'model', owned_by: p.name, provider_id: p.id })
+            }
           }
         }
       }
@@ -274,11 +289,14 @@ export class LocalRouter {
       ? Boolean(route.streamFromPath)
       : Boolean(incomingBody.stream)
     const requestedModel = route.modelFromPath || incomingBody.model || ''
+    const { effectiveModel, orderedCandidates } = (isAggregate && requestedModel)
+      ? selectAggregateCandidates(requestedModel, candidates)
+      : { effectiveModel: requestedModel, orderedCandidates: candidates }
     const startedAt = Date.now()
 
     // 若全部被熔断，允许按优先级退化尝试主渠道避免全员假死
-    const available = candidates.filter(p => this.breakers.canAttempt(p.id))
-    const attemptList = available.length ? available : [candidates[0]]
+    const available = orderedCandidates.filter(p => this.breakers.canAttempt(p.id))
+    const attemptList = available.length ? available : [orderedCandidates[0]]
 
     let lastStatus = 502
     let lastErrorCode = 'upstream_unavailable'
@@ -290,7 +308,9 @@ export class LocalRouter {
       const provider = attemptList[idx]
       const isFailover = idx > 0
       const upstreamProto = provider.protocol === 'ollama' ? 'openai-completions' : (provider.protocol || 'openai-completions')
-      const mappedModel = resolveMappedModel(requestedModel, binding, provider)
+      const mappedModel = (isAggregate && effectiveModel)
+        ? effectiveModel
+        : resolveMappedModel(effectiveModel, binding, provider)
       lastProvider = provider
       lastUpstreamProto = upstreamProto
 
@@ -319,7 +339,7 @@ export class LocalRouter {
       const attemptStart = Date.now()
       let upstreamResp
       try {
-        upstreamResp = await fetch(upstreamReq.url, {
+        upstreamResp = await proxyAwareFetch(this.store, upstreamReq.url, {
           method: 'POST',
           headers: upstreamReq.headers,
           body: upstreamReq.body,
@@ -548,5 +568,34 @@ export class LocalRouter {
       errorSummary: lastErrorMsg,
     })
     sendJson(res, lastStatus, { error: { code: lastErrorCode, message: lastErrorMsg } })
+  }
+}
+
+/** 聚合模式模型路由解析：优先 `<provider_id>/<model>` 显式前缀，其次精确模型匹配，最后兜底原候选顺序 */
+function selectAggregateCandidates(requestedModel, candidates) {
+  const slashIdx = String(requestedModel || '').indexOf('/')
+  if (slashIdx > 0) {
+    const pid = requestedModel.slice(0, slashIdx)
+    const realModel = requestedModel.slice(slashIdx + 1)
+    const idx = candidates.findIndex(p => p.id === pid)
+    if (idx >= 0) {
+      return {
+        effectiveModel: realModel,
+        orderedCandidates: [candidates[idx], ...candidates.filter((_, i) => i !== idx)],
+      }
+    }
+  }
+  const reqLow = String(requestedModel || '').trim().toLowerCase()
+  const exact = []
+  const rest = []
+  for (const p of candidates) {
+    const owns = String(p.defaultModel || '').toLowerCase() === reqLow
+      || (Array.isArray(p.models) && p.models.some(m => String(m?.id || '').toLowerCase() === reqLow))
+    if (owns) exact.push(p)
+    else rest.push(p)
+  }
+  return {
+    effectiveModel: requestedModel,
+    orderedCandidates: exact.length ? [...exact, ...rest] : candidates,
   }
 }
