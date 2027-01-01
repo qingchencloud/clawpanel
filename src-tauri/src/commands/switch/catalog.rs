@@ -52,7 +52,12 @@ pub struct CatalogApp {
     #[serde(default)]
     pub binary: String,
     #[serde(default)]
+    pub install_method: String,
+    #[serde(default)]
     pub install_pkg: String,
+    /// 仅 pip 应用使用：uv 安装时固定的 Python 版本（如 aider-chat 仅支持 3.12 及以下）
+    #[serde(default)]
+    pub python_version: String,
     #[serde(default)]
     pub deep_route: String,
     #[serde(default)]
@@ -66,6 +71,72 @@ pub struct CatalogApp {
     pub editions: Vec<AppEdition>,
     #[serde(default = "default_true")]
     pub default_visible: bool,
+}
+
+/// 应用的安装方式：`npm` / `pip` 可一键自动管理，`wizard` / `download` 需引导用户
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallMethod {
+    Npm,
+    Pip,
+    Wizard,
+    Download,
+    None,
+}
+
+impl InstallMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Npm => "npm",
+            Self::Pip => "pip",
+            Self::Wizard => "wizard",
+            Self::Download => "download",
+            Self::None => "",
+        }
+    }
+}
+
+impl CatalogApp {
+    /// 显式 installMethod 优先；缺省时按 installPkg → setupRoute → downloadUrl 推导（与 Node 端一致）
+    pub fn install_method(&self) -> InstallMethod {
+        match self.install_method.trim() {
+            "npm" => return InstallMethod::Npm,
+            "pip" => return InstallMethod::Pip,
+            "wizard" => return InstallMethod::Wizard,
+            "download" => return InstallMethod::Download,
+            _ => {}
+        }
+        if !self.install_pkg.is_empty() {
+            InstallMethod::Npm
+        } else if !self.setup_route.is_empty() {
+            InstallMethod::Wizard
+        } else if !self.download_url.is_empty() {
+            InstallMethod::Download
+        } else {
+            InstallMethod::None
+        }
+    }
+
+    /// 是否可由本程序一键安装 / 升级 / 重装 / 卸载：必须是 npm 或 pip 且声明了真实包名
+    pub fn can_auto_manage(&self) -> bool {
+        !self.install_pkg.is_empty()
+            && matches!(
+                self.install_method(),
+                InstallMethod::Npm | InstallMethod::Pip
+            )
+    }
+
+    /// 应用生命周期能力位（switch_apps_status 每一项都携带，Node 端 appLifecycleFlags 同名同值）
+    pub fn lifecycle_flags(&self) -> serde_json::Value {
+        let auto = self.can_auto_manage();
+        serde_json::json!({
+            "installMethod": self.install_method().as_str(),
+            "downloadUrl": self.download_url,
+            "canAutoInstall": auto,
+            "canAutoUpgrade": auto,
+            "canAutoReinstall": auto,
+            "canAutoUninstall": auto,
+        })
+    }
 }
 
 fn default_tier() -> u8 {

@@ -470,12 +470,12 @@ test('会话标题清洗：跳过 Codex AGENTS.md / INSTRUCTIONS / automation �
   }
 })
 
-test('4 个新增 switch_* 命令在 Rust 与 Node 注册完整且 installCliApp 使用 @latest', () => {
+test('4 个新增 switch_* 命令在 Rust 与 Node 注册完整且生命周期安装使用 @latest', () => {
   const libRs = fs.readFileSync(path.join(repoRoot, 'src-tauri', 'src', 'lib.rs'), 'utf8')
   const modRs = fs.readFileSync(path.join(repoRoot, 'src-tauri', 'src', 'commands', 'switch', 'mod.rs'), 'utf8')
   const indexJs = fs.readFileSync(path.join(repoRoot, 'scripts', 'switch', 'index.js'), 'utf8')
-  const adaptersJs = fs.readFileSync(path.join(repoRoot, 'scripts', 'switch', 'adapters.js'), 'utf8')
-  const adaptersRs = fs.readFileSync(path.join(repoRoot, 'src-tauri', 'src', 'commands', 'switch', 'adapters.rs'), 'utf8')
+  const lifecycleJs = fs.readFileSync(path.join(repoRoot, 'scripts', 'switch', 'lifecycle.js'), 'utf8')
+  const lifecycleRs = fs.readFileSync(path.join(repoRoot, 'src-tauri', 'src', 'commands', 'switch', 'lifecycle.rs'), 'utf8')
 
   for (const cmd of [
     'switch_app_check_update',
@@ -488,6 +488,6 @@ test('4 个新增 switch_* 命令在 Rust 与 Node 注册完整且 installCliApp
     assert.ok(indexJs.includes(`async ${cmd}(`), `scripts/switch/index.js 缺少命令: ${cmd}`)
   }
 
-  assert.match(adaptersJs, /@latest/)
-  assert.match(adaptersRs, /@latest/)
+  assert.match(lifecycleJs, /@latest/)
+  assert.match(lifecycleRs, /@latest/)
 })

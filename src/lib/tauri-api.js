@@ -226,6 +226,21 @@ const LOCAL_ONLY_SWITCH_CMDS = new Set([
   'switch_app_launch',
 ])
 
+// 应用生命周期命令需下载并安装包，转发至远程节点时放宽超时（15 分钟）
+const LONG_RUNNING_SWITCH_CMDS = new Set([
+  'switch_app_install',
+  'switch_app_upgrade',
+  'switch_app_reinstall',
+  'switch_app_uninstall',
+])
+
+// 生命周期操作前后各清一次状态缓存：避免安装期间轮询回填的旧状态在完成后残留
+function switchLifecycleInvoke(cmd, arg) {
+  const appId = typeof arg === 'string' ? arg : (arg?.appId || '')
+  invalidate('switch_apps_status')
+  return invoke(cmd, { appId }).finally(() => invalidate('switch_apps_status'))
+}
+
 async function remoteSwitchInvoke(node, cmd, args) {
   const headers = { 'Content-Type': 'application/json' }
   if (node.token) headers.Authorization = `Bearer ${node.token}`
@@ -236,7 +251,7 @@ async function remoteSwitchInvoke(node, cmd, args) {
     body: JSON.stringify(args || {}),
   }
   if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    fetchOpts.signal = AbortSignal.timeout(15000)
+    fetchOpts.signal = AbortSignal.timeout(LONG_RUNNING_SWITCH_CMDS.has(cmd) ? 15 * 60 * 1000 : 15000)
   }
   let resp
   try {
@@ -510,10 +525,11 @@ export const api = {
     invalidate('switch_apps_status', 'switch_router_status')
     return invoke('switch_app_update_routing', args)
   },
-  switchAppInstall: (appId) => {
-    invalidate('switch_apps_status')
-    return invoke('switch_app_install', { appId })
-  },
+  // 应用生命周期：安装 / 升级 / 重装 / 卸载（仅 npm / pip 应用支持，永不删除用户配置）
+  switchAppInstall: (arg) => switchLifecycleInvoke('switch_app_install', arg),
+  switchAppUpgrade: (arg) => switchLifecycleInvoke('switch_app_upgrade', arg),
+  switchAppReinstall: (arg) => switchLifecycleInvoke('switch_app_reinstall', arg),
+  switchAppUninstall: (arg) => switchLifecycleInvoke('switch_app_uninstall', arg),
   switchAppCheckUpdate: (arg) => {
     const appId = typeof arg === 'string' ? arg : (arg?.appId || '')
     return invoke('switch_app_check_update', { appId })

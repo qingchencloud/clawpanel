@@ -29,9 +29,11 @@ function getYamlLib() {
 }
 import {
   APP_CATALOG,
+  appLifecycleFlags,
   detectDesktopAppInstalled,
   findCatalogApp,
   resolveAppPaths,
+  resolveInstallMethod,
 } from './catalog.js'
 
 export { APP_CATALOG, resolveAppPaths }
@@ -40,6 +42,11 @@ const WIN_EXE_EXT_PRIORITY = ['.exe', '.com', '.cmd', '.bat']
 const VERSION_CACHE_TTL_MS = 20_000
 const VERSION_PROBE_TIMEOUT_MS = 2500
 const VERSION_CACHE = new Map()
+
+/** 安装 / 升级 / 重装 / 卸载后清空版本与占位脚本探测缓存，保证下一次状态检测读到真实结果 */
+export function clearVersionCache() {
+  VERSION_CACHE.clear()
+}
 
 const WIN_PROGRAM_SUBDIRS = {
   qoder: ['Qoder\\bin', 'Qoder\\resources\\app\\bin'],
@@ -1220,6 +1227,7 @@ export function detectAllApps(store, opts = {}) {
 
     return {
       ...meta,
+      ...appLifecycleFlags(meta),
       installed,
       binaryPath: binPath || '',
       version,
@@ -1884,38 +1892,7 @@ export function resolveXintianClientState(paths, binPath, detectBins = true) {
   return { running, version }
 }
 
-/** 一键安装或升级轻量 CLI 工具（npm 全局安装 `<pkg>@latest`，自动复用镜像源并刷新版本缓存） */
-export function installCliApp(appId, { npmRegistry = '' } = {}) {
-  const meta = findCatalogApp(appId)
-  if (!meta) throw new Error(`未知工具: ${appId}`)
-  if (!meta.installPkg) throw new Error(`${meta.name} 请进入其专属安装向导或官网完成安装`)
-  const pkgSpec = meta.installPkg.endsWith('@latest') ? meta.installPkg : `${meta.installPkg}@latest`
-  return new Promise((resolve, reject) => {
-    const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-    const args = ['install', '-g', pkgSpec]
-    if (npmRegistry) args.push('--registry', npmRegistry)
-    const child = spawn(npmBin, args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-      shell: process.platform === 'win32',
-    })
-    let stdout = ''
-    let stderr = ''
-    child.stdout.on('data', d => { stdout += d.toString() })
-    child.stderr.on('data', d => { stderr += d.toString() })
-    child.on('error', err => reject(new Error(`启动 npm 安装失败: ${err.message}`)))
-    child.on('close', code => {
-      if (code === 0) {
-        VERSION_CACHE.clear()
-        resolve({ ok: true, appId, package: meta.installPkg, spec: pkgSpec, output: stdout.slice(-2000) })
-      } else {
-        reject(new Error(`安装 ${pkgSpec} 失败 (exit ${code}): ${(stderr || stdout).slice(-600)}`))
-      }
-    })
-  })
-}
-
-/** 检查应用最新版本（支持 npm 包 CLI 与 心甜Claw 官网下载页版本比对） */
+/** 检查应用最新版本（支持 npm 包 CLI、PyPI 包 CLI 与 心甜Claw 官网下载页版本比对） */
 export async function checkAppUpdate(store, { appId } = {}, opts = {}) {
   const id = String(appId || '').trim()
   const meta = findCatalogApp(id)
@@ -1963,6 +1940,7 @@ export async function checkAppUpdate(store, { appId } = {}, opts = {}) {
       latestVersion,
       hasUpdate,
       packageName: '',
+      installMethod: resolveInstallMethod(meta),
       canAutoUpgrade: false,
       downloadUrl: meta.downloadUrl || 'https://xtclaw.xtnet.cc/download',
     }
@@ -1970,6 +1948,43 @@ export async function checkAppUpdate(store, { appId } = {}, opts = {}) {
 
   if (!meta.installPkg) {
     throw new Error(`${meta.name} 未配置自动版本检查源`)
+  }
+
+  if (resolveInstallMethod(meta) === 'pip') {
+    const base = String(opts.pypiBaseUrl || 'https://pypi.org').trim().replace(/\/+$/, '')
+    const url = `${base}/pypi/${encodeURIComponent(meta.installPkg)}/json`
+    let latestVersion = ''
+    let lastErr = ''
+    try {
+      validateOutboundUrl(url)
+      const resp = await proxyAwareRequest(store, url, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        timeoutMs: 6000,
+      })
+      if (resp.status >= 400) {
+        lastErr = `HTTP ${resp.status}`
+      } else {
+        latestVersion = extractSemver(JSON.parse(resp.text)?.info?.version || '')
+        if (!latestVersion) lastErr = '响应缺少 info.version 字段'
+      }
+    } catch (err) {
+      lastErr = err?.name === 'AbortError' ? '请求超时' : String(err?.message || err)
+    }
+    if (!latestVersion) {
+      throw new Error(`检查 ${meta.name} 最新版本失败: ${lastErr || '上游不可达'}`)
+    }
+    return {
+      ok: true,
+      appId: id,
+      currentVersion,
+      latestVersion,
+      hasUpdate: Boolean(currentVersion && compareSemver(currentVersion, latestVersion) < 0),
+      packageName: meta.installPkg,
+      installMethod: 'pip',
+      canAutoUpgrade: true,
+      downloadUrl: '',
+    }
   }
 
   const configuredReg = opts.npmRegistry !== undefined
@@ -2019,6 +2034,7 @@ export async function checkAppUpdate(store, { appId } = {}, opts = {}) {
     latestVersion,
     hasUpdate,
     packageName: meta.installPkg,
+    installMethod: 'npm',
     canAutoUpgrade: true,
     downloadUrl: '',
   }

@@ -19,6 +19,37 @@ export function findCatalogApp(appId) {
   return APP_CATALOG.find(a => a.id === id) || null
 }
 
+const INSTALL_METHODS = new Set(['npm', 'pip', 'wizard', 'download'])
+
+/** 显式 installMethod 优先；缺省时按 installPkg → setupRoute → downloadUrl 推导（与 Rust 端一致） */
+export function resolveInstallMethod(meta) {
+  const explicit = String(meta?.installMethod || '').trim()
+  if (INSTALL_METHODS.has(explicit)) return explicit
+  if (meta?.installPkg) return 'npm'
+  if (meta?.setupRoute) return 'wizard'
+  if (meta?.downloadUrl) return 'download'
+  return ''
+}
+
+/** 是否可由本程序一键安装 / 升级 / 重装 / 卸载：必须是 npm 或 pip 且声明了真实包名 */
+export function canAutoManage(meta) {
+  const method = resolveInstallMethod(meta)
+  return Boolean(meta?.installPkg) && (method === 'npm' || method === 'pip')
+}
+
+/** 应用生命周期能力位（switch_apps_status 每一项都携带，Rust 端同名同值） */
+export function appLifecycleFlags(meta) {
+  const auto = canAutoManage(meta)
+  return {
+    installMethod: resolveInstallMethod(meta),
+    downloadUrl: String(meta?.downloadUrl || ''),
+    canAutoInstall: auto,
+    canAutoUpgrade: auto,
+    canAutoReinstall: auto,
+    canAutoUninstall: auto,
+  }
+}
+
 function envPath(varName) {
   const v = String(process.env[varName] || '').trim()
   return v || null

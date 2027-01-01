@@ -5,7 +5,7 @@
 
 use super::catalog::{
     app_catalog, detect_desktop_app_installed, find_catalog_app, resolve_app_paths, CatalogApp,
-    ResolvedAppPaths,
+    InstallMethod, ResolvedAppPaths,
 };
 use super::db::{
     get_app_binding_conn, get_app_preference_conn, get_meta_json_conn, get_provider_private_conn,
@@ -97,6 +97,15 @@ const VERSION_CACHE_TTL: Duration = Duration::from_secs(20);
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 
 static VERSION_CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+
+/// 安装 / 升级 / 重装 / 卸载后清空版本与占位脚本探测缓存，保证下一次状态检测读到真实结果
+pub(super) fn clear_version_cache() {
+    if let Some(cache) = VERSION_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+}
 
 /// Windows `where` 候选列表按 `.exe > .com > .cmd > .bat` 严格优先级筛选，彻底忽略无扩展名 POSIX sh 脚本
 #[cfg(any(windows, test))]
@@ -209,7 +218,7 @@ fn find_windows_fallback_binary(bin: &str, home_dir: &Path) -> Option<String> {
     None
 }
 
-fn find_binary_in(bin: &str, home_dir: &Path) -> Option<String> {
+pub(super) fn find_binary_in(bin: &str, home_dir: &Path) -> Option<String> {
     let clean = bin.trim();
     if clean.is_empty() {
         return None;
@@ -274,6 +283,11 @@ struct CommandProbeOutput {
     exit_code: Option<i32>,
     stdout: String,
     stderr: String,
+}
+
+/// 带超时地探测命令能否以退出码 0 结束（供生命周期模块探测 uv / Python 执行器）
+pub(super) fn probe_succeeds(bin: &str, args: &[&str], timeout: Duration) -> bool {
+    probe_command_output(bin, args, timeout, None).ok
 }
 
 fn probe_command_output(
@@ -477,7 +491,7 @@ fn read_windows_exe_version_fast(exe_path: &Path) -> String {
     }
 }
 
-fn read_version_fast(bin_path: &str) -> String {
+pub(super) fn read_version_fast(bin_path: &str) -> String {
     if bin_path.trim().is_empty() {
         return String::new();
     }
@@ -2162,7 +2176,7 @@ pub fn detect_all_apps_in(
                         &paths.config_dir.join("config").join("AGENTS.md"),
                     ))));
 
-        out.push(json!({
+        let mut item = json!({
             "id": meta.id,
             "name": meta.name,
             "glyph": meta.glyph,
@@ -2203,7 +2217,12 @@ pub fn detect_all_apps_in(
             "skillsTotalCount": skills_total_count,
             "promptExists": prompt_exists,
             "activePromptName": active_prompt_name,
-        }));
+        });
+        // 生命周期能力位与 Node 端 appLifecycleFlags 同名同值
+        if let (Some(obj), Value::Object(flags)) = (item.as_object_mut(), meta.lifecycle_flags()) {
+            obj.extend(flags);
+        }
+        out.push(item);
     }
     Ok(out)
 }
@@ -3427,72 +3446,7 @@ pub(crate) fn resolve_xintian_client_state(
     (running, version)
 }
 
-pub async fn install_cli_app(app_id: String) -> Result<Value, String> {
-    let meta = find_catalog_app(&app_id).ok_or_else(|| format!("未知工具: {app_id}"))?;
-    if meta.install_pkg.is_empty() {
-        return Err(format!("{} 请进入其专属安装向导或官网完成安装", meta.name));
-    }
-    let pkg = meta.install_pkg.clone();
-    let pkg_spec = if pkg.ends_with("@latest") {
-        pkg.clone()
-    } else {
-        format!("{pkg}@latest")
-    };
-    let registry = crate::commands::config::get_npm_registry().unwrap_or_default();
-    tokio::task::spawn_blocking(move || {
-        let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "npm", "install", "-g", &pkg_spec]);
-            c
-        } else {
-            let mut c = Command::new("npm");
-            c.args(["install", "-g", &pkg_spec]);
-            c
-        };
-        if !registry.trim().is_empty() {
-            cmd.args(["--registry", registry.trim()]);
-        }
-        cmd.env("PATH", crate::commands::enhanced_path());
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("启动 npm 安装失败: {e}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        if out.status.success() {
-            if let Some(cache) = VERSION_CACHE.get() {
-                if let Ok(mut guard) = cache.lock() {
-                    guard.clear();
-                }
-            }
-            let tail: String = stdout
-                .chars()
-                .rev()
-                .take(2000)
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            Ok(json!({"ok": true, "appId": app_id, "package": pkg, "spec": pkg_spec, "output": tail}))
-        } else {
-            let err_src = if stderr.trim().is_empty() {
-                stdout
-            } else {
-                stderr
-            };
-            let snippet: String = err_src.chars().take(600).collect();
-            Err(format!("安装 {pkg_spec} 失败: {snippet}"))
-        }
-    })
-    .await
-    .map_err(|e| format!("安装任务异常中断: {e}"))?
-}
-
-/// 检查应用最新版本（支持 npm CLI 与 心甜Claw 官网下载页版本比对）
+/// 检查应用最新版本（支持 npm CLI、PyPI CLI 与 心甜Claw 官网下载页版本比对）
 pub async fn check_app_update_in(
     isolated_openclaw_dir: Option<&Path>,
     home_dir: &Path,
@@ -3597,6 +3551,7 @@ pub async fn check_app_update_in(
             "latestVersion": latest_version,
             "hasUpdate": has_update,
             "packageName": "",
+            "installMethod": meta.install_method().as_str(),
             "canAutoUpgrade": false,
             "downloadUrl": if meta.download_url.is_empty() { "https://xtclaw.xtnet.cc/download" } else { meta.download_url.as_str() },
         }));
@@ -3604,6 +3559,66 @@ pub async fn check_app_update_in(
 
     if meta.install_pkg.is_empty() {
         return Err(format!("{} 未配置自动版本检查源", meta.name));
+    }
+
+    if meta.install_method() == InstallMethod::Pip {
+        let base = url_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://pypi.org")
+            .trim_end_matches('/')
+            .to_string();
+        let url = format!("{base}/pypi/{}/json", meta.install_pkg);
+        let fetched: Result<String, String> = async {
+            validate_outbound_url(&url)?;
+            let resp = client
+                .get(&url)
+                .header("accept", "application/json")
+                .send()
+                .await
+                .map_err(|e| {
+                    if e.is_timeout() {
+                        "请求超时".to_string()
+                    } else {
+                        e.to_string()
+                    }
+                })?;
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            if status >= 400 {
+                return Err(format!("HTTP {status}"));
+            }
+            let doc: Value =
+                serde_json::from_str(&text).map_err(|_| "响应非有效 JSON".to_string())?;
+            let ver = extract_semver(
+                doc.pointer("/info/version")
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+                false,
+            );
+            if ver.is_empty() {
+                Err("响应缺少 info.version 字段".to_string())
+            } else {
+                Ok(ver)
+            }
+        }
+        .await;
+        let latest_version =
+            fetched.map_err(|e| format!("检查 {} 最新版本失败: {e}", meta.name))?;
+        let has_update = !current_version.is_empty()
+            && compare_semver(&current_version, &latest_version).is_lt();
+        return Ok(json!({
+            "ok": true,
+            "appId": id,
+            "currentVersion": current_version,
+            "latestVersion": latest_version,
+            "hasUpdate": has_update,
+            "packageName": meta.install_pkg,
+            "installMethod": "pip",
+            "canAutoUpgrade": true,
+            "downloadUrl": "",
+        }));
     }
 
     let mut registries: Vec<String> = Vec::new();
@@ -3691,6 +3706,7 @@ pub async fn check_app_update_in(
         "latestVersion": latest_version,
         "hasUpdate": has_update,
         "packageName": meta.install_pkg,
+        "installMethod": "npm",
         "canAutoUpgrade": true,
         "downloadUrl": "",
     }))

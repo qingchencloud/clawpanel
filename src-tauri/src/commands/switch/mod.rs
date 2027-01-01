@@ -14,6 +14,7 @@ pub mod catalog;
 pub mod db;
 pub mod deeplink;
 pub mod env_check;
+pub mod lifecycle;
 pub mod mcp;
 pub mod presets_net;
 pub mod prompts;
@@ -348,11 +349,35 @@ pub async fn switch_app_update_routing(
     Ok(json!({ "ok": true, "binding": next }))
 }
 
+/// 应用生命周期四件套共用入口：执行后无论成败都刷新托盘状态
+async fn run_lifecycle_command(
+    app: &AppHandle,
+    app_id: String,
+    action: lifecycle::LifecycleAction,
+) -> Result<Value, String> {
+    let res = lifecycle::run_app_lifecycle(app_id, action).await;
+    refresh_tray_best_effort(app);
+    res
+}
+
 #[tauri::command]
 pub async fn switch_app_install(app: AppHandle, app_id: String) -> Result<Value, String> {
-    let res = adapters::install_cli_app(app_id).await?;
-    refresh_tray_best_effort(&app);
-    Ok(res)
+    run_lifecycle_command(&app, app_id, lifecycle::LifecycleAction::Install).await
+}
+
+#[tauri::command]
+pub async fn switch_app_upgrade(app: AppHandle, app_id: String) -> Result<Value, String> {
+    run_lifecycle_command(&app, app_id, lifecycle::LifecycleAction::Upgrade).await
+}
+
+#[tauri::command]
+pub async fn switch_app_reinstall(app: AppHandle, app_id: String) -> Result<Value, String> {
+    run_lifecycle_command(&app, app_id, lifecycle::LifecycleAction::Reinstall).await
+}
+
+#[tauri::command]
+pub async fn switch_app_uninstall(app: AppHandle, app_id: String) -> Result<Value, String> {
+    run_lifecycle_command(&app, app_id, lifecycle::LifecycleAction::Uninstall).await
 }
 
 #[tauri::command]

@@ -8,7 +8,6 @@ import {
   detectAllApps,
   planAppApply,
   applyAppPlan,
-  installCliApp,
   checkAppUpdate,
   launchApp,
   appCompatCheck,
@@ -16,6 +15,7 @@ import {
   saveCommonConfig,
 } from './adapters.js'
 import { findCatalogApp } from './catalog.js'
+import { runAppLifecycle } from './lifecycle.js'
 import {
   listMcpOverview,
   saveMcpServer,
@@ -127,6 +127,13 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
     } catch {
       return ''
     }
+  }
+
+  // 生命周期命令共用入口：镜像源每次实时读取（由 lifecycle.js 校验），包名只来自静态目录
+  function runLifecycleCommand(args, action) {
+    const appId = typeof args === 'string' ? args : args?.appId
+    const registry = typeof getNpmRegistry === 'function' ? getNpmRegistry() : ''
+    return runAppLifecycle(appId, action, { npmRegistry: registry })
   }
 
   const handlers = {
@@ -283,9 +290,21 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
       return { ok: true, binding: next }
     },
 
-    async switch_app_install({ appId } = {}) {
-      const registry = typeof getNpmRegistry === 'function' ? getNpmRegistry() : ''
-      return installCliApp(appId, { npmRegistry: registry })
+    // 应用生命周期四件套：同一执行器、同一串行队列，兼容 { appId } 与裸 appId 字符串
+    async switch_app_install(args = {}) {
+      return runLifecycleCommand(args, 'install')
+    },
+
+    async switch_app_upgrade(args = {}) {
+      return runLifecycleCommand(args, 'upgrade')
+    },
+
+    async switch_app_reinstall(args = {}) {
+      return runLifecycleCommand(args, 'reinstall')
+    },
+
+    async switch_app_uninstall(args = {}) {
+      return runLifecycleCommand(args, 'uninstall')
     },
 
     async switch_app_check_update({ appId } = {}) {
