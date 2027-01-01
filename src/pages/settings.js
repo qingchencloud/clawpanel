@@ -5,6 +5,7 @@
 import { api } from '../lib/tauri-api.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
+import { enhanceSwSelects } from '../components/sw-select.js'
 import { mountSwitchSyncPanel } from '../components/switch-sync-panel.js'
 import { t, getLang, setLang, getAvailableLangs } from '../lib/i18n.js'
 import { isMacPlatform } from '../lib/app-state.js'
@@ -176,6 +177,7 @@ async function loadAll(page) {
   if (window.__TAURI_INTERNALS__) tasks.push(loadAutostart(page), loadLightweightMode(page))
   await Promise.all(tasks)
   loadLanguageSwitcher(page)
+  enhanceSwSelects(page)
 }
 
 // ===== 统一网络代理（同时同步 clawpanel.json 与 switch.db outbound_proxy） =====
@@ -256,7 +258,7 @@ async function loadRegistry(page) {
     const isPreset = REGISTRIES.some(r => r.value === current)
     bar.innerHTML = `
       <div style="display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap">
-        <select class="form-input" data-name="registry" style="max-width:320px">
+        <select class="sw-select" data-name="registry" style="max-width:320px">
           ${REGISTRIES.map(r => `<option value="${r.value}" ${r.value === current ? 'selected' : ''}>${typeof r.label === 'function' ? r.label() : r.label}</option>`).join('')}
           <option value="custom" ${!isPreset ? 'selected' : ''}>${t('settings.registryCustom')}</option>
         </select>
@@ -270,6 +272,7 @@ async function loadRegistry(page) {
     select.onchange = () => {
       customInput.style.display = select.value === 'custom' ? '' : 'none'
     }
+    enhanceSwSelects(bar)
   } catch (e) {
     bar.innerHTML = `<div style="color:var(--error)">${t('common.loadFailed')}: ${escapeHtml(String(e))}</div>`
   }
@@ -1056,7 +1059,7 @@ function loadLanguageSwitcher(page) {
   const current = getLang()
   bar.innerHTML = `
     <div style="display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap">
-      <select class="form-input" id="lang-select" style="max-width:200px">
+      <select class="sw-select" id="lang-select" style="max-width:200px">
         ${langs.map(l => `<option value="${l.code}" ${l.code === current ? 'selected' : ''}>${l.label}</option>`).join('')}
       </select>
     </div>
@@ -1074,6 +1077,7 @@ function loadLanguageSwitcher(page) {
       pageEl.replaceWith(newPage)
     }).catch(() => {})
   }
+  enhanceSwSelects(bar)
 }
 
 // ===== 开机自启 =====

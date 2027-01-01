@@ -10,10 +10,12 @@ import { api, getActiveSwitchNode, isTauriRuntime, setActiveSwitchNode } from '.
 import { getPlatformAccount, formatCredits } from '../lib/platform-account.js'
 import { API_TYPES, modelApiTypeOptions } from '../lib/model-presets.js'
 import { parseSmartProviderPaste } from '../lib/switch-smart-paste.js'
-import { renderOfficialBrandIcon } from '../lib/switch-app-icons.js'
+import { renderOfficialBrandIcon, renderAppIcon } from '../lib/switch-app-icons.js'
 import { navigate } from '../router.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
+import { enhanceSwSelects } from '../components/sw-select.js'
+import { mountModelPicker } from '../components/model-picker.js'
 import { showDeeplinkImportModal } from '../components/deeplink-import-modal.js'
 import { t } from '../lib/i18n.js'
 
@@ -59,6 +61,7 @@ function emptyDraft() {
     _typedKey: '',
     _smartPasteRaw: '',
     _advancedOpen: false,
+    _applyTargetApps: [],
   }
 }
 
@@ -86,6 +89,7 @@ function cloneDraftFromProvider(p) {
     _typedKey: '',
     _smartPasteRaw: '',
     _advancedOpen: Boolean(nextConfig.endpoints?.length || nextConfig.balanceConfig?.customUrl || nextConfig.balanceConfig?.templateId === 'custom-jsonpath'),
+    _applyTargetApps: [],
   }
 }
 
@@ -143,6 +147,9 @@ export async function render() {
     accountsData: { services: [], accounts: [], live: {} },
     commonGlobalText: '',
     speedResults: null,
+    detectingProto: false,
+    detectResult: null,
+    _editorModelPicker: null,
     showAccountAdd: false,
   }
 
@@ -403,6 +410,9 @@ function renderEditor(draft, state) {
   )
   const streamRes = draft.id ? state.streamCheckMap.get(draft.id) : null
   const streamBusy = Boolean(draft.id && state.streamCheckingId === draft.id)
+  const targetSet = new Set(Array.isArray(draft._applyTargetApps) ? draft._applyTargetApps : [])
+  const providerApps = state.apps.filter(a => (a.installed || a.configExists) && Boolean(a.capabilities?.provider))
+  const detectCandidates = Array.isArray(state.detectResult?.candidates) ? state.detectResult.candidates : []
 
   return `
     <div class="sw-panel" id="sw-provider-editor">
@@ -469,16 +479,32 @@ function renderEditor(draft, state) {
           </select>
         </div>
         <div>
-          <label class="sw-field-label">${esc(t('sw.fieldBaseUrl'))}</label>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;gap:6px">
+            <label class="sw-field-label" style="margin:0">${esc(t('sw.fieldBaseUrl'))}</label>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-ed-detect-proto" style="height:22px;padding:0 8px;font-size:11px" ${state.detectingProto ? 'disabled' : ''}>
+              ${esc(state.detectingProto ? t('sw.detectingProtocolBtn') : t('sw.detectProtocolBtn'))}
+            </button>
+          </div>
           <input class="sw-input sw-mono" id="ed-url" value="${esc(draft.baseUrl || '')}" placeholder="${esc(activeTpl?.placeholderUrl || 'https://your-api.example.com/v1')}">
         </div>
         <div>
           <label class="sw-field-label">${esc(t('sw.fieldApiKey'))}</label>
           <input class="sw-input sw-mono" type="password" id="ed-key" value="${esc(draft._typedKey || '')}" placeholder="${esc(draft.apiKeySaved ? t('sw.fieldApiKeySavedPh', { mask: draft.apiKeyMask }) : t('sw.fieldApiKeyNewPh'))}">
         </div>
+        ${detectCandidates.length ? `
+          <div class="wide">
+            <div class="sw-chip-row">
+              ${detectCandidates.map(c => `
+                <span class="sw-pill sw-mono ${c.ok ? 'is-ok' : 'is-err'}" title="${esc(c.detail || '')}">
+                  ${esc(c.protocol)} · ${c.statusCode || 'ERR'}${c.latencyMs ? ` · ${c.latencyMs}ms` : ''}
+                </span>
+              `).join('')}
+            </div>
+          </div>
+        ` : ''}
         <div>
           <label class="sw-field-label">${esc(t('sw.fieldModel'))}</label>
-          <input class="sw-input sw-mono" id="ed-default-model" value="${esc(draft.defaultModel || '')}" placeholder="${esc(t('sw.drawerModelPlaceholder'))}">
+          <div id="ed-default-model-host"></div>
         </div>
         <div>
           <label class="sw-field-label">${esc(t('sw.fieldCostMultiplier'))}</label>
@@ -567,9 +593,27 @@ function renderEditor(draft, state) {
         </div>
       </div>
 
+      ${providerApps.length ? `
+        <div style="margin-top:14px">
+          <label class="sw-field-label">${esc(t('sw.editorApplyTargetsLabel'))}</label>
+          <div class="sw-target-chips">
+            ${providerApps.map(a => {
+              const checked = targetSet.has(a.id)
+              return `
+                <button type="button" class="sw-target-chip ${checked ? 'is-checked' : ''}" data-ed-target-app="${esc(a.id)}">
+                  ${renderAppIcon(a.id, a.glyph, 16)}
+                  <span>${esc(a.name)}</span>
+                </button>
+              `
+            }).join('')}
+          </div>
+          <div style="font-size:11px;color:var(--text-tertiary);margin-top:5px">${esc(t('sw.editorApplyTargetsHint'))}</div>
+        </div>
+      ` : ''}
+
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
         <button type="button" class="btn btn-secondary btn-sm" id="btn-editor-cancel-2">${esc(t('common.cancel'))}</button>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-editor-save">${esc(t('sw.saveProviderBtn'))}</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-editor-save">${esc(targetSet.size > 0 ? t('sw.saveAndApplyBtn', { count: targetSet.size }) : t('sw.saveProviderBtn'))}</button>
       </div>
     </div>
   `
@@ -713,7 +757,7 @@ function renderRoutingTab(state) {
           <div class="sw-panel-head">
             <span class="sw-panel-title">${esc(t('sw.failoverTitle'))}</span>
             <select class="sw-select" id="fo-app-select" style="width:210px">
-              ${routableApps.map(a => `<option value="${esc(a.id)}" ${a.id === curApp.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
+              ${routableApps.map(a => `<option value="${esc(a.id)}" data-icon-app="${esc(a.id)}" ${a.id === curApp.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
             </select>
           </div>
           <div class="sw-form-grid">
@@ -721,7 +765,7 @@ function renderRoutingTab(state) {
               <label class="sw-field-label">${esc(t('sw.foPrimaryLabel'))}</label>
               <select class="sw-select" id="fo-primary">
                 <option value="">${esc(t('sw.foUnboundOpt'))}</option>
-                <option value="clawpanel-official" ${curBinding.activeProviderId === 'clawpanel-official' ? 'selected' : ''}>${esc(t('sw.providerOfficialName'))} (claw.qt.cool)</option>
+                <option value="clawpanel-official" data-icon-app="clawpanel-official" ${curBinding.activeProviderId === 'clawpanel-official' ? 'selected' : ''}>${esc(t('sw.providerOfficialName'))} (claw.qt.cool)</option>
                 ${state.providers.map(p => `<option value="${esc(p.id)}" ${p.id === curBinding.activeProviderId ? 'selected' : ''}>${esc(p.name)}${p.enabled === false ? ` (${t('sw.disabledLabel')})` : ''}</option>`).join('')}
               </select>
             </div>
@@ -978,6 +1022,8 @@ function renderBillingTab(state) {
 }
 
 function renderBody(page, state) {
+  state._editorModelPicker?.destroy?.()
+  state._editorModelPicker = null
   page.querySelectorAll('[data-rt-tab]').forEach(btn => {
     btn.classList.toggle('is-active', btn.dataset.rtTab === state.tab)
   })
@@ -993,9 +1039,31 @@ function renderBody(page, state) {
   if (state.tab === 'routing') root.innerHTML = renderRoutingTab(state)
   else if (state.tab === 'billing') root.innerHTML = renderBillingTab(state)
   else root.innerHTML = renderProvidersTab(state)
+
+  if (state.tab === 'providers' && state.editing) {
+    const modelHost = page.querySelector('#ed-default-model-host')
+    if (modelHost) {
+      state._editorModelPicker = mountModelPicker(modelHost, {
+        id: 'ed-default-model',
+        value: state.editing.defaultModel || '',
+        models: state.editing.models || [],
+        placeholder: t('sw.drawerModelPlaceholder'),
+        onChange: val => { if (state.editing) state.editing.defaultModel = String(val || '').trim() },
+        onInput: val => { if (state.editing) state.editing.defaultModel = String(val || '').trim() },
+      })
+    }
+  }
+  enhanceSwSelects(page)
 }
 
 function bindEvents(page, state) {
+  page.addEventListener('input', e => {
+    if (e.target.id === 'ed-models' && state.editing) {
+      syncEditorInputsFromDom(page, state)
+      state._editorModelPicker?.setModels?.(state.editing.models || [])
+    }
+  })
+
   page.addEventListener('change', e => {
     if (e.target.id === 'fo-app-select') {
       state.selectedAppId = e.target.value
@@ -1045,6 +1113,8 @@ function bindEvents(page, state) {
       state.tab = 'providers'
       state.editing = emptyDraft()
       state.speedResults = null
+      state.detectResult = null
+      state.detectingProto = false
       renderBody(page, state)
       if (focusPaste) page.querySelector('#ed-smart-paste')?.focus()
       return
@@ -1053,7 +1123,73 @@ function bindEvents(page, state) {
     if (e.target.closest('#btn-editor-cancel') || e.target.closest('#btn-editor-cancel-2')) {
       state.editing = null
       state.speedResults = null
+      state.detectResult = null
+      state.detectingProto = false
       renderBody(page, state)
+      return
+    }
+
+    const targetChipBtn = e.target.closest('[data-ed-target-app]')
+    if (targetChipBtn && state.editing) {
+      syncEditorInputsFromDom(page, state)
+      const appId = targetChipBtn.dataset.edTargetApp
+      const cur = new Set(Array.isArray(state.editing._applyTargetApps) ? state.editing._applyTargetApps : [])
+      if (cur.has(appId)) cur.delete(appId)
+      else cur.add(appId)
+      state.editing._applyTargetApps = Array.from(cur)
+      renderBody(page, state)
+      return
+    }
+
+    if (e.target.closest('#btn-ed-detect-proto') && state.editing && !state.detectingProto) {
+      syncEditorInputsFromDom(page, state)
+      const baseUrl = String(state.editing.baseUrl || '').trim()
+      if (!/^https?:\/\//i.test(baseUrl)) {
+        toast(t('sw.baseUrlInvalid'), 'warning')
+        return
+      }
+      state.detectingProto = true
+      renderBody(page, state)
+      try {
+        const res = await api.switchDetectProviderProtocol({
+          baseUrl,
+          apiKey: String(state.editing._typedKey || '').trim(),
+          providerId: state.editing.id || '',
+        })
+        state.detectResult = res || null
+        if (state.editing) {
+          if (res?.wasNormalized && res?.normalizedUrl) {
+            state.editing.baseUrl = res.normalizedUrl
+          }
+          if (res?.recommendedProtocol) {
+            state.editing.protocol = res.recommendedProtocol
+            const matchedTpl = (state.presetsDoc?.presets || []).find(item => item.protocol === res.recommendedProtocol)
+            if (matchedTpl) state.editing.presetKey = matchedTpl.id
+          }
+        }
+        const best = (res?.candidates || []).find(c => c.protocol === res?.recommendedProtocol)
+          || (res?.candidates || []).find(c => c.ok)
+        if (res?.wasNormalized && best && res?.recommendedProtocol) {
+          toast(t('sw.detectProtocolNormalized', {
+            protocol: res.recommendedProtocol,
+            status: best.statusCode || 200,
+            ms: best.latencyMs || 0,
+          }), 'success')
+        } else if (best && res?.recommendedProtocol) {
+          toast(t('sw.detectProtocolOk', {
+            protocol: res.recommendedProtocol,
+            status: best.statusCode || 200,
+            ms: best.latencyMs || 0,
+          }), 'success')
+        } else if (res?.recommendedProtocol) {
+          toast(t('sw.detectProtocolDone', { protocol: res.recommendedProtocol }), 'info')
+        }
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      } finally {
+        state.detectingProto = false
+        renderBody(page, state)
+      }
       return
     }
 
@@ -1208,7 +1344,7 @@ function bindEvents(page, state) {
       if (!name) { toast(t('sw.providerNameRequired'), 'warning'); return }
       if (!/^https?:\/\//i.test(baseUrl)) { toast(t('sw.baseUrlInvalid'), 'warning'); return }
       try {
-        await api.switchProviderSave({
+        const saveRes = await api.switchProviderSave({
           id: draft.id || '',
           name,
           presetKey: draft.presetKey || 'custom',
@@ -1221,9 +1357,43 @@ function bindEvents(page, state) {
           providerConfig: draft.providerConfig || {},
           enabled: draft.enabled !== false,
         })
+        const savedProv = saveRes?.provider || saveRes || {}
+        const targetIds = Array.isArray(draft._applyTargetApps) ? draft._applyTargetApps : []
+        const appliedApps = []
+        const failedApps = []
+        if (targetIds.length && savedProv?.id) {
+          for (const appId of targetIds) {
+            const appObj = state.apps.find(a => a.id === appId)
+            if (!appObj) continue
+            const routeMode = appObj.nativeProtocol === (savedProv.protocol || protocol) ? 'direct' : 'router'
+            try {
+              await api.switchAppApply({
+                appId,
+                routeMode,
+                providerId: savedProv.id,
+                modelId: savedProv.defaultModel || defaultModel || '',
+              })
+              appliedApps.push(appObj.name)
+            } catch (applyErr) {
+              failedApps.push(`${appObj.name}: ${applyErr?.message || String(applyErr)}`)
+            }
+          }
+        }
         state.editing = null
         state.speedResults = null
-        toast(t('sw.providerSaved'), 'success')
+        state.detectResult = null
+        state.detectingProto = false
+        if (targetIds.length) {
+          if (appliedApps.length && !failedApps.length) {
+            toast(t('sw.providerSavedAndApplied', { apps: appliedApps.join(', ') }), 'success')
+          } else if (appliedApps.length && failedApps.length) {
+            toast(t('sw.providerSavedPartialApply', { apps: appliedApps.join(', '), errors: failedApps.join('; ') }), 'warning')
+          } else {
+            toast(t('sw.providerSavedApplyFailed', { errors: failedApps.join('; ') }), 'warning')
+          }
+        } else {
+          toast(t('sw.providerSaved'), 'success')
+        }
         await loadAll(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -1242,8 +1412,11 @@ function bindEvents(page, state) {
           providerConfig: p.providerConfig ? JSON.parse(JSON.stringify(p.providerConfig)) : {},
           _typedKey: '',
           _advancedOpen: false,
+          _applyTargetApps: [],
         }
         state.speedResults = null
+        state.detectResult = null
+        state.detectingProto = false
         renderBody(page, state)
       }
       return
@@ -1256,6 +1429,8 @@ function bindEvents(page, state) {
         state.tab = 'providers'
         state.editing = cloneDraftFromProvider(p)
         state.speedResults = null
+        state.detectResult = null
+        state.detectingProto = false
         renderBody(page, state)
       }
       return

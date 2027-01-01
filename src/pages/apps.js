@@ -8,13 +8,14 @@
  * - 中文输入法（IME）安全搜索：仅局部刷新网格区，绝不重建搜索框打断拼音组合；
  * - 远程节点离线逃生舱：无论加载成功或失败，始终保留「切回本机」按钮。
  */
-import { api, getActiveSwitchNode, setActiveSwitchNode } from '../lib/tauri-api.js'
+import { api, getActiveSwitchNode, isTauriRuntime, openExternalUrl, setActiveSwitchNode } from '../lib/tauri-api.js'
 import { getPlatformAccount } from '../lib/platform-account.js'
-import { isTauriRuntime } from '../lib/tauri-api.js'
 import { renderAppBrandBadge } from '../lib/switch-app-icons.js'
 import { navigate } from '../router.js'
 import { switchEngine } from '../lib/engine-manager.js'
 import { toast } from '../components/toast.js'
+import { showConfirm } from '../components/modal.js'
+import { enhanceSwSelects } from '../components/sw-select.js'
 import { openAppConfigDrawer } from '../components/app-config-drawer.js'
 import { showDeeplinkImportModal } from '../components/deeplink-import-modal.js'
 import { t } from '../lib/i18n.js'
@@ -83,6 +84,8 @@ export async function render() {
     providers: [],
     router: null,
     busyApp: '',
+    checkingUpdateApp: '',
+    updateMap: new Map(),
     routerBusy: false,
     showCatalog: false,
     showUninstalled: false,
@@ -203,6 +206,11 @@ async function loadData(page, state) {
 }
 
 function liveBadge(app) {
+  if (app.capabilities?.versionManage) {
+    return app.running
+      ? `<span class="sw-pill is-running"><span class="sw-status-dot is-on"></span>${esc(t('sw.badgeSuiteRunning'))}</span>`
+      : `<span class="sw-pill is-ok">${esc(t('sw.badgeSuiteInstalled'))}</span>`
+  }
   if (!app.capabilities?.provider) {
     return `<span class="sw-pill">${esc(t('sw.badgeAssetSync'))}</span>`
   }
@@ -374,6 +382,11 @@ function hasAppBinaryPath(app) {
 
 function renderAppCard(app, state, installed, isRemoteNode) {
   const busy = state.busyApp === app.id
+  const checkingUpdate = state.checkingUpdateApp === app.id
+  const upd = state.updateMap.get(app.id) || null
+  const latestClean = upd?.latestVersion ? String(upd.latestVersion).replace(/^v/i, '') : ''
+  const isSuite = Boolean(app.capabilities?.versionManage)
+  const cleanVer = app.version ? `v${String(app.version).replace(/^v/i, '')}` : ''
   const supportsProvider = Boolean(app.capabilities?.provider)
   const matched = supportsProvider ? matchProvider(app, state.providers) : null
   const modelLabel = app.liveMode === 'router'
@@ -441,10 +454,33 @@ function renderAppCard(app, state, installed, isRemoteNode) {
             </div>
           </div>
         </div>
-        ${installed ? liveBadge(app) : `<span class="sw-pill">${esc(kindLabel(app.kind))}</span>`}
+        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:flex-end">
+          ${installed && !isSuite && upd ? (
+            upd.hasUpdate
+              ? `<span class="sw-pill is-update">${esc(t('sw.cliUpdateFoundBadge', { version: latestClean }))}</span>`
+              : `<span class="sw-pill is-ok">${esc(t('sw.upToDateShort'))}</span>`
+          ) : ''}
+          ${installed ? liveBadge(app) : `<span class="sw-pill">${esc(kindLabel(app.kind))}</span>`}
+        </div>
       </div>
 
-      ${installed && supportsProvider ? `
+      ${installed && isSuite ? `
+        <div class="sw-card-state">
+          <div class="sw-card-state-row">
+            <span class="sw-card-provider">${esc(app.running ? t('sw.suiteRunningDesc') : t('sw.suiteStandbyDesc'))}</span>
+            ${cleanVer
+              ? `<span class="sw-card-model sw-mono" title="${esc(app.version)}">${esc(cleanVer)}</span>`
+              : `<span class="sw-card-host">${esc(t('sw.versionUnknown'))}</span>`}
+          </div>
+          ${upd ? `
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              ${upd.hasUpdate
+                ? `<span class="sw-pill is-update">${esc(t('sw.hasUpdateBadge', { version: latestClean }))}</span>`
+                : (latestClean ? `<span class="sw-pill is-ok">${esc(t('sw.latestVersionPill', { version: latestClean }))}</span>` : '')}
+            </div>
+          ` : ''}
+        </div>
+      ` : (installed && supportsProvider ? `
         <div class="sw-card-state">
           <div class="sw-card-state-row">
             <span class="sw-card-provider" title="${esc(providerTitle)}">${esc(providerTitle)}</span>
@@ -468,16 +504,37 @@ function renderAppCard(app, state, installed, isRemoteNode) {
           ${app.capabilities?.prompt ? `<button type="button" class="sw-asset-pill-btn" data-go-asset-tab="prompts" title="${esc(app.promptFile || '')}">${esc(promptLabel)}</button>` : ''}
           ${app.capabilities?.skills ? `<button type="button" class="sw-asset-pill-btn" data-go-asset-tab="skills" title="${esc(skillsTooltip)}">Skills · ${skillsCount}</button>` : ''}
         </div>
-      ` : '')}
+      ` : ''))}
 
       <div class="sw-app-footer">
         <span class="sw-mono" style="font-size:11px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(footerTitle)}">
-          ${supportsProvider
-            ? `MCP ${mcpCount} · Skills ${skillsCount}`
-            : esc(app.mcpFile || app.configDir || kindLabel(app.kind))}
+          ${isSuite
+            ? esc(app.configDir || app.description || kindLabel(app.kind))
+            : (supportsProvider
+              ? `MCP ${mcpCount} · Skills ${skillsCount}`
+              : esc(app.mcpFile || app.configDir || kindLabel(app.kind)))}
         </span>
         <div class="sw-app-footer-actions">
-          ${installed && supportsProvider ? `
+          ${installed && isSuite ? `
+            <button type="button" class="btn btn-primary btn-sm" data-app-launch="${esc(app.id)}"
+              ${isRemoteNode || busy || app.capabilities?.launchable === false ? 'disabled' : ''}
+              title="${esc(isRemoteNode ? t('sw.remoteTerminalUnsupported') : '')}">
+              ${esc(t('sw.btnLaunchClient'))}
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" data-app-check-update="${esc(app.id)}" ${checkingUpdate ? 'disabled' : ''}>
+              ${esc(checkingUpdate ? t('sw.checkingUpdateBtn') : t('sw.btnCheckUpdate'))}
+            </button>
+            ${upd?.hasUpdate && (upd.downloadUrl || app.downloadUrl) ? `
+              <button type="button" class="btn btn-accent btn-sm" data-app-download="${esc(upd.downloadUrl || app.downloadUrl)}">
+                ${esc(t('sw.downloadUpdateBtn'))}
+              </button>
+            ` : ''}
+            ${app.deepRoute ? `
+              <button type="button" class="btn btn-ghost btn-sm" data-app-deep="${esc(app.id)}" data-deep-route="${esc(app.deepRoute)}">
+                ${esc(t('sw.btnLearnDownload'))}
+              </button>
+            ` : ''}
+          ` : (installed && supportsProvider ? `
             <button type="button" class="btn btn-primary btn-sm" data-app-config="${esc(app.id)}" ${busy ? 'disabled' : ''}>${esc(t('sw.btnConfigSwitch'))}</button>
           ` : (installed ? `
             <button type="button" class="btn btn-secondary btn-sm" data-go-asset-tab="mcp">${esc(t('sw.btnSyncAssets'))}</button>
@@ -487,9 +544,19 @@ function renderAppCard(app, state, installed, isRemoteNode) {
             </button>
           ` : (app.setupRoute ? `
             <button type="button" class="btn btn-secondary btn-sm" data-app-deep="${esc(app.id)}" data-deep-route="${esc(app.setupRoute)}">
-              ${esc(t('sw.installWizard'))} →
+              ${esc(isSuite ? t('sw.btnLearnDownload') : t('sw.installWizard'))} →
             </button>
-          ` : '')))}
+          ` : ''))))}
+          ${installed && !isSuite && app.installPkg ? `
+            ${upd?.hasUpdate ? `
+              <button type="button" class="btn btn-accent btn-sm" data-app-install="${esc(app.id)}" ${busy ? 'disabled' : ''}>
+                ${esc(busy ? t('sw.upgradingBtn') : t('sw.oneClickUpgradeBtn'))}
+              </button>
+            ` : ''}
+            <button type="button" class="btn btn-ghost btn-sm" data-app-check-update="${esc(app.id)}" ${checkingUpdate ? 'disabled' : ''}>
+              ${esc(checkingUpdate ? t('sw.checkingUpdateBtn') : t('sw.btnCheckUpdate'))}
+            </button>
+          ` : ''}
           ${canOpenTerminal ? `
             <button type="button" class="btn btn-secondary btn-sm" data-app-terminal="${esc(app.id)}"
               ${isRemoteNode ? 'disabled' : ''}
@@ -498,7 +565,7 @@ function renderAppCard(app, state, installed, isRemoteNode) {
               ${TERM_SVG}<span>${esc(t('sw.btnTerminal'))}</span>
             </button>
           ` : ''}
-          ${app.deepRoute && installed ? `
+          ${app.deepRoute && installed && !isSuite ? `
             <button type="button" class="btn btn-ghost btn-sm" data-app-deep="${esc(app.id)}" data-deep-route="${esc(app.deepRoute)}">
               ${esc(t('sw.btnWorkbench'))}
             </button>
@@ -616,6 +683,7 @@ function renderBody(page, state) {
   `
 
   renderAppsGridArea(page, state)
+  enhanceSwSelects(page)
 }
 
 function bindEvents(page, state) {
@@ -851,14 +919,76 @@ function bindEvents(page, state) {
       return
     }
 
+    const launchBtn = e.target.closest('[data-app-launch]')
+    if (launchBtn) {
+      const appId = launchBtn.dataset.appLaunch
+      const appObj = state.apps.find(a => a.id === appId)
+      state.busyApp = appId
+      renderAppsGridArea(page, state)
+      try {
+        await api.switchAppLaunch({ appId })
+        toast(t('sw.suiteLaunched', { name: appObj?.name || appId }), 'success')
+        await loadData(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      } finally {
+        state.busyApp = ''
+        renderAppsGridArea(page, state)
+      }
+      return
+    }
+
+    const checkUpdBtn = e.target.closest('[data-app-check-update]')
+    if (checkUpdBtn) {
+      const appId = checkUpdBtn.dataset.appCheckUpdate
+      const appObj = state.apps.find(a => a.id === appId)
+      state.checkingUpdateApp = appId
+      renderAppsGridArea(page, state)
+      try {
+        const res = await api.switchAppCheckUpdate({ appId })
+        if (res) state.updateMap.set(appId, res)
+        renderAppsGridArea(page, state)
+        const latestVer = String(res?.latestVersion || res?.currentVersion || '').replace(/^v/i, '')
+        if (res?.hasUpdate) {
+          const dlUrl = res.downloadUrl || appObj?.downloadUrl || ''
+          if (!res.canAutoUpgrade && dlUrl) {
+            const wantOpen = await showConfirm(t('sw.suiteUpdateOpenConfirm', { name: appObj?.name || appId, version: latestVer }))
+            if (wantOpen) {
+              await openExternalUrl(dlUrl).catch(() => window.open(dlUrl, '_blank', 'noopener,noreferrer'))
+            }
+          }
+        } else {
+          toast(t('sw.upToDateToast', { name: appObj?.name || appId, version: latestVer ? `v${latestVer}` : (appObj?.version || '—') }), 'info')
+        }
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      } finally {
+        state.checkingUpdateApp = ''
+        renderAppsGridArea(page, state)
+      }
+      return
+    }
+
+    const dlBtn = e.target.closest('[data-app-download]')
+    if (dlBtn) {
+      const url = dlBtn.dataset.appDownload
+      if (url) {
+        openExternalUrl(url).catch(() => window.open(url, '_blank', 'noopener,noreferrer'))
+      }
+      return
+    }
+
     const installBtn = e.target.closest('[data-app-install]')
     if (installBtn) {
       const appId = installBtn.dataset.appInstall
+      const appObj = state.apps.find(a => a.id === appId)
+      const wasInstalled = Boolean(appObj?.installed)
       state.busyApp = appId
       renderAppsGridArea(page, state)
       try {
         await api.switchAppInstall(appId)
-        toast(`${appId} ${t('common.success')}`, 'success')
+        state.updateMap.delete(appId)
+        toast(wasInstalled ? t('sw.cliUpgradedToast', { name: appObj?.name || appId }) : `${appId} ${t('common.success')}`, 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')

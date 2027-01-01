@@ -9,6 +9,7 @@ import { api, getActiveSwitchNode, setActiveSwitchNode } from '../lib/tauri-api.
 import { navigate } from '../router.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
+import { enhanceSwSelects } from '../components/sw-select.js'
 import { openAIDrawerWithError } from '../components/ai-drawer.js'
 import { enhanceModelCallError } from '../lib/model-error-diagnosis.js'
 import { t } from '../lib/i18n.js'
@@ -311,7 +312,7 @@ function renderTrafficTab(state) {
         <div class="sw-head-actions">
           <select class="sw-select" id="act-app" style="width:170px">
             <option value="">${esc(t('sw.filterAllApps'))}</option>
-            ${state.apps.map(a => `<option value="${esc(a.id)}" ${state.appId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
+            ${state.apps.map(a => `<option value="${esc(a.id)}" data-icon-app="${esc(a.id)}" ${state.appId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
           </select>
           <select class="sw-select" id="act-status" style="width:130px">
             <option value="">${esc(t('sw.filterAllStatus'))}</option>
@@ -432,14 +433,14 @@ function renderSessionsTab(state) {
         <div class="sw-head-actions">
           <select class="sw-select" id="sess-app-filter" style="width:170px">
             <option value="">${esc(t('sw.sessAllCli'))}</option>
-            <option value="claude-code" ${state.sessApp === 'claude-code' ? 'selected' : ''}>Claude Code</option>
-            <option value="codex" ${state.sessApp === 'codex' ? 'selected' : ''}>Codex / ChatGPT</option>
-            <option value="gemini-cli" ${state.sessApp === 'gemini-cli' ? 'selected' : ''}>Gemini CLI</option>
-            <option value="opencode" ${state.sessApp === 'opencode' ? 'selected' : ''}>OpenCode</option>
-            <option value="hermes" ${state.sessApp === 'hermes' ? 'selected' : ''}>Hermes Agent</option>
-            <option value="pi" ${state.sessApp === 'pi' ? 'selected' : ''}>Pi</option>
-            <option value="qwen-code" ${state.sessApp === 'qwen-code' ? 'selected' : ''}>Qwen Code</option>
-            <option value="kimi-code" ${state.sessApp === 'kimi-code' ? 'selected' : ''}>Kimi Code</option>
+            <option value="claude-code" data-icon-app="claude-code" ${state.sessApp === 'claude-code' ? 'selected' : ''}>Claude Code</option>
+            <option value="codex" data-icon-app="codex" ${state.sessApp === 'codex' ? 'selected' : ''}>Codex / ChatGPT</option>
+            <option value="gemini-cli" data-icon-app="gemini-cli" ${state.sessApp === 'gemini-cli' ? 'selected' : ''}>Gemini CLI</option>
+            <option value="opencode" data-icon-app="opencode" ${state.sessApp === 'opencode' ? 'selected' : ''}>OpenCode</option>
+            <option value="hermes" data-icon-app="hermes" ${state.sessApp === 'hermes' ? 'selected' : ''}>Hermes Agent</option>
+            <option value="pi" data-icon-app="pi" ${state.sessApp === 'pi' ? 'selected' : ''}>Pi</option>
+            <option value="qwen-code" data-icon-app="qwen-code" ${state.sessApp === 'qwen-code' ? 'selected' : ''}>Qwen Code</option>
+            <option value="kimi-code" data-icon-app="kimi-code" ${state.sessApp === 'kimi-code' ? 'selected' : ''}>Kimi Code</option>
           </select>
           <input class="sw-input" id="sess-search" style="width:240px" value="${esc(state.sessQuery)}" placeholder="${esc(t('sw.sessSearchPh'))}">
         </div>
@@ -465,16 +466,18 @@ function renderSessionsTab(state) {
 
             <div class="sw-panel" style="display:flex;flex-direction:column;gap:12px;min-width:0">
               ${state.selectedSession ? `
-                <div class="sw-panel-head" style="margin-bottom:0">
-                  <div style="min-width:0;flex:1">
-                    <strong style="font-size:14px;overflow-wrap:anywhere;word-break:break-word">${esc(state.selectedSession.title)}</strong>
-                    ${state.selectedSession.cwd ? `<div class="sw-mono" style="font-size:11px;color:var(--text-secondary);margin-top:2px;word-break:break-all">${esc(state.selectedSession.cwd)}</div>` : ''}
-                    <div class="sw-mono" style="font-size:11.5px;color:var(--text-tertiary);margin-top:3px;word-break:break-all">${esc(state.selectedSession.resumeCmd)}</div>
-                  </div>
-                  <div class="sw-head-actions">
-                    <button type="button" class="btn btn-primary btn-sm" id="btn-sess-resume-term" ${isRemoteNode ? 'disabled' : ''} title="${esc(isRemoteNode ? t('sw.remoteTerminalUnsupported') : '')}">${esc(t('sw.sessResumeTerm'))}</button>
-                    <button type="button" class="btn btn-secondary btn-sm" id="btn-sess-copy">${esc(t('sw.sessCopyCmd'))}</button>
-                    <button type="button" class="btn btn-ghost btn-sm" style="color:var(--error)" id="btn-sess-delete">${esc(t('sw.sessDeleteBtn'))}</button>
+                <div class="sw-session-head">
+                  <div class="sw-session-title" title="${esc(state.selectedSession.title)}">${esc(state.selectedSession.title)}</div>
+                  <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;width:100%">
+                    <div class="sw-session-meta" style="min-width:200px;flex:1">
+                      ${state.selectedSession.cwd ? `<div class="sw-mono" title="${esc(state.selectedSession.cwd)}">${esc(state.selectedSession.cwd)}</div>` : ''}
+                      <div class="sw-mono" title="${esc(state.selectedSession.resumeCmd)}">${esc(state.selectedSession.resumeCmd)}</div>
+                    </div>
+                    <div class="sw-session-actions">
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-sess-resume-term" ${isRemoteNode ? 'disabled' : ''} title="${esc(isRemoteNode ? t('sw.remoteTerminalUnsupported') : '')}">${esc(t('sw.sessResumeTerm'))}</button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-sess-copy">${esc(t('sw.sessCopyCmd'))}</button>
+                      <button type="button" class="btn btn-ghost btn-sm" style="color:var(--error)" id="btn-sess-delete">${esc(t('sw.sessDeleteBtn'))}</button>
+                    </div>
                   </div>
                 </div>
                 <div style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow:auto;padding-top:8px;border-top:1px solid var(--border-secondary)">
@@ -501,6 +504,7 @@ function renderBody(page, state) {
   const root = page.querySelector('#sw-act-root')
   if (!root) return
   root.innerHTML = state.tab === 'sessions' ? renderSessionsTab(state) : renderTrafficTab(state)
+  enhanceSwSelects(page)
 }
 
 function triggerDiagnose(item) {

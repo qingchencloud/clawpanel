@@ -13,6 +13,7 @@ import {
 } from '../lib/tauri-api.js'
 import { toast } from './toast.js'
 import { showConfirm } from './modal.js'
+import { enhanceSwSelects } from './sw-select.js'
 import { showDeeplinkImportModal } from './deeplink-import-modal.js'
 import { t } from '../lib/i18n.js'
 
@@ -205,6 +206,7 @@ export async function mountSwitchSyncPanel(container) {
         </div>
       </div>
     `
+    enhanceSwSelects(container)
   }
 
   const readWebdavForm = () => {

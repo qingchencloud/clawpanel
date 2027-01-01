@@ -11,6 +11,7 @@ import { api, getActiveSwitchNode, setActiveSwitchNode } from '../lib/tauri-api.
 import { navigate } from '../router.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
+import { enhanceSwSelects } from '../components/sw-select.js'
 import { showConfigDiffModal } from '../components/config-diff-modal.js'
 import { t } from '../lib/i18n.js'
 
@@ -500,7 +501,7 @@ function renderPromptsTab(state) {
           ${existingLiveApps.length ? `
             <select class="sw-select" id="prompt-import-app" style="width:190px">
               <option value="">${esc(t('sw.promptImportApp'))}…</option>
-              ${existingLiveApps.map(a => `<option value="${esc(a.appId)}">${esc(a.name)} (${a.bytes}B)</option>`).join('')}
+              ${existingLiveApps.map(a => `<option value="${esc(a.appId)}" data-icon-app="${esc(a.appId)}">${esc(a.name)} (${a.bytes}B)</option>`).join('')}
             </select>
           ` : ''}
           <button type="button" class="btn btn-primary btn-sm" id="btn-prompt-new">+ ${esc(t('sw.promptNew'))}</button>
@@ -809,7 +810,7 @@ function renderSnapshotsTab(state) {
     <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap">
       <select class="sw-select" id="snap-app-filter" style="width:200px">
         <option value="">${esc(t('sw.filterAllApps'))}</option>
-        ${appChoices.map(a => `<option value="${esc(a.id)}" ${state.appFilter === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
+        ${appChoices.map(a => `<option value="${esc(a.id)}" data-icon-app="${esc(a.id)}" ${state.appFilter === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
       </select>
       <button type="button" class="btn btn-secondary btn-sm" id="btn-snap-refresh">${esc(t('common.refresh'))}</button>
     </div>
@@ -858,6 +859,7 @@ function renderBody(page, state) {
   else if (state.tab === 'prompts') root.innerHTML = renderPromptsTab(state)
   else if (state.tab === 'skills') root.innerHTML = renderSkillsTab(state)
   else root.innerHTML = renderSnapshotsTab(state)
+  enhanceSwSelects(page)
 }
 
 async function runMcpDiffSync(page, state) {

@@ -221,6 +221,7 @@ const LOCAL_ONLY_SWITCH_CMDS = new Set([
   'switch_save_preferred_terminal',
   'switch_get_lightweight_mode',
   'switch_set_lightweight_mode',
+  'switch_app_launch',
 ])
 
 async function remoteSwitchInvoke(node, cmd, args) {
@@ -511,6 +512,27 @@ export const api = {
     invalidate('switch_apps_status')
     return invoke('switch_app_install', { appId })
   },
+  switchAppCheckUpdate: (arg) => {
+    const appId = typeof arg === 'string' ? arg : (arg?.appId || '')
+    return invoke('switch_app_check_update', { appId })
+  },
+  switchAppLaunch: (arg) => {
+    const appId = typeof arg === 'string' ? arg : (arg?.appId || '')
+    invalidate('switch_apps_status')
+    return invoke('switch_app_launch', { appId })
+  },
+  switchDetectProviderProtocol: ({ baseUrl = '', apiKey = '', providerId = '' } = {}) =>
+    invoke('switch_detect_provider_protocol', {
+      baseUrl: String(baseUrl || '').trim(),
+      apiKey: apiKey ? String(apiKey) : null,
+      providerId: providerId ? String(providerId) : null,
+    }),
+  switchAppCompatCheck: ({ appId, providerId = '', modelId = '' } = {}) =>
+    invoke('switch_app_compat_check', {
+      appId,
+      providerId: providerId ? String(providerId) : null,
+      modelId: modelId ? String(modelId) : null,
+    }),
   switchGetCommonConfig: (arg = '') => {
     const appId = typeof arg === 'string' ? arg : (arg?.appId || '')
     return cachedInvoke('switch_get_common_config', { appId: appId || null }, 5000)

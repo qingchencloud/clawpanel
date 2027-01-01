@@ -7,6 +7,8 @@
 import { api, isTauriRuntime } from '../lib/tauri-api.js'
 import { getPlatformAccount } from '../lib/platform-account.js'
 import { renderAppBrandBadge, renderOfficialBrandIcon } from '../lib/switch-app-icons.js'
+import { enhanceSwSelects } from './sw-select.js'
+import { mountModelPicker } from './model-picker.js'
 import { showConfigDiffModal } from './config-diff-modal.js'
 import { showConfirm } from './modal.js'
 import { toast } from './toast.js'
@@ -43,6 +45,34 @@ function formatSnippetText(val) {
   }
 }
 
+function buildDrawerModelList(selectedProv, isOfficialSelected, officialModels, currentModelId) {
+  const byId = new Map()
+  const addItem = m => {
+    const obj = typeof m === 'string' ? { id: m } : (m && m.id ? { ...m } : null)
+    if (!obj || !obj.id) return
+    if (!byId.has(obj.id)) byId.set(obj.id, obj)
+  }
+  if (!isOfficialSelected && selectedProv) {
+    if (selectedProv.defaultModel) addItem(selectedProv.defaultModel)
+    for (const m of (selectedProv.models || [])) addItem(m)
+  }
+  for (const m of (officialModels || [])) addItem(m)
+  if (currentModelId) addItem(currentModelId)
+  return Array.from(byId.values())
+}
+
+function compatDotClass(status) {
+  if (status === 'pass' || status === 'ok') return 'is-pass'
+  if (status === 'warn' || status === 'warning') return 'is-warn'
+  return 'is-fail'
+}
+
+function compatOverallMeta(overall) {
+  if (overall === 'pass') return { cls: 'is-ok', label: t('sw.compatOverallPass') }
+  if (overall === 'warn') return { cls: 'is-warn', label: t('sw.compatOverallWarn') }
+  return { cls: 'is-err', label: t('sw.compatOverallFail') }
+}
+
 export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} }) {
   return new Promise(resolve => {
     const binding = app.binding || {}
@@ -61,8 +91,12 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
       commonLoaded: false,
       commonExpanded: false,
       commonSaving: false,
+      compatBusy: false,
+      compatResult: null,
       busy: false,
     }
+    let closed = false
+    let modelPicker = null
 
     const backdrop = document.createElement('div')
     backdrop.className = 'sw-drawer-backdrop'
@@ -73,6 +107,10 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
     const drawer = backdrop.querySelector('.sw-drawer')
 
     const close = result => {
+      if (closed) return
+      closed = true
+      modelPicker?.destroy?.()
+      modelPicker = null
       backdrop.classList.remove('is-open')
       setTimeout(() => backdrop.remove(), 200)
       document.removeEventListener('keydown', onKey)
@@ -98,11 +136,12 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
       const officialModels = getOfficialModels(account)
       const isOfficialSelected = state.providerId === 'clawpanel-official'
       const selectedProv = isOfficialSelected ? null : providers.find(p => p.id === state.providerId)
-      const modelSuggestions = isOfficialSelected
-        ? officialModels
-        : (selectedProv?.models || []).map(m => (typeof m === 'string' ? m : m.id)).filter(Boolean)
+      const modelSuggestions = buildDrawerModelList(selectedProv, isOfficialSelected, officialModels, state.modelId)
       const usesRouter = state.routeMode === 'router' || state.routeMode === 'aggregate'
       const canHotSwitch = app.liveMode === 'router' && usesRouter && state.routeMode === (binding.routeMode || 'router')
+      const compatMeta = state.compatResult ? compatOverallMeta(state.compatResult.overall) : null
+      modelPicker?.destroy?.()
+      modelPicker = null
 
       drawer.innerHTML = `
         <div class="sw-drawer-head">
@@ -203,10 +242,38 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
 
           <div>
             <label class="sw-field-label">${esc(t('sw.fieldModel'))}</label>
-            <input class="sw-input sw-mono" id="dr-model" list="dr-model-list" value="${esc(state.modelId)}" placeholder="${esc(selectedProv?.defaultModel || officialModels[0] || t('sw.drawerModelPlaceholder'))}">
-            <datalist id="dr-model-list">
-              ${modelSuggestions.map(id => `<option value="${esc(id)}"></option>`).join('')}
-            </datalist>
+            <div id="dr-model-host"></div>
+          </div>
+
+          <div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+              <label class="sw-field-label" style="margin:0">${esc(t('sw.compatTitle'))}</label>
+              <button type="button" class="btn btn-secondary btn-sm" id="dr-compat-check" ${state.compatBusy ? 'disabled' : ''}>
+                ${esc(state.compatBusy ? t('sw.compatCheckingBtn') : t('sw.compatCheckBtn'))}
+              </button>
+            </div>
+            ${state.compatResult ? `
+              <div class="sw-compat-panel">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+                  <span class="sw-pill ${compatMeta.cls}">${esc(compatMeta.label)}</span>
+                  ${state.compatResult.modelId ? `<span class="sw-mono" style="font-size:11px;color:var(--text-tertiary)">${esc(state.compatResult.modelId)}</span>` : ''}
+                </div>
+                ${(state.compatResult.checks || []).map(chk => `
+                  <div class="sw-compat-row">
+                    <span class="sw-compat-dot ${compatDotClass(chk.status)}"></span>
+                    <div style="min-width:0;flex:1">
+                      <div style="font-size:12px;font-weight:600;color:var(--text-primary)">${esc(chk.label || chk.id)}</div>
+                      ${chk.detail ? `<div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;line-height:1.4">${esc(chk.detail)}</div>` : ''}
+                    </div>
+                    ${chk.fixAction === 'switch_to_router' ? (
+                      state.routeMode !== 'router'
+                        ? `<button type="button" class="btn btn-secondary btn-sm" data-dr-fix-router style="height:24px;padding:0 8px;font-size:11px;flex-shrink:0">${esc(t('sw.compatSwitchToRouterBtn'))}</button>`
+                        : `<span class="sw-pill is-ok" style="flex-shrink:0">${esc(t('sw.compatFixedBadge'))}</span>`
+                    ) : ''}
+                  </div>
+                `).join('')}
+              </div>
+            ` : ''}
           </div>
 
           ${app.id === 'claude-code' ? `
@@ -275,6 +342,18 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
           </div>
         </div>
       `
+      const modelHost = drawer.querySelector('#dr-model-host')
+      if (modelHost) {
+        modelPicker = mountModelPicker(modelHost, {
+          id: 'dr-model',
+          value: state.modelId,
+          models: modelSuggestions,
+          placeholder: selectedProv?.defaultModel || officialModels[0] || t('sw.drawerModelPlaceholder'),
+          onChange: val => { state.modelId = String(val || '').trim() },
+          onInput: val => { state.modelId = String(val || '').trim() },
+        })
+      }
+      enhanceSwSelects(drawer)
     }
 
     const syncInputsFromDom = () => {
@@ -349,6 +428,31 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
         }
         return
       }
+      if (e.target.closest('#dr-compat-check')) {
+        syncInputsFromDom()
+        state.compatBusy = true
+        renderDrawer()
+        try {
+          state.compatResult = await api.switchAppCompatCheck({
+            appId: app.id,
+            providerId: state.providerId,
+            modelId: state.modelId,
+          })
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.compatBusy = false
+          renderDrawer()
+        }
+        return
+      }
+      if (e.target.closest('[data-dr-fix-router]')) {
+        syncInputsFromDom()
+        state.routeMode = 'router'
+        toast(t('sw.compatSwitchedToRouter'), 'success')
+        renderDrawer()
+        return
+      }
       const modeBtn = e.target.closest('[data-dr-mode]')
       if (modeBtn) {
         syncInputsFromDom()
@@ -362,6 +466,7 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
         const prevPid = state.providerId
         const pid = provBtn.dataset.drProv
         state.providerId = pid
+        if (pid !== prevPid) state.compatResult = null
         if (pid === 'clawpanel-official' && state.routeMode === 'direct') {
           state.routeMode = 'router'
         }
@@ -470,6 +575,7 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
       api.switchSnapshotsList(app.id, 6).catch(() => null),
       api.switchGetCommonConfig(app.id).catch(() => null),
     ]).then(([snapRes, commonRes]) => {
+      if (closed) return
       if (snapRes) state.snapshots = Array.isArray(snapRes?.snapshots) ? snapRes.snapshots : []
       if (commonRes) {
         state.commonDoc = commonRes

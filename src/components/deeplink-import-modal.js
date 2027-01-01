@@ -7,6 +7,7 @@
 import { api } from '../lib/tauri-api.js'
 import { t } from '../lib/i18n.js'
 import { toast } from './toast.js'
+import { enhanceSwSelects } from './sw-select.js'
 
 function esc(s) {
   return String(s ?? '')
@@ -107,7 +108,10 @@ export function showDeeplinkImportModal(initialUrl = '') {
       try {
         parsed = await api.switchDeeplinkParse(url)
         currentUrl = url
-        if (box) box.innerHTML = renderPreviewHtml(parsed)
+        if (box) {
+          box.innerHTML = renderPreviewHtml(parsed)
+          enhanceSwSelects(overlay)
+        }
         if (applyBtn) applyBtn.disabled = false
       } catch (err) {
         parsed = null
@@ -143,6 +147,7 @@ export function showDeeplinkImportModal(initialUrl = '') {
 
     document.addEventListener('keydown', onKeyDown)
     document.body.appendChild(overlay)
+    enhanceSwSelects(overlay)
     overlay.querySelector('#dl-url-input')?.focus()
     if (currentUrl) doParse()
   })
