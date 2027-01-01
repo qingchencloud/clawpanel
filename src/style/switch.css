@@ -133,27 +133,6 @@
   min-width: 0;
 }
 
-.sw-router-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 11px 15px;
-  border: 1px solid var(--sw-border);
-  border-radius: 12px;
-  background: var(--sw-surface);
-  box-shadow: var(--sw-shadow-card);
-}
-
-.sw-router-strip-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
 .sw-status-dot {
   width: 8px;
   height: 8px;
@@ -284,9 +263,7 @@
 }
 
 /* 专属品牌图标徽章（适配 29 款本地官方矢量/位图图标及亮暗双主题） */
-.sw-brand-badge,
-.sw-app-badge,
-.sw-app-icon {
+.sw-brand-badge {
   width: 36px;
   height: 36px;
   border-radius: 10px;
@@ -2046,12 +2023,6 @@
   gap: 12px;
 }
 
-.sw-grid-14-12-1 {
-  display: grid;
-  grid-template-columns: 1.4fr 1.2fr 1fr;
-  gap: 12px;
-}
-
 .sw-textarea {
   width: 100%;
   min-height: 88px;
@@ -2106,16 +2077,6 @@
   overflow: hidden;
   overflow-wrap: anywhere;
   word-break: break-word;
-}
-
-.sw-session-head-row,
-.sw-session-meta-row {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  min-width: 0;
 }
 
 .sw-session-meta {
@@ -2236,7 +2197,6 @@
   .sw-grid-pricing,
   .sw-grid-node-add,
   .sw-grid-repo,
-  .sw-grid-14-12-1,
   .sw-detail-kv {
     grid-template-columns: 1fr;
   }

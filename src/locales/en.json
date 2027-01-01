@@ -653,7 +653,10 @@
     "gitScan": "Scan",
     "gitScanning": "Scanning…",
     "gitScanEmpty": "No Git installations found",
-    "gitScanUse": "Use"
+    "gitScanUse": "Use",
+    "syncBackupTitle": "Cloud Sync, Encrypted Backup & Remote Nodes",
+    "engineAdvancedTitle": "Managed Engine Advanced Settings",
+    "engineAdvancedHint": "Install sources, directories, CLI binding and Docker defaults for OpenClaw / Hermes — rarely needed"
   },
   "models": {
     "title": "Models",
@@ -2704,7 +2707,7 @@
   "about": {
     "title": "About",
     "desc": "ClawPanel version and project info",
-    "subtitle": "OpenClaw Visual Management Panel",
+    "subtitle": "Unified control center for AI CLIs & Agents · Local smart router",
     "sectionCommunity": "Community",
     "sectionProjects": "Related Projects",
     "sectionContribute": "Contribute",
@@ -2834,7 +2837,7 @@
     "communityNote": "2000+ members, auto-switch when full · Report issues directly in group",
     "projectOpenClaw": "AI Agent framework with multi-model collaboration, tool calling, memory management",
     "projectOpenClawZh": "Our maintained Chinese translation of OpenClaw, 3000+ Stars, Chinese UI + domestic mirror optimization",
-    "projectClawPanel": "OpenClaw visual management panel, Tauri v2 desktop app",
+    "projectClawPanel": "Unified control center for AI CLIs & Agents: switch models and providers for Claude Code / Codex / Gemini CLI and more in one click, with a built-in local smart router and deep management for engines like OpenClaw / Hermes (Tauri v2 desktop app)",
     "projectClawApp": "Cross-platform mobile chat client, H5 + proxy server architecture, offline and streaming support",
     "projectCftunnel": "Full-protocol tunnel tool, Cloud mode free HTTP/WS + Relay mode self-hosted",
     "domesticMirror": "China Mirror",
@@ -6919,7 +6922,7 @@
     "labsMediaDesc": "Image and video generation tool (moved here from primary sidebar; existing config and history preserved).",
     "openLab": "Open",
     "ecosystemXintianTitle": "Xintian Claw · Ecosystem App",
-    "ecosystemXintianDesc": "Our companion desktop AI app, planned to integrate as a native engine adapter.",
+    "ecosystemXintianDesc": "Our companion desktop AI app, integrated into the Apps Hub with version check and one-click launch.",
     "viewIntro": "View Intro",
     "badgeSuiteRunning": "Running",
     "badgeSuiteInstalled": "Installed",

@@ -7,6 +7,7 @@ import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
 import { enhanceSwSelects } from '../components/sw-select.js'
 import { mountSwitchSyncPanel } from '../components/switch-sync-panel.js'
+import { withButtonLoading } from '../lib/sw-loading.js'
 import { t, getLang, setLang, getAvailableLangs } from '../lib/i18n.js'
 import { isMacPlatform } from '../lib/app-state.js'
 import { renderSidebar } from '../components/sidebar.js'
@@ -509,8 +510,7 @@ function bindEvents(page) {
     const btn = e.target.closest('[data-action]')
     if (!btn) return
     const action = btn.dataset.action
-    btn.disabled = true
-    try {
+    const runAction = async () => {
       switch (action) {
         case 'save-proxy':
           await handleSaveProxy(page)
@@ -571,11 +571,26 @@ function bindEvents(page) {
           await handleMigrateToLocal(page)
           break
       }
-    } catch (e) {
-      toast(e.toString(), 'error')
-    } finally {
-      btn.disabled = false
     }
+    const skipLoading = action === 'bind-cli' || action === 'migrate-portable' || action === 'migrate-local'
+    if (skipLoading) {
+      btn.disabled = true
+      try {
+        await runAction()
+      } catch (err) {
+        toast(err.toString(), 'error')
+      } finally {
+        btn.disabled = false
+      }
+      return
+    }
+    await withButtonLoading(btn, async () => {
+      try {
+        await runAction()
+      } catch (err) {
+        toast(err.toString(), 'error')
+      }
+    })
   })
 
 }

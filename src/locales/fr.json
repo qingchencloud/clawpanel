@@ -653,7 +653,10 @@
     "gitScan": "Scan",
     "gitScanning": "Scanning…",
     "gitScanEmpty": "No Git installations found",
-    "gitScanUse": "Use"
+    "gitScanUse": "Use",
+    "syncBackupTitle": "Synchro cloud, sauvegarde chiffrée et nœuds distants",
+    "engineAdvancedTitle": "Paramètres avancés des moteurs gérés",
+    "engineAdvancedHint": "Sources, répertoires, liaison CLI et Docker d’OpenClaw / Hermes — rarement nécessaire"
   },
   "models": {
     "title": "Configuration des modèles",
@@ -2704,7 +2707,7 @@
   "about": {
     "title": "À propos",
     "desc": "Informations de version et de projet ClawPanel",
-    "subtitle": "Panneau de gestion visuelle OpenClaw",
+    "subtitle": "Centre de contrôle unifié pour CLI IA et agents · Routeur intelligent local",
     "sectionCommunity": "Communauté",
     "sectionProjects": "Related Projects",
     "sectionContribute": "Contribuer",
@@ -2834,7 +2837,7 @@
     "communityNote": "2000+ members, auto-switch when full · Report issues directly in group",
     "projectOpenClaw": "AI Agent framework with multi-model collaboration, tool calling, memory management",
     "projectOpenClawZh": "Our maintained Chinese translation of OpenClaw, 3000+ Stars, Chinese UI + domestic mirror optimization",
-    "projectClawPanel": "OpenClaw visual management panel, Tauri v2 desktop app",
+    "projectClawPanel": "Centre de contrôle unifié pour CLI IA et agents : changez de modèle et de fournisseur pour Claude Code / Codex / Gemini CLI en un clic, avec routeur intelligent local intégré et gestion avancée des moteurs OpenClaw / Hermes (application de bureau Tauri v2)",
     "projectClawApp": "Cross-platform mobile chat client, H5 + proxy server architecture, offline and streaming support",
     "projectCftunnel": "Full-protocol tunnel tool, Cloud mode free HTTP/WS + Relay mode self-hosted",
     "domesticMirror": "China Mirror",
@@ -6919,7 +6922,7 @@
     "labsMediaDesc": "Outil de génération d’images et de vidéos (regroupé ici avec historique préservé).",
     "openLab": "Ouvrir",
     "ecosystemXintianTitle": "Xintian Claw · App de l’écosystème",
-    "ecosystemXintianDesc": "Notre application IA compagnon de bureau, bientôt intégrée en tant qu’adaptateur natif.",
+    "ecosystemXintianDesc": "Notre application IA compagnon de bureau, déjà intégrée au Centre d’apps avec vérification de version et lancement en un clic.",
     "viewIntro": "Voir la présentation",
     "badgeSuiteRunning": "En cours",
     "badgeSuiteInstalled": "Installé",

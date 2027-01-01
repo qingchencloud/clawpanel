@@ -16,6 +16,7 @@ import { mountModelPicker } from './model-picker.js'
 import { showConfigDiffModal } from './config-diff-modal.js'
 import { showConfirm } from './modal.js'
 import { toast } from './toast.js'
+import { withButtonLoading } from '../lib/sw-loading.js'
 import { navigate } from '../router.js'
 import { t } from '../lib/i18n.js'
 
@@ -1026,101 +1027,116 @@ export function openAppConfigDrawer({
         return
       }
 
-      if (e.target.closest('#dr-save-custom-dir')) {
+      const saveCustomDirBtn = e.target.closest('#dr-save-custom-dir')
+      if (saveCustomDirBtn) {
+        if (state.savingDir) return
         syncInputsFromDom()
         state.savingDir = true
-        renderDrawer()
-        try {
-          await api.switchAppPrefsSave({
-            appId: state.app.id,
-            customConfigDir: state.customConfigDir.trim(),
-          })
-          toast(t('sw.customDirSaved'), 'success')
-          await refreshCurrentApp()
-          await onSaved()
-        } catch (err) {
-          toast(err?.message || String(err), 'error')
-        } finally {
-          state.savingDir = false
-          if (!closed) renderDrawer()
-        }
+        await withButtonLoading(saveCustomDirBtn, async () => {
+          try {
+            await api.switchAppPrefsSave({
+              appId: state.app.id,
+              customConfigDir: state.customConfigDir.trim(),
+            })
+            toast(t('sw.customDirSaved'), 'success')
+            await refreshCurrentApp()
+            await onSaved()
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          } finally {
+            state.savingDir = false
+            if (!closed) renderDrawer()
+          }
+        })
         return
       }
 
-      if (e.target.closest('#dr-check-update')) {
+      const checkUpdBtn = e.target.closest('#dr-check-update')
+      if (checkUpdBtn) {
+        if (state.checkingUpdate) return
         state.checkingUpdate = true
-        renderDrawer()
-        try {
-          const res = await api.switchAppCheckUpdate({ appId: state.app.id })
-          if (res) {
-            state.updateInfo = res
-            onUpdateChecked?.(state.app.id, res)
+        await withButtonLoading(checkUpdBtn, async () => {
+          try {
+            const res = await api.switchAppCheckUpdate({ appId: state.app.id })
+            if (res) {
+              state.updateInfo = res
+              onUpdateChecked?.(state.app.id, res)
+            }
+            const latestVer = String(res?.latestVersion || res?.currentVersion || '').replace(/^v/i, '')
+            if (!res?.hasUpdate) {
+              toast(t('sw.upToDateToast', {
+                name: state.app.name,
+                version: latestVer ? `v${latestVer}` : (state.app.version || '—'),
+              }), 'info')
+            }
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          } finally {
+            state.checkingUpdate = false
+            if (!closed) renderDrawer()
           }
-          const latestVer = String(res?.latestVersion || res?.currentVersion || '').replace(/^v/i, '')
-          if (!res?.hasUpdate) {
-            toast(t('sw.upToDateToast', {
-              name: state.app.name,
-              version: latestVer ? `v${latestVer}` : (state.app.version || '—'),
-            }), 'info')
-          }
-        } catch (err) {
-          toast(err?.message || String(err), 'error')
-        } finally {
-          state.checkingUpdate = false
-          if (!closed) renderDrawer()
-        }
+        })
         return
       }
 
-      if (e.target.closest('#dr-launch')) {
+      const launchBtn = e.target.closest('#dr-launch')
+      if (launchBtn) {
+        if (state.actionBusy) return
         state.actionBusy = true
-        renderDrawer()
-        try {
-          await api.switchAppLaunch({ appId: state.app.id })
-          toast(t('sw.suiteLaunched', { name: state.app.name }), 'success')
-          await refreshCurrentApp()
-          await onSaved()
-        } catch (err) {
-          toast(err?.message || String(err), 'error')
-        } finally {
-          state.actionBusy = false
-          if (!closed) renderDrawer()
-        }
+        await withButtonLoading(launchBtn, async () => {
+          try {
+            await api.switchAppLaunch({ appId: state.app.id })
+            toast(t('sw.suiteLaunched', { name: state.app.name }), 'success')
+            await refreshCurrentApp()
+            await onSaved()
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          } finally {
+            state.actionBusy = false
+            if (!closed) renderDrawer()
+          }
+        })
         return
       }
 
-      if (e.target.closest('#dr-install')) {
+      const installBtn = e.target.closest('#dr-install')
+      if (installBtn) {
+        if (state.actionBusy) return
         const wasInstalled = Boolean(state.app.installed)
         state.actionBusy = true
-        renderDrawer()
-        try {
-          await api.switchAppInstall(state.app.id)
-          state.updateInfo = null
-          onUpdateChecked?.(state.app.id, null)
-          toast(wasInstalled
-            ? t('sw.cliUpgradedToast', { name: state.app.name })
-            : t('sw.drawerInstalledToast', { name: state.app.name }), 'success')
-          await refreshCurrentApp()
-          await onSaved()
-        } catch (err) {
-          toast(err?.message || String(err), 'error')
-        } finally {
-          state.actionBusy = false
-          if (!closed) renderDrawer()
-        }
+        await withButtonLoading(installBtn, async () => {
+          try {
+            await api.switchAppInstall(state.app.id)
+            state.updateInfo = null
+            onUpdateChecked?.(state.app.id, null)
+            toast(wasInstalled
+              ? t('sw.cliUpgradedToast', { name: state.app.name })
+              : t('sw.drawerInstalledToast', { name: state.app.name }), 'success')
+            await refreshCurrentApp()
+            await onSaved()
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          } finally {
+            state.actionBusy = false
+            if (!closed) renderDrawer()
+          }
+        })
         return
       }
 
-      if (e.target.closest('#dr-terminal')) {
+      const termBtn = e.target.closest('#dr-terminal')
+      if (termBtn) {
         if (state.app.capabilities?.versionManage || !String(state.app.binaryPath || '').trim()) return
         const cwd = String(state.app.configDir || '').trim()
-        try {
-          const binCmd = state.app.binary || state.app.binaryPath
-          const res = await api.switchOpenTerminal({ command: binCmd, cwd })
-          toast(t('sw.terminalLaunched', { terminal: res?.terminal || 'default', bin: binCmd }), 'success')
-        } catch (err) {
-          toast(err?.message || String(err), 'error')
-        }
+        await withButtonLoading(termBtn, async () => {
+          try {
+            const binCmd = state.app.binary || state.app.binaryPath
+            const res = await api.switchOpenTerminal({ command: binCmd, cwd })
+            toast(t('sw.terminalLaunched', { terminal: res?.terminal || 'default', bin: binCmd }), 'success')
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          }
+        })
         return
       }
 
@@ -1148,46 +1164,52 @@ export function openAppConfigDrawer({
         renderDrawer()
         return
       }
-      if (e.target.closest('#dr-common-save')) {
+      const commonSaveBtn = e.target.closest('#dr-common-save')
+      if (commonSaveBtn) {
+        if (state.commonSaving) return
         syncInputsFromDom()
         state.commonSaving = true
         state.commonExpanded = true
-        renderDrawer()
-        try {
-          const scopeAppId = state.commonScope === 'global' ? '' : state.app.id
-          const res = await api.switchSaveCommonConfig({
-            appId: scopeAppId,
-            snippet: state.commonDraftText,
-          })
-          state.commonDoc = res || state.commonDoc
-          const savedVal = state.commonScope === 'global' ? res?.global : res?.apps?.[state.app.id]
-          state.commonDraftText = formatSnippetText(savedVal)
-          toast(t('sw.drawerCommonSaved'), 'success')
-        } catch (err) {
-          toast(err?.message || String(err), 'error')
-        } finally {
-          state.commonSaving = false
-          if (!closed) renderDrawer()
-        }
+        await withButtonLoading(commonSaveBtn, async () => {
+          try {
+            const scopeAppId = state.commonScope === 'global' ? '' : state.app.id
+            const res = await api.switchSaveCommonConfig({
+              appId: scopeAppId,
+              snippet: state.commonDraftText,
+            })
+            state.commonDoc = res || state.commonDoc
+            const savedVal = state.commonScope === 'global' ? res?.global : res?.apps?.[state.app.id]
+            state.commonDraftText = formatSnippetText(savedVal)
+            toast(t('sw.drawerCommonSaved'), 'success')
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          } finally {
+            state.commonSaving = false
+            if (!closed) renderDrawer()
+          }
+        })
         return
       }
-      if (e.target.closest('#dr-compat-check')) {
+      const compatBtn = e.target.closest('#dr-compat-check')
+      if (compatBtn) {
+        if (state.compatBusy) return
         syncInputsFromDom()
         state.compatBusy = true
-        renderDrawer()
-        try {
-          state.compatResult = await api.switchAppCompatCheck({
-            appId: state.app.id,
-            providerId: state.providerId,
-            modelId: state.modelId,
-            routeMode: state.routeMode,
-          })
-        } catch (err) {
-          toast(err?.message || String(err), 'error')
-        } finally {
-          state.compatBusy = false
-          if (!closed) renderDrawer()
-        }
+        await withButtonLoading(compatBtn, async () => {
+          try {
+            state.compatResult = await api.switchAppCompatCheck({
+              appId: state.app.id,
+              providerId: state.providerId,
+              modelId: state.modelId,
+              routeMode: state.routeMode,
+            })
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          } finally {
+            state.compatBusy = false
+            if (!closed) renderDrawer()
+          }
+        })
         return
       }
       if (e.target.closest('[data-dr-fix-router]')) {
@@ -1236,14 +1258,16 @@ export function openAppConfigDrawer({
       if (restoreBtn) {
         const sid = restoreBtn.dataset.drRestore
         if (!await showConfirm(t('sw.rollbackConfirm'))) return
-        try {
-          await api.switchSnapshotRestore(sid)
-          toast(t('sw.rollbackSuccess'), 'success')
-          await onSaved()
-          close({ restored: sid })
-        } catch (err) {
-          toast(err?.message || String(err), 'error')
-        }
+        await withButtonLoading(restoreBtn, async () => {
+          try {
+            await api.switchSnapshotRestore(sid)
+            toast(t('sw.rollbackSuccess'), 'success')
+            await onSaved()
+            close({ restored: sid })
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          }
+        })
         return
       }
       const buildApplyPayload = () => ({
@@ -1272,24 +1296,25 @@ export function openAppConfigDrawer({
         close({ applied: true })
       }
 
-      if (e.target.closest('#dr-preview-changes')) {
+      const previewBtn = e.target.closest('#dr-preview-changes')
+      if (previewBtn) {
+        if (state.busy) return
         syncInputsFromDom()
         if (state.routeMode === 'direct' && !state.providerId) {
           toast(t('sw.directNeedsProvider'), 'warning')
           return
         }
         state.busy = true
-        renderDrawer()
         try {
           const payload = buildApplyPayload()
-          const plan = await api.switchAppPlanApply(payload)
+          const plan = await withButtonLoading(previewBtn, () => api.switchAppPlanApply(payload))
           const ok = await showConfigDiffModal(plan)
           if (!ok) {
             state.busy = false
-            if (!closed) renderDrawer()
             return
           }
-          await executeApply(payload)
+          const applyTarget = drawer.querySelector('#dr-apply') || previewBtn
+          await withButtonLoading(applyTarget, () => executeApply(payload))
         } catch (err) {
           toast(err?.message || String(err), 'error')
           state.busy = false
@@ -1298,21 +1323,24 @@ export function openAppConfigDrawer({
         return
       }
 
-      if (e.target.closest('#dr-apply')) {
+      const applyBtn = e.target.closest('#dr-apply')
+      if (applyBtn) {
+        if (state.busy) return
         syncInputsFromDom()
         if (state.routeMode === 'direct' && !state.providerId) {
           toast(t('sw.directNeedsProvider'), 'warning')
           return
         }
         state.busy = true
-        renderDrawer()
-        try {
-          await executeApply(buildApplyPayload())
-        } catch (err) {
-          toast(err?.message || String(err), 'error')
-          state.busy = false
-          if (!closed) renderDrawer()
-        }
+        await withButtonLoading(applyBtn, async () => {
+          try {
+            await executeApply(buildApplyPayload())
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+            state.busy = false
+            if (!closed) renderDrawer()
+          }
+        })
       }
     })
 

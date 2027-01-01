@@ -18,6 +18,7 @@ import { showConfirm } from '../components/modal.js'
 import { enhanceSwSelects } from '../components/sw-select.js'
 import { isWindowsHost, openAppConfigDrawer, wslSubdirForApp } from '../components/app-config-drawer.js'
 import { showDeeplinkImportModal } from '../components/deeplink-import-modal.js'
+import { withButtonLoading } from '../lib/sw-loading.js'
 import { t } from '../lib/i18n.js'
 
 function esc(s) {
@@ -714,10 +715,13 @@ function bindEvents(page, state) {
   })
 
   page.addEventListener('click', async e => {
-    if (e.target.closest('#btn-node-back-local')) {
-      setActiveSwitchNode('local')
-      toast(t('sw.switchedBackLocal'), 'success')
-      await loadData(page, state)
+    const backLocalBtn = e.target.closest('#btn-node-back-local')
+    if (backLocalBtn) {
+      await withButtonLoading(backLocalBtn, async () => {
+        setActiveSwitchNode('local')
+        toast(t('sw.switchedBackLocal'), 'success')
+        await loadData(page, state)
+      })
       return
     }
     if (e.target.closest('#btn-sw-deeplink')) {
@@ -762,17 +766,20 @@ function bindEvents(page, state) {
     if (envFixBtn) {
       const c = state.envConflicts[Number(envFixBtn.dataset.envFixIdx)]
       if (!c?.filePath) return
-      try {
-        await api.switchEnvCommentLine({ filePath: c.filePath, lineNumber: c.lineNumber, varName: c.varName })
-        toast(t('sw.envAutoCommented', { varName: c.varName }), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(envFixBtn, async () => {
+        try {
+          await api.switchEnvCommentLine({ filePath: c.filePath, lineNumber: c.lineNumber, varName: c.varName })
+          toast(t('sw.envAutoCommented', { varName: c.varName }), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
-    if (e.target.closest('#btn-sw-refresh')) {
-      loadData(page, state)
+    const refreshBtn = e.target.closest('#btn-sw-refresh')
+    if (refreshBtn) {
+      await withButtonLoading(refreshBtn, () => loadData(page, state))
       return
     }
     if (e.target.closest('#btn-sw-catalog') || e.target.closest('#btn-sw-catalog-close') || e.target.closest('#btn-sw-open-catalog-empty')) {
@@ -820,24 +827,28 @@ function bindEvents(page, state) {
     if (pinBtn) {
       const app = state.apps.find(a => a.id === pinBtn.dataset.prefPin)
       if (!app) return
-      try {
-        await api.switchAppPrefsSave({ appId: app.id, pinned: !app.preference?.pinned })
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(pinBtn, async () => {
+        try {
+          await api.switchAppPrefsSave({ appId: app.id, pinned: !app.preference?.pinned })
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
     const visBtn = e.target.closest('[data-pref-vis]')
     if (visBtn) {
       const app = state.apps.find(a => a.id === visBtn.dataset.prefVis)
       if (!app) return
-      try {
-        await api.switchAppPrefsSave({ appId: app.id, visible: app.preference?.visible === false })
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(visBtn, async () => {
+        try {
+          await api.switchAppPrefsSave({ appId: app.id, visible: app.preference?.visible === false })
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
     const goAssetTab = e.target.closest('[data-go-asset-tab]')
@@ -854,21 +865,23 @@ function bindEvents(page, state) {
     const routerBtn = e.target.closest('[data-router-action]')
     if (routerBtn && !state.routerBusy) {
       state.routerBusy = true
-      renderBody(page, state)
-      try {
-        state.router = await api.switchRouterControl({ action: routerBtn.dataset.routerAction })
-        toast(state.router?.running ? t('sw.routerRunning') : t('sw.routerStopped'), 'success')
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      } finally {
-        state.routerBusy = false
-        renderBody(page, state)
-      }
+      await withButtonLoading(routerBtn, async () => {
+        try {
+          state.router = await api.switchRouterControl({ action: routerBtn.dataset.routerAction })
+          toast(state.router?.running ? t('sw.routerRunning') : t('sw.routerStopped'), 'success')
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.routerBusy = false
+          renderBody(page, state)
+        }
+      })
       return
     }
 
     const cfgBtn = e.target.closest('[data-app-config]')
     if (cfgBtn) {
+      if (state.busyApp === cfgBtn.dataset.appConfig) return
       const app = state.apps.find(a => a.id === cfgBtn.dataset.appConfig)
       if (!app) return
       await openCardDrawer(app)
@@ -878,6 +891,7 @@ function bindEvents(page, state) {
     const qBtn = e.target.closest('[data-quick-switch-app]')
     if (qBtn) {
       const appId = qBtn.dataset.quickSwitchApp
+      if (state.busyApp === appId) return
       const providerId = qBtn.dataset.quickSwitchProv
       let provName = t('sw.providerOfficialName')
       let modelId = ''
@@ -890,53 +904,65 @@ function bindEvents(page, state) {
         modelId = prov?.defaultModel || ''
       }
       state.busyApp = appId
-      renderAppsGridArea(page, state)
-      try {
-        await api.switchAppUpdateRouting({
-          appId,
-          activeProviderId: providerId,
-          activeModelId: modelId,
-        })
-        toast(t('sw.hotSwitchedTo', { name: provName }), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      } finally {
-        state.busyApp = ''
-        renderAppsGridArea(page, state)
-      }
+      await withButtonLoading(qBtn, async () => {
+        try {
+          await api.switchAppUpdateRouting({
+            appId,
+            activeProviderId: providerId,
+            activeModelId: modelId,
+          })
+          toast(t('sw.hotSwitchedTo', { name: provName }), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.busyApp = ''
+          renderAppsGridArea(page, state)
+        }
+      }, { compact: true })
       return
     }
 
     const launchBtn = e.target.closest('[data-app-launch]')
     if (launchBtn) {
       const appId = launchBtn.dataset.appLaunch
+      if (state.busyApp === appId) return
       const appObj = state.apps.find(a => a.id === appId)
       state.busyApp = appId
-      renderAppsGridArea(page, state)
-      try {
-        await api.switchAppLaunch({ appId })
-        toast(t('sw.suiteLaunched', { name: appObj?.name || appId }), 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      } finally {
-        state.busyApp = ''
-        renderAppsGridArea(page, state)
-      }
+      await withButtonLoading(launchBtn, async () => {
+        try {
+          await api.switchAppLaunch({ appId })
+          toast(t('sw.suiteLaunched', { name: appObj?.name || appId }), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.busyApp = ''
+          renderAppsGridArea(page, state)
+        }
+      })
       return
     }
 
     const checkUpdBtn = e.target.closest('[data-app-check-update]')
     if (checkUpdBtn) {
       const appId = checkUpdBtn.dataset.appCheckUpdate
+      if (state.checkingUpdateApp === appId) return
       const appObj = state.apps.find(a => a.id === appId)
       state.checkingUpdateApp = appId
-      renderAppsGridArea(page, state)
-      try {
-        const res = await api.switchAppCheckUpdate({ appId })
-        if (res) state.updateMap.set(appId, res)
-        renderAppsGridArea(page, state)
+      let res = null
+      await withButtonLoading(checkUpdBtn, async () => {
+        try {
+          res = await api.switchAppCheckUpdate({ appId })
+          if (res) state.updateMap.set(appId, res)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.checkingUpdateApp = ''
+          renderAppsGridArea(page, state)
+        }
+      }, { compact: checkUpdBtn.classList.contains('sw-inline-pill') })
+      if (res) {
         const latestVer = String(res?.latestVersion || res?.currentVersion || '').replace(/^v/i, '')
         if (res?.hasUpdate) {
           const dlUrl = res.downloadUrl || appObj?.downloadUrl || ''
@@ -949,11 +975,6 @@ function bindEvents(page, state) {
         } else {
           toast(t('sw.upToDateToast', { name: appObj?.name || appId, version: latestVer ? `v${latestVer}` : (appObj?.version || '—') }), 'info')
         }
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      } finally {
-        state.checkingUpdateApp = ''
-        renderAppsGridArea(page, state)
       }
       return
     }
@@ -970,21 +991,23 @@ function bindEvents(page, state) {
     const installBtn = e.target.closest('[data-app-install]')
     if (installBtn) {
       const appId = installBtn.dataset.appInstall
+      if (state.busyApp === appId) return
       const appObj = state.apps.find(a => a.id === appId)
       const wasInstalled = Boolean(appObj?.installed)
       state.busyApp = appId
-      renderAppsGridArea(page, state)
-      try {
-        await api.switchAppInstall(appId)
-        state.updateMap.delete(appId)
-        toast(wasInstalled ? t('sw.cliUpgradedToast', { name: appObj?.name || appId }) : `${appId} ${t('common.success')}`, 'success')
-        await loadData(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      } finally {
-        state.busyApp = ''
-        renderAppsGridArea(page, state)
-      }
+      await withButtonLoading(installBtn, async () => {
+        try {
+          await api.switchAppInstall(appId)
+          state.updateMap.delete(appId)
+          toast(wasInstalled ? t('sw.cliUpgradedToast', { name: appObj?.name || appId }) : `${appId} ${t('common.success')}`, 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.busyApp = ''
+          renderAppsGridArea(page, state)
+        }
+      }, { compact: installBtn.classList.contains('sw-inline-pill') })
       return
     }
 
@@ -995,13 +1018,15 @@ function bindEvents(page, state) {
       const hasBinaryPath = hasAppBinaryPath(appObj)
       if (!hasBinaryPath) return
       const cwd = String(appObj.configDir || '').trim()
-      try {
-        const binCmd = appObj.binary || appObj.binaryPath
-        const res = await api.switchOpenTerminal({ command: binCmd, cwd })
-        toast(t('sw.terminalLaunched', { terminal: res?.terminal || 'default', bin: binCmd }), 'success')
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(termBtn, async () => {
+        try {
+          const binCmd = appObj.binary || appObj.binaryPath
+          const res = await api.switchOpenTerminal({ command: binCmd, cwd })
+          toast(t('sw.terminalLaunched', { terminal: res?.terminal || 'default', bin: binCmd }), 'success')
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
@@ -1019,7 +1044,7 @@ function bindEvents(page, state) {
     const cardEl = e.target.closest('.sw-app-card[data-app-card]')
     if (cardEl && !e.target.closest('button, a, input, select, textarea, .sw-cselect, [data-no-card-open]')) {
       const app = state.apps.find(a => a.id === cardEl.dataset.appCard)
-      if (app) await openCardDrawer(app)
+      if (app && state.busyApp !== app.id) await openCardDrawer(app)
     }
   })
 }

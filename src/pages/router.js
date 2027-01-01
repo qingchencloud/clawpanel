@@ -17,6 +17,7 @@ import { showConfirm } from '../components/modal.js'
 import { enhanceSwSelects } from '../components/sw-select.js'
 import { mountModelPicker } from '../components/model-picker.js'
 import { showDeeplinkImportModal } from '../components/deeplink-import-modal.js'
+import { withButtonLoading } from '../lib/sw-loading.js'
 import { t } from '../lib/i18n.js'
 
 const ROUTER_SUPPORTED_PROTOCOLS = new Set([
@@ -1099,10 +1100,13 @@ function bindEvents(page, state) {
   })
 
   page.addEventListener('click', async e => {
-    if (e.target.closest('#btn-node-back-local')) {
-      setActiveSwitchNode('local')
-      toast(t('sw.switchedBackLocal'), 'success')
-      await loadAll(page, state)
+    const backLocalBtn = e.target.closest('#btn-node-back-local')
+    if (backLocalBtn) {
+      await withButtonLoading(backLocalBtn, async () => {
+        setActiveSwitchNode('local')
+        toast(t('sw.switchedBackLocal'), 'success')
+        await loadAll(page, state)
+      })
       return
     }
 
@@ -1159,7 +1163,8 @@ function bindEvents(page, state) {
       return
     }
 
-    if (e.target.closest('#btn-ed-detect-proto') && state.editing && !state.detectingProto) {
+    const detectProtoBtn = e.target.closest('#btn-ed-detect-proto')
+    if (detectProtoBtn && state.editing && !state.detectingProto) {
       syncEditorInputsFromDom(page, state)
       const baseUrl = String(state.editing.baseUrl || '').trim()
       if (!/^https?:\/\//i.test(baseUrl)) {
@@ -1167,47 +1172,48 @@ function bindEvents(page, state) {
         return
       }
       state.detectingProto = true
-      renderBody(page, state)
-      try {
-        const res = await api.switchDetectProviderProtocol({
-          baseUrl,
-          apiKey: String(state.editing._typedKey || '').trim(),
-          providerId: state.editing.id || '',
-        })
-        state.detectResult = res || null
-        if (state.editing) {
-          if (res?.wasNormalized && res?.normalizedUrl) {
-            state.editing.baseUrl = res.normalizedUrl
+      await withButtonLoading(detectProtoBtn, async () => {
+        try {
+          const res = await api.switchDetectProviderProtocol({
+            baseUrl,
+            apiKey: String(state.editing._typedKey || '').trim(),
+            providerId: state.editing.id || '',
+          })
+          state.detectResult = res || null
+          if (state.editing) {
+            if (res?.wasNormalized && res?.normalizedUrl) {
+              state.editing.baseUrl = res.normalizedUrl
+            }
+            if (res?.recommendedProtocol) {
+              state.editing.protocol = res.recommendedProtocol
+              const matchedTpl = (state.presetsDoc?.presets || []).find(item => item.protocol === res.recommendedProtocol)
+              if (matchedTpl) state.editing.presetKey = matchedTpl.id
+            }
           }
-          if (res?.recommendedProtocol) {
-            state.editing.protocol = res.recommendedProtocol
-            const matchedTpl = (state.presetsDoc?.presets || []).find(item => item.protocol === res.recommendedProtocol)
-            if (matchedTpl) state.editing.presetKey = matchedTpl.id
+          const best = (res?.candidates || []).find(c => c.protocol === res?.recommendedProtocol)
+            || (res?.candidates || []).find(c => c.ok)
+          if (res?.wasNormalized && best && res?.recommendedProtocol) {
+            toast(t('sw.detectProtocolNormalized', {
+              protocol: res.recommendedProtocol,
+              status: best.statusCode || 200,
+              ms: best.latencyMs || 0,
+            }), 'success')
+          } else if (best && res?.recommendedProtocol) {
+            toast(t('sw.detectProtocolOk', {
+              protocol: res.recommendedProtocol,
+              status: best.statusCode || 200,
+              ms: best.latencyMs || 0,
+            }), 'success')
+          } else if (res?.recommendedProtocol) {
+            toast(t('sw.detectProtocolDone', { protocol: res.recommendedProtocol }), 'info')
           }
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.detectingProto = false
+          renderBody(page, state)
         }
-        const best = (res?.candidates || []).find(c => c.protocol === res?.recommendedProtocol)
-          || (res?.candidates || []).find(c => c.ok)
-        if (res?.wasNormalized && best && res?.recommendedProtocol) {
-          toast(t('sw.detectProtocolNormalized', {
-            protocol: res.recommendedProtocol,
-            status: best.statusCode || 200,
-            ms: best.latencyMs || 0,
-          }), 'success')
-        } else if (best && res?.recommendedProtocol) {
-          toast(t('sw.detectProtocolOk', {
-            protocol: res.recommendedProtocol,
-            status: best.statusCode || 200,
-            ms: best.latencyMs || 0,
-          }), 'success')
-        } else if (res?.recommendedProtocol) {
-          toast(t('sw.detectProtocolDone', { protocol: res.recommendedProtocol }), 'info')
-        }
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      } finally {
-        state.detectingProto = false
-        renderBody(page, state)
-      }
+      })
       return
     }
 
@@ -1254,96 +1260,106 @@ function bindEvents(page, state) {
       return
     }
 
-    if (e.target.closest('#btn-ed-fetch')) {
+    const fetchBtn = e.target.closest('#btn-ed-fetch')
+    if (fetchBtn) {
       syncEditorInputsFromDom(page, state)
       const baseUrl = String(state.editing?.baseUrl || '').trim()
       const apiKey = String(state.editing?._typedKey || '').trim() || '__KEEP__'
       const protocol = state.editing?.protocol || 'openai-completions'
       if (!baseUrl) { toast(t('sw.fetchModelsNeedUrl'), 'warning'); return }
-      try {
-        const res = await api.switchFetchProviderModels({
-          providerId: state.editing?.id || '',
-          baseUrl,
-          apiKey,
-          protocol,
-        })
-        const fetchedObjs = Array.isArray(res?.models)
-          ? res.models.map(m => (typeof m === 'string' ? { id: m } : m)).filter(m => m?.id)
-          : []
-        if (!fetchedObjs.length) { toast(t('sw.fetchModelsEmpty'), 'warning'); return }
-        const byId = new Map((state.editing?.models || []).map(m => [typeof m === 'string' ? m : m.id, typeof m === 'string' ? { id: m } : m]))
-        for (const m of fetchedObjs) {
-          byId.set(m.id, { ...(byId.get(m.id) || {}), ...m })
-        }
-        if (state.editing) {
-          state.editing.models = Array.from(byId.values())
-          if (!String(state.editing.defaultModel || '').trim()) {
-            state.editing.defaultModel = fetchedObjs[0].id
+      await withButtonLoading(fetchBtn, async () => {
+        try {
+          const res = await api.switchFetchProviderModels({
+            providerId: state.editing?.id || '',
+            baseUrl,
+            apiKey,
+            protocol,
+          })
+          const fetchedObjs = Array.isArray(res?.models)
+            ? res.models.map(m => (typeof m === 'string' ? { id: m } : m)).filter(m => m?.id)
+            : []
+          if (!fetchedObjs.length) { toast(t('sw.fetchModelsEmpty'), 'warning'); return }
+          const byId = new Map((state.editing?.models || []).map(m => [typeof m === 'string' ? m : m.id, typeof m === 'string' ? { id: m } : m]))
+          for (const m of fetchedObjs) {
+            byId.set(m.id, { ...(byId.get(m.id) || {}), ...m })
           }
+          if (state.editing) {
+            state.editing.models = Array.from(byId.values())
+            if (!String(state.editing.defaultModel || '').trim()) {
+              state.editing.defaultModel = fetchedObjs[0].id
+            }
+          }
+          renderBody(page, state)
+          toast(t('sw.fetchModelsOk', { count: fetchedObjs.length, ms: res?.latencyMs || 0 }), 'success')
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
         }
-        renderBody(page, state)
-        toast(t('sw.fetchModelsOk', { count: fetchedObjs.length, ms: res?.latencyMs || 0 }), 'success')
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      })
       return
     }
 
-    if (e.target.closest('#btn-ed-speedtest')) {
+    const speedBtn = e.target.closest('#btn-ed-speedtest')
+    if (speedBtn) {
       syncEditorInputsFromDom(page, state)
       const mainUrl = String(state.editing?.baseUrl || '').trim()
       const extra = (state.editing?.providerConfig?.endpoints || []).map(ep => (typeof ep === 'string' ? ep : ep.url)).filter(Boolean)
       const allUrls = Array.from(new Set([mainUrl, ...extra].filter(Boolean)))
       if (!allUrls.length) { toast(t('sw.speedtestNeedUrl'), 'warning'); return }
-      try {
-        const res = await api.switchTestProviderEndpoints({
-          providerId: state.editing?.id || '',
-          baseUrl: mainUrl,
-          apiKey: String(state.editing?._typedKey || '').trim() || '__KEEP__',
-          protocol: state.editing?.protocol || 'openai-completions',
-          endpoints: allUrls,
-        })
-        state.speedResults = res?.results || []
-        if (state.editing) state.editing._advancedOpen = true
-        if (res?.fastestUrl) {
-          state.editing.baseUrl = res.fastestUrl
-          toast(t('sw.speedtestWinner', { url: res.fastestUrl }), 'success')
-        } else {
-          toast(t('sw.speedtestAllFailed'), 'warning')
+      await withButtonLoading(speedBtn, async () => {
+        try {
+          const res = await api.switchTestProviderEndpoints({
+            providerId: state.editing?.id || '',
+            baseUrl: mainUrl,
+            apiKey: String(state.editing?._typedKey || '').trim() || '__KEEP__',
+            protocol: state.editing?.protocol || 'openai-completions',
+            endpoints: allUrls,
+          })
+          state.speedResults = res?.results || []
+          if (state.editing) state.editing._advancedOpen = true
+          if (res?.fastestUrl) {
+            state.editing.baseUrl = res.fastestUrl
+            toast(t('sw.speedtestWinner', { url: res.fastestUrl }), 'success')
+          } else {
+            toast(t('sw.speedtestAllFailed'), 'warning')
+          }
+          renderBody(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
         }
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      })
       return
     }
 
-    if (e.target.closest('#btn-ed-stream-check') && state.editing?.id) {
+    const edStreamBtn = e.target.closest('#btn-ed-stream-check')
+    if (edStreamBtn && state.editing?.id) {
+      if (state.streamCheckingId) return
       syncEditorInputsFromDom(page, state)
       const pid = state.editing.id
       const modelId = state.editing.defaultModel || ''
       state.streamCheckingId = pid
-      renderBody(page, state)
-      try {
-        const res = await api.switchStreamCheckProvider({ providerId: pid, modelId })
-        state.streamCheckMap.set(pid, res)
-        toast(
-          res?.ok
-            ? t('sw.streamCheckOk', { status: res.statusCode || 200, ttfb: res.ttfbMs || 0 })
-            : t('sw.streamCheckFail', { error: res?.error || `HTTP ${res?.statusCode || 'ERR'}` }),
-          res?.ok ? 'success' : 'error'
-        )
-      } catch (err) {
-        state.streamCheckMap.set(pid, { ok: false, statusCode: 0, error: err?.message || String(err) })
-        toast(err?.message || String(err), 'error')
-      } finally {
-        state.streamCheckingId = ''
-        renderBody(page, state)
-      }
+      await withButtonLoading(edStreamBtn, async () => {
+        try {
+          const res = await api.switchStreamCheckProvider({ providerId: pid, modelId })
+          state.streamCheckMap.set(pid, res)
+          toast(
+            res?.ok
+              ? t('sw.streamCheckOk', { status: res.statusCode || 200, ttfb: res.ttfbMs || 0 })
+              : t('sw.streamCheckFail', { error: res?.error || `HTTP ${res?.statusCode || 'ERR'}` }),
+            res?.ok ? 'success' : 'error'
+          )
+        } catch (err) {
+          state.streamCheckMap.set(pid, { ok: false, statusCode: 0, error: err?.message || String(err) })
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.streamCheckingId = ''
+          renderBody(page, state)
+        }
+      })
       return
     }
 
-    if (e.target.closest('#btn-editor-save')) {
+    const saveEdBtn = e.target.closest('#btn-editor-save')
+    if (saveEdBtn) {
       syncEditorInputsFromDom(page, state)
       const draft = state.editing
       if (!draft) return
@@ -1361,61 +1377,63 @@ function bindEvents(page, state) {
       }
       if (!name) { toast(t('sw.providerNameRequired'), 'warning'); return }
       if (!/^https?:\/\//i.test(baseUrl)) { toast(t('sw.baseUrlInvalid'), 'warning'); return }
-      try {
-        const saveRes = await api.switchProviderSave({
-          id: draft.id || '',
-          name,
-          presetKey: draft.presetKey || 'custom',
-          baseUrl,
-          protocol,
-          apiKey,
-          models,
-          defaultModel,
-          costMultiplier,
-          providerConfig: draft.providerConfig || {},
-          enabled: draft.enabled !== false,
-        })
-        const savedProv = saveRes?.provider || saveRes || {}
-        const targetIds = Array.isArray(draft._applyTargetApps) ? draft._applyTargetApps : []
-        const appliedApps = []
-        const failedApps = []
-        if (targetIds.length && savedProv?.id) {
-          for (const appId of targetIds) {
-            const appObj = state.apps.find(a => a.id === appId)
-            if (!appObj) continue
-            const routeMode = appObj.nativeProtocol === (savedProv.protocol || protocol) ? 'direct' : 'router'
-            try {
-              await api.switchAppApply({
-                appId,
-                routeMode,
-                providerId: savedProv.id,
-                modelId: savedProv.defaultModel || defaultModel || '',
-              })
-              appliedApps.push(appObj.name)
-            } catch (applyErr) {
-              failedApps.push(`${appObj.name}: ${applyErr?.message || String(applyErr)}`)
+      await withButtonLoading(saveEdBtn, async () => {
+        try {
+          const saveRes = await api.switchProviderSave({
+            id: draft.id || '',
+            name,
+            presetKey: draft.presetKey || 'custom',
+            baseUrl,
+            protocol,
+            apiKey,
+            models,
+            defaultModel,
+            costMultiplier,
+            providerConfig: draft.providerConfig || {},
+            enabled: draft.enabled !== false,
+          })
+          const savedProv = saveRes?.provider || saveRes || {}
+          const targetIds = Array.isArray(draft._applyTargetApps) ? draft._applyTargetApps : []
+          const appliedApps = []
+          const failedApps = []
+          if (targetIds.length && savedProv?.id) {
+            for (const appId of targetIds) {
+              const appObj = state.apps.find(a => a.id === appId)
+              if (!appObj) continue
+              const routeMode = appObj.nativeProtocol === (savedProv.protocol || protocol) ? 'direct' : 'router'
+              try {
+                await api.switchAppApply({
+                  appId,
+                  routeMode,
+                  providerId: savedProv.id,
+                  modelId: savedProv.defaultModel || defaultModel || '',
+                })
+                appliedApps.push(appObj.name)
+              } catch (applyErr) {
+                failedApps.push(`${appObj.name}: ${applyErr?.message || String(applyErr)}`)
+              }
             }
           }
-        }
-        state.editing = null
-        state.speedResults = null
-        state.detectResult = null
-        state.detectingProto = false
-        if (targetIds.length) {
-          if (appliedApps.length && !failedApps.length) {
-            toast(t('sw.providerSavedAndApplied', { apps: appliedApps.join(', ') }), 'success')
-          } else if (appliedApps.length && failedApps.length) {
-            toast(t('sw.providerSavedPartialApply', { apps: appliedApps.join(', '), errors: failedApps.join('; ') }), 'warning')
+          state.editing = null
+          state.speedResults = null
+          state.detectResult = null
+          state.detectingProto = false
+          if (targetIds.length) {
+            if (appliedApps.length && !failedApps.length) {
+              toast(t('sw.providerSavedAndApplied', { apps: appliedApps.join(', ') }), 'success')
+            } else if (appliedApps.length && failedApps.length) {
+              toast(t('sw.providerSavedPartialApply', { apps: appliedApps.join(', '), errors: failedApps.join('; ') }), 'warning')
+            } else {
+              toast(t('sw.providerSavedApplyFailed', { errors: failedApps.join('; ') }), 'warning')
+            }
           } else {
-            toast(t('sw.providerSavedApplyFailed', { errors: failedApps.join('; ') }), 'warning')
+            toast(t('sw.providerSaved'), 'success')
           }
-        } else {
-          toast(t('sw.providerSaved'), 'success')
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
         }
-        await loadAll(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      })
       return
     }
 
@@ -1459,38 +1477,42 @@ function bindEvents(page, state) {
       const p = state.providers.find(x => x.id === toggleBtn.dataset.toggleProv)
       if (!p) return
       const nextEnabled = p.enabled === false
-      try {
-        await api.switchProviderSave({ ...p, apiKey: '__KEEP__', enabled: nextEnabled })
-        toast(t('sw.providerToggled', { name: p.name, state: nextEnabled ? t('sw.enableBtn') : t('sw.disableBtn') }), 'success')
-        await loadAll(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(toggleBtn, async () => {
+        try {
+          await api.switchProviderSave({ ...p, apiKey: '__KEEP__', enabled: nextEnabled })
+          toast(t('sw.providerToggled', { name: p.name, state: nextEnabled ? t('sw.enableBtn') : t('sw.disableBtn') }), 'success')
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
     const streamBtn = e.target.closest('[data-stream-check]')
     if (streamBtn) {
+      if (state.streamCheckingId) return
       const pid = streamBtn.dataset.streamCheck
       const p = state.providers.find(x => x.id === pid)
       state.streamCheckingId = pid
-      renderBody(page, state)
-      try {
-        const res = await api.switchStreamCheckProvider({ providerId: pid, modelId: p?.defaultModel || '' })
-        state.streamCheckMap.set(pid, res)
-        toast(
-          res?.ok
-            ? t('sw.streamCheckOk', { status: res.statusCode || 200, ttfb: res.ttfbMs || 0 })
-            : t('sw.streamCheckFail', { error: res?.error || `HTTP ${res?.statusCode || 'ERR'}` }),
-          res?.ok ? 'success' : 'error'
-        )
-      } catch (err) {
-        state.streamCheckMap.set(pid, { ok: false, statusCode: 0, error: err?.message || String(err) })
-        toast(err?.message || String(err), 'error')
-      } finally {
-        state.streamCheckingId = ''
-        renderBody(page, state)
-      }
+      await withButtonLoading(streamBtn, async () => {
+        try {
+          const res = await api.switchStreamCheckProvider({ providerId: pid, modelId: p?.defaultModel || '' })
+          state.streamCheckMap.set(pid, res)
+          toast(
+            res?.ok
+              ? t('sw.streamCheckOk', { status: res.statusCode || 200, ttfb: res.ttfbMs || 0 })
+              : t('sw.streamCheckFail', { error: res?.error || `HTTP ${res?.statusCode || 'ERR'}` }),
+            res?.ok ? 'success' : 'error'
+          )
+        } catch (err) {
+          state.streamCheckMap.set(pid, { ok: false, statusCode: 0, error: err?.message || String(err) })
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.streamCheckingId = ''
+          renderBody(page, state)
+        }
+      })
       return
     }
 
@@ -1499,60 +1521,72 @@ function bindEvents(page, state) {
       const p = state.providers.find(x => x.id === delBtn.dataset.delProv)
       if (!p) return
       if (!await showConfirm(t('sw.deleteProviderConfirm', { name: p.name }))) return
-      try {
-        await api.switchProviderDelete(p.id)
-        toast(t('sw.providerDeleted'), 'success')
-        await loadAll(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(delBtn, async () => {
+        try {
+          await api.switchProviderDelete(p.id)
+          toast(t('sw.providerDeleted'), 'success')
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
     const balBtn = e.target.closest('[data-bal-prov]')
     if (balBtn) {
-      try {
-        const res = await api.switchQueryProviderBalance({ providerId: balBtn.dataset.balProv })
-        toast(t('sw.balanceLiveToast', { summary: res?.summary || 'OK' }), 'success')
-        await loadAll(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(balBtn, async () => {
+        try {
+          const res = await api.switchQueryProviderBalance({ providerId: balBtn.dataset.balProv })
+          toast(t('sw.balanceLiveToast', { summary: res?.summary || 'OK' }), 'success')
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
-    if (e.target.closest('#btn-probe-all') && !state.probing) {
+    const probeBtn = e.target.closest('#btn-probe-all')
+    if (probeBtn && !state.probing) {
       state.probing = true
-      state.tab = 'providers'
-      renderBody(page, state)
-      try {
-        const res = await api.switchProvidersProbe()
-        const results = res?.results || []
-        for (const r of results) state.probeMap.set(r.id, r)
-        const okCount = results.filter(r => r.ok).length
-        toast(t('sw.probeAllResult', { ok: okCount, total: results.length }), 'info')
+      if (state.tab !== 'providers') {
+        state.tab = 'providers'
         renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      } finally {
-        state.probing = false
       }
+      await withButtonLoading(probeBtn, async () => {
+        try {
+          const res = await api.switchProvidersProbe()
+          const results = res?.results || []
+          for (const r of results) state.probeMap.set(r.id, r)
+          const okCount = results.filter(r => r.ok).length
+          toast(t('sw.probeAllResult', { ok: okCount, total: results.length }), 'info')
+          renderBody(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.probing = false
+        }
+      })
       return
     }
 
     const rctrl = e.target.closest('[data-rctrl]')
     if (rctrl) {
-      try {
-        state.router = await api.switchRouterControl({ action: rctrl.dataset.rctrl })
-        toast(state.router?.running ? t('sw.routerRunning') : t('sw.routerStopped'), 'success')
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(rctrl, async () => {
+        try {
+          state.router = await api.switchRouterControl({ action: rctrl.dataset.rctrl })
+          toast(state.router?.running ? t('sw.routerRunning') : t('sw.routerStopped'), 'success')
+          renderBody(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
-    if (e.target.closest('#btn-rt-save')) {
+    const rtSaveBtn = e.target.closest('#btn-rt-save')
+    if (rtSaveBtn) {
       const port = Number(page.querySelector('#rt-port')?.value)
       const failoverThreshold = Number(page.querySelector('#rt-threshold')?.value)
       const cooldownSecs = Number(page.querySelector('#rt-cooldown')?.value)
@@ -1568,15 +1602,17 @@ function bindEvents(page, state) {
         toast(t('sw.rtInvalidCooldown'), 'error')
         return
       }
-      try {
-        const autoStart = Boolean(page.querySelector('#rt-autostart')?.checked)
-        const action = state.router?.running ? 'restart' : 'status'
-        state.router = await api.switchRouterControl({ action, port, failoverThreshold, cooldownSecs, autoStart })
-        toast(t('sw.rtSaved'), 'success')
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(rtSaveBtn, async () => {
+        try {
+          const autoStart = Boolean(page.querySelector('#rt-autostart')?.checked)
+          const action = state.router?.running ? 'restart' : 'status'
+          state.router = await api.switchRouterControl({ action, port, failoverThreshold, cooldownSecs, autoStart })
+          toast(t('sw.rtSaved'), 'success')
+          renderBody(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
@@ -1638,103 +1674,120 @@ function bindEvents(page, state) {
       return
     }
 
-    if (e.target.closest('#btn-fo-save')) {
+    const foSaveBtn = e.target.closest('#btn-fo-save')
+    if (foSaveBtn) {
       syncRoutingInputsFromDom(page, state)
       const appId = state.selectedAppId
       const appObj = state.apps.find(a => a.id === appId)
       const curBinding = appObj?.binding || {}
-      try {
-        await api.switchAppUpdateRouting({
-          appId,
-          activeProviderId: curBinding.activeProviderId || '',
-          tierModels: curBinding.tierModels || {},
-          failoverChain: Array.isArray(curBinding.failoverChain) ? curBinding.failoverChain : [],
-          failoverEnabled: curBinding.failoverEnabled !== false,
-          officialFallback: Boolean(curBinding.officialFallback),
-        })
-        toast(t('sw.routingSaved'), 'success')
-        await loadAll(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(foSaveBtn, async () => {
+        try {
+          await api.switchAppUpdateRouting({
+            appId,
+            activeProviderId: curBinding.activeProviderId || '',
+            tierModels: curBinding.tierModels || {},
+            failoverChain: Array.isArray(curBinding.failoverChain) ? curBinding.failoverChain : [],
+            failoverEnabled: curBinding.failoverEnabled !== false,
+            officialFallback: Boolean(curBinding.officialFallback),
+          })
+          toast(t('sw.routingSaved'), 'success')
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
-    if (e.target.closest('#btn-rect-save')) {
-      try {
-        state.rectifier = await api.switchRectifierSave({
-          enabled: Boolean(page.querySelector('#rect-enabled')?.checked),
-          fixThinkingSignature: Boolean(page.querySelector('#rect-thinking')?.checked),
-          mergeSystemMessages: Boolean(page.querySelector('#rect-system')?.checked),
-          detectFake200Error: Boolean(page.querySelector('#rect-fake200')?.checked),
-          normalizeRoleAlternation: Boolean(page.querySelector('#rect-role')?.checked),
-          stripImages: Boolean(page.querySelector('#rect-strip-images')?.checked),
-          streamIdleTimeoutSecs: parseInt(page.querySelector('#rect-idle')?.value, 10) || 90,
-        })
-        toast(t('sw.rectSaved'), 'success')
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+    const rectSaveBtn = e.target.closest('#btn-rect-save')
+    if (rectSaveBtn) {
+      await withButtonLoading(rectSaveBtn, async () => {
+        try {
+          state.rectifier = await api.switchRectifierSave({
+            enabled: Boolean(page.querySelector('#rect-enabled')?.checked),
+            fixThinkingSignature: Boolean(page.querySelector('#rect-thinking')?.checked),
+            mergeSystemMessages: Boolean(page.querySelector('#rect-system')?.checked),
+            detectFake200Error: Boolean(page.querySelector('#rect-fake200')?.checked),
+            normalizeRoleAlternation: Boolean(page.querySelector('#rect-role')?.checked),
+            stripImages: Boolean(page.querySelector('#rect-strip-images')?.checked),
+            streamIdleTimeoutSecs: parseInt(page.querySelector('#rect-idle')?.value, 10) || 90,
+          })
+          toast(t('sw.rectSaved'), 'success')
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
-    if (e.target.closest('#btn-rt-common-save')) {
+    const rtCommonSaveBtn = e.target.closest('#btn-rt-common-save')
+    if (rtCommonSaveBtn) {
       const snippet = page.querySelector('#rt-common-snippet')?.value ?? ''
-      try {
-        const res = await api.switchSaveCommonConfig({ appId: '', snippet })
-        state.commonGlobalText = formatSnippetText(res?.global)
-        toast(t('sw.drawerCommonSaved'), 'success')
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(rtCommonSaveBtn, async () => {
+        try {
+          const res = await api.switchSaveCommonConfig({ appId: '', snippet })
+          state.commonGlobalText = formatSnippetText(res?.global)
+          toast(t('sw.drawerCommonSaved'), 'success')
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
-    if (e.target.closest('#btn-pricing-prefs-save')) {
+    const pricingPrefsBtn = e.target.closest('#btn-pricing-prefs-save')
+    if (pricingPrefsBtn) {
       const currency = page.querySelector('#pr-currency')?.value || 'USD'
       const cnyRate = Number(page.querySelector('#pr-cny-rate')?.value)
       if (!Number.isFinite(cnyRate) || cnyRate <= 0 || cnyRate >= 100) {
         toast(t('sw.pricingCurrencyInvalid'), 'error')
         return
       }
-      try {
-        state.pricing = await api.switchPricingSave({ currency, cnyRate })
-        toast(t('sw.pricingCurrencySaved'), 'success')
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(pricingPrefsBtn, async () => {
+        try {
+          state.pricing = await api.switchPricingSave({ currency, cnyRate })
+          toast(t('sw.pricingCurrencySaved'), 'success')
+          renderBody(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
-    if (e.target.closest('#btn-pricing-add')) {
+    const pricingAddBtn = e.target.closest('#btn-pricing-add')
+    if (pricingAddBtn) {
       const modelPattern = page.querySelector('#pr-pat')?.value?.trim() || ''
       if (!modelPattern) { toast(t('sw.pricingPatternRequired'), 'warning'); return }
-      try {
-        state.pricing = await api.switchPricingSave({
-          modelPattern,
-          inputPerMtok: parseFloat(page.querySelector('#pr-in')?.value) || 0,
-          outputPerMtok: parseFloat(page.querySelector('#pr-out')?.value) || 0,
-          cacheReadPerMtok: parseFloat(page.querySelector('#pr-cr')?.value) || 0,
-          cacheWritePerMtok: parseFloat(page.querySelector('#pr-cw')?.value) || 0,
-        })
-        toast(t('sw.pricingSaved', { pattern: modelPattern }), 'success')
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(pricingAddBtn, async () => {
+        try {
+          state.pricing = await api.switchPricingSave({
+            modelPattern,
+            inputPerMtok: parseFloat(page.querySelector('#pr-in')?.value) || 0,
+            outputPerMtok: parseFloat(page.querySelector('#pr-out')?.value) || 0,
+            cacheReadPerMtok: parseFloat(page.querySelector('#pr-cr')?.value) || 0,
+            cacheWritePerMtok: parseFloat(page.querySelector('#pr-cw')?.value) || 0,
+          })
+          toast(t('sw.pricingSaved', { pattern: modelPattern }), 'success')
+          renderBody(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
 
     const delPriceBtn = e.target.closest('[data-pricing-del]')
     if (delPriceBtn) {
-      try {
-        await api.switchPricingDelete(delPriceBtn.dataset.pricingDel)
-        state.pricing = await api.switchPricingList()
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(delPriceBtn, async () => {
+        try {
+          await api.switchPricingDelete(delPriceBtn.dataset.pricingDel)
+          state.pricing = await api.switchPricingList()
+          renderBody(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      }, { compact: true })
       return
     }
 
@@ -1746,54 +1799,63 @@ function bindEvents(page, state) {
     const accCapBtn = e.target.closest('[data-acc-capture]')
     if (accCapBtn) {
       const service = accCapBtn.dataset.accCapture
-      try {
-        const res = await api.switchAccountsCapture({ service })
-        toast(t('sw.accountsCaptured', { service, label: res?.account?.label || service }), 'success')
-        await loadAll(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(accCapBtn, async () => {
+        try {
+          const res = await api.switchAccountsCapture({ service })
+          toast(t('sw.accountsCaptured', { service, label: res?.account?.label || service }), 'success')
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
-    if (e.target.closest('#btn-acc-save')) {
+    const accSaveBtn = e.target.closest('#btn-acc-save')
+    if (accSaveBtn) {
       const service = page.querySelector('#acc-service')?.value || 'claude'
       const label = page.querySelector('#acc-label')?.value?.trim() || ''
       const raw = page.querySelector('#acc-token')?.value?.trim() || ''
       if (!label || !raw) { toast(t('sw.accountsNeedFields'), 'warning'); return }
-      try {
-        const payload = raw.startsWith('{')
-          ? { service, label, credentialJson: raw }
-          : { service, label, token: raw }
-        await api.switchAccountsSave(payload)
-        state.showAccountAdd = false
-        toast(t('sw.accountsSaved'), 'success')
-        await loadAll(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(accSaveBtn, async () => {
+        try {
+          const payload = raw.startsWith('{')
+            ? { service, label, credentialJson: raw }
+            : { service, label, token: raw }
+          await api.switchAccountsSave(payload)
+          state.showAccountAdd = false
+          toast(t('sw.accountsSaved'), 'success')
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
     const accActBtn = e.target.closest('[data-acc-activate]')
     if (accActBtn) {
-      try {
-        const res = await api.switchAccountsActivate(accActBtn.dataset.accActivate)
-        toast(t('sw.accountsActivated', { snapshotId: res?.snapshotId || '' }), 'success')
-        await loadAll(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(accActBtn, async () => {
+        try {
+          const res = await api.switchAccountsActivate(accActBtn.dataset.accActivate)
+          toast(t('sw.accountsActivated', { snapshotId: res?.snapshotId || '' }), 'success')
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
       return
     }
     const accDelBtn = e.target.closest('[data-acc-del]')
     if (accDelBtn) {
       if (!await showConfirm(t('sw.accountsDeleteConfirm'))) return
-      try {
-        await api.switchAccountsDelete(accDelBtn.dataset.accDel)
-        toast(t('sw.accountsDeleted'), 'success')
-        await loadAll(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
+      await withButtonLoading(accDelBtn, async () => {
+        try {
+          await api.switchAccountsDelete(accDelBtn.dataset.accDel)
+          toast(t('sw.accountsDeleted'), 'success')
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
     }
   })
 }

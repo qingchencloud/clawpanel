@@ -653,7 +653,10 @@
     "gitScan": "스캔",
     "gitScanning": "스캔 중…",
     "gitScanEmpty": "Git 설치를 찾을 수 없습니다",
-    "gitScanUse": "사용"
+    "gitScanUse": "사용",
+    "syncBackupTitle": "클라우드 동기화 · 암호화 백업 · 원격 노드",
+    "engineAdvancedTitle": "관리 엔진 고급 설정",
+    "engineAdvancedHint": "OpenClaw / Hermes 설치 소스, 디렉터리, CLI 바인딩, Docker 기본값 (일반적으로 변경 불필요)"
   },
   "models": {
     "title": "모델 설정",
@@ -2704,7 +2707,7 @@
   "about": {
     "title": "정보",
     "desc": "ClawPanel 버전 및 프로젝트 정보",
-    "subtitle": "OpenClaw 비주얼 관리 패널",
+    "subtitle": "AI CLI · 에이전트 통합 컨트롤 센터 · 로컬 스마트 라우터",
     "sectionCommunity": "커뮤니티",
     "sectionProjects": "관련 프로젝트",
     "sectionContribute": "기여하기",
@@ -2834,7 +2837,7 @@
     "communityNote": "2000+ members, auto-switch when full · Report issues directly in group",
     "projectOpenClaw": "AI Agent framework with multi-model collaboration, tool calling, memory management",
     "projectOpenClawZh": "Our maintained Chinese translation of OpenClaw, 3000+ Stars, Chinese UI + domestic mirror optimization",
-    "projectClawPanel": "OpenClaw visual management panel, Tauri v2 desktop app",
+    "projectClawPanel": "AI CLI · 에이전트 통합 컨트롤 센터: Claude Code / Codex / Gemini CLI 등의 모델과 공급자를 원클릭으로 전환하고, 로컬 스마트 라우터를 내장했으며 OpenClaw / Hermes 등 엔진도 심층 관리 (Tauri v2 데스크톱 앱)",
     "projectClawApp": "Cross-platform mobile chat client, H5 + proxy server architecture, offline and streaming support",
     "projectCftunnel": "Full-protocol tunnel tool, Cloud mode free HTTP/WS + Relay mode self-hosted",
     "domesticMirror": "China Mirror",
@@ -6919,7 +6922,7 @@
     "labsMediaDesc": "이미지 및 영상 생성 도구 (기본 사이드바에서 이곳으로 이동되었으며 기존 설정과 기록은 유지됩니다).",
     "openLab": "열기",
     "ecosystemXintianTitle": "Xintian Claw · 에코시스템 제품",
-    "ecosystemXintianDesc": "별도의 데스크톱 AI 파트너 앱으로, 향후 통합 엔진 어댑터로 연동될 예정입니다.",
+    "ecosystemXintianDesc": "독립 데스크톱 AI 파트너 앱으로, AI 앱 허브에 통합되어 버전 확인 및 원클릭 실행을 지원합니다.",
     "viewIntro": "소개 페이지 보기",
     "badgeSuiteRunning": "실행 중",
     "badgeSuiteInstalled": "설치됨",

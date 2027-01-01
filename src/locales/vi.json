@@ -653,7 +653,10 @@
     "gitScan": "Scan",
     "gitScanning": "Scanning…",
     "gitScanEmpty": "No Git installations found",
-    "gitScanUse": "Use"
+    "gitScanUse": "Use",
+    "syncBackupTitle": "Đồng bộ đám mây, sao lưu mã hóa và nút từ xa",
+    "engineAdvancedTitle": "Cài đặt nâng cao cho engine được quản lý",
+    "engineAdvancedHint": "Nguồn cài đặt, thư mục, liên kết CLI và mặc định Docker cho OpenClaw / Hermes — hiếm khi cần"
   },
   "models": {
     "title": "Cấu hình mô hình",
@@ -2704,7 +2707,7 @@
   "about": {
     "title": "Giới thiệu",
     "desc": "Thông tin phiên bản và dự án ClawPanel",
-    "subtitle": "Bảng quản lý trực quan OpenClaw",
+    "subtitle": "Trung tâm điều khiển hợp nhất cho AI CLI & Agent · Bộ định tuyến thông minh cục bộ",
     "sectionCommunity": "Cộng đồng",
     "sectionProjects": "Related Projects",
     "sectionContribute": "Đóng góp",
@@ -2834,7 +2837,7 @@
     "communityNote": "2000+ members, auto-switch when full · Report issues directly in group",
     "projectOpenClaw": "AI Agent framework with multi-model collaboration, tool calling, memory management",
     "projectOpenClawZh": "Our maintained Chinese translation of OpenClaw, 3000+ Stars, Chinese UI + domestic mirror optimization",
-    "projectClawPanel": "OpenClaw visual management panel, Tauri v2 desktop app",
+    "projectClawPanel": "Trung tâm điều khiển hợp nhất cho AI CLI & Agent: chuyển mô hình và nhà cung cấp cho Claude Code / Codex / Gemini CLI chỉ với một cú nhấp, tích hợp bộ định tuyến thông minh cục bộ và quản lý sâu các engine như OpenClaw / Hermes (ứng dụng Tauri v2)",
     "projectClawApp": "Cross-platform mobile chat client, H5 + proxy server architecture, offline and streaming support",
     "projectCftunnel": "Full-protocol tunnel tool, Cloud mode free HTTP/WS + Relay mode self-hosted",
     "domesticMirror": "China Mirror",
@@ -6919,7 +6922,7 @@
     "labsMediaDesc": "Công cụ tạo ảnh và video (được thu gọn vào đây; mọi cấu hình và lịch sử vẫn giữ nguyên).",
     "openLab": "Mở công cụ",
     "ecosystemXintianTitle": "Xintian Claw · Ứng dụng hệ sinh thái",
-    "ecosystemXintianDesc": "Ứng dụng trợ lý AI máy tính đồng hành của chúng tôi, sẽ sớm tích hợp bộ điều hợp thống nhất.",
+    "ecosystemXintianDesc": "Ứng dụng trợ lý AI máy tính đồng hành, đã tích hợp vào Trung tâm Ứng dụng với kiểm tra phiên bản và khởi chạy một chạm.",
     "viewIntro": "Xem trang giới thiệu",
     "badgeSuiteRunning": "Đang chạy",
     "badgeSuiteInstalled": "Đã cài đặt",

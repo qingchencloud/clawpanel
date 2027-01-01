@@ -560,10 +560,13 @@ async function startMockPlatformServer({ oneConnect = true } = {}) {
 }
 
 async function waitForPhase(fn, targetPhase, timeoutMs = 4000) {
+  const predicate = typeof targetPhase === 'function'
+    ? targetPhase
+    : (snap => snap?.phase === targetPhase)
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     const snap = fn()
-    if (snap.phase === targetPhase) return snap
+    if (predicate(snap)) return snap
     await new Promise(r => setTimeout(r, 25))
   }
   return fn()
@@ -627,7 +630,10 @@ test('platform-web.js 完整 OneConnect PKCE 登录 -> DPoP 回环回调 -> Vaul
     assert.match(cb.html, /Authorization received/)
     assert.match(cb.html, /Return to ClawPanel to continue/)
 
-    const boundSnap = await waitForPhase(() => runtime.snapshot(), 'bound')
+    const boundSnap = await waitForPhase(
+      () => runtime.snapshot(),
+      snap => snap.phase === 'bound' && Boolean(snap.wallet?.summary?.available_micro_cny),
+    )
     assert.equal(boundSnap.phase, 'bound')
     assert.equal(boundSnap.authorizeUrl, null)
     assert.equal(boundSnap.member?.email_masked, 'u***@example.com')
@@ -736,7 +742,11 @@ test('platform-web.js Legacy OAuth PKCE + 设备绑定展示码 (display_code) +
     assert.equal(bindSnap.binding?.display_code, 'ABCD-1234')
     assert.ok(bindSnap.authorizeUrl.includes('binding_intent='))
 
-    await waitForPhase(() => runtime.snapshot(), 'reauthorizing', 3000)
+    await waitForPhase(
+      () => runtime.snapshot(),
+      snap => snap.phase === 'reauthorizing' && Boolean(snap.authorizeUrl),
+      3000,
+    )
     assert.ok(runtime.snapshot().authorizeUrl?.includes('/oauth/authorize'))
     const devId = runtime.snapshot().binding?.device_id
     const cb2 = await fetch(mock.issueLegacyCode(runtime.snapshot().authorizeUrl, { deviceId: devId }), {
@@ -744,7 +754,10 @@ test('platform-web.js Legacy OAuth PKCE + 设备绑定展示码 (display_code) +
     })
     assert.equal(cb2.status, 200)
 
-    const boundSnap = await waitForPhase(() => runtime.snapshot(), 'bound')
+    const boundSnap = await waitForPhase(
+      () => runtime.snapshot(),
+      snap => snap.phase === 'bound' && Boolean(snap.updatedAt),
+    )
     assert.equal(boundSnap.phase, 'bound')
     assert.equal(boundSnap.member?.device_id, devId)
 

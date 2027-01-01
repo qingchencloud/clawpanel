@@ -613,7 +613,19 @@ export default {
   labsMediaDesc: _('文生图与视频生成任务工具（已从主侧栏收纳至此，既有配置和历史任务完整保留）。', 'Image and video generation tool (moved here from primary sidebar; existing config and history preserved).', '文生圖與影片生成任務工具（已從主側欄收納至此，既有設定和歷史任務完整保留）。', '画像・動画生成ツール（サイドバーからこちらへ整理済み。既存の設定や履歴はそのまま保持されます）。', '이미지 및 영상 생성 도구 (기본 사이드바에서 이곳으로 이동되었으며 기존 설정과 기록은 유지됩니다).', 'Công cụ tạo ảnh và video (được thu gọn vào đây; mọi cấu hình và lịch sử vẫn giữ nguyên).', 'Herramienta de generación de imagen y video (organizada aquí conservando historial y ajustes).', 'Ferramenta de geração de imagem e vídeo (movida para cá preservando configurações e histórico).', 'Генерация изображений и видео (перенесена сюда с сохранением настроек и истории).', 'Outil de génération d’images et de vidéos (regroupé ici avec historique préservé).', 'Bild- und Videogenerierung (hierhin verschoben; Konfiguration und Verlauf bleiben vollständig erhalten).'),
   openLab: _('打开工具', 'Open', '開啟工具', '開く', '열기', 'Mở công cụ', 'Abrir', 'Abrir', 'Открыть', 'Ouvrir', 'Öffnen'),
   ecosystemXintianTitle: _('心甜Claw · 生态关联产品', 'Xintian Claw · Ecosystem App', '心甜Claw · 生態關聯產品', 'Xintian Claw・エコシステム連携製品', 'Xintian Claw · 에코시스템 제품', 'Xintian Claw · Ứng dụng hệ sinh thái', 'Xintian Claw · App del ecosistema', 'Xintian Claw · App do ecossistema', 'Xintian Claw · Продукт экосистемы', 'Xintian Claw · App de l’écosystème', 'Xintian Claw · Ökosystem-App'),
-  ecosystemXintianDesc: _('我们的另一款独立桌面 AI 伙伴程序，后续将接入统一引擎适配器。', 'Our companion desktop AI app, planned to integrate as a native engine adapter.', '我們的另一款獨立桌面 AI 夥伴程式，後續將接入統一引擎介面卡。', '姉妹デスクトップ AI パートナーアプリです。今後統合エンジンアダプターとして連携予定です。', '별도의 데스크톱 AI 파트너 앱으로, 향후 통합 엔진 어댑터로 연동될 예정입니다.', 'Ứng dụng trợ lý AI máy tính đồng hành của chúng tôi, sẽ sớm tích hợp bộ điều hợp thống nhất.', 'Nuestra aplicación de escritorio IA complementaria, próximamente integrada mediante adaptador nativo.', 'Nosso app desktop complementar de IA, planejado para integração nativa.', 'Наше сопутствующее настольное ИИ-приложение, запланирована нативная интеграция.', 'Notre application IA compagnon de bureau, bientôt intégrée en tant qu’adaptateur natif.', 'Unsere ergänzende Desktop-KI-App, künftig als nativer Engine-Adapter angebunden.'),
+  ecosystemXintianDesc: _(
+    '我们的独立桌面 AI 伙伴程序，已接入 AI 工具台，支持版本检测与一键启动。',
+    'Our companion desktop AI app, integrated into the Apps Hub with version check and one-click launch.',
+    '我們的獨立桌面 AI 夥伴程式，已接入 AI 工具台，支援版本檢測與一鍵啟動。',
+    '姉妹デスクトップ AI パートナーアプリです。AI アプリハブに統合済みで、バージョン確認とワンクリック起動に対応します。',
+    '독립 데스크톱 AI 파트너 앱으로, AI 앱 허브에 통합되어 버전 확인 및 원클릭 실행을 지원합니다.',
+    'Ứng dụng trợ lý AI máy tính đồng hành, đã tích hợp vào Trung tâm Ứng dụng với kiểm tra phiên bản và khởi chạy một chạm.',
+    'Nuestra aplicación de escritorio IA complementaria, ya integrada en el Centro de Apps con comprobación de versión e inicio en un clic.',
+    'Nosso app desktop complementar de IA, já integrado à Central de Apps com verificação de versão e inicialização em um clique.',
+    'Наше настольное ИИ-приложение, уже интегрировано в Центр приложений с проверкой обновлений и запуском в один клик.',
+    'Notre application IA compagnon de bureau, déjà intégrée au Centre d’apps avec vérification de version et lancement en un clic.',
+    'Unsere ergänzende Desktop-KI-App, bereits in die App-Zentrale integriert mit Versionsprüfung und Ein-Klick-Start.'
+  ),
   viewIntro: _('查看介绍页', 'View Intro', '檢視介紹頁', '紹介ページを見る', '소개 페이지 보기', 'Xem trang giới thiệu', 'Ver presentación', 'Ver apresentação', 'Смотреть описание', 'Voir la présentation', 'Vorstellung ansehen'),
 
   // === 10. 桌面套件卡片、版本检测升级、协议探测、一步应用与兼容性体检 ===

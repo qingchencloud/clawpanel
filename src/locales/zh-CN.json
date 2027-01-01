@@ -653,7 +653,10 @@
     "gitScan": "扫描",
     "gitScanning": "正在扫描…",
     "gitScanEmpty": "未找到 Git 安装",
-    "gitScanUse": "使用"
+    "gitScanUse": "使用",
+    "syncBackupTitle": "云同步、加密备份与远程节点",
+    "engineAdvancedTitle": "受管引擎高级设置",
+    "engineAdvancedHint": "OpenClaw / Hermes 的安装源、目录、CLI 绑定与 Docker 默认值；日常使用无需修改"
   },
   "models": {
     "title": "模型配置",
@@ -2704,7 +2707,7 @@
   "about": {
     "title": "关于",
     "desc": "ClawPanel 版本和项目信息",
-    "subtitle": "OpenClaw 可视化管理面板",
+    "subtitle": "AI CLI 与 Agent 统一控制中心 · 本地智能路由",
     "sectionCommunity": "社群交流",
     "sectionProjects": "相关项目",
     "sectionContribute": "参与贡献",
@@ -2834,7 +2837,7 @@
     "communityNote": "2000 人大群，满员自动切换 · 碰到问题可直接在群内反馈",
     "projectOpenClaw": "AI Agent 框架，支持多模型协作、工具调用、记忆管理",
     "projectOpenClawZh": "我们维护的 OpenClaw 汉化版，3000+ Star，中文界面 + 国内镜像优化",
-    "projectClawPanel": "OpenClaw 可视化管理面板，Tauri v2 桌面应用",
+    "projectClawPanel": "AI CLI 与 Agent 统一控制中心：一键切换 Claude Code / Codex / Gemini CLI 等工具的模型与供应商，内置本地智能路由，并可深度管理 OpenClaw / Hermes 等引擎（Tauri v2 桌面应用）",
     "projectClawApp": "跨平台移动聊天客户端，H5 + 代理服务器架构，支持离线和流式传输",
     "projectCftunnel": "全协议内网穿透工具，Cloud 模式免费 HTTP/WS + Relay 模式自建中继",
     "domesticMirror": "国内镜像",
@@ -6919,7 +6922,7 @@
     "labsMediaDesc": "文生图与视频生成任务工具（已从主侧栏收纳至此，既有配置和历史任务完整保留）。",
     "openLab": "打开工具",
     "ecosystemXintianTitle": "心甜Claw · 生态关联产品",
-    "ecosystemXintianDesc": "我们的另一款独立桌面 AI 伙伴程序，后续将接入统一引擎适配器。",
+    "ecosystemXintianDesc": "我们的独立桌面 AI 伙伴程序，已接入 AI 工具台，支持版本检测与一键启动。",
     "viewIntro": "查看介绍页",
     "badgeSuiteRunning": "运行中",
     "badgeSuiteInstalled": "已安装",

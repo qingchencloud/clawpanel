@@ -653,7 +653,10 @@
     "gitScan": "スキャン",
     "gitScanning": "スキャン中…",
     "gitScanEmpty": "Git インストールが見つかりません",
-    "gitScanUse": "使用"
+    "gitScanUse": "使用",
+    "syncBackupTitle": "クラウド同期・暗号化バックアップ・リモートノード",
+    "engineAdvancedTitle": "管理エンジンの詳細設定",
+    "engineAdvancedHint": "OpenClaw / Hermes のインストール元・ディレクトリ・CLI バインド・Docker 既定値（通常は変更不要）"
   },
   "models": {
     "title": "モデル設定",
@@ -2704,7 +2707,7 @@
   "about": {
     "title": "について",
     "desc": "ClawPanel バージョンとプロジェクト情報",
-    "subtitle": "OpenClaw ビジュアル管理パネル",
+    "subtitle": "AI CLI とエージェントの統合コントロールセンター · ローカルスマートルーター",
     "sectionCommunity": "コミュニティ",
     "sectionProjects": "関連プロジェクト",
     "sectionContribute": "コントリビュート",
@@ -2834,7 +2837,7 @@
     "communityNote": "2000+ members, auto-switch when full · Report issues directly in group",
     "projectOpenClaw": "AI Agent framework with multi-model collaboration, tool calling, memory management",
     "projectOpenClawZh": "Our maintained Chinese translation of OpenClaw, 3000+ Stars, Chinese UI + domestic mirror optimization",
-    "projectClawPanel": "OpenClaw visual management panel, Tauri v2 desktop app",
+    "projectClawPanel": "AI CLI とエージェントの統合コントロールセンター：Claude Code / Codex / Gemini CLI などのモデルとプロバイダーをワンクリックで切り替え、ローカルスマートルーターを内蔵し、OpenClaw / Hermes などのエンジンも詳細に管理（Tauri v2 デスクトップアプリ）",
     "projectClawApp": "Cross-platform mobile chat client, H5 + proxy server architecture, offline and streaming support",
     "projectCftunnel": "Full-protocol tunnel tool, Cloud mode free HTTP/WS + Relay mode self-hosted",
     "domesticMirror": "China Mirror",
@@ -6919,7 +6922,7 @@
     "labsMediaDesc": "画像・動画生成ツール（サイドバーからこちらへ整理済み。既存の設定や履歴はそのまま保持されます）。",
     "openLab": "開く",
     "ecosystemXintianTitle": "Xintian Claw・エコシステム連携製品",
-    "ecosystemXintianDesc": "姉妹デスクトップ AI パートナーアプリです。今後統合エンジンアダプターとして連携予定です。",
+    "ecosystemXintianDesc": "姉妹デスクトップ AI パートナーアプリです。AI アプリハブに統合済みで、バージョン確認とワンクリック起動に対応します。",
     "viewIntro": "紹介ページを見る",
     "badgeSuiteRunning": "稼働中",
     "badgeSuiteInstalled": "インストール済",
