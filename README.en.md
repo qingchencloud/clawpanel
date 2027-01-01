@@ -1,9 +1,11 @@
 <p align="center">
-  <img src="public/images/logo-brand.png" width="360" alt="ClawPanel">
+  <img src="public/images/logo.png" width="96" alt="ClawPanel">
 </p>
 
+<h1 align="center">ClawPanel</h1>
+
 <p align="center">
-  Multi-Engine AI Agent Management Panel with Built-in AI Assistant — OpenClaw, Hermes, DSH, OpenCode & Pi
+  Switch-First Unified Control Center & Local Smart Router for AI Coding CLIs & Agents
 </p>
 
 <p align="center">
@@ -28,16 +30,25 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel model configuration demo">
+  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel showcase">
 </p>
 
-ClawPanel is a visual management panel for multiple AI Agent frameworks, currently supporting [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode), and experimental [Pi](https://github.com/earendil-works/pi). It features a **built-in intelligent AI assistant** that helps you install, auto-diagnose configurations, troubleshoot issues, and fix errors. 8 tools + 4 modes + interactive Q&A — easy to manage for beginners and experts alike.
+**ClawPanel v1.0** is a **Switch-First unified control center, local smart router, and full-lifecycle ops console** for AI Coding CLIs, IDEs, and Agents. Manage **28 mainstream AI tools** and **5 deep-managed engines** ([OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode), and experimental [Pi](https://github.com/earendil-works/pi)) in one place — with **zero-drift 84/84 command parity** across Desktop (Rust + Tauri v2) and Headless Web (Node.js + `node:sqlite`), plus a built-in AI assistant that can diagnose and fix your environment.
 
 > 🌐 **Website**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **Download**: [Official Download Center](https://claw.qt.cool/download) | 📚 **Docs**: [Documentation index](docs/index.md) | Fallback: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
 
+## ✨ What's New in v1.0
+
+- **🧭 AI Workbench (28 Mainstream AI CLIs / IDEs / Agents)** — Unified management for Claude Code, Codex CLI, ChatGPT Desktop, Antigravity, Gemini CLI, Grok Build (formerly Cursor), Devin Desktop (formerly Windsurf), Kimi Code, Qwen Code, MiniMax Code, GitHub Copilot CLI, Qoder CLI, Aider, AWS Kiro, Cline, Roo Code, CodeBuddy, Factory Droid, Oh My Pi, ZCode, Step Code, XinTian Claw, and 5 managed engines (OpenClaw, Hermes Agent, OpenCode, DeepSeek Harness, Pi). Includes installed/uninstalled filtering, pinning & drag-to-reorder, and one-click install / upgrade / reinstall / uninstall with real-time progress bars and streaming logs.
+- **⚡ Local Smart Router & Model Channels** — Full-streaming SSE protocol translation across 4 wire formats (Anthropic Messages / OpenAI Completions / OpenAI Responses / Google Gemini), request rectification, and 3-state circuit-breaker failover. Ships clean with only the built-in ClawPanel Official Channel (`claw.qt.cool` one-click sign-in, no API key setup needed) while staying completely open to any third-party or local model endpoint.
+- **🧩 Shared Assets & Atomic Rollback** — Cross-tool MCP server matrix, tool-scoped global Prompts workbench, Skills hub (local discovery / GitHub / ZIP import / multi-tool distribution), plus automatic SHA-256 config snapshots before every write with byte-level Diff & rollback.
+- **📊 Usage & Cost Analytics + Fullscreen Session Browser** — Multi-window KPIs & cache hit rate, instant USD/CNY conversion, tool/model/channel breakdowns, custom model pricing table, and a unified fullscreen session browser with Markdown rendering and one-click terminal resume.
+- **🎨 8 Official Studio Themes & 4 Layout Systems** — Derived from the XinTian Claw design language: Warm Paper Ink, Minimal Precision, Pure Native (Floating Island), Midnight Command, Forest Pine, Swiss Poster (Top Bar), Star Workshop, and Warm Coffee (Compact Dock), with `.clawtheme.json` import/export.
+- **🖥️ Cross-Platform Dual Runtime (Zero Drift)** — Desktop (Rust + Tauri v2 with tray hot-switch & lightweight mode) and Headless Web (Node.js + `node:sqlite` for Linux servers, ARM64 boards & Docker) share all **84/84 command contracts** and a unified SQLite WAL database.
+
 ### 🌐 Website account and official models
 
-[claw.qt.cool](https://claw.qt.cool) is the official ClawPanel website. Connect your website account in the desktop app to use **official models** in the built-in assistant. The account page adds them to the OpenClaw model list or configures a dedicated connection for Hermes, DeepSeek Harness, OpenCode and Pi. Credits, usage and referral rewards are managed on the website. Your own keys and local configuration stay independent and can be switched at any time; you can also skip sign-in and keep using your own key.
+[claw.qt.cool](https://claw.qt.cool) is the official ClawPanel website. Connect your website account in Desktop or Web to use **official models** in the local smart router, built-in assistant, and managed engines without bringing your own API key. Credits, usage and referral rewards are managed on the website. Your own keys and local configuration stay independent and can be switched at any time; you can also skip sign-in and keep using your own key.
 
 ### 🔥 Dev Board / Embedded Device Support
 
@@ -48,7 +59,7 @@ ClawPanel provides a **pure Web deployment mode** (zero GUI dependency), nativel
 - **Armbian / Debian / Ubuntu Server** — Auto-detect architecture
 - No Rust / Tauri / GUI needed. The basic Web backend requires **Node.js 18+**; full engine development and validation are recommended on Node.js 24.16.0+ (24.x), while OpenClaw is checked against the installed package's `engines.node` requirement.
 
-> 📖 See [Armbian Deployment Guide](docs/armbian-deploy.md) | [Web Dev Mode](#web-version-no-rusttauri-required)
+> 📖 See [Armbian Deployment Guide](docs/armbian-deploy.md) | [Build from Source](#build-from-source)
 
 ## Community
 
@@ -64,7 +75,9 @@ A community of passionate AI Agent developers and enthusiasts — join us!
   <a href="https://github.com/qingchencloud/clawpanel/issues/new"><strong>Report Issue</strong></a>
 </p>
 
-## Features
+## Deep-Managed Engine Workbenches
+
+Click any managed engine card in the AI Workbench to enter its dedicated management console:
 
 - **🤖 AI Assistant (New)** — Built-in AI assistant, 4 modes + 8 tools + interactive Q&A. See [AI Assistant Highlights](#-ai-assistant-highlights)
 - **🧩 Multi-Engine Architecture** — Supports OpenClaw, Hermes Agent, DeepSeek Harness, OpenCode, and experimental Pi; engines are switchable and independently managed
@@ -173,10 +186,11 @@ Built-in AI assistant that can **directly operate your system** — diagnose, fi
 
 | Layer | Technology | Description |
 |-------|-----------|-------------|
-| Frontend | Vanilla JS + Vite | Zero framework, lightweight |
-| Backend | Rust + Tauri v2 | Native performance, cross-platform |
-| Communication | Tauri IPC + Shell Plugin | Frontend-backend bridge |
-| Styling | Pure CSS (CSS Variables) | Dark/Light themes, glassmorphism |
+| Frontend | Vanilla JS + Vite 6 | Zero framework, lightweight, dynamic imports |
+| Desktop Backend | Rust + Tauri v2 + axum + rusqlite | Native performance, tray hot-switch, 4-protocol local router |
+| Web Backend | Node.js Headless + `node:sqlite` | Zero GUI dependency, 84/84 command parity (Linux / ARM64 / Docker) |
+| State & Storage | SQLite WAL + SHA-256 Snapshots | Unified `switch.db` & atomic config rollback across runtimes |
+| Themes & Layouts | Pure CSS (CSS Variables) + `claw-ui-pack-v1` | 8 studio themes + 4 nav layouts with `.clawtheme.json` import/export |
 
 ## Build from Source
 

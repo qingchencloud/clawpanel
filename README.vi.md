@@ -1,9 +1,11 @@
 <p align="center">
-  <img src="public/images/logo-brand.png" width="360" alt="ClawPanel">
+  <img src="public/images/logo.png" width="96" alt="ClawPanel">
 </p>
 
+<h1 align="center">ClawPanel</h1>
+
 <p align="center">
-  Bảng quản lý AI Agent đa động cơ với Trợ lý AI tích hợp — OpenClaw, Hermes, DSH, OpenCode và Pi
+  Trung tâm điều khiển Switch-First & Bộ định tuyến thông minh cục bộ cho AI Coding CLI và Agent
 </p>
 
 <p align="center">
@@ -25,12 +27,21 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="Minh họa cấu hình mô hình ClawPanel">
+  <img src="docs/feature-showcase.gif" width="800" alt="Minh họa tính năng ClawPanel">
 </p>
 
-ClawPanel là bảng quản lý trực quan cho nhiều AI Agent framework: [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode) và [Pi](https://github.com/earendil-works/pi) thử nghiệm. Tích hợp **trợ lý AI thông minh** để cài đặt, chẩn đoán cấu hình và xử lý sự cố.
+**ClawPanel v1.0** là **trung tâm điều khiển hợp nhất Switch-First, bộ định tuyến thông minh cục bộ và bảng vận hành vòng đời đầy đủ** cho AI Coding CLI, IDE và Agent. Quản lý thống nhất **28 công cụ AI phổ biến** cùng **5 động cơ quản lý chuyên sâu** ([OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode), [Pi](https://github.com/earendil-works/pi) thử nghiệm) với **84/84 lệnh đồng nhất tuyệt đối** giữa Desktop (Rust + Tauri v2) và Web Headless (Node.js).
 
-> 🌐 **Website**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **Tải xuống**: [Trung tâm tải xuống chính thức](https://claw.qt.cool/download) | Dự phòng: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+> 🌐 **Website**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **Tải xuống**: [Trung tâm tải xuống chính thức](https://claw.qt.cool/download) | 📚 **Tài liệu**: [Mục lục tài liệu](docs/index.md) | Dự phòng: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+
+## ✨ Năng lực cốt lõi v1.0
+
+- **🧭 Bàn công cụ AI (28 AI CLI / IDE / Agent phổ biến)** — Quản lý tập trung Claude Code, Codex CLI, ChatGPT Desktop, Antigravity, Gemini CLI, Grok Build (trước là Cursor), Devin Desktop (trước là Windsurf), Kimi Code, Qwen Code, MiniMax Code, GitHub Copilot CLI, Qoder CLI, Aider, AWS Kiro, Cline, Roo Code, XinTian Claw và 5 động cơ quản lý chuyên sâu. Hỗ trợ lọc đã cài/chưa cài, ghim & kéo sắp xếp, cài đặt/nâng cấp/cài lại/gỡ cài đặt một chạm kèm thanh tiến độ và log trực tiếp.
+- **⚡ Bộ định tuyến thông minh cục bộ & Kênh mô hình** — Chuyển đổi SSE streaming giữa 4 giao thức (Anthropic Messages / OpenAI Completions / OpenAI Responses / Google Gemini), hiệu chỉnh yêu cầu và chuyển đổi dự phòng (Failover) 3 trạng thái. Chỉ tích hợp sẵn Kênh chính thức ClawPanel (`claw.qt.cool` đăng nhập một chạm không cần API key), mở hoàn toàn cho mọi nhà cung cấp bên thứ ba hoặc mô hình cục bộ.
+- **🧩 Tài nguyên dùng chung & Khôi phục nguyên tử** — Ma trận máy chủ MCP đa công cụ, bàn làm việc Global Prompts theo từng công cụ, kho trung tâm Skills (quét cục bộ / GitHub / nhập ZIP / phân phối đa công cụ), cùng ảnh chụp nhanh SHA-256 tự động trước mỗi lần ghi để khôi phục từng byte.
+- **📊 Bảng phân tích lưu lượng & Trình duyệt phiên toàn màn hình** — KPI đa khung thời gian và tỷ lệ trúng cache, quy đổi USD/CNY tức thì, xếp hạng theo công cụ/mô hình/kênh, bảng đơn giá tùy chỉnh; tìm kiếm thống nhất lịch sử phiên nhiều công cụ, hiển thị Markdown và tiếp tục ngay trong terminal.
+- **🎨 8 giao diện Studio chính thức & 4 hệ thống bố cục** — Kế thừa ngôn ngữ thiết kế XinTian Claw với 8 giao diện (Warm Paper Ink, Minimal Precision, Pure Native Floating Island, Midnight Command, Forest Pine, Swiss Poster Top Bar, Star Workshop, Warm Coffee Compact Dock) và hỗ trợ nhập/xuất `.clawtheme.json`.
+- **🖥️ Hai môi trường chạy đa nền tảng (Không sai lệch)** — Desktop (Rust + Tauri v2, chuyển kênh nhanh từ khay hệ thống + chế độ gọn nhẹ) và Web Headless (Node.js + `node:sqlite` cho Linux Server / ARM64 / Docker) dùng chung hợp đồng 84/84 lệnh và SQLite WAL.
 
 ### 🌐 Tài khoản website và mô hình chính thức
 
@@ -57,7 +68,9 @@ Cộng đồng các nhà phát triển và người dùng đam mê AI Agent — 
   <a href="https://github.com/qingchencloud/clawpanel/issues/new"><strong>Báo cáo Issue</strong></a>
 </p>
 
-## Tính năng
+## 🧩 Không gian quản lý chuyên sâu cho các Engine
+
+Nhấp vào thẻ động cơ bất kỳ trong Bàn công cụ AI để mở bảng điều khiển chuyên sâu:
 
 - **🤖 Trợ lý AI (Mới)** — Trợ lý AI tích hợp, 4 chế độ + 8 công cụ + hỏi đáp tương tác
 - **🧩 Kiến trúc đa động cơ** — Hỗ trợ OpenClaw, Hermes Agent, DeepSeek Harness, OpenCode và Pi thử nghiệm, chuyển đổi tự do và quản lý độc lập
@@ -118,10 +131,10 @@ docker run -d --name clawpanel --restart unless-stopped \
 
 | Lớp | Công nghệ | Mô tả |
 |-----|-----------|-------|
-| Frontend | Vanilla JS + Vite | Không framework, nhẹ |
-| Backend | Rust + Tauri v2 | Hiệu năng native, đa nền tảng |
-| Giao tiếp | Tauri IPC + Shell Plugin | Cầu nối frontend-backend |
-| Style | Pure CSS (CSS Variables) | Theme tối/sáng |
+| Frontend | Vanilla JS + Vite 6 | Không framework, nhẹ |
+| Backend Desktop | Rust + Tauri v2 + axum + rusqlite | Hiệu năng native, chuyển nhanh khay hệ thống, router 4 giao thức |
+| Backend Web | Node.js Headless + `node:sqlite` | Không cần GUI, đồng nhất 84/84 lệnh (Linux / ARM64 / Docker) |
+| Giao diện & Bố cục | Pure CSS (CSS Variables) + `claw-ui-pack-v1` | 8 giao diện chính thức + 4 bố cục, hỗ trợ `.clawtheme.json` |
 
 ## Build từ mã nguồn
 

@@ -1,9 +1,11 @@
 <p align="center">
-  <img src="public/images/logo-brand.png" width="360" alt="ClawPanel">
+  <img src="public/images/logo.png" width="96" alt="ClawPanel">
 </p>
 
+<h1 align="center">ClawPanel</h1>
+
 <p align="center">
-  內建 AI 助手的多引擎 Agent 管理面板 — OpenClaw、Hermes、DSH、OpenCode 與 Pi
+  Switch-First 的 AI CLI 與 Agent 統一控制中心 · 本機智慧路由 · 全生命週期維運台
 </p>
 
 <p align="center">
@@ -25,12 +27,21 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 模型設定示範">
+  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 功能示範">
 </p>
 
-ClawPanel 是支援多 AI Agent 框架的視覺化管理面板，目前支援 [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation)、[Hermes Agent](https://github.com/nousresearch/hermes-agent)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)、[OpenCode](https://github.com/anomalyco/opencode) 和實驗版 [Pi](https://github.com/earendil-works/pi)。**內建智慧 AI 助手**，協助安裝、診斷設定與排除問題。
+**ClawPanel v1.0** 是面向 AI Coding CLI、IDE 與 Agent 的 **Switch-First 統一控制中心、本機智慧路由與全生命週期維運台**。在單一介面納管 **28 款主流 AI 工具**與 **5 大深度受管引擎**（[OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation)、[Hermes Agent](https://github.com/nousresearch/hermes-agent)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)、[OpenCode](https://github.com/anomalyco/opencode)、實驗版 [Pi](https://github.com/earendil-works/pi)），桌面端與純 Web 服務端共享 **84/84 命令契約**與 SQLite WAL 狀態庫，並內建**智慧 AI 助手**。
 
-> 🌐 **官網**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **下載**: [官網下載中心](https://claw.qt.cool/download) | 備用: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest) | 國內鏡像: [AtomGit](https://atomgit.com/qingchencloud/clawpanel)
+> 🌐 **官網**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **下載**: [官網下載中心](https://claw.qt.cool/download) | 📚 **文件**: [文件導覽](docs/index.md) | 備用: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest) | 鏡像: [AtomGit](https://atomgit.com/qingchencloud/clawpanel)
+
+## ✨ v1.0 核心能力
+
+- **🧭 AI 工具台（28 款主流 AI CLI / IDE / Agent）** — 統一納管 Claude Code、Codex CLI、ChatGPT Desktop、Antigravity、Gemini CLI、Grok Build（原 Cursor）、Devin Desktop（原 Windsurf）、Kimi Code、Qwen Code、MiniMax Code、GitHub Copilot CLI、Qoder CLI、Aider、AWS Kiro、Cline、Roo Code、心甜Claw 及 5 大受管引擎（OpenClaw、Hermes Agent、OpenCode、DeepSeek Harness、Pi）；支援已安裝/未安裝篩選、置頂與拖曳排序、一鍵安裝/升級/重裝/解除安裝與全站即時進度及串流日誌。
+- **⚡ 本機智慧路由與模型線路** — 四協定（Anthropic Messages / OpenAI Completions / OpenAI Responses / Google Gemini）全串流 SSE 互轉、請求糾偏與 3 態熔斷自動容錯轉移（Failover）；僅內建 ClawPanel 官方通道（`claw.qt.cool` 免配 Key 一鍵登入綁定），自由對接任意第三方或本機模型介面。
+- **🧩 共享資產與原子回滾** — 跨工具 MCP 伺服器矩陣、選工具即配的全域 Prompts 工作台、Skills 中心倉（本機探索/GitHub/ZIP 匯入/多工具分發），以及每次寫入前自動 SHA-256 快照與位元組級回滾。
+- **📊 流量消費看板 & 全螢幕工作階段瀏覽器** — 多時間窗 KPI 與快取命中率、USD/CNY 即時換算、依工具/模型/線路排行、自訂模型單價表；統一檢索與 Markdown 渲染多工具歷史工作階段並一鍵在終端恢復。
+- **🎨 8 套官方進階主題 & 4 種版面系統** — 源自心甜Claw 設計語言的 8 套主題範本（溫潤紙墨、極簡精密、極淨原生·懸浮浮島、深夜指揮艙、森嶼松影、瑞士海報·頂部導覽、星海工坊、暖咖手帳·極簡 Dock），支援 `.clawtheme.json` 主題包互通匯入匯出。
+- **🖥️ 跨平台雙執行時（零漂移）** — 桌面端（Rust + Tauri v2，系統匣熱切 + 輕量模式）與純 Web 服務端（Node.js Headless + `node:sqlite`，適配 Linux 伺服器 / ARM64 開發板 / Docker）共享 84/84 命令契約與 SQLite WAL 狀態庫。
 
 ### 🌐 官網帳號與官方模型
 
@@ -57,7 +68,9 @@ ClawPanel 是支援多 AI Agent 框架的視覺化管理面板，目前支援 [O
   <a href="https://github.com/qingchencloud/clawpanel/issues/new"><strong>回報 Issue</strong></a>
 </p>
 
-## 功能特性
+## 🧩 深度受管引擎工作台
+
+在工具台點擊任一受管引擎卡片即可進入深度管理介面：
 
 - **🤖 AI 助手（全新）** — 內建 AI 助手，4 種模式 + 8 大工具 + 互動式問答
 - **🧩 多引擎架構** — 支援 OpenClaw、Hermes Agent、DeepSeek Harness、OpenCode 與實驗版 Pi，自由切換，各自獨立管理
@@ -131,10 +144,10 @@ docker run -d --name clawpanel --restart unless-stopped \
 
 | 層級 | 技術 | 說明 |
 |------|------|------|
-| 前端 | Vanilla JS + Vite | 零框架依賴，輕量 |
-| 後端 | Rust + Tauri v2 | 原生效能，跨平台 |
-| 通訊 | Tauri IPC + Shell Plugin | 前後端橋接 |
-| 樣式 | Pure CSS (CSS Variables) | 暗色/亮色主題 |
+| 前端 | Vanilla JS + Vite 6 | 零框架依賴，輕量快速 |
+| 桌面後端 | Rust + Tauri v2 + axum + rusqlite | 原生效能，系統匣熱切，四協定本機路由 |
+| Web 後端 | Node.js Headless + `node:sqlite` | 零 GUI 依賴，84/84 命令契約對等（Linux / ARM64 / Docker） |
+| 主題與版面 | Pure CSS (CSS Variables) + `claw-ui-pack-v1` | 8 套官方主題 + 4 種導覽版面，支援 `.clawtheme.json` |
 
 ## 從原始碼建置
 

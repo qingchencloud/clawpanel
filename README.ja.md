@@ -1,9 +1,11 @@
 <p align="center">
-  <img src="public/images/logo-brand.png" width="360" alt="ClawPanel">
+  <img src="public/images/logo.png" width="96" alt="ClawPanel">
 </p>
 
+<h1 align="center">ClawPanel</h1>
+
 <p align="center">
-  AI アシスタント内蔵のマルチエンジン管理パネル — OpenClaw、Hermes、DSH、OpenCode、Pi
+  AI CLI・Agent 向け Switch-First 統合コントロールセンター · ローカルスマートルーター · ライフサイクル管理台
 </p>
 
 <p align="center">
@@ -25,12 +27,21 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel モデル設定デモ">
+  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 機能デモ">
 </p>
 
-ClawPanel は複数の AI Agent フレームワークを管理するビジュアルパネルです。[OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation)、[Hermes Agent](https://github.com/nousresearch/hermes-agent)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)、[OpenCode](https://github.com/anomalyco/opencode)、実験版 [Pi](https://github.com/earendil-works/pi) に対応しています。**インテリジェント AI アシスタントを内蔵**し、インストール、設定診断、問題解決を支援します。
+**ClawPanel v1.0** は、AI Coding CLI・IDE・Agent のための **Switch-First 統合コントロールセンター＆ローカルスマートルーター**です。**28 種類の主要 AI ツール**と **5 つの管理対象エンジン**（[OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation)、[Hermes Agent](https://github.com/nousresearch/hermes-agent)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)、[OpenCode](https://github.com/anomalyco/opencode)、実験版 [Pi](https://github.com/earendil-works/pi)）を一元管理し、デスクトップ版（Rust + Tauri v2）と Web 版（Node.js Headless）で **84/84 コマンド完全互換**を実現します。
 
-> 🌐 **ウェブサイト**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **ダウンロード**: [公式ダウンロードセンター](https://claw.qt.cool/download) | 予備: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+> 🌐 **ウェブサイト**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **ダウンロード**: [公式ダウンロードセンター](https://claw.qt.cool/download) | 📚 **ドキュメント**: [ドキュメント一覧](docs/index.md) | 予備: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+
+## ✨ v1.0 の主な機能
+
+- **🧭 AI ワークベンチ（28 種類の主要 AI CLI / IDE / Agent）** — Claude Code、Codex CLI、ChatGPT Desktop、Antigravity、Gemini CLI、Grok Build（旧 Cursor）、Devin Desktop（旧 Windsurf）、Kimi Code、Qwen Code、MiniMax Code、GitHub Copilot CLI、Qoder CLI、Aider、AWS Kiro、Cline、Roo Code、XinTian Claw、および 5 つの管理対象エンジンを一元管理。インストール済み絞り込み、ピン留め・ドラッグ並び替え、ワンクリックのインストール／アップグレード／再インストール／アンインストール、リアルタイム進捗とストリーミングログに対応。
+- **⚡ ローカルスマートルーター＆モデルチャネル** — 4 プロトコル（Anthropic Messages / OpenAI Completions / OpenAI Responses / Google Gemini）間のフルストリーミング SSE 変換、リクエスト補正、3 状態サーキットブレーカーによる自動フェイルオーバー。ビルトインは ClawPanel 公式チャネル（`claw.qt.cool` ワンクリック連携、API キー不要）のみで、あらゆるサードパーティ／ローカルモデルに自由接続。
+- **🧩 共有アセット＆アトミックロールバック** — クロスツール MCP サーバーマトリクス、ツール別グローバル Prompts ワークベンチ、Skills ハブ（ローカル検出・GitHub・ZIP 取り込み・マルチツール配布）、書き込み前の自動 SHA-256 スナップショットとバイト単位のロールバック。
+- **📊 利用量・コストダッシュボード＆フルスクリーンセッションブラウザ** — 複数期間 KPI とキャッシュヒット率、USD/CNY 即時換算、ツール／モデル／チャネル別ランキング、カスタム単価表。複数ツールの履歴セッションを Markdown 表示で横断検索し、端末でワンクリック再開。
+- **🎨 8 種類の公式スタジオテーマ＆4 種類のレイアウト** — XinTian Claw デザイン言語に基づく 8 テーマ（Warm Paper Ink、Minimal Precision、Pure Native フローティングアイランド、Midnight Command、Forest Pine、Swiss Poster トップバー、Star Workshop、Warm Coffee コンパクト Dock）と `.clawtheme.json` インポート／エクスポート対応。
+- **🖥️ クロスプラットフォーム・デュアルランタイム（ゼロドリフト）** — デスクトップ版（Rust + Tauri v2、トレイ即時切替＋軽量モード）とヘッドレス Web 版（Node.js + `node:sqlite`、Linux サーバー / ARM64 / Docker 対応）が 84/84 コマンド契約と SQLite WAL DB を共有。
 
 ### 🌐 公式サイトアカウントと公式モデル
 
@@ -57,7 +68,9 @@ AI Agent に情熱を持つ開発者とユーザーのコミュニティ — ぜ
   <a href="https://github.com/qingchencloud/clawpanel/issues/new"><strong>Issue を報告</strong></a>
 </p>
 
-## 機能
+## 🧩 マネージドエンジン詳細ワークベンチ
+
+ワークベンチから各エンジンカードをクリックすると専用管理画面へ切り替えられます：
 
 - **🤖 AI アシスタント（新機能）** — 内蔵 AI アシスタント、4 モード + 8 ツール + インタラクティブ Q&A
 - **🧩 マルチエンジンアーキテクチャ** — OpenClaw、Hermes Agent、DeepSeek Harness、OpenCode、実験版 Pi に対応し、自由に切り替えて個別に管理できます
@@ -143,10 +156,10 @@ docker run -d --name clawpanel --restart unless-stopped \
 
 | レイヤー | 技術 | 説明 |
 |---------|------|------|
-| フロントエンド | Vanilla JS + Vite | ゼロフレームワーク、軽量 |
-| バックエンド | Rust + Tauri v2 | ネイティブ性能、クロスプラットフォーム |
-| 通信 | Tauri IPC + Shell Plugin | フロントエンド・バックエンドブリッジ |
-| スタイル | Pure CSS (CSS Variables) | ダーク/ライトテーマ |
+| フロントエンド | Vanilla JS + Vite 6 | ゼロフレームワーク、軽量 |
+| デスクトップバックエンド | Rust + Tauri v2 + axum + rusqlite | ネイティブ性能、トレイ切替、4 プロトコルルーター |
+| Web バックエンド | Node.js Headless + `node:sqlite` | GUI 不要、84/84 コマンド互換（Linux / ARM64 / Docker） |
+| テーマ＆レイアウト | Pure CSS (CSS Variables) + `claw-ui-pack-v1` | 8 公式テーマ + 4 レイアウト、`.clawtheme.json` 対応 |
 
 ## ソースからビルド
 

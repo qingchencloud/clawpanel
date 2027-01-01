@@ -1,9 +1,11 @@
 <p align="center">
-  <img src="public/images/logo-brand.png" width="360" alt="ClawPanel">
+  <img src="public/images/logo.png" width="96" alt="ClawPanel">
 </p>
 
+<h1 align="center">ClawPanel</h1>
+
 <p align="center">
-  AI 어시스턴트가 내장된 멀티엔진 AI Agent 관리 패널 — OpenClaw, Hermes, DSH, OpenCode, Pi
+  AI CLI 및 Agent를 위한 Switch-First 통합 제어 센터 · 로컬 스마트 라우터 · 전 주기 운영 콘솔
 </p>
 
 <p align="center">
@@ -25,12 +27,21 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 모델 설정 데모">
+  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 기능 데모">
 </p>
 
-ClawPanel은 여러 AI Agent 프레임워크를 관리하는 시각적 패널로, [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode), 실험 버전 [Pi](https://github.com/earendil-works/pi)를 지원합니다. **지능형 AI 어시스턴트를 내장**하여 설치, 설정 진단 및 문제 해결을 지원합니다.
+**ClawPanel v1.0**은 AI Coding CLI, IDE 및 Agent를 위한 **Switch-First 통합 제어 센터, 로컬 스마트 라우터 및 전 주기 운영 콘솔**입니다. **28개의 주요 AI 도구**와 **5개의 심층 관리 엔진**([OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode), 실험 버전 [Pi](https://github.com/earendil-works/pi))을 한 곳에서 관리하며, 데스크톱(Rust + Tauri v2)과 헤드리스 Web(Node.js) 간 **84/84 명령 완전 일치**를 제공합니다.
 
-> 🌐 **웹사이트**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **다운로드**: [공식 다운로드 센터](https://claw.qt.cool/download) | 예비: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+> 🌐 **웹사이트**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **다운로드**: [공식 다운로드 센터](https://claw.qt.cool/download) | 📚 **문서**: [문서 인덱스](docs/index.md) | 예비: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+
+## ✨ v1.0 핵심 기능
+
+- **🧭 AI 워크벤치 (28개 주요 AI CLI / IDE / Agent)** — Claude Code, Codex CLI, ChatGPT Desktop, Antigravity, Gemini CLI, Grok Build(구 Cursor), Devin Desktop(구 Windsurf), Kimi Code, Qwen Code, MiniMax Code, GitHub Copilot CLI, Qoder CLI, Aider, AWS Kiro, Cline, Roo Code, XinTian Claw 및 5개 관리 엔진을 통합 관리. 설치됨/미설치 필터, 고정 및 드래그 정렬, 원클릭 설치/업그레이드/재설치/제거와 실시간 진행률 및 스트리밍 로그 지원.
+- **⚡ 로컬 스마트 라우터 & 모델 채널** — 4개 프로토콜(Anthropic Messages / OpenAI Completions / OpenAI Responses / Google Gemini) 전 구간 SSE 상호 변환, 요청 보정, 3상태 서킷 브레이커 자동 장애 조치(Failover). 내장 채널은 ClawPanel 공식 채널(`claw.qt.cool` API 키 없이 원클릭 로그인)만 제공하며 모든 서드파티·로컬 모델 자유 연동.
+- **🧩 공유 자산 & 원자적 롤백** — 크로스 툴 MCP 서버 매트릭스, 도구별 글로벌 Prompts 워크벤치, Skills 허브(로컬 탐지/GitHub/ZIP 가져오기/다중 도구 배포), 매 쓰기 전 자동 SHA-256 스냅샷 및 바이트 단위 롤백.
+- **📊 트래픽·비용 대시보드 & 전체 화면 세션 브라우저** — 다기간 KPI 및 캐시 적중률, USD/CNY 즉시 환산, 도구/모델/채널별 순위, 사용자 지정 단가표, 그리고 다중 도구 기록 세션 통합 검색·Markdown 렌더링·터미널 원클릭 재개.
+- **🎨 8종 공식 스튜디오 테마 & 4종 레이아웃 시스템** — XinTian Claw 디자인 언어 기반 8종 테마(Warm Paper Ink, Minimal Precision, Pure Native 플로팅 아일랜드, Midnight Command, Forest Pine, Swiss Poster 상단 내비게이션, Star Workshop, Warm Coffee 미니멀 Dock) 및 `.clawtheme.json` 가져오기/내보내기.
+- **🖥️ 크로스 플랫폼 듀얼 런타임 (제로 드리프트)** — 데스크톱(Rust + Tauri v2, 트레이 핫 스위치 + 경량 모드)과 헤드리스 Web(Node.js + `node:sqlite`, Linux 서버 / ARM64 / Docker)이 84/84 명령 계약과 SQLite WAL DB를 공유.
 
 ### 🌐 공식 웹사이트 계정과 공식 모델
 
@@ -57,7 +68,9 @@ AI Agent에 열정적인 개발자와 사용자 커뮤니티 — 함께하세요
   <a href="https://github.com/qingchencloud/clawpanel/issues/new"><strong>Issue 보고</strong></a>
 </p>
 
-## 기능
+## 🧩 심층 관리 엔진 워크벤치
+
+AI 워크벤치에서 각 관리 엔진 카드를 클릭하면 전용 관리 화면으로 전환됩니다:
 
 - **🤖 AI 어시스턴트 (신규)** — 내장 AI 어시스턴트, 4가지 모드 + 8개 도구 + 대화형 Q&A
 - **🧩 멀티엔진 아키텍처** — OpenClaw, Hermes Agent, DeepSeek Harness, OpenCode 및 실험 버전 Pi를 지원하며 자유롭게 전환하고 독립적으로 관리
@@ -131,10 +144,10 @@ docker run -d --name clawpanel --restart unless-stopped \
 
 | 계층 | 기술 | 설명 |
 |------|------|------|
-| 프론트엔드 | Vanilla JS + Vite | 제로 프레임워크, 경량 |
-| 백엔드 | Rust + Tauri v2 | 네이티브 성능, 크로스 플랫폼 |
-| 통신 | Tauri IPC + Shell Plugin | 프론트엔드-백엔드 브릿지 |
-| 스타일 | Pure CSS (CSS Variables) | 다크/라이트 테마 |
+| 프론트엔드 | Vanilla JS + Vite 6 | 제로 프레임워크, 경량 |
+| 데스크톱 백엔드 | Rust + Tauri v2 + axum + rusqlite | 네이티브 성능, 트레이 핫 스위치, 4프로토콜 라우터 |
+| Web 백엔드 | Node.js Headless + `node:sqlite` | GUI 불필요, 84/84 명령 동등성 (Linux / ARM64 / Docker) |
+| 테마 & 레이아웃 | Pure CSS (CSS Variables) + `claw-ui-pack-v1` | 8종 공식 테마 + 4종 레이아웃, `.clawtheme.json` 지원 |
 
 ## 소스에서 빌드
 

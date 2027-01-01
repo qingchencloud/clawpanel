@@ -1,9 +1,11 @@
 <p align="center">
-  <img src="public/images/logo-brand.png" width="360" alt="ClawPanel">
+  <img src="public/images/logo.png" width="96" alt="ClawPanel">
 </p>
 
+<h1 align="center">ClawPanel</h1>
+
 <p align="center">
-  内置 AI 助手的多引擎 Agent 管理面板（OpenClaw、Hermes、DSH、OpenCode、Pi）
+  Switch-First 的 AI CLI 与 Agent 统一控制中心 · 本地智能路由 · 全生命周期运维台
 </p>
 
 <p align="center">
@@ -28,7 +30,7 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 模型配置演示">
+  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 功能演示">
 </p>
 
 <p align="center">
@@ -37,18 +39,54 @@
   </a>
 </p>
 
-ClawPanel 是支持多 AI Agent 框架的可视化管理面板，目前支持 [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation)、[Hermes Agent](https://github.com/nousresearch/hermes-agent)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)、[OpenCode](https://github.com/anomalyco/opencode) 和实验版 [Pi](https://github.com/earendil-works/pi)。**内置智能 AI 助手**，帮你一键安装、自动诊断配置、排查问题、修复错误。8 大工具 + 4 种模式 + 交互式问答，从新手到老手都能轻松管理。
+**ClawPanel v1.0** 是面向 AI Coding CLI、IDE 与 Agent 的 **Switch-First 统一控制中心、本地智能路由与全生命周期运维台**。在一个界面内统一纳管 **28 款主流 AI 工具**与 **5 大深度受管引擎**（[OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation)、[Hermes Agent](https://github.com/nousresearch/hermes-agent)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)、[OpenCode](https://github.com/anomalyco/opencode)、实验版 [Pi](https://github.com/earendil-works/pi)），桌面端（Rust + Tauri v2）与纯 Web 服务端（Node.js Headless）共享 **84/84 命令契约**与 SQLite WAL 状态库，同时内置可操作系统的**智能 AI 助手**。
 
 > 🌐 **官网**: [claw.qt.cool](https://claw.qt.cool/)  |  📦 **下载**: [官网下载中心](https://claw.qt.cool/download)  |  📚 **文档**: [文档导航](docs/index.md)  |  备用: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)  |  国内镜像: [AtomGit](https://atomgit.com/qingchencloud/clawpanel)
 
-## 🧪 DeepSeek Harness：面板内完成配置与实际操作
+## ✨ v1.0 核心能力一览
+
+### 1. 🧭 AI 工具台（28 款主流 AI CLI / IDE / Agent）
+- **全景纳管 28 款工具**：统一管理 **Claude Code、Codex CLI、ChatGPT Desktop、Antigravity、Gemini CLI、Grok Build（原 Cursor）、Devin Desktop（原 Windsurf）、Kimi Code、Qwen Code、MiniMax Code、GitHub Copilot CLI、Qoder CLI、Aider、AWS Kiro、Cline、Roo Code、CodeBuddy、Factory Droid、Oh My Pi、ZCode、Step Code、心甜Claw**，以及 **5 大受管引擎**（OpenClaw、Hermes Agent、OpenCode、DeepSeek Harness、Pi）。
+- **高效组织与筛选**：支持「已安装 / 未安装 / 全部 × CLI / IDE / Agent」双维联动筛选、一键置顶（`☆ / ★`）、新装工具短暂浮顶与自定义拖拽排序。
+- **全生命周期运维与实时日志**：内置一键**安装 / 升级 / 重装 / 卸载 / 版本检测**（支持 npm、PyPI / `uv` 与官网下载页），重装与卸载严格保留本地配置与密钥；全站顶部细进度条、右下角悬浮进度中心与卡片/抽屉内嵌进度条实时流式输出日志。
+
+### 2. ⚡ 本地智能路由与模型线路
+- **四协议全流式 SSE 互转**：支持 **Anthropic Messages / OpenAI Completions / OpenAI Responses / Google Gemini** 四大协议双向互转、请求纠偏（Rectifier）与 **3 态熔断自动故障转移（Failover）**。
+- **纯净开放的线路池**：零第三方推广杂音，仅内置 **ClawPanel 官方通道**（[claw.qt.cool](https://claw.qt.cool) 免配 API Key 一键登录绑定，桌面端与 Web 端均支持 OAuth/DPoP），自由对接任意第三方中转或本地模型（Ollama / vLLM 等），支持 `.env` / `curl` 智能粘贴、协议自动探测、多端点测速与 1-Token 真实流式体检。
+
+### 3. 🧩 共享资产与原子回滚
+- **MCP 服务器跨工具矩阵**：统一配置 `stdio / http / sse` MCP 服务器，自动识别多工具共享的物理配置文件并避免重复写入。
+- **全局 Prompts 选工具工作台**：顶部工具栏一键切换工具、直读本机规则文件路径、支持宽屏编写与实时预览，切换启用自动备份。
+- **Skills 中心仓**：支持本地发现纳管、GitHub 仓库浏览安装、ZIP 导入（含安全防护）及跨工具 symlink / copy 分发。
+- **SHA-256 原子快照回滚**：每次写入配置文件前自动留存快照并永久保护基线版本，随时字节级 Diff 对比与一键回滚。
+
+### 4. 📊 流量消费看板 & 全屏会话浏览器
+- **专业级用量与费用看板**：支持今日 / 近 7 天 / 近 30 天 / 全部时间窗 KPI 与**缓存命中率**统计、**USD / CNY 即时换算**、按工具 / 模型 / 线路分布排行、自定义模型单价表及一键 AI 排障。
+- **全屏跨工具会话浏览器**：统一检索 Claude Code、Codex / ChatGPT、Gemini CLI、OpenCode、OpenClaw、Hermes、Pi、Qwen、Kimi 历史会话，支持 Markdown 富文本渲染、单条复制、导出 `.md` 并一键在终端恢复。
+
+### 5. 🎨 8 套官方高级主题 & 4 种布局系统
+- 源自心甜Claw 设计语言，内置 **8 套官方主题模板**与 **4 种导航布局**：**温润纸墨**（默认浅色）、**极简精密**（默认深色）、**极净原生·悬浮浮岛**、**深夜指挥舱**、**森屿松影**、**瑞士海报·顶部导航**、**星海工坊**、**暖咖手账·极简 Dock**。
+- 支持 `.clawtheme.json` 主题包跨端安全导入导出，内置沙盒校验与 WCAG 2.1 对比度保底。
+
+### 6. 🖥️ 跨平台双运行时（零漂移）
+- **桌面端（Rust + Tauri v2）**：原生跨平台体验（macOS / Windows / Linux），提供**系统托盘实盘线路热切**与**轻量模式**。
+- **纯 Web 服务端（Node.js Headless + `node:sqlite`）**：零 GUI 依赖，原生适配 Linux 服务器、ARM64 开发板（Orange Pi / 树莓派 / RK3588）与 Docker 容器。
+- **84/84 全量契约对等**：桌面端与 Web 端共享同一套 `switch.db` SQLite WAL 状态库、84 个命令契约与黄金回归夹具，体验一致零漂移。
+
+---
+
+## 🧩 深度受管引擎工作台
+
+在工具台中点击任意受管引擎卡片，即可切入对应引擎的专属深度管理工作台（侧边栏一键「返回工具台」）：
+
+### 🧪 DeepSeek Harness：面板内完成配置与实际操作
 
 - **受管运行时** — 在“运行与配置”页面安装、启动、停止和卸载固定验收版本，不污染全局 npm 环境；稳定版默认使用 `0.2.2-rc.1`，可显式安装 `0.2.1-alpha.4` 预览候选版并随时切回稳定版。
 - **独立工作台** — 通过左侧“工作台”进入完整 DSH Web 界面，直接对话、选择工作区、切换模型和管理会话。
 - **统一模型渠道** — 将 Provider、API Key、上下文窗口、输出上限和默认模型从 ClawPanel 同步到 DSH，并回读确认结果。
 - **Web/headless 安全内嵌** — DSH 保持回环监听，远程 Web 版通过短期令牌和沙箱代理使用完整界面，无需额外开放公网端口。
 
-## ✨ Hermes Agent：会话、记忆、人格与工具全景管理
+### ✨ Hermes Agent：会话、记忆、人格与工具全景管理
 
 <p align="center">
   <a href="docs/hermes-agent.md">
@@ -598,10 +636,11 @@ AI 等你回答后才会继续操作，实现真正的**人机协作**。
 
 | 层级 | 技术 | 说明 |
 |------|------|------|
-| 前端 | Vanilla JS + Vite | 零框架依赖，轻量快速 |
-| 后端 | Rust + Tauri v2 | 原生性能，跨平台打包 |
-| 通信 | Tauri IPC + Shell Plugin | 前后端桥接，本地命令执行 |
-| 样式 | 纯 CSS（CSS Variables） | 暗色/亮色主题，玻璃拟态风格 |
+| 前端 | Vanilla JS + Vite 6 | 零框架依赖，轻量快速，按需动态加载 |
+| 桌面后端 | Rust + Tauri v2 + axum + rusqlite | 原生性能，系统托盘热切，四协议本地智能路由 |
+| Web 后端 | Node.js Headless + `node:sqlite` | 零 GUI 依赖，84/84 命令契约对等，适配 Linux/ARM64/Docker |
+| 通信与状态 | Tauri IPC / HTTP API + SQLite WAL | 双端共享 `switch.db` 状态库与 SHA-256 原子快照 |
+| 主题与布局 | 纯 CSS（CSS Variables）+ `claw-ui-pack-v1` | 8 套官方高级主题 + 4 种导航布局，支持 `.clawtheme.json` |
 
 ```
 clawpanel/

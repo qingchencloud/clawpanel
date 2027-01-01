@@ -1,9 +1,11 @@
 <p align="center">
-  <img src="public/images/logo-brand.png" width="360" alt="ClawPanel">
+  <img src="public/images/logo.png" width="96" alt="ClawPanel">
 </p>
 
+<h1 align="center">ClawPanel</h1>
+
 <p align="center">
-  Panneau multi-moteur d'agents IA avec Assistant IA intégré — OpenClaw, Hermes, DSH, OpenCode et Pi
+  Centre de contrôle unifié Switch-First et routeur intelligent local pour CLI et Agents IA
 </p>
 
 <p align="center">
@@ -25,12 +27,21 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="Démonstration de configuration des modèles ClawPanel">
+  <img src="docs/feature-showcase.gif" width="800" alt="Démonstration ClawPanel">
 </p>
 
-ClawPanel est un panneau visuel pour plusieurs frameworks d'agents IA : [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode) et [Pi](https://github.com/earendil-works/pi) en version expérimentale. Il intègre un **assistant IA intelligent** pour installer, diagnostiquer les configurations et résoudre les problèmes.
+**ClawPanel v1.0** est un **centre de contrôle unifié Switch-First, routeur intelligent local et console d'exploitation de cycle de vie complet** pour CLI, IDE et Agents de développement IA. Pilotez **28 outils IA majeurs** et **5 moteurs gérés en profondeur** ([OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode) et [Pi](https://github.com/earendil-works/pi) expérimental) avec une **parité 84/84 commandes sans dérive** entre Bureau (Rust + Tauri v2) et Web Headless (Node.js).
 
-> 🌐 **Site web** : [claw.qt.cool](https://claw.qt.cool/) | 📦 **Télécharger** : [Centre de téléchargement officiel](https://claw.qt.cool/download) | Secours : [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+> 🌐 **Site web** : [claw.qt.cool](https://claw.qt.cool/) | 📦 **Télécharger** : [Centre de téléchargement officiel](https://claw.qt.cool/download) | 📚 **Docs** : [Index de la documentation](docs/index.md) | Secours : [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+
+## ✨ Capacités clés de la v1.0
+
+- **🧭 Établi IA (28 CLI / IDE / Agents majeurs)** — Gestion unifiée de Claude Code, Codex CLI, ChatGPT Desktop, Antigravity, Gemini CLI, Grok Build (ex-Cursor), Devin Desktop (ex-Windsurf), Kimi Code, Qwen Code, MiniMax Code, GitHub Copilot CLI, Qoder CLI, Aider, AWS Kiro, Cline, Roo Code, XinTian Claw et 5 moteurs gérés. Filtre installé/non installé, épinglage et tri par glisser-déposer, installation/mise à niveau/réinstallation/désinstallation en un clic avec progression en temps réel et journaux en streaming.
+- **⚡ Routeur intelligent local & canaux de modèles** — Traduction SSE complète entre 4 protocoles (Anthropic Messages / OpenAI Completions / OpenAI Responses / Google Gemini), correction de requêtes et basculement automatique (Failover) à disjoncteur 3 états. Intègre uniquement le Canal Officiel ClawPanel (`claw.qt.cool` connexion en un clic sans clé API), ouvert à tout fournisseur tiers ou modèle local.
+- **🧩 Ressources partagées & retour arrière atomique** — Matrice MCP multi-outils, établi de Prompts globaux par outil, hub Skills (découverte locale / GitHub / import ZIP / distribution multi-outils) et instantanés SHA-256 automatiques avant chaque écriture avec restauration au niveau de l'octet.
+- **📊 Tableau de bord trafic/coûts & navigateur de sessions plein écran** — KPI multi-périodes et taux de succès du cache, conversion USD/CNY instantanée, classements par outil/modèle/canal, grille tarifaire personnalisable, recherche unifiée des sessions avec rendu Markdown et reprise en un clic dans le terminal.
+- **🎨 8 thèmes studio officiels & 4 systèmes de mise en page** — Issus du langage visuel XinTian Claw : Warm Paper Ink, Minimal Precision, Pure Native (Îlot flottant), Midnight Command, Forest Pine, Swiss Poster (Barre supérieure), Star Workshop et Warm Coffee (Dock compact), avec import/export `.clawtheme.json`.
+- **🖥️ Double runtime multiplateforme (zéro dérive)** — Bureau (Rust + Tauri v2, bascule rapide en barre d'état + mode léger) et Web Headless (Node.js + `node:sqlite` pour serveurs Linux / ARM64 / Docker) partagent les 84/84 contrats de commandes et SQLite WAL.
 
 ### 🌐 Compte du site et modèles officiels
 
@@ -57,7 +68,9 @@ Une communauté de développeurs et d'enthousiastes passionnés par les agents I
   <a href="https://github.com/qingchencloud/clawpanel/issues/new"><strong>Signaler un Issue</strong></a>
 </p>
 
-## Fonctionnalités
+## 🧩 Établis des moteurs gérés en profondeur
+
+Cliquez sur n'importe quelle carte de moteur géré depuis l'Établi IA pour ouvrir sa console dédiée :
 
 - **🤖 Assistant IA (Nouveau)** — Assistant IA intégré, 4 modes + 8 outils + Q&A interactif
 - **🧩 Architecture multi-moteur** — Support d'OpenClaw, Hermes Agent, DeepSeek Harness, OpenCode et Pi expérimental, avec commutation libre et gestion indépendante
@@ -118,10 +131,10 @@ docker run -d --name clawpanel --restart unless-stopped \
 
 | Couche | Technologie | Description |
 |--------|-----------|-------------|
-| Frontend | Vanilla JS + Vite | Sans framework, léger |
-| Backend | Rust + Tauri v2 | Performance native, multiplateforme |
-| Communication | Tauri IPC + Shell Plugin | Pont frontend-backend |
-| Styles | Pure CSS (CSS Variables) | Thèmes sombre/clair |
+| Frontend | Vanilla JS + Vite 6 | Sans framework, léger |
+| Backend Bureau | Rust + Tauri v2 + axum + rusqlite | Performance native, bascule barre d'état, routeur 4 protocoles |
+| Backend Web | Node.js Headless + `node:sqlite` | Sans GUI, parité 84/84 commandes (Linux / ARM64 / Docker) |
+| Thèmes & mises en page | Pure CSS (CSS Variables) + `claw-ui-pack-v1` | 8 thèmes officiels + 4 mises en page, format `.clawtheme.json` |
 
 ## Compiler depuis les sources
 

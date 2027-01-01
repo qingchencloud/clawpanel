@@ -1,9 +1,11 @@
 <p align="center">
-  <img src="public/images/logo-brand.png" width="360" alt="ClawPanel">
+  <img src="public/images/logo.png" width="96" alt="ClawPanel">
 </p>
 
+<h1 align="center">ClawPanel</h1>
+
 <p align="center">
-  Panel multi-motor de AI Agents con Asistente IA integrado — OpenClaw, Hermes, DSH, OpenCode y Pi
+  Centro de control unificado Switch-First y enrutador inteligente local para CLIs y Agentes de IA
 </p>
 
 <p align="center">
@@ -25,12 +27,21 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="Demostración de configuración de modelos de ClawPanel">
+  <img src="docs/feature-showcase.gif" width="800" alt="Demostración de ClawPanel">
 </p>
 
-ClawPanel es un panel visual para varios frameworks de AI Agent: [OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode) y el [Pi](https://github.com/earendil-works/pi) experimental. Incluye un **asistente IA inteligente** para instalar, diagnosticar configuraciones y resolver problemas.
+**ClawPanel v1.0** es un **centro de control unificado Switch-First, enrutador inteligente local y consola de operaciones de ciclo de vida completo** para CLIs, IDEs y Agentes de programación con IA. Administra **28 herramientas de IA populares** y **5 motores gestionados en profundidad** ([OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode) y [Pi](https://github.com/earendil-works/pi) experimental) con **paridad de 84/84 comandos sin deriva** entre Escritorio (Rust + Tauri v2) y Web Headless (Node.js).
 
-> 🌐 **Sitio web**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **Descargar**: [Centro de descargas oficial](https://claw.qt.cool/download) | Alternativa: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+> 🌐 **Sitio web**: [claw.qt.cool](https://claw.qt.cool/) | 📦 **Descargar**: [Centro de descargas oficial](https://claw.qt.cool/download) | 📚 **Docs**: [Índice de documentación](docs/index.md) | Alternativa: [GitHub Releases](https://github.com/qingchencloud/clawpanel/releases/latest)
+
+## ✨ Capacidades principales de v1.0
+
+- **🧭 Mesa de herramientas IA (28 CLIs / IDEs / Agentes)** — Gestión unificada de Claude Code, Codex CLI, ChatGPT Desktop, Antigravity, Gemini CLI, Grok Build (antes Cursor), Devin Desktop (antes Windsurf), Kimi Code, Qwen Code, MiniMax Code, GitHub Copilot CLI, Qoder CLI, Aider, AWS Kiro, Cline, Roo Code, XinTian Claw y 5 motores gestionados. Incluye filtro instaladas/no instaladas, fijado y orden por arrastre, e instalación/actualización/reinstalación/desinstalación con progreso en tiempo real y registros en streaming.
+- **⚡ Enrutador inteligente local y canales de modelos** — Traducción SSE completa entre 4 protocolos (Anthropic Messages / OpenAI Completions / OpenAI Responses / Google Gemini), corrección de solicitudes y conmutación por error (Failover) con disyuntor de 3 estados. Solo incluye el Canal Oficial de ClawPanel (`claw.qt.cool` con inicio de sesión en un clic, sin API key), completamente abierto a cualquier proveedor externo o modelo local.
+- **🧩 Activos compartidos y reversión atómica** — Matriz multi-herramienta de servidores MCP, mesa de Prompts globales por herramienta, centro de Skills (descubrimiento local / GitHub / importación ZIP / distribución multi-herramienta) y instantáneas SHA-256 automáticas antes de cada escritura con reversión a nivel de bytes.
+- **📊 Panel de tráfico/costos y navegador de sesiones a pantalla completa** — KPIs multiventana y tasa de aciertos de caché, conversión instantánea USD/CNY, rankings por herramienta/modelo/canal, tabla de tarifas personalizada y búsqueda unificada de sesiones con renderizado Markdown y reanudación en terminal en un clic.
+- **🎨 8 temas oficiales de estudio y 4 sistemas de diseño** — Inspirados en XinTian Claw: Warm Paper Ink, Minimal Precision, Pure Native (Isla flotante), Midnight Command, Forest Pine, Swiss Poster (Barra superior), Star Workshop y Warm Coffee (Dock compacto), con importación/exportación `.clawtheme.json`.
+- **🖥️ Doble runtime multiplataforma (sin deriva)** — Escritorio (Rust + Tauri v2 con cambio rápido en bandeja y modo ligero) y Web Headless (Node.js + `node:sqlite` para servidores Linux / ARM64 / Docker) comparten los 84/84 contratos de comandos y SQLite WAL.
 
 ### 🌐 Cuenta web y modelos oficiales
 
@@ -57,7 +68,9 @@ Una comunidad de desarrolladores y entusiastas apasionados por los AI Agents —
   <a href="https://github.com/qingchencloud/clawpanel/issues/new"><strong>Reportar Issue</strong></a>
 </p>
 
-## Características
+## 🧩 Mesas de trabajo de motores gestionados
+
+Haz clic en cualquier tarjeta de motor gestionado en la mesa de herramientas para abrir su consola dedicada:
 
 - **🤖 Asistente IA (Nuevo)** — Asistente IA integrado, 4 modos + 8 herramientas + Q&A interactivo
 - **🧩 Arquitectura multi-motor** — Soporta OpenClaw, Hermes Agent, DeepSeek Harness, OpenCode y Pi experimental, conmutación libre y gestión independiente
@@ -118,10 +131,10 @@ docker run -d --name clawpanel --restart unless-stopped \
 
 | Capa | Tecnología | Descripción |
 |------|-----------|-------------|
-| Frontend | Vanilla JS + Vite | Sin framework, ligero |
-| Backend | Rust + Tauri v2 | Rendimiento nativo, multiplataforma |
-| Comunicación | Tauri IPC + Shell Plugin | Puente frontend-backend |
-| Estilos | Pure CSS (CSS Variables) | Temas oscuro/claro |
+| Frontend | Vanilla JS + Vite 6 | Sin framework, ligero |
+| Backend Escritorio | Rust + Tauri v2 + axum + rusqlite | Rendimiento nativo, cambio en bandeja, enrutador de 4 protocolos |
+| Backend Web | Node.js Headless + `node:sqlite` | Sin GUI, paridad de 84/84 comandos (Linux / ARM64 / Docker) |
+| Temas y diseños | Pure CSS (CSS Variables) + `claw-ui-pack-v1` | 8 temas oficiales + 4 diseños, soporte `.clawtheme.json` |
 
 ## Compilar desde código fuente
 
