@@ -23,6 +23,10 @@ pub struct AppCapabilities {
     pub skills: bool,
     #[serde(default)]
     pub sessions: bool,
+    #[serde(default)]
+    pub version_manage: bool,
+    #[serde(default)]
+    pub launchable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +57,8 @@ pub struct CatalogApp {
     pub deep_route: String,
     #[serde(default)]
     pub setup_route: String,
+    #[serde(default)]
+    pub download_url: String,
     pub capabilities: AppCapabilities,
     #[serde(default)]
     pub mcp_format: String,
@@ -101,6 +107,8 @@ pub struct ResolvedAppPaths {
     pub skills_dir: Option<PathBuf>,
     pub extra_skills_dirs: Vec<PathBuf>,
     pub managed_root: Option<PathBuf>,
+    pub launch_path: Option<PathBuf>,
+    pub cli_path: Option<PathBuf>,
 }
 
 fn env_path(var: &str) -> Option<PathBuf> {
@@ -371,6 +379,33 @@ pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
             #[cfg(target_os = "windows")]
             {
                 has_win_local_app(&[r"Programs\CodeBuddy", r"Programs\WorkBuddy"])
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                false
+            }
+        }
+        "xintian-claw" => {
+            if home_dir.join(".xintian-claw").exists() {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                has_mac_app(&["心甜Claw.app", "XinTianClaw.app"])
+                    || home_dir.join("Applications").join("心甜Claw.app").exists()
+                    || home_dir
+                        .join("Applications")
+                        .join("XinTianClaw.app")
+                        .exists()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                has_win_local_app(&[
+                    r"心甜Claw\xintian-claw.exe",
+                    r"心甜Claw\xtcli.exe",
+                    r"Programs\心甜Claw\xintian-claw.exe",
+                    r"Programs\XinTianClaw\xintian-claw.exe",
+                ])
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
@@ -784,6 +819,84 @@ pub fn resolve_app_paths(
                 mcp_file: Some(dir.join("mcp.json")),
                 prompt_file: Some(dir.join("AGENTS.md")),
                 skills_dir: Some(dir.join("skills")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
+        "xintian-claw" => {
+            let dir = custom.unwrap_or_else(|| home_dir.join(".xintian-claw"));
+            let (launch_path, cli_path) = {
+                #[cfg(target_os = "windows")]
+                {
+                    let local_app = env_path("LOCALAPPDATA")
+                        .unwrap_or_else(|| home_dir.join("AppData").join("Local"));
+                    let primary_launch = local_app.join("心甜Claw").join("xintian-claw.exe");
+                    let launch = if primary_launch.exists() {
+                        primary_launch
+                    } else {
+                        [
+                            local_app
+                                .join("Programs")
+                                .join("心甜Claw")
+                                .join("xintian-claw.exe"),
+                            local_app
+                                .join("Programs")
+                                .join("XinTianClaw")
+                                .join("xintian-claw.exe"),
+                        ]
+                        .into_iter()
+                        .find(|p| p.exists())
+                        .unwrap_or(primary_launch)
+                    };
+                    let cli = local_app.join("心甜Claw").join("xtcli.exe");
+                    (Some(launch), Some(cli))
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let candidates = [
+                        PathBuf::from("/Applications/心甜Claw.app"),
+                        PathBuf::from("/Applications/XinTianClaw.app"),
+                        home_dir.join("Applications").join("心甜Claw.app"),
+                        home_dir.join("Applications").join("XinTianClaw.app"),
+                    ];
+                    let launch = candidates
+                        .into_iter()
+                        .find(|p| p.exists())
+                        .unwrap_or_else(|| PathBuf::from("/Applications/心甜Claw.app"));
+                    let cli_in_app = launch.join("Contents").join("MacOS").join("xtcli");
+                    let cli = if cli_in_app.exists() {
+                        cli_in_app
+                    } else {
+                        let local_cli = home_dir.join(".local").join("bin").join("xtcli");
+                        if local_cli.exists() {
+                            local_cli
+                        } else {
+                            cli_in_app
+                        }
+                    };
+                    (Some(launch), Some(cli))
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    let local_launch = home_dir.join(".local").join("bin").join("xintian-claw");
+                    let launch = if local_launch.exists() {
+                        local_launch
+                    } else {
+                        let sys_launch = PathBuf::from("/usr/bin/xintian-claw");
+                        if sys_launch.exists() {
+                            sys_launch
+                        } else {
+                            local_launch
+                        }
+                    };
+                    let cli = home_dir.join(".local").join("bin").join("xtcli");
+                    (Some(launch), Some(cli))
+                }
+            };
+            ResolvedAppPaths {
+                primary_config: Some(dir.join(".claw-edition.json")),
+                launch_path,
+                cli_path,
                 config_dir: dir,
                 ..Default::default()
             }

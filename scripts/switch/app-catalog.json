@@ -278,6 +278,23 @@
       "defaultVisible": true
     },
     {
+      "id": "xintian-claw",
+      "name": "心甜Claw",
+      "glyph": "XT",
+      "kind": "managed",
+      "tier": 1,
+      "nativeProtocol": "openai-completions",
+      "description": "心甜Claw 本地智能体桌面套件（版本检测、运行态与一键启动）",
+      "binary": "xtcli",
+      "installPkg": "",
+      "deepRoute": "/x/landing",
+      "setupRoute": "/x/landing",
+      "downloadUrl": "https://xtclaw.xtnet.cc/download",
+      "capabilities": { "provider": false, "mcp": false, "prompt": false, "skills": false, "sessions": false, "versionManage": true, "launchable": true },
+      "mcpFormat": "none",
+      "defaultVisible": true
+    },
+    {
       "id": "windsurf",
       "name": "Windsurf",
       "glyph": "WS",

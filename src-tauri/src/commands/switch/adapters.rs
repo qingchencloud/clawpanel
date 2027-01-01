@@ -14,7 +14,13 @@ use super::db::{
     list_skill_registry_conn, set_meta_json_conn, upsert_app_binding_conn, AppBindingRecord,
     AppPreferenceRecord, ProviderRecord,
 };
+use super::env_check::scan_env_conflicts_in;
+use super::presets_net::{
+    get_cached_http_client, resolve_official_provider, validate_outbound_url,
+};
+use super::router::probe::stream_check_provider_in;
 use super::snapshot::{capture_snapshot, restore_snapshot, unified_diff, write_text_atomic};
+use regex::Regex;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -159,6 +165,9 @@ fn collect_windows_fallback_dirs(bin: &str, home_dir: &Path) -> Vec<PathBuf> {
             };
             for rel in subdirs {
                 push_dir(programs.join(rel));
+            }
+            if bin.eq_ignore_ascii_case("xtcli") {
+                push_dir(local_p.join("心甜Claw"));
             }
         }
     }
@@ -1458,11 +1467,16 @@ pub fn detect_all_apps_in(
                 updated_at: String::new(),
             });
         let paths = resolve_app_paths(&meta.id, home_dir, openclaw_dir, Some(&pref))?;
-        let bin_path = if detect_binaries && !meta.binary.is_empty() {
+        let mut bin_path = if detect_binaries && !meta.binary.is_empty() {
             find_binary_in(&meta.binary, home_dir)
         } else {
             None
         };
+        if detect_binaries && bin_path.is_none() {
+            if let Some(cli_p) = paths.cli_path.as_ref().filter(|p| p.is_file()) {
+                bin_path = Some(cli_p.to_string_lossy().into_owned());
+            }
+        }
         let mut installed = bin_path.is_some();
         if !installed && detect_binaries && detect_desktop_app_installed(&meta.id, home_dir) {
             installed = true;
@@ -1470,6 +1484,8 @@ pub fn detect_all_apps_in(
         let mut config_exists = false;
         let mut detected_base_url = String::new();
         let mut detected_model = String::new();
+        let mut running = false;
+        let mut launch_path = String::new();
 
         match meta.id.as_str() {
             "claude-code" => {
@@ -1829,6 +1845,20 @@ pub fn detect_all_apps_in(
                         .into();
                 }
             }
+            "xintian-claw" => {
+                let debug_file = paths.config_dir.join("runtime").join("debug-server.json");
+                config_exists = paths.primary_config.as_ref().is_some_and(|p| p.is_file())
+                    || debug_file.is_file()
+                    || paths.config_dir.exists();
+                if config_exists {
+                    installed = true;
+                }
+                if let Some(lp) = paths.launch_path.as_ref().filter(|p| p.exists()) {
+                    launch_path = lp.to_string_lossy().into_owned();
+                }
+                running =
+                    detect_xintian_running(&paths.config_dir, bin_path.as_deref(), detect_binaries);
+            }
             _ => {}
         }
 
@@ -1846,10 +1876,20 @@ pub fn detect_all_apps_in(
             "unmanaged"
         };
 
-        let version = bin_path
+        let raw_version = bin_path
             .as_deref()
             .map(read_version_fast)
             .unwrap_or_default();
+        let version = if meta.id == "xintian-claw" {
+            let parsed = extract_semver(&raw_version, false);
+            if parsed.is_empty() {
+                raw_version
+            } else {
+                parsed
+            }
+        } else {
+            raw_version
+        };
         let binding = bindings
             .get(&meta.id)
             .cloned()
@@ -1928,12 +1968,15 @@ pub fn detect_all_apps_in(
             "binary": meta.binary,
             "deepRoute": meta.deep_route,
             "setupRoute": meta.setup_route,
+            "downloadUrl": meta.download_url,
             "capabilities": meta.capabilities,
             "mcpFormat": meta.mcp_format,
             "editions": meta.editions,
             "installed": installed,
             "binaryPath": bin_path.unwrap_or_default(),
             "version": version,
+            "running": running,
+            "launchPath": launch_path,
             "configExists": config_exists,
             "configDir": paths.config_dir.to_string_lossy(),
             "mcpFile": paths.mcp_file.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -2471,7 +2514,7 @@ pub fn plan_app_apply_in(
             push_file(p, before, after, "更新 Aider .aider.conf.yml 配置".into());
         }
         "antigravity" | "cursor" | "claude-desktop" | "copilot-cli" | "windsurf" | "cline"
-        | "roo-code" | "kiro" | "codebuddy" | "factory-droid" | "grok-build" => {
+        | "roo-code" | "kiro" | "codebuddy" | "factory-droid" | "grok-build" | "xintian-claw" => {
             warnings.push(
                 "该应用的模型账号由客户端自身安全管理，ClawPanel 不篡改其登录态；请前往「共享资产」统一管理其 MCP、规则与 Skills"
                     .into(),
@@ -2975,21 +3018,221 @@ pub fn apply_app_plan(
     )
 }
 
+fn semver_v_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Za-z0-9_.-])[vV](\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)").unwrap()
+    })
+}
+
+fn semver_bare_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)").unwrap())
+}
+
+fn split_semver(ver: &str) -> ([u64; 3], Vec<String>) {
+    let clean = ver.trim().trim_start_matches('v').trim_start_matches('V');
+    let (core_str, pre_str) = clean.split_once('-').unwrap_or((clean, ""));
+    let mut nums = [0u64; 3];
+    for (idx, part) in core_str.split('.').take(3).enumerate() {
+        nums[idx] = part.parse::<u64>().unwrap_or(0);
+    }
+    let pre = if pre_str.is_empty() {
+        Vec::new()
+    } else {
+        pre_str.split('.').map(str::to_string).collect()
+    };
+    (nums, pre)
+}
+
+/// SemVer 2.0 语义比较（返回 `Ordering`）
+pub(crate) fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (ca, pa) = split_semver(a);
+    let (cb, pb) = split_semver(b);
+    for i in 0..3 {
+        if ca[i] != cb[i] {
+            return ca[i].cmp(&cb[i]);
+        }
+    }
+    match (pa.is_empty(), pb.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            let len = pa.len().max(pb.len());
+            for i in 0..len {
+                match (pa.get(i), pb.get(i)) {
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(ia), Some(ib)) => {
+                        if ia == ib {
+                            continue;
+                        }
+                        let na = ia.chars().all(|c| c.is_ascii_digit());
+                        let nb = ib.chars().all(|c| c.is_ascii_digit());
+                        match (na, nb) {
+                            (true, true) => {
+                                let va = ia.parse::<u64>().unwrap_or(0);
+                                let vb = ib.parse::<u64>().unwrap_or(0);
+                                if va != vb {
+                                    return va.cmp(&vb);
+                                }
+                            }
+                            (true, false) => return Ordering::Less,
+                            (false, true) => return Ordering::Greater,
+                            (false, false) => return ia.cmp(ib),
+                        }
+                    }
+                    (None, None) => break,
+                }
+            }
+            Ordering::Equal
+        }
+    }
+}
+
+/// 提取语义化版本号（支持要求前置 `v` 以避开 HTML/SVG 坐标误匹配）
+pub(crate) fn extract_semver(raw: &str, require_v_prefix: bool) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    if require_v_prefix {
+        let mut best = String::new();
+        for cap in semver_v_regex().captures_iter(raw) {
+            if let Some(m) = cap.get(1) {
+                let candidate = m.as_str();
+                if best.is_empty() || compare_semver(candidate, &best).is_gt() {
+                    best = candidate.to_string();
+                }
+            }
+        }
+        return best;
+    }
+    semver_bare_regex()
+        .captures(raw)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
+}
+
+fn detect_xintian_running(config_dir: &Path, bin_path: Option<&str>, detect_bins: bool) -> bool {
+    let debug_file = config_dir.join("runtime").join("debug-server.json");
+    if detect_bins {
+        if let Some(bin) = bin_path.filter(|s| !s.trim().is_empty()) {
+            let mut cmd = {
+                #[cfg(windows)]
+                {
+                    let lower = bin.to_ascii_lowercase();
+                    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                        let mut c = Command::new("cmd.exe");
+                        c.args(["/d", "/c", bin, "health", "--json"]);
+                        c
+                    } else {
+                        let mut c = Command::new(bin);
+                        c.args(["health", "--json"]);
+                        c
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let mut c = Command::new(bin);
+                    c.args(["health", "--json"]);
+                    c
+                }
+            };
+            cmd.env("PATH", crate::commands::enhanced_path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            if let Ok(mut child) = cmd.spawn() {
+                let stdout_handle = child.stdout.take();
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(out) = stdout_handle {
+                        let _ = out.take(8192).read_to_end(&mut buf);
+                    }
+                    let _ = tx.send(buf);
+                });
+                let start = Instant::now();
+                let timeout = Duration::from_millis(1200);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            if !status.success() {
+                                return false;
+                            }
+                            let buf = rx
+                                .recv_timeout(Duration::from_millis(150))
+                                .unwrap_or_default();
+                            if let Ok(doc) = serde_json::from_slice::<Value>(&buf) {
+                                return doc.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                            }
+                            return false;
+                        }
+                        Ok(None) => {
+                            if start.elapsed() >= timeout {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return false;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return false;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    let Ok(raw) = std::fs::read_to_string(&debug_file) else {
+        return false;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let port = doc.get("port").and_then(Value::as_u64).unwrap_or(0);
+    if port == 0 || port > 65535 || doc.get("ok").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    if !detect_bins {
+        return true;
+    }
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port as u16));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+}
+
 pub async fn install_cli_app(app_id: String) -> Result<Value, String> {
     let meta = find_catalog_app(&app_id).ok_or_else(|| format!("未知工具: {app_id}"))?;
     if meta.install_pkg.is_empty() {
         return Err(format!("{} 请进入其专属安装向导或官网完成安装", meta.name));
     }
     let pkg = meta.install_pkg.clone();
+    let pkg_spec = if pkg.ends_with("@latest") {
+        pkg.clone()
+    } else {
+        format!("{pkg}@latest")
+    };
     let registry = crate::commands::config::get_npm_registry().unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         let mut cmd = if cfg!(windows) {
             let mut c = Command::new("cmd");
-            c.args(["/C", "npm", "install", "-g", &pkg]);
+            c.args(["/C", "npm", "install", "-g", &pkg_spec]);
             c
         } else {
             let mut c = Command::new("npm");
-            c.args(["install", "-g", &pkg]);
+            c.args(["install", "-g", &pkg_spec]);
             c
         };
         if !registry.trim().is_empty() {
@@ -3007,6 +3250,11 @@ pub async fn install_cli_app(app_id: String) -> Result<Value, String> {
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         if out.status.success() {
+            if let Some(cache) = VERSION_CACHE.get() {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.clear();
+                }
+            }
             let tail: String = stdout
                 .chars()
                 .rev()
@@ -3015,7 +3263,7 @@ pub async fn install_cli_app(app_id: String) -> Result<Value, String> {
                 .chars()
                 .rev()
                 .collect();
-            Ok(json!({"ok": true, "appId": app_id, "package": pkg, "output": tail}))
+            Ok(json!({"ok": true, "appId": app_id, "package": pkg, "spec": pkg_spec, "output": tail}))
         } else {
             let err_src = if stderr.trim().is_empty() {
                 stdout
@@ -3023,11 +3271,672 @@ pub async fn install_cli_app(app_id: String) -> Result<Value, String> {
                 stderr
             };
             let snippet: String = err_src.chars().take(600).collect();
-            Err(format!("安装 {pkg} 失败: {snippet}"))
+            Err(format!("安装 {pkg_spec} 失败: {snippet}"))
         }
     })
     .await
     .map_err(|e| format!("安装任务异常中断: {e}"))?
+}
+
+/// 检查应用最新版本（支持 npm CLI 与 心甜Claw 官网下载页版本比对）
+pub async fn check_app_update_in(
+    isolated_openclaw_dir: Option<&Path>,
+    home_dir: &Path,
+    app_id: String,
+    current_version_override: Option<String>,
+    url_override: Option<String>,
+) -> Result<Value, String> {
+    let id = app_id.trim().to_string();
+    let meta = find_catalog_app(&id).ok_or_else(|| format!("未知工具: {id}"))?;
+
+    let real_dir = isolated_openclaw_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::commands::openclaw_dir);
+    let home_buf = home_dir.to_path_buf();
+    let id_for_ver = id.clone();
+    let dir_for_ver = real_dir.clone();
+
+    let current_version = if let Some(ov) = current_version_override {
+        extract_semver(&ov, false)
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let conn = super::db::open_db_at(&dir_for_ver).ok();
+            let pref = conn
+                .as_ref()
+                .and_then(|c| get_app_preference_conn(c, &id_for_ver).ok().flatten());
+            let paths = resolve_app_paths(&id_for_ver, &home_buf, &dir_for_ver, pref.as_ref()).ok();
+            let mut bin_path = if !meta.binary.is_empty() {
+                find_binary_in(&meta.binary, &home_buf)
+            } else {
+                None
+            };
+            if bin_path.is_none() {
+                if let Some(cli_p) = paths
+                    .as_ref()
+                    .and_then(|p| p.cli_path.as_ref())
+                    .filter(|p| p.is_file())
+                {
+                    bin_path = Some(cli_p.to_string_lossy().into_owned());
+                }
+            }
+            let raw = bin_path
+                .as_deref()
+                .map(read_version_fast)
+                .unwrap_or_default();
+            extract_semver(&raw, false)
+        })
+        .await
+        .map_err(|e| format!("读取本地版本失败: {e}"))?
+    };
+
+    let client = {
+        let conn = super::db::open_db_at(&real_dir)?;
+        get_cached_http_client(&conn, Some(6))?
+    };
+
+    if id == "xintian-claw" {
+        let download_url = url_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if meta.download_url.is_empty() {
+                    "https://xtclaw.xtnet.cc/download".to_string()
+                } else {
+                    meta.download_url.clone()
+                }
+            });
+        validate_outbound_url(&download_url)?;
+        let resp = client
+            .get(&download_url)
+            .header("accept", "text/html,application/xhtml+xml,*/*")
+            .send()
+            .await
+            .map_err(|e| format!("获取 心甜Claw 最新版本失败: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        if status >= 400 {
+            return Err(format!("获取 心甜Claw 最新版本失败: HTTP {status}"));
+        }
+        let latest_version = extract_semver(&body, true);
+        if latest_version.is_empty() {
+            return Err("未能从下载页解析 心甜Claw 最新版本号".into());
+        }
+        let has_update = !current_version.is_empty()
+            && compare_semver(&current_version, &latest_version).is_lt();
+        return Ok(json!({
+            "ok": true,
+            "appId": id,
+            "currentVersion": current_version,
+            "latestVersion": latest_version,
+            "hasUpdate": has_update,
+            "packageName": "",
+            "canAutoUpgrade": false,
+            "downloadUrl": if meta.download_url.is_empty() { "https://xtclaw.xtnet.cc/download" } else { meta.download_url.as_str() },
+        }));
+    }
+
+    if meta.install_pkg.is_empty() {
+        return Err(format!("{} 未配置自动版本检查源", meta.name));
+    }
+
+    let mut registries: Vec<String> = Vec::new();
+    if let Some(ov_reg) = url_override.filter(|s| !s.trim().is_empty()) {
+        registries.push(ov_reg.trim().trim_end_matches('/').to_string());
+    } else {
+        if let Ok(cfg_reg) = crate::commands::config::get_npm_registry() {
+            let clean = cfg_reg.trim().trim_end_matches('/').to_string();
+            if !clean.is_empty() {
+                registries.push(clean);
+            }
+        }
+        for r in [
+            "https://registry.npmmirror.com",
+            "https://registry.npmjs.org",
+        ] {
+            if !registries.iter().any(|x| x == r) {
+                registries.push(r.to_string());
+            }
+        }
+    }
+
+    let mut latest_version = String::new();
+    let mut last_err = String::new();
+    for reg in &registries {
+        let url = format!("{reg}/{}/latest", meta.install_pkg);
+        if let Err(err) = validate_outbound_url(&url) {
+            last_err = err;
+            continue;
+        }
+        match client
+            .get(&url)
+            .header("accept", "application/json")
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                if status >= 400 {
+                    last_err = format!("HTTP {status}");
+                    continue;
+                }
+                if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+                    let ver = extract_semver(
+                        doc.get("version").and_then(Value::as_str).unwrap_or(""),
+                        false,
+                    );
+                    if !ver.is_empty() {
+                        latest_version = ver;
+                        break;
+                    }
+                    last_err = "响应缺少 version 字段".into();
+                } else {
+                    last_err = "响应非有效 JSON".into();
+                }
+            }
+            Err(err) => {
+                last_err = if err.is_timeout() {
+                    "请求超时".into()
+                } else {
+                    err.to_string()
+                };
+            }
+        }
+    }
+    if latest_version.is_empty() {
+        return Err(format!(
+            "检查 {} 最新版本失败: {}",
+            meta.name,
+            if last_err.is_empty() {
+                "上游不可达"
+            } else {
+                &last_err
+            }
+        ));
+    }
+
+    let has_update =
+        !current_version.is_empty() && compare_semver(&current_version, &latest_version).is_lt();
+    Ok(json!({
+        "ok": true,
+        "appId": id,
+        "currentVersion": current_version,
+        "latestVersion": latest_version,
+        "hasUpdate": has_update,
+        "packageName": meta.install_pkg,
+        "canAutoUpgrade": true,
+        "downloadUrl": "",
+    }))
+}
+
+pub async fn check_app_update(app_id: String) -> Result<Value, String> {
+    check_app_update_in(None, &default_home_dir(), app_id, None, None).await
+}
+
+/// 独立拉起可启动的桌面端应用（如 心甜Claw）
+pub fn launch_app_in(
+    conn: &Connection,
+    home_dir: &Path,
+    openclaw_dir: &Path,
+    app_id: &str,
+) -> Result<Value, String> {
+    let id = app_id.trim();
+    let meta = find_catalog_app(id).ok_or_else(|| format!("未知工具: {id}"))?;
+    let pref = get_app_preference_conn(conn, id)?;
+    let paths = resolve_app_paths(id, home_dir, openclaw_dir, pref.as_ref())?;
+    let candidate = paths
+        .launch_path
+        .filter(|p| p.exists())
+        .ok_or_else(|| format!("未检测到 {} 客户端可执行文件，请先下载安装", meta.name))?;
+    let launched_str = candidate.to_string_lossy().into_owned();
+
+    #[cfg(target_os = "macos")]
+    {
+        if launched_str.ends_with(".app") {
+            Command::new("open")
+                .args(["-a", &launched_str])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("启动 {} 失败: {e}", meta.name))?;
+        } else {
+            Command::new(&candidate)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("启动 {} 失败: {e}", meta.name))?;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new(&candidate)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x00000200)
+            .spawn()
+            .map_err(|e| format!("启动 {} 失败: {e}", meta.name))?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Command::new(&candidate)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动 {} 失败: {e}", meta.name))?;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "appId": id,
+        "launchedPath": launched_str,
+    }))
+}
+
+pub fn launch_app(app_id: &str) -> Result<Value, String> {
+    let conn = super::db::open_default_db()?;
+    launch_app_in(
+        &conn,
+        &default_home_dir(),
+        &crate::commands::openclaw_dir(),
+        app_id,
+    )
+}
+
+fn nearest_existing_dir(target: &Path) -> Option<PathBuf> {
+    let mut cur = target.to_path_buf();
+    loop {
+        if cur.exists() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+fn validate_config_syntax_and_writability(
+    file_opt: Option<&PathBuf>,
+    config_dir: &Path,
+) -> Result<String, String> {
+    let Some(file_path) = file_opt else {
+        let base = nearest_existing_dir(config_dir)
+            .ok_or_else(|| format!("配置目录不存在且无法定位上级目录: {}", config_dir.display()))?;
+        let meta = std::fs::metadata(&base).map_err(|e| format!("无法读取目录权限: {e}"))?;
+        if meta.permissions().readonly() {
+            return Err(format!("配置目录只读不可写: {}", base.display()));
+        }
+        return Ok(format!("配置目录可写 ({})", config_dir.display()));
+    };
+
+    if !file_path.exists() {
+        let parent = file_path.parent().unwrap_or(config_dir);
+        let base = nearest_existing_dir(parent)
+            .ok_or_else(|| format!("无法创建配置目录: {}", parent.display()))?;
+        let meta = std::fs::metadata(&base).map_err(|e| format!("无法读取目录权限: {e}"))?;
+        if meta.permissions().readonly() {
+            return Err(format!("配置目录只读不可写: {}", base.display()));
+        }
+        let fname = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("config");
+        return Ok(format!(
+            "配置文件尚未创建，目录可写（应用后自动生成: {fname}）"
+        ));
+    }
+
+    let meta = std::fs::metadata(file_path).map_err(|e| format!("读取配置权限失败: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("目标路径不是普通文件: {}", file_path.display()));
+    }
+    if meta.permissions().readonly() {
+        return Err(format!("配置文件只读不可写: {}", file_path.display()));
+    }
+    let raw = std::fs::read_to_string(file_path)
+        .map_err(|e| format!("读取配置文件失败 ({}): {e}", file_path.display()))?;
+    let lower = file_path.to_string_lossy().to_ascii_lowercase();
+    if lower.ends_with(".json") || lower.ends_with(".jsonc") {
+        parse_jsonc_object(&raw, &file_path.to_string_lossy())?;
+    } else if lower.ends_with(".toml") {
+        raw.parse::<toml_edit::DocumentMut>()
+            .map_err(|e| format!("TOML 配置文件语法无效 ({}): {e}", file_path.display()))?;
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        validate_yaml_mapping_strict(&raw, &file_path.to_string_lossy())?;
+    }
+    let fname = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    Ok(format!("配置文件语法合法且可读写 ({fname})"))
+}
+
+/// 4 步结构化兼容性体检（支持隔离目录与测试环境变量开关）
+pub async fn app_compat_check_in(
+    isolated_openclaw_dir: Option<&Path>,
+    home_dir: &Path,
+    app_id: String,
+    provider_id: String,
+    model_id: String,
+    route_mode: String,
+    include_process_env: bool,
+) -> Result<Value, String> {
+    let id = app_id.trim().to_string();
+    let meta = find_catalog_app(&id).ok_or_else(|| format!("未知工具: {id}"))?;
+    let real_dir = isolated_openclaw_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::commands::openclaw_dir);
+
+    let (paths, eff_route_mode, eff_provider_id, eff_model_id, resolved_prov) = {
+        let conn = super::db::open_db_at(&real_dir)?;
+        let pref = get_app_preference_conn(&conn, &id)?;
+        let paths = resolve_app_paths(&id, home_dir, &real_dir, pref.as_ref())?;
+        let binding = get_app_binding_conn(&conn, &id)?;
+        let eff_route = if !route_mode.trim().is_empty() {
+            route_mode.trim().to_string()
+        } else if let Some(ref b) = binding {
+            b.route_mode.clone()
+        } else {
+            "direct".to_string()
+        };
+        let eff_prov = if !provider_id.trim().is_empty() {
+            provider_id.trim().to_string()
+        } else if let Some(ref b) = binding {
+            b.active_provider_id.clone()
+        } else {
+            String::new()
+        };
+        let eff_model = if !model_id.trim().is_empty() {
+            model_id.trim().to_string()
+        } else if let Some(ref b) = binding {
+            b.active_model_id.clone()
+        } else {
+            String::new()
+        };
+        let prov = if !eff_prov.is_empty() && eff_prov != "clawpanel-official" {
+            get_provider_private_conn(&conn, &eff_prov)?
+        } else {
+            None
+        };
+        (paths, eff_route, eff_prov, eff_model, prov)
+    };
+
+    let uses_router = eff_route_mode == "router" || eff_route_mode == "aggregate";
+    let mut checks: Vec<Value> = Vec::with_capacity(4);
+
+    // 1. config
+    let primary_res =
+        validate_config_syntax_and_writability(paths.primary_config.as_ref(), &paths.config_dir);
+    let config_check = match primary_res {
+        Ok(detail) => {
+            if let Some(sec) = paths.secondary_file.as_ref().filter(|p| p.exists()) {
+                match validate_config_syntax_and_writability(Some(sec), &paths.config_dir) {
+                    Ok(_) => {
+                        json!({ "id": "config", "label": "配置文件检查", "status": "pass", "detail": detail, "fixAction": "" })
+                    }
+                    Err(e) => {
+                        json!({ "id": "config", "label": "配置文件检查", "status": "fail", "detail": e, "fixAction": "" })
+                    }
+                }
+            } else {
+                json!({ "id": "config", "label": "配置文件检查", "status": "pass", "detail": detail, "fixAction": "" })
+            }
+        }
+        Err(e) => {
+            json!({ "id": "config", "label": "配置文件检查", "status": "fail", "detail": e, "fixAction": "" })
+        }
+    };
+    checks.push(config_check);
+
+    // 2. env
+    let env_scan = scan_env_conflicts_in(home_dir, include_process_env);
+    let relevant_vars: Vec<String> = env_scan
+        .get("conflicts")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|c| {
+                    c.get("affectedApps")
+                        .and_then(Value::as_array)
+                        .is_some_and(|apps| apps.iter().any(|a| a.as_str() == Some(id.as_str())))
+                })
+                .filter_map(|c| c.get("varName").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !relevant_vars.is_empty() {
+        let count = relevant_vars.len();
+        let mut unique_vars = Vec::new();
+        for v in relevant_vars {
+            if !unique_vars.contains(&v) {
+                unique_vars.push(v);
+            }
+        }
+        checks.push(json!({
+            "id": "env",
+            "label": "环境变量冲突",
+            "status": "warn",
+            "detail": format!("检测到 {count} 处可能覆盖 {} 的环境变量（{}），建议在「状态体检」中注释清理", meta.name, unique_vars.join(", ")),
+            "fixAction": "",
+        }));
+    } else {
+        checks.push(json!({
+            "id": "env",
+            "label": "环境变量冲突",
+            "status": "pass",
+            "detail": format!("未检测到影响 {} 的外部环境变量冲突", meta.name),
+            "fixAction": "",
+        }));
+    }
+
+    // 3. protocol
+    if !meta.capabilities.provider {
+        checks.push(json!({
+            "id": "protocol",
+            "label": "协议兼容性",
+            "status": "pass",
+            "detail": format!("{} 由客户端自身管理模型接口，无需协议互转", meta.name),
+            "fixAction": "",
+        }));
+    } else if eff_provider_id == "clawpanel-official" {
+        if !uses_router {
+            checks.push(json!({
+                "id": "protocol",
+                "label": "协议兼容性",
+                "status": "warn",
+                "detail": "ClawPanel 官方通道受本机保险库保护，需切换为本地路由模式接入（将自动启用协议互转与纠偏）",
+                "fixAction": "switch_to_router",
+            }));
+        } else {
+            checks.push(json!({
+                "id": "protocol",
+                "label": "协议兼容性",
+                "status": "pass",
+                "detail": format!("已开启本地路由，ClawPanel 官方通道自动适配 {}", meta.native_protocol),
+                "fixAction": "",
+            }));
+        }
+    } else if eff_provider_id.is_empty() {
+        checks.push(json!({
+            "id": "protocol",
+            "label": "协议兼容性",
+            "status": "warn",
+            "detail": "尚未选择模型渠道，请先选择渠道后再检查协议兼容性",
+            "fixAction": "",
+        }));
+    } else if let Some(ref prov) = resolved_prov {
+        if prov.protocol != meta.native_protocol {
+            if uses_router {
+                checks.push(json!({
+                    "id": "protocol",
+                    "label": "协议兼容性",
+                    "status": "pass",
+                    "detail": format!("已启用本地智能路由，将自动完成 {} <-> {} 协议互转与请求纠偏", meta.native_protocol, prov.protocol),
+                    "fixAction": "",
+                }));
+            } else {
+                checks.push(json!({
+                    "id": "protocol",
+                    "label": "协议兼容性",
+                    "status": "warn",
+                    "detail": format!("协议不匹配：{} 原生使用 {}，所选渠道「{}」为 {}；建议切换至本地路由以自动协议互转与纠偏", meta.name, meta.native_protocol, prov.name, prov.protocol),
+                    "fixAction": "switch_to_router",
+                }));
+            }
+        } else {
+            checks.push(json!({
+                "id": "protocol",
+                "label": "协议兼容性",
+                "status": "pass",
+                "detail": format!("原生协议完全匹配（{}）", meta.native_protocol),
+                "fixAction": "",
+            }));
+        }
+    } else {
+        checks.push(json!({
+            "id": "protocol",
+            "label": "协议兼容性",
+            "status": "fail",
+            "detail": format!("未找到指定的模型渠道: {eff_provider_id}"),
+            "fixAction": "",
+        }));
+    }
+
+    // 4. stream
+    if !meta.capabilities.provider {
+        checks.push(json!({
+            "id": "stream",
+            "label": "1-Token 流式测活",
+            "status": "pass",
+            "detail": "非模型接入类工具，无需执行流式测活",
+            "fixAction": "",
+        }));
+    } else if eff_provider_id.is_empty() {
+        checks.push(json!({
+            "id": "stream",
+            "label": "1-Token 流式测活",
+            "status": "warn",
+            "detail": "尚未指定渠道，跳过流式连通性测试",
+            "fixAction": "",
+        }));
+    } else if eff_provider_id == "clawpanel-official" {
+        match resolve_official_provider(isolated_openclaw_dir).await {
+            Ok(off) if !off.base_url.is_empty() && !off.api_key.is_empty() => {
+                let m_label = if !eff_model_id.is_empty() {
+                    eff_model_id.as_str()
+                } else if !off.default_model.is_empty() {
+                    off.default_model.as_str()
+                } else {
+                    "默认模型"
+                };
+                checks.push(json!({
+                    "id": "stream",
+                    "label": "1-Token 流式测活",
+                    "status": "pass",
+                    "detail": format!("ClawPanel 官方通道账号与凭证就绪（目标模型: {m_label}）"),
+                    "fixAction": "",
+                }));
+            }
+            _ => {
+                checks.push(json!({
+                    "id": "stream",
+                    "label": "1-Token 流式测活",
+                    "status": "warn",
+                    "detail": "ClawPanel 官方通道尚未登录或凭证未同步，请先登录官方账号",
+                    "fixAction": "",
+                }));
+            }
+        }
+    } else if resolved_prov.is_none() {
+        checks.push(json!({
+            "id": "stream",
+            "label": "1-Token 流式测活",
+            "status": "fail",
+            "detail": format!("未找到渠道 {eff_provider_id}，无法执行流式测活"),
+            "fixAction": "",
+        }));
+    } else {
+        let model_arg = if eff_model_id.is_empty() {
+            None
+        } else {
+            Some(eff_model_id.clone())
+        };
+        match stream_check_provider_in(isolated_openclaw_dir, eff_provider_id.clone(), model_arg)
+            .await
+        {
+            Ok(sc) if sc.get("ok").and_then(Value::as_bool).unwrap_or(false) => {
+                let mid = sc.get("modelId").and_then(Value::as_str).unwrap_or("");
+                let ttfb = sc.get("ttfbMs").and_then(Value::as_u64).unwrap_or(0);
+                checks.push(json!({
+                    "id": "stream",
+                    "label": "1-Token 流式测活",
+                    "status": "pass",
+                    "detail": format!("流式响应正常（模型 {mid}，TTFB {ttfb}ms）"),
+                    "fixAction": "",
+                }));
+            }
+            Ok(sc) => {
+                let err = sc
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("流式检查失败");
+                checks.push(json!({
+                    "id": "stream",
+                    "label": "1-Token 流式测活",
+                    "status": "fail",
+                    "detail": format!("流式测活失败: {err}"),
+                    "fixAction": "",
+                }));
+            }
+            Err(e) => {
+                checks.push(json!({
+                    "id": "stream",
+                    "label": "1-Token 流式测活",
+                    "status": "fail",
+                    "detail": format!("流式测活异常: {e}"),
+                    "fixAction": "",
+                }));
+            }
+        }
+    }
+
+    let overall = if checks.iter().any(|c| c["status"] == "fail") {
+        "fail"
+    } else if checks.iter().any(|c| c["status"] == "warn") {
+        "warn"
+    } else {
+        "pass"
+    };
+
+    Ok(json!({
+        "ok": true,
+        "appId": id,
+        "providerId": eff_provider_id,
+        "modelId": eff_model_id,
+        "overall": overall,
+        "checks": checks,
+    }))
+}
+
+pub async fn app_compat_check(
+    app_id: String,
+    provider_id: String,
+    model_id: String,
+    route_mode: String,
+) -> Result<Value, String> {
+    app_compat_check_in(
+        None,
+        &default_home_dir(),
+        app_id,
+        provider_id,
+        model_id,
+        route_mode,
+        true,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -3118,7 +4027,7 @@ mod tests {
         );
 
         let apps = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
-        assert_eq!(apps.len(), 28);
+        assert_eq!(apps.len(), 29);
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -3607,6 +4516,148 @@ NODE_ENV = "prod"
             .unwrap();
         assert_eq!(chatgpt_on["installed"], true);
         assert_eq!(chatgpt_on["configExists"], true);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn xintian_claw_updater_and_compat_check_work() {
+        use axum::{
+            routing::{get, post},
+            Router,
+        };
+        use std::net::Ipv4Addr;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new()
+            .route(
+                "/@anthropic-ai/claude-code/latest",
+                get(|| async { axum::Json(json!({ "version": "2.1.358" })) }),
+            )
+            .route(
+                "/download",
+                get(|| async {
+                    "<svg d=\"M1.34.03 L225.563.363\"></svg><span>v1.2.103</span>"
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    axum::response::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n",
+                        ))
+                        .unwrap()
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let home = std::env::temp_dir().join(format!(
+            "clawpanel-rs-xt-compat-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let openclaw_dir = home.join(".openclaw");
+        std::fs::create_dir_all(&openclaw_dir).unwrap();
+        let xt_dir = home.join(".xintian-claw").join("runtime");
+        std::fs::create_dir_all(&xt_dir).unwrap();
+        std::fs::write(
+            home.join(".xintian-claw").join(".claw-edition.json"),
+            "{\"edition\":\"consumer\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            xt_dir.join("debug-server.json"),
+            "{\"port\":50974,\"pid\":999}\n",
+        )
+        .unwrap();
+
+        let conn = open_db_at(&openclaw_dir).unwrap();
+        upsert_provider_conn(
+            &conn,
+            &normalize_provider_input(
+                &json!({
+                    "id": "p-oa",
+                    "name": "OpenAI Mock",
+                    "protocol": "openai-completions",
+                    "baseUrl": format!("http://127.0.0.1:{port}/v1"),
+                    "apiKey": "sk-mock",
+                    "models": ["gpt-4o"],
+                    "defaultModel": "gpt-4o",
+                }),
+                None,
+                10,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let apps = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
+        let xt = apps.iter().find(|a| a["id"] == "xintian-claw").unwrap();
+        assert_eq!(xt["installed"], true);
+        assert_eq!(xt["running"], true);
+        assert_eq!(xt["downloadUrl"], "https://xtclaw.xtnet.cc/download");
+        drop(conn);
+
+        assert_eq!(extract_semver("xtcli 1.2.80", false), "1.2.80");
+        assert!(compare_semver("1.2.80", "1.2.103").is_lt());
+
+        let base = format!("http://127.0.0.1:{port}");
+        let xt_upd = check_app_update_in(
+            Some(&openclaw_dir),
+            &home,
+            "xintian-claw".into(),
+            Some("xtcli 1.2.80".into()),
+            Some(format!("{base}/download")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(xt_upd["latestVersion"], "1.2.103");
+        assert_eq!(xt_upd["hasUpdate"], true);
+        assert_eq!(xt_upd["canAutoUpgrade"], false);
+
+        let cc_upd = check_app_update_in(
+            Some(&openclaw_dir),
+            &home,
+            "claude-code".into(),
+            Some("2.1.178".into()),
+            Some(base.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cc_upd["latestVersion"], "2.1.358");
+        assert_eq!(cc_upd["hasUpdate"], true);
+        assert_eq!(cc_upd["canAutoUpgrade"], true);
+
+        let cc_dir = home.join(".claude");
+        std::fs::create_dir_all(&cc_dir).unwrap();
+        std::fs::write(cc_dir.join("settings.json"), "{\"env\":{}}\n").unwrap();
+        let compat = app_compat_check_in(
+            Some(&openclaw_dir),
+            &home,
+            "claude-code".into(),
+            "p-oa".into(),
+            "gpt-4o".into(),
+            String::new(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(compat["overall"], "warn");
+        let checks = compat["checks"].as_array().unwrap();
+        let proto = checks.iter().find(|c| c["id"] == "protocol").unwrap();
+        assert_eq!(proto["status"], "warn");
+        assert_eq!(proto["fixAction"], "switch_to_router");
+        assert_eq!(
+            checks.iter().find(|c| c["id"] == "stream").unwrap()["status"],
+            "pass"
+        );
 
         let _ = std::fs::remove_dir_all(&home);
     }

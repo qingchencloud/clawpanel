@@ -850,8 +850,450 @@ export async function queryProviderBalance(store, req = {}) {
     checkedAt: new Date().toISOString().replace(/\.\d+Z$/, 'Z'),
   }
 
-  if (saved) {
+    if (saved) {
     store.updateProviderBalanceOnly(saved.id, snapshot)
   }
   return snapshot
+}
+
+const PROTOCOL_URL_SUFFIXES = [
+  { suffix: '/v1beta/models', hint: 'google-generative-ai', hasV1Beta: true },
+  { suffix: '/v1/chat/completions', hint: 'openai-completions', hasV1: true },
+  { suffix: '/v1/responses', hint: 'openai-responses', hasV1: true },
+  { suffix: '/v1/messages', hint: 'anthropic-messages', hasV1: true },
+  { suffix: '/v1/models', hint: '', hasV1: true },
+  { suffix: '/chat/completions', hint: 'openai-completions' },
+  { suffix: '/responses', hint: 'openai-responses' },
+  { suffix: '/messages', hint: 'anthropic-messages' },
+  { suffix: '/models', hint: '' },
+]
+
+/** 规范化用户粘贴的接口地址，剥离尾部常见端点路径并推导各协议探测基址 */
+export function normalizeProviderBaseUrl(rawUrl) {
+  const originalUrl = String(rawUrl || '').trim()
+  if (!originalUrl) throw new Error('请先填写 Base URL')
+  validateOutboundUrl(originalUrl)
+  const trimmed = originalUrl.replace(/\/+$/, '')
+
+  let stripped = trimmed
+  let hadSuffix = false
+  let endpointHint = ''
+  let hadV1 = false
+  let hadV1Beta = false
+
+  const gemActionMatch = trimmed.match(/^(.*)\/v1beta\/models\/[^/]+:(?:generateContent|streamGenerateContent)$/i)
+  if (gemActionMatch && gemActionMatch[1]) {
+    stripped = gemActionMatch[1].replace(/\/+$/, '')
+    hadSuffix = true
+    endpointHint = 'google-generative-ai'
+    hadV1Beta = true
+  } else {
+    const lower = trimmed.toLowerCase()
+    for (const item of PROTOCOL_URL_SUFFIXES) {
+      if (lower.endsWith(item.suffix)) {
+        stripped = trimmed.slice(0, trimmed.length - item.suffix.length).replace(/\/+$/, '')
+        hadSuffix = true
+        endpointHint = item.hint
+        hadV1 = Boolean(item.hasV1)
+        hadV1Beta = Boolean(item.hasV1Beta)
+        break
+      }
+    }
+  }
+
+  let baseRoot = stripped
+  if (/\/v1beta$/i.test(stripped)) {
+    baseRoot = stripped.slice(0, -'/v1beta'.length)
+    hadV1Beta = true
+  } else if (/\/v1$/i.test(stripped)) {
+    baseRoot = stripped.slice(0, -'/v1'.length)
+    hadV1 = true
+  }
+
+  const v1Base = /\/v1$/i.test(stripped) ? stripped : `${baseRoot}/v1`
+  const geminiBase = /\/v1beta$/i.test(stripped) ? stripped : `${baseRoot}/v1beta`
+  return {
+    originalUrl,
+    trimmed,
+    stripped,
+    baseRoot,
+    v1Base,
+    geminiBase,
+    hadSuffix,
+    hadV1,
+    hadV1Beta,
+    endpointHint,
+  }
+}
+
+function classifyHttpProbe(status, text) {
+  if (status >= 200 && status < 300) return { ok: true, tier: 100 }
+  const lower = String(text || '').toLowerCase()
+  if (status === 400 || status === 422) {
+    // 排除被路由网关返回 400/422 的未知路径错误
+    const looksLikeNotFound = lower.includes('invalid url') || lower.includes('unknown endpoint') || lower.includes('cannot post')
+    if (!looksLikeNotFound) return { ok: false, tier: 40 }
+  }
+  if (status === 401 || status === 403) return { ok: false, tier: 30 }
+  return { ok: false, tier: 0 }
+}
+
+function urlDomainHint(url) {
+  const lower = String(url || '').toLowerCase()
+  if (lower.includes('anthropic') || lower.includes('claude')) return 'anthropic-messages'
+  if (lower.includes('generativelanguage.googleapis.com') || lower.includes('gemini')) return 'google-generative-ai'
+  if (lower.includes('api.openai.com')) return 'openai-completions'
+  return ''
+}
+
+function buildProbeDetail(method, probeUrl, status, text, extra = '') {
+  let pathname = probeUrl
+  try {
+    pathname = new URL(probeUrl).pathname
+  } catch {}
+  if (status >= 200 && status < 300) {
+    return `${method} ${pathname} -> HTTP ${status}${extra ? ` (${extra})` : ''}`
+  }
+  const snippet = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 80)
+  return `${method} ${pathname} -> HTTP ${status}${snippet ? `: ${snippet}` : ''}`
+}
+
+/** 自动探测上游 API 协议与规范化 Base URL（支持 4 种主流协议并复用出站代理与 SSRF 校验） */
+export async function detectProviderProtocol(store, req = {}) {
+  const providerId = String(req?.providerId || '').trim()
+  const saved = providerId && providerId !== 'clawpanel-official'
+    ? store.getProviderPrivate(providerId)
+    : null
+  const official = providerId === 'clawpanel-official'
+    ? resolveOfficialProvider(store)
+    : null
+  const refProvider = saved || official
+
+  const rawBaseUrl = String(req?.baseUrl || '').trim() || refProvider?.baseUrl || ''
+  const norm = normalizeProviderBaseUrl(rawBaseUrl)
+
+  const rawKey = String(req?.apiKey ?? '').trim()
+  let apiKey = ''
+  if (rawKey && !isKeepSentinel(rawKey)) {
+    apiKey = rawKey
+  } else if (refProvider) {
+    apiKey = resolveProviderApiKey(refProvider, store?.openclawDir || '')
+  }
+
+  const probeTimeout = 6000
+
+  const probeOpenaiCompletions = async () => {
+    const started = Date.now()
+    const headers = { accept: 'application/json' }
+    if (apiKey) headers.authorization = `Bearer ${apiKey}`
+    const modelsUrl = `${norm.v1Base}/models`
+    try {
+      const r1 = await proxyAwareRequest(store, modelsUrl, { method: 'GET', headers, timeoutMs: probeTimeout })
+      let cls = classifyHttpProbe(r1.status, r1.text)
+      if (cls.ok) {
+        let modelCount = 0
+        let claudeOnly = false
+        try {
+          const doc = JSON.parse(r1.text)
+          const arr = Array.isArray(doc?.data) ? doc.data : (Array.isArray(doc?.models) ? doc.models : [])
+          modelCount = arr.length
+          if (arr.length > 0) {
+            const ids = arr.map(m => String(m?.id || m?.name || m || '').toLowerCase())
+            claudeOnly = ids.every(id => id.includes('claude')) && ids.some(id => id.includes('claude'))
+          }
+        } catch {}
+        return {
+          protocol: 'openai-completions',
+          ok: true,
+          statusCode: r1.status,
+          latencyMs: Date.now() - started,
+          detail: buildProbeDetail('GET', modelsUrl, r1.status, r1.text, modelCount ? `${modelCount} 个模型` : ''),
+          _score: cls.tier,
+          _claudeOnly: claudeOnly,
+          _usedRootNoV1: false,
+        }
+      }
+      if (r1.status === 404 || r1.status === 405 || r1.status === 501) {
+        const chatBody = JSON.stringify({
+          model: 'gpt-4o-mini',
+          max_tokens: 1,
+          stream: false,
+          messages: [{ role: 'user', content: 'hi' }],
+        })
+        const chatHeaders = { ...headers, 'content-type': 'application/json' }
+        const v1ChatUrl = `${norm.v1Base}/chat/completions`
+        const r2 = await proxyAwareRequest(store, v1ChatUrl, { method: 'POST', headers: chatHeaders, body: chatBody, timeoutMs: probeTimeout })
+        cls = classifyHttpProbe(r2.status, r2.text)
+        if (cls.tier > 0 || norm.v1Base === norm.baseRoot) {
+          return {
+            protocol: 'openai-completions',
+            ok: cls.ok,
+            statusCode: r2.status,
+            latencyMs: Date.now() - started,
+            detail: buildProbeDetail('POST', v1ChatUrl, r2.status, r2.text),
+            _score: cls.tier,
+            _claudeOnly: false,
+            _usedRootNoV1: false,
+          }
+        }
+        const rootChatUrl = `${norm.baseRoot}/chat/completions`
+        const r3 = await proxyAwareRequest(store, rootChatUrl, { method: 'POST', headers: chatHeaders, body: chatBody, timeoutMs: probeTimeout })
+        const cls3 = classifyHttpProbe(r3.status, r3.text)
+        return {
+          protocol: 'openai-completions',
+          ok: cls3.ok,
+          statusCode: r3.status,
+          latencyMs: Date.now() - started,
+          detail: buildProbeDetail('POST', rootChatUrl, r3.status, r3.text),
+          _score: cls3.tier,
+          _claudeOnly: false,
+          _usedRootNoV1: cls3.tier > 0,
+        }
+      }
+      return {
+        protocol: 'openai-completions',
+        ok: false,
+        statusCode: r1.status,
+        latencyMs: Date.now() - started,
+        detail: buildProbeDetail('GET', modelsUrl, r1.status, r1.text),
+        _score: cls.tier,
+        _claudeOnly: false,
+        _usedRootNoV1: false,
+      }
+    } catch (err) {
+      return {
+        protocol: 'openai-completions',
+        ok: false,
+        statusCode: 0,
+        latencyMs: Date.now() - started,
+        detail: err?.name === 'AbortError' ? '连接超时' : String(err?.message || err).slice(0, 140),
+        _score: 0,
+        _claudeOnly: false,
+        _usedRootNoV1: false,
+      }
+    }
+  }
+
+  const probeOpenaiResponses = async () => {
+    const started = Date.now()
+    const headers = {
+      accept: 'application/json',
+      'content-type': 'application/json',
+    }
+    if (apiKey) headers.authorization = `Bearer ${apiKey}`
+    const url = `${norm.v1Base}/responses`
+    const body = JSON.stringify({ model: 'gpt-5', input: 'hi', max_output_tokens: 16, stream: false })
+    try {
+      const r = await proxyAwareRequest(store, url, { method: 'POST', headers, body, timeoutMs: probeTimeout })
+      let cls = classifyHttpProbe(r.status, r.text)
+      if (cls.tier === 0 && (r.status === 404 || r.status === 405) && !norm.hadV1 && norm.baseRoot !== norm.v1Base) {
+        const rootUrl = `${norm.baseRoot}/responses`
+        const rRoot = await proxyAwareRequest(store, rootUrl, { method: 'POST', headers, body, timeoutMs: probeTimeout })
+        const clsRoot = classifyHttpProbe(rRoot.status, rRoot.text)
+        return {
+          protocol: 'openai-responses',
+          ok: clsRoot.ok,
+          statusCode: rRoot.status,
+          latencyMs: Date.now() - started,
+          detail: buildProbeDetail('POST', rootUrl, rRoot.status, rRoot.text),
+          _score: clsRoot.tier,
+          _usedRootNoV1: clsRoot.tier > 0,
+        }
+      }
+      return {
+        protocol: 'openai-responses',
+        ok: cls.ok,
+        statusCode: r.status,
+        latencyMs: Date.now() - started,
+        detail: buildProbeDetail('POST', url, r.status, r.text),
+        _score: cls.tier,
+        _usedRootNoV1: false,
+      }
+    } catch (err) {
+      return {
+        protocol: 'openai-responses',
+        ok: false,
+        statusCode: 0,
+        latencyMs: Date.now() - started,
+        detail: err?.name === 'AbortError' ? '连接超时' : String(err?.message || err).slice(0, 140),
+        _score: 0,
+        _usedRootNoV1: false,
+      }
+    }
+  }
+
+  const probeAnthropic = async () => {
+    const started = Date.now()
+    const headers = {
+      accept: 'application/json',
+      'anthropic-version': '2023-06-01',
+    }
+    if (apiKey) headers['x-api-key'] = apiKey
+    const modelsUrl = `${norm.v1Base}/models`
+    try {
+      const r1 = await proxyAwareRequest(store, modelsUrl, { method: 'GET', headers, timeoutMs: probeTimeout })
+      const cls1 = classifyHttpProbe(r1.status, r1.text)
+      if (cls1.ok) {
+        let modelCount = 0
+        let hasClaude = false
+        try {
+          const doc = JSON.parse(r1.text)
+          const arr = Array.isArray(doc?.data) ? doc.data : []
+          modelCount = arr.length
+          hasClaude = arr.some(m => String(m?.id || '').toLowerCase().includes('claude'))
+        } catch {}
+        return {
+          protocol: 'anthropic-messages',
+          ok: true,
+          statusCode: r1.status,
+          latencyMs: Date.now() - started,
+          detail: buildProbeDetail('GET', modelsUrl, r1.status, r1.text, modelCount ? `${modelCount} 个模型` : ''),
+          _score: cls1.tier + (hasClaude ? 6 : 0),
+        }
+      }
+      if (r1.status === 404 || r1.status === 405 || r1.status === 501) {
+        const msgUrl = `${norm.v1Base}/messages`
+        const body = JSON.stringify({
+          model: 'claude-3-5-sonnet-20241022',
+          max_tokens: 1,
+          stream: false,
+          messages: [{ role: 'user', content: 'hi' }],
+        })
+        const r2 = await proxyAwareRequest(store, msgUrl, {
+          method: 'POST',
+          headers: { ...headers, 'content-type': 'application/json' },
+          body,
+          timeoutMs: probeTimeout,
+        })
+        const cls2 = classifyHttpProbe(r2.status, r2.text)
+        return {
+          protocol: 'anthropic-messages',
+          ok: cls2.ok,
+          statusCode: r2.status,
+          latencyMs: Date.now() - started,
+          detail: buildProbeDetail('POST', msgUrl, r2.status, r2.text),
+          _score: cls2.tier,
+        }
+      }
+      return {
+        protocol: 'anthropic-messages',
+        ok: false,
+        statusCode: r1.status,
+        latencyMs: Date.now() - started,
+        detail: buildProbeDetail('GET', modelsUrl, r1.status, r1.text),
+        _score: cls1.tier,
+      }
+    } catch (err) {
+      return {
+        protocol: 'anthropic-messages',
+        ok: false,
+        statusCode: 0,
+        latencyMs: Date.now() - started,
+        detail: err?.name === 'AbortError' ? '连接超时' : String(err?.message || err).slice(0, 140),
+        _score: 0,
+      }
+    }
+  }
+
+  const probeGemini = async () => {
+    const started = Date.now()
+    const url = apiKey
+      ? `${norm.geminiBase}/models?key=${encodeURIComponent(apiKey)}`
+      : `${norm.geminiBase}/models`
+    try {
+      const r = await proxyAwareRequest(store, url, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        timeoutMs: probeTimeout,
+      })
+      const cls = classifyHttpProbe(r.status, r.text)
+      let modelCount = 0
+      if (cls.ok) {
+        try {
+          const doc = JSON.parse(r.text)
+          if (Array.isArray(doc?.models)) modelCount = doc.models.length
+        } catch {}
+      }
+      return {
+        protocol: 'google-generative-ai',
+        ok: cls.ok,
+        statusCode: r.status,
+        latencyMs: Date.now() - started,
+        detail: buildProbeDetail('GET', `${norm.geminiBase}/models`, r.status, r.text, modelCount ? `${modelCount} 个模型` : ''),
+        _score: cls.tier + (modelCount > 0 ? 5 : 0),
+      }
+    } catch (err) {
+      return {
+        protocol: 'google-generative-ai',
+        ok: false,
+        statusCode: 0,
+        latencyMs: Date.now() - started,
+        detail: err?.name === 'AbortError' ? '连接超时' : String(err?.message || err).slice(0, 140),
+        _score: 0,
+      }
+    }
+  }
+
+  const rawCandidates = await Promise.all([
+    probeOpenaiCompletions(),
+    probeOpenaiResponses(),
+    probeAnthropic(),
+    probeGemini(),
+  ])
+
+  const domainHint = urlDomainHint(norm.originalUrl)
+  let best = rawCandidates[0]
+  let bestScore = -1
+  for (const c of rawCandidates) {
+    let score = c._score
+    if (norm.endpointHint && c.protocol === norm.endpointHint) score += 15
+    else if (domainHint && c.protocol === domainHint) score += 10
+    if (c.protocol === 'openai-completions' && score > 0) {
+      score += c._claudeOnly ? 0 : 4
+    }
+    if (score > bestScore) {
+      bestScore = score
+      best = c
+    }
+  }
+
+  const recommendedProtocol = bestScore > 0
+    ? best.protocol
+    : (norm.endpointHint || domainHint || 'openai-completions')
+
+  let normalizedUrl = norm.trimmed
+  if (norm.hadSuffix) {
+    if (recommendedProtocol === 'anthropic-messages') {
+      normalizedUrl = norm.baseRoot
+    } else if (recommendedProtocol === 'google-generative-ai') {
+      normalizedUrl = norm.geminiBase
+    } else {
+      const winner = rawCandidates.find(c => c.protocol === recommendedProtocol)
+      normalizedUrl = winner?._usedRootNoV1
+        ? norm.baseRoot
+        : (norm.hadV1 || norm.v1Base !== norm.baseRoot ? norm.v1Base : norm.baseRoot)
+      if (!norm.hadV1 && norm.stripped === norm.baseRoot && !winner?._usedRootNoV1) {
+        normalizedUrl = norm.baseRoot
+      }
+    }
+  } else if (recommendedProtocol === 'google-generative-ai' && !norm.hadV1Beta && best._score >= 100) {
+    normalizedUrl = norm.geminiBase
+  }
+
+  const candidates = rawCandidates.map(({ protocol, ok, statusCode, latencyMs, detail }) => ({
+    protocol,
+    ok,
+    statusCode,
+    latencyMs,
+    detail,
+  }))
+
+  return {
+    ok: true,
+    originalUrl: norm.originalUrl,
+    normalizedUrl,
+    wasNormalized: normalizedUrl !== norm.originalUrl,
+    recommendedProtocol,
+    candidates,
+  }
 }

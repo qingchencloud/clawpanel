@@ -9,6 +9,9 @@ import {
   planAppApply,
   applyAppPlan,
   installCliApp,
+  checkAppUpdate,
+  launchApp,
+  appCompatCheck,
   getCommonConfig,
   saveCommonConfig,
 } from './adapters.js'
@@ -56,6 +59,7 @@ import {
   providerPresetsDoc,
   fetchProviderModels,
   testProviderEndpoints,
+  detectProviderProtocol,
   queryProviderBalance,
   getOutboundProxy,
   saveOutboundProxy,
@@ -282,6 +286,22 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
     async switch_app_install({ appId } = {}) {
       const registry = typeof getNpmRegistry === 'function' ? getNpmRegistry() : ''
       return installCliApp(appId, { npmRegistry: registry })
+    },
+
+    async switch_app_check_update({ appId } = {}) {
+      const { store } = await ensureReady()
+      const registry = typeof getNpmRegistry === 'function' ? getNpmRegistry() : ''
+      return checkAppUpdate(store, { appId }, { npmRegistry: registry })
+    },
+
+    async switch_app_launch({ appId } = {}) {
+      const { store } = await ensureReady()
+      return launchApp(store, { appId })
+    },
+
+    async switch_app_compat_check({ appId, providerId = '', modelId = '', routeMode = '' } = {}) {
+      const { store } = await ensureReady()
+      return appCompatCheck(store, { appId, providerId, modelId, routeMode })
     },
 
     async switch_get_common_config({ appId = '' } = {}) {
@@ -559,6 +579,11 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
     async switch_test_provider_endpoints({ request } = {}) {
       const { store } = await ensureReady()
       return testProviderEndpoints(store, request || {})
+    },
+
+    async switch_detect_provider_protocol({ baseUrl = '', apiKey = '', providerId = '' } = {}) {
+      const { store } = await ensureReady()
+      return detectProviderProtocol(store, { baseUrl, apiKey, providerId })
     },
 
     async switch_query_provider_balance({ request } = {}) {

@@ -5,12 +5,16 @@
  * 严格遵循「Dry-run Diff 预览 -> 原子快照备份 -> 精准 Patch -> 回读校验 -> 失败自动回滚」闭环。
  */
 import fs from 'node:fs'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { captureSnapshot, restoreSnapshot, unifiedDiff, writeTextAtomic } from './snapshot.js'
 import { patchTomlDocument, readSimpleToml } from './toml-patch.js'
+import { scanEnvConflicts } from './env-check.js'
+import { proxyAwareRequest, resolveOfficialProvider, validateOutboundUrl } from './presets-net.js'
+import { streamCheckProvider } from './probe.js'
 
 const _require = createRequire(import.meta.url)
 let _yamlMod
@@ -105,6 +109,9 @@ function collectWindowsFallbackDirs(binName, homeDir = os.homedir()) {
     pushDir(path.join(programs, binName, 'resources', 'app', 'bin'))
     for (const rel of WIN_PROGRAM_SUBDIRS[binName.toLowerCase()] || []) {
       pushDir(path.join(programs, rel))
+    }
+    if (binName.toLowerCase() === 'xtcli') {
+      pushDir(path.join(localAppData, '心甜Claw'))
     }
   }
   if (binName.toLowerCase() === 'qoder') {
@@ -894,12 +901,17 @@ export function detectAllApps(store, opts = {}) {
       updatedAt: '',
     }
     const paths = resolveAppPaths(meta.id, { homeDir, openclawDir, pref })
-    const binPath = detectBins && meta.binary ? findBinaryInPath(meta.binary, { homeDir }) : null
+    let binPath = detectBins && meta.binary ? findBinaryInPath(meta.binary, { homeDir }) : null
+    if (detectBins && !binPath && paths.cliPath && isRegularFile(paths.cliPath)) {
+      binPath = paths.cliPath
+    }
     let installed = Boolean(binPath) || (detectBins && detectDesktopAppInstalled(meta.id, homeDir))
     let configExists = false
     let detectedBaseUrl = ''
     let detectedModel = ''
     let liveMode = 'unmanaged'
+    let running = false
+    let launchPath = ''
 
     if (meta.id === 'claude-code') {
       configExists = fs.existsSync(paths.settings) || (paths.mcpFile && fs.existsSync(paths.mcpFile))
@@ -1041,6 +1053,18 @@ export function detectAllApps(store, opts = {}) {
         ? defProv
         : (provs['clawpanel-router'] ? 'clawpanel-router' : (Object.keys(provs)[0] || ''))
       if (targetProv) detectedBaseUrl = String(provs[targetProv]?.baseUrl || '')
+    } else if (meta.id === 'xintian-claw') {
+      const debugFile = path.join(paths.configDir, 'runtime', 'debug-server.json')
+      configExists = Boolean(
+        (paths.primaryConfig && fs.existsSync(paths.primaryConfig))
+        || fs.existsSync(debugFile)
+        || fs.existsSync(paths.configDir)
+      )
+      if (configExists) installed = true
+      if (paths.launchPath && fs.existsSync(paths.launchPath)) {
+        launchPath = paths.launchPath
+      }
+      running = detectXintianRunning(paths.configDir, binPath, detectBins)
     }
 
     const isCodexSiblingRouter = (meta.id === 'codex' || meta.id === 'chatgpt')
@@ -1052,7 +1076,8 @@ export function detectAllApps(store, opts = {}) {
       liveMode = 'direct'
     }
 
-    const version = binPath ? readVersionFast(binPath) : ''
+    const rawVer = binPath ? readVersionFast(binPath) : ''
+    const version = meta.id === 'xintian-claw' ? (extractSemver(rawVer) || rawVer) : rawVer
     const binding = bindings.get(meta.id) || {
       appId: meta.id,
       routeMode: liveMode === 'router' ? 'router' : 'direct',
@@ -1104,6 +1129,8 @@ export function detectAllApps(store, opts = {}) {
       installed,
       binaryPath: binPath || '',
       version,
+      running,
+      launchPath,
       configExists,
       configDir: paths.configDir || '',
       mcpFile: paths.mcpFile || '',
@@ -1400,7 +1427,7 @@ export function planAppApply(store, intent, opts = {}) {
     pushFile(paths.primaryConfig, before, after, '更新 Aider .aider.conf.yml 配置')
   } else if ([
     'antigravity', 'cursor', 'claude-desktop', 'copilot-cli',
-    'windsurf', 'cline', 'roo-code', 'kiro', 'codebuddy', 'factory-droid', 'grok-build',
+    'windsurf', 'cline', 'roo-code', 'kiro', 'codebuddy', 'factory-droid', 'grok-build', 'xintian-claw',
   ].includes(appId)) {
     warnings.push('该应用的模型账号由客户端自身安全管理，ClawPanel 不篡改其登录态；请前往「共享资产」统一管理其 MCP、规则与 Skills')
   } else if (appId === 'openclaw') {
@@ -1620,14 +1647,120 @@ export function applyAppPlan(store, intent, opts = {}) {
   }
 }
 
-/** 一键安装轻量 CLI 工具（npm 全局安装，自动复用镜像源） */
+/** 提取语义化版本号（支持可选要求前置 `v` 以避开 HTML/SVG 坐标数字误匹配） */
+export function extractSemver(raw, { requireVPrefix = false } = {}) {
+  const s = String(raw || '')
+  if (!s) return ''
+  if (requireVPrefix) {
+    const matches = []
+    const re = /(?:^|[^A-Za-z0-9_.-])[vV](\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g
+    let m
+    while ((m = re.exec(s)) !== null) {
+      matches.push(m[1])
+    }
+    if (!matches.length) return ''
+    matches.sort((a, b) => compareSemver(b, a))
+    return matches[0]
+  }
+  const m = s.match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/)
+  return m ? m[1] : ''
+}
+
+function splitSemver(ver) {
+  const clean = String(ver || '').trim().replace(/^[vV]/, '')
+  const dash = clean.indexOf('-')
+  const coreStr = dash >= 0 ? clean.slice(0, dash) : clean
+  const preStr = dash >= 0 ? clean.slice(dash + 1) : ''
+  const [maj = 0, min = 0, pat = 0] = coreStr.split('.').map(n => Number.parseInt(n, 10) || 0)
+  const pre = preStr ? preStr.split('.') : []
+  return { maj, min, pat, pre }
+}
+
+/** SemVer 2.0 语义比较（返回 -1 / 0 / 1） */
+export function compareSemver(a, b) {
+  const pa = splitSemver(a)
+  const pb = splitSemver(b)
+  for (const k of ['maj', 'min', 'pat']) {
+    if (pa[k] !== pb[k]) return pa[k] < pb[k] ? -1 : 1
+  }
+  if (!pa.pre.length && !pb.pre.length) return 0
+  if (!pa.pre.length) return 1
+  if (!pb.pre.length) return -1
+  const len = Math.max(pa.pre.length, pb.pre.length)
+  for (let i = 0; i < len; i++) {
+    const ia = pa.pre[i]
+    const ib = pb.pre[i]
+    if (ia === undefined) return -1
+    if (ib === undefined) return 1
+    if (ia === ib) continue
+    const na = /^\d+$/.test(ia)
+    const nb = /^\d+$/.test(ib)
+    if (na && nb) {
+      const va = Number(ia)
+      const vb = Number(ib)
+      if (va !== vb) return va < vb ? -1 : 1
+    } else if (na !== nb) {
+      return na ? -1 : 1
+    } else {
+      return ia < ib ? -1 : 1
+    }
+  }
+  return 0
+}
+
+function detectXintianRunning(configDir, binPath, detectBins) {
+  const debugFile = path.join(configDir, 'runtime', 'debug-server.json')
+  if (detectBins && binPath) {
+    try {
+      const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)
+      const cmd = isWinCmd ? (process.env.ComSpec || 'cmd.exe') : binPath
+      const cmdArgs = isWinCmd ? ['/d', '/c', binPath, 'health', '--json'] : ['health', '--json']
+      const r = spawnSync(cmd, cmdArgs, {
+        encoding: 'utf8',
+        timeout: 1200,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+      })
+      if (!r.error && r.status === 0 && r.stdout) {
+        const doc = JSON.parse(String(r.stdout).trim())
+        return Boolean(doc?.ok)
+      }
+      return false
+    } catch {
+      return false
+    }
+  }
+  try {
+    if (!fs.existsSync(debugFile)) return false
+    const doc = JSON.parse(fs.readFileSync(debugFile, 'utf8'))
+    const port = Number(doc?.port)
+    if (!Number.isInteger(port) || port <= 0 || port > 65535 || doc?.ok === false) return false
+    if (!detectBins) return true
+    // 无 xtcli 时快速校验端口（Node 同步阶段仅当非测试模式无 xtcli 时做轻量 PID 检查）
+    const pid = Number(doc?.pid)
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch {
+        return false
+      }
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+/** 一键安装或升级轻量 CLI 工具（npm 全局安装 `<pkg>@latest`，自动复用镜像源并刷新版本缓存） */
 export function installCliApp(appId, { npmRegistry = '' } = {}) {
   const meta = findCatalogApp(appId)
   if (!meta) throw new Error(`未知工具: ${appId}`)
   if (!meta.installPkg) throw new Error(`${meta.name} 请进入其专属安装向导或官网完成安装`)
+  const pkgSpec = meta.installPkg.endsWith('@latest') ? meta.installPkg : `${meta.installPkg}@latest`
   return new Promise((resolve, reject) => {
     const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-    const args = ['install', '-g', meta.installPkg]
+    const args = ['install', '-g', pkgSpec]
     if (npmRegistry) args.push('--registry', npmRegistry)
     const child = spawn(npmBin, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -1641,10 +1774,432 @@ export function installCliApp(appId, { npmRegistry = '' } = {}) {
     child.on('error', err => reject(new Error(`启动 npm 安装失败: ${err.message}`)))
     child.on('close', code => {
       if (code === 0) {
-        resolve({ ok: true, appId, package: meta.installPkg, output: stdout.slice(-2000) })
+        VERSION_CACHE.clear()
+        resolve({ ok: true, appId, package: meta.installPkg, spec: pkgSpec, output: stdout.slice(-2000) })
       } else {
-        reject(new Error(`安装 ${meta.installPkg} 失败 (exit ${code}): ${(stderr || stdout).slice(-600)}`))
+        reject(new Error(`安装 ${pkgSpec} 失败 (exit ${code}): ${(stderr || stdout).slice(-600)}`))
       }
     })
   })
+}
+
+/** 检查应用最新版本（支持 npm 包 CLI 与 心甜Claw 官网下载页版本比对） */
+export async function checkAppUpdate(store, { appId } = {}, opts = {}) {
+  const id = String(appId || '').trim()
+  const meta = findCatalogApp(id)
+  if (!meta) throw new Error(`未知工具: ${id}`)
+  const homeDir = opts.homeDir || os.homedir()
+  const openclawDir = opts.openclawDir || store?.openclawDir || path.join(homeDir, '.openclaw')
+  const pref = store?.getAppPreference?.(id) || null
+  const paths = resolveAppPaths(id, { homeDir, openclawDir, pref })
+
+  let binPath = opts.binaryPath !== undefined
+    ? opts.binaryPath
+    : (meta.binary ? findBinaryInPath(meta.binary, { homeDir }) : null)
+  if (!binPath && paths.cliPath && isRegularFile(paths.cliPath)) {
+    binPath = paths.cliPath
+  }
+  const rawCurrent = opts.currentVersion !== undefined
+    ? String(opts.currentVersion || '')
+    : (binPath ? readVersionFast(binPath) : '')
+  const currentVersion = extractSemver(rawCurrent) || ''
+
+  if (id === 'xintian-claw') {
+    const downloadUrl = String(opts.downloadPageUrl || meta.downloadUrl || 'https://xtclaw.xtnet.cc/download').trim()
+    validateOutboundUrl(downloadUrl)
+    const resp = await proxyAwareRequest(store, downloadUrl, {
+      method: 'GET',
+      headers: { accept: 'text/html,application/xhtml+xml,*/*' },
+      timeoutMs: 6000,
+    })
+    if (resp.status >= 400) {
+      throw new Error(`获取 心甜Claw 最新版本失败: HTTP ${resp.status}`)
+    }
+    const latestVersion = extractSemver(resp.text, { requireVPrefix: true })
+    if (!latestVersion) {
+      throw new Error('未能从下载页解析 心甜Claw 最新版本号')
+    }
+    const hasUpdate = Boolean(currentVersion && compareSemver(currentVersion, latestVersion) < 0)
+    return {
+      ok: true,
+      appId: id,
+      currentVersion,
+      latestVersion,
+      hasUpdate,
+      packageName: '',
+      canAutoUpgrade: false,
+      downloadUrl: meta.downloadUrl || 'https://xtclaw.xtnet.cc/download',
+    }
+  }
+
+  if (!meta.installPkg) {
+    throw new Error(`${meta.name} 未配置自动版本检查源`)
+  }
+
+  const configuredReg = opts.npmRegistry !== undefined
+    ? String(opts.npmRegistry || '').trim()
+    : String(process.env.npm_config_registry || '').trim()
+  const registries = []
+  for (const r of [configuredReg, 'https://registry.npmmirror.com', 'https://registry.npmjs.org']) {
+    const clean = String(r || '').trim().replace(/\/+$/, '')
+    if (clean && !registries.includes(clean)) registries.push(clean)
+  }
+
+  let latestVersion = ''
+  let lastErr = ''
+  for (const reg of registries) {
+    const url = `${reg}/${meta.installPkg}/latest`
+    try {
+      validateOutboundUrl(url)
+      const resp = await proxyAwareRequest(store, url, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        timeoutMs: 6000,
+      })
+      if (resp.status >= 400) {
+        lastErr = `HTTP ${resp.status}`
+        continue
+      }
+      const doc = JSON.parse(resp.text)
+      const ver = extractSemver(doc?.version || '')
+      if (ver) {
+        latestVersion = ver
+        break
+      }
+      lastErr = '响应缺少 version 字段'
+    } catch (err) {
+      lastErr = err?.name === 'AbortError' ? '请求超时' : String(err?.message || err)
+    }
+  }
+  if (!latestVersion) {
+    throw new Error(`检查 ${meta.name} 最新版本失败: ${lastErr || '上游不可达'}`)
+  }
+
+  const hasUpdate = Boolean(currentVersion && compareSemver(currentVersion, latestVersion) < 0)
+  return {
+    ok: true,
+    appId: id,
+    currentVersion,
+    latestVersion,
+    hasUpdate,
+    packageName: meta.installPkg,
+    canAutoUpgrade: true,
+    downloadUrl: '',
+  }
+}
+
+/** 独立拉起可启动的桌面端应用（如 心甜Claw） */
+export function launchApp(store, { appId } = {}, opts = {}) {
+  const id = String(appId || '').trim()
+  const meta = findCatalogApp(id)
+  if (!meta) throw new Error(`未知工具: ${id}`)
+  const homeDir = opts.homeDir || os.homedir()
+  const openclawDir = opts.openclawDir || store?.openclawDir || path.join(homeDir, '.openclaw')
+  const pref = store?.getAppPreference?.(id) || null
+  const paths = resolveAppPaths(id, { homeDir, openclawDir, pref })
+  const candidate = String(opts.launchPath || paths.launchPath || '').trim()
+
+  if (!candidate || !fs.existsSync(candidate)) {
+    throw new Error(`未检测到 ${meta.name} 客户端可执行文件，请先下载安装`)
+  }
+  if (process.platform === 'darwin' && candidate.endsWith('.app')) {
+    const child = spawn('open', ['-a', candidate], {
+      detached: true,
+      stdio: 'ignore',
+    })
+    child.unref()
+  } else {
+    const child = spawn(candidate, [], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false,
+    })
+    child.unref()
+  }
+  return { ok: true, appId: id, launchedPath: candidate }
+}
+
+function nearestExistingDir(targetPath) {
+  let cur = path.resolve(targetPath)
+  while (cur) {
+    if (fs.existsSync(cur)) return cur
+    const parent = path.dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+  return null
+}
+
+function validateConfigSyntaxAndWritability(filePath, configDir) {
+  if (!filePath) {
+    const baseDir = nearestExistingDir(configDir)
+    if (!baseDir) return { ok: false, detail: `配置目录不存在且无法定位上级目录: ${configDir}` }
+    try {
+      fs.accessSync(baseDir, fs.constants.W_OK)
+      return { ok: true, detail: `配置目录可写 (${configDir})` }
+    } catch (err) {
+      return { ok: false, detail: `配置目录不可写 (${baseDir}): ${err.message}` }
+    }
+  }
+  if (!fs.existsSync(filePath)) {
+    const dir = nearestExistingDir(path.dirname(filePath))
+    if (!dir) return { ok: false, detail: `无法创建配置目录: ${path.dirname(filePath)}` }
+    try {
+      fs.accessSync(dir, fs.constants.W_OK)
+      return { ok: true, detail: `配置文件尚未创建，目录可写（应用后自动生成: ${path.basename(filePath)}）` }
+    } catch (err) {
+      return { ok: false, detail: `配置目录不可写 (${dir}): ${err.message}` }
+    }
+  }
+  try {
+    const st = fs.statSync(filePath)
+    if (!st.isFile()) {
+      return { ok: false, detail: `目标路径不是普通文件: ${filePath}` }
+    }
+    fs.accessSync(filePath, fs.constants.R_OK | fs.constants.W_OK)
+    const raw = fs.readFileSync(filePath, 'utf8')
+    const lower = filePath.toLowerCase()
+    if (lower.endsWith('.json') || lower.endsWith('.jsonc')) {
+      parseJsoncObject(raw, filePath)
+    } else if (lower.endsWith('.toml')) {
+      readSimpleToml(raw, { strict: true })
+    } else if (lower.endsWith('.yaml') || lower.endsWith('.yml')) {
+      validateYamlMappingStrict(raw, filePath)
+    }
+    return { ok: true, detail: `配置文件语法合法且可读写 (${path.basename(filePath)})` }
+  } catch (err) {
+    return { ok: false, detail: String(err?.message || err) }
+  }
+}
+
+/** 4 步结构化兼容性体检：配置读写/语法、环境变量冲突、协议兼容性、1-Token 真实流式测活 */
+export async function appCompatCheck(store, { appId, providerId = '', modelId = '', routeMode = '' } = {}, opts = {}) {
+  const id = String(appId || '').trim()
+  const meta = findCatalogApp(id)
+  if (!meta) throw new Error(`未知工具: ${id}`)
+
+  const homeDir = opts.homeDir || os.homedir()
+  const openclawDir = opts.openclawDir || store?.openclawDir || path.join(homeDir, '.openclaw')
+  const pref = store?.getAppPreference?.(id) || null
+  const paths = resolveAppPaths(id, { homeDir, openclawDir, pref })
+  const binding = store?.getAppBinding?.(id) || null
+  const effRouteMode = String(routeMode || binding?.routeMode || 'direct').trim() || 'direct'
+  const usesRouter = effRouteMode === 'router' || effRouteMode === 'aggregate'
+  const effProviderId = String(providerId || binding?.activeProviderId || '').trim()
+  const effModelId = String(modelId || binding?.activeModelId || '').trim()
+
+  const checks = []
+
+  // 1. config: 配置文件可读性、语法合规性、可写性
+  const primaryRes = validateConfigSyntaxAndWritability(paths.primaryConfig, paths.configDir)
+  let secondaryRes = { ok: true, detail: '' }
+  if (primaryRes.ok && paths.secondaryFile && fs.existsSync(paths.secondaryFile)) {
+    secondaryRes = validateConfigSyntaxAndWritability(paths.secondaryFile, paths.configDir)
+  }
+  if (!primaryRes.ok || !secondaryRes.ok) {
+    checks.push({
+      id: 'config',
+      label: '配置文件检查',
+      status: 'fail',
+      detail: !primaryRes.ok ? primaryRes.detail : secondaryRes.detail,
+      fixAction: '',
+    })
+  } else {
+    checks.push({
+      id: 'config',
+      label: '配置文件检查',
+      status: 'pass',
+      detail: primaryRes.detail,
+      fixAction: '',
+    })
+  }
+
+  // 2. env: 环境变量冲突扫描（按 appId 精确过滤）
+  const envScan = scanEnvConflicts({
+    homeDir,
+    includeProcessEnv: opts.includeProcessEnv !== false,
+  })
+  const relevantEnv = (envScan.conflicts || []).filter(c => Array.isArray(c.affectedApps) && c.affectedApps.includes(id))
+  if (relevantEnv.length > 0) {
+    const names = Array.from(new Set(relevantEnv.map(c => c.varName)))
+    checks.push({
+      id: 'env',
+      label: '环境变量冲突',
+      status: 'warn',
+      detail: `检测到 ${relevantEnv.length} 处可能覆盖 ${meta.name} 的环境变量（${names.join(', ')}），建议在「状态体检」中注释清理`,
+      fixAction: '',
+    })
+  } else {
+    checks.push({
+      id: 'env',
+      label: '环境变量冲突',
+      status: 'pass',
+      detail: `未检测到影响 ${meta.name} 的外部环境变量冲突`,
+      fixAction: '',
+    })
+  }
+
+  // 3. protocol: 协议兼容性检查（直连模式跨协议时提示一键切换至本地路由）
+  let resolvedProv = null
+  if (!meta.capabilities?.provider) {
+    checks.push({
+      id: 'protocol',
+      label: '协议兼容性',
+      status: 'pass',
+      detail: `${meta.name} 由客户端自身管理模型接口，无需协议互转`,
+      fixAction: '',
+    })
+  } else if (effProviderId === 'clawpanel-official') {
+    if (!usesRouter) {
+      checks.push({
+        id: 'protocol',
+        label: '协议兼容性',
+        status: 'warn',
+        detail: 'ClawPanel 官方通道受本机保险库保护，需切换为本地路由模式接入（将自动启用协议互转与纠偏）',
+        fixAction: 'switch_to_router',
+      })
+    } else {
+      checks.push({
+        id: 'protocol',
+        label: '协议兼容性',
+        status: 'pass',
+        detail: `已开启本地路由，ClawPanel 官方通道自动适配 ${meta.nativeProtocol}`,
+        fixAction: '',
+      })
+    }
+  } else if (!effProviderId) {
+    checks.push({
+      id: 'protocol',
+      label: '协议兼容性',
+      status: 'warn',
+      detail: '尚未选择模型渠道，请先选择渠道后再检查协议兼容性',
+      fixAction: '',
+    })
+  } else {
+    resolvedProv = store.getProviderPrivate(effProviderId)
+    if (!resolvedProv) {
+      checks.push({
+        id: 'protocol',
+        label: '协议兼容性',
+        status: 'fail',
+        detail: `未找到指定的模型渠道: ${effProviderId}`,
+        fixAction: '',
+      })
+    } else if (resolvedProv.protocol !== meta.nativeProtocol) {
+      if (usesRouter) {
+        checks.push({
+          id: 'protocol',
+          label: '协议兼容性',
+          status: 'pass',
+          detail: `已启用本地智能路由，将自动完成 ${meta.nativeProtocol} <-> ${resolvedProv.protocol} 协议互转与请求纠偏`,
+          fixAction: '',
+        })
+      } else {
+        checks.push({
+          id: 'protocol',
+          label: '协议兼容性',
+          status: 'warn',
+          detail: `协议不匹配：${meta.name} 原生使用 ${meta.nativeProtocol}，所选渠道「${resolvedProv.name}」为 ${resolvedProv.protocol}；建议切换至本地路由以自动协议互转与纠偏`,
+          fixAction: 'switch_to_router',
+        })
+      }
+    } else {
+      checks.push({
+        id: 'protocol',
+        label: '协议兼容性',
+        status: 'pass',
+        detail: `原生协议完全匹配（${meta.nativeProtocol}）`,
+        fixAction: '',
+      })
+    }
+  }
+
+  // 4. stream: 1-Token 真实流式测活（官方通道仅验证登录与凭证就绪）
+  if (!meta.capabilities?.provider) {
+    checks.push({
+      id: 'stream',
+      label: '1-Token 流式测活',
+      status: 'pass',
+      detail: '非模型接入类工具，无需执行流式测活',
+      fixAction: '',
+    })
+  } else if (!effProviderId) {
+    checks.push({
+      id: 'stream',
+      label: '1-Token 流式测活',
+      status: 'warn',
+      detail: '尚未指定渠道，跳过流式连通性测试',
+      fixAction: '',
+    })
+  } else if (effProviderId === 'clawpanel-official') {
+    const official = resolveOfficialProvider(store)
+    if (official && official.baseUrl && official.apiKey) {
+      const mLabel = effModelId || official.defaultModel || official.models?.[0]?.id || '默认模型'
+      checks.push({
+        id: 'stream',
+        label: '1-Token 流式测活',
+        status: 'pass',
+        detail: `ClawPanel 官方通道账号与凭证就绪（目标模型: ${mLabel}）`,
+        fixAction: '',
+      })
+    } else {
+      checks.push({
+        id: 'stream',
+        label: '1-Token 流式测活',
+        status: 'warn',
+        detail: 'ClawPanel 官方通道尚未登录或凭证未同步，请先登录官方账号',
+        fixAction: '',
+      })
+    }
+  } else if (!resolvedProv) {
+    checks.push({
+      id: 'stream',
+      label: '1-Token 流式测活',
+      status: 'fail',
+      detail: `未找到渠道 ${effProviderId}，无法执行流式测活`,
+      fixAction: '',
+    })
+  } else {
+    try {
+      const sc = await streamCheckProvider(store, { providerId: effProviderId, modelId: effModelId })
+      if (sc.ok) {
+        checks.push({
+          id: 'stream',
+          label: '1-Token 流式测活',
+          status: 'pass',
+          detail: `流式响应正常（模型 ${sc.modelId}，TTFB ${sc.ttfbMs}ms）`,
+          fixAction: '',
+        })
+      } else {
+        checks.push({
+          id: 'stream',
+          label: '1-Token 流式测活',
+          status: 'fail',
+          detail: `流式测活失败: ${sc.error || `HTTP ${sc.statusCode}`}`,
+          fixAction: '',
+        })
+      }
+    } catch (err) {
+      checks.push({
+        id: 'stream',
+        label: '1-Token 流式测活',
+        status: 'fail',
+        detail: `流式测活异常: ${String(err?.message || err)}`,
+        fixAction: '',
+      })
+    }
+  }
+
+  let overall = 'pass'
+  if (checks.some(c => c.status === 'fail')) overall = 'fail'
+  else if (checks.some(c => c.status === 'warn')) overall = 'warn'
+
+  return {
+    ok: true,
+    appId: id,
+    providerId: effProviderId,
+    modelId: effModelId,
+    overall,
+    checks,
+  }
 }

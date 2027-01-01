@@ -1089,6 +1089,727 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
     Ok(snapshot)
 }
 
+#[derive(Debug, Clone)]
+pub struct NormalizedBaseUrl {
+    pub original_url: String,
+    pub trimmed: String,
+    pub stripped: String,
+    pub base_root: String,
+    pub v1_base: String,
+    pub gemini_base: String,
+    pub had_suffix: bool,
+    pub had_v1: bool,
+    pub had_v1_beta: bool,
+    pub endpoint_hint: String,
+}
+
+const PROTOCOL_URL_SUFFIXES: &[(&str, &str, bool, bool)] = &[
+    ("/v1beta/models", "google-generative-ai", false, true),
+    ("/v1/chat/completions", "openai-completions", true, false),
+    ("/v1/responses", "openai-responses", true, false),
+    ("/v1/messages", "anthropic-messages", true, false),
+    ("/v1/models", "", true, false),
+    ("/chat/completions", "openai-completions", false, false),
+    ("/responses", "openai-responses", false, false),
+    ("/messages", "anthropic-messages", false, false),
+    ("/models", "", false, false),
+];
+
+/// 规范化用户粘贴的接口地址，剥离尾部常见端点路径并推导各协议探测基址
+pub fn normalize_provider_base_url(raw_url: &str) -> Result<NormalizedBaseUrl, String> {
+    let original_url = raw_url.trim().to_string();
+    if original_url.is_empty() {
+        return Err("请先填写 Base URL".into());
+    }
+    validate_outbound_url(&original_url)?;
+    let trimmed = original_url.trim_end_matches('/').to_string();
+    let lower = trimmed.to_ascii_lowercase();
+
+    let mut stripped = trimmed.clone();
+    let mut had_suffix = false;
+    let mut endpoint_hint = String::new();
+    let mut had_v1 = false;
+    let mut had_v1_beta = false;
+
+    if let Some(pos) = lower.find("/v1beta/models/") {
+        let rest = &lower[pos + "/v1beta/models/".len()..];
+        if !rest.contains('/')
+            && (rest.ends_with(":generatecontent") || rest.ends_with(":streamgeneratecontent"))
+        {
+            stripped = trimmed[..pos].trim_end_matches('/').to_string();
+            had_suffix = true;
+            endpoint_hint = "google-generative-ai".into();
+            had_v1_beta = true;
+        }
+    }
+
+    if !had_suffix {
+        for (suffix, hint, v1, v1_beta) in PROTOCOL_URL_SUFFIXES {
+            if lower.ends_with(suffix) {
+                stripped = trimmed[..trimmed.len() - suffix.len()]
+                    .trim_end_matches('/')
+                    .to_string();
+                had_suffix = true;
+                endpoint_hint = (*hint).to_string();
+                had_v1 = *v1;
+                had_v1_beta = *v1_beta;
+                break;
+            }
+        }
+    }
+
+    let lower_stripped = stripped.to_ascii_lowercase();
+    let base_root = if lower_stripped.ends_with("/v1beta") {
+        had_v1_beta = true;
+        stripped[..stripped.len() - "/v1beta".len()].to_string()
+    } else if lower_stripped.ends_with("/v1") {
+        had_v1 = true;
+        stripped[..stripped.len() - "/v1".len()].to_string()
+    } else {
+        stripped.clone()
+    };
+
+    let v1_base = if lower_stripped.ends_with("/v1") {
+        stripped.clone()
+    } else {
+        format!("{base_root}/v1")
+    };
+    let gemini_base = if lower_stripped.ends_with("/v1beta") {
+        stripped.clone()
+    } else {
+        format!("{base_root}/v1beta")
+    };
+
+    Ok(NormalizedBaseUrl {
+        original_url,
+        trimmed,
+        stripped,
+        base_root,
+        v1_base,
+        gemini_base,
+        had_suffix,
+        had_v1,
+        had_v1_beta,
+        endpoint_hint,
+    })
+}
+
+fn classify_http_probe(status: u16, text: &str) -> (bool, i32) {
+    if (200..300).contains(&status) {
+        return (true, 100);
+    }
+    let lower = text.to_ascii_lowercase();
+    if status == 400 || status == 422 {
+        let looks_like_not_found = lower.contains("invalid url")
+            || lower.contains("unknown endpoint")
+            || lower.contains("cannot post");
+        if !looks_like_not_found {
+            return (false, 40);
+        }
+    }
+    if status == 401 || status == 403 {
+        return (false, 30);
+    }
+    (false, 0)
+}
+
+fn url_domain_hint(url: &str) -> &'static str {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("anthropic") || lower.contains("claude") {
+        return "anthropic-messages";
+    }
+    if lower.contains("generativelanguage.googleapis.com") || lower.contains("gemini") {
+        return "google-generative-ai";
+    }
+    if lower.contains("api.openai.com") {
+        return "openai-completions";
+    }
+    ""
+}
+
+fn build_probe_detail(method: &str, url: &str, status: u16, text: &str, extra: &str) -> String {
+    let pathname = reqwest::Url::parse(url)
+        .map(|u| u.path().to_string())
+        .unwrap_or_else(|_| url.to_string());
+    if (200..300).contains(&status) {
+        if extra.is_empty() {
+            format!("{method} {pathname} -> HTTP {status}")
+        } else {
+            format!("{method} {pathname} -> HTTP {status} ({extra})")
+        }
+    } else {
+        let snippet: String = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(80)
+            .collect();
+        if snippet.is_empty() {
+            format!("{method} {pathname} -> HTTP {status}")
+        } else {
+            format!("{method} {pathname} -> HTTP {status}: {snippet}")
+        }
+    }
+}
+
+struct ProtoProbeCandidate {
+    protocol: &'static str,
+    ok: bool,
+    status_code: u16,
+    latency_ms: u64,
+    detail: String,
+    score: i32,
+    claude_only: bool,
+    used_root_no_v1: bool,
+}
+
+/// 自动探测上游 API 协议与规范化 Base URL（支持隔离测试目录）
+pub async fn detect_provider_protocol_in(
+    isolated_openclaw_dir: Option<&Path>,
+    req: &Value,
+) -> Result<Value, String> {
+    let real_dir = isolated_openclaw_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::commands::openclaw_dir);
+    let provider_id = req
+        .get("providerId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let saved = if !provider_id.is_empty() && provider_id != "clawpanel-official" {
+        let conn = super::db::open_db_at(&real_dir)?;
+        get_provider_private_conn(&conn, provider_id)?
+    } else {
+        None
+    };
+    let official = if provider_id == "clawpanel-official" {
+        Some(resolve_official_provider(isolated_openclaw_dir).await?)
+    } else {
+        None
+    };
+    let ref_provider = saved.as_ref().or(official.as_ref());
+
+    let raw_base = req
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| ref_provider.map(|p| p.base_url.clone()))
+        .unwrap_or_default();
+    let norm = normalize_provider_base_url(&raw_base)?;
+
+    let raw_key = req
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let api_key = if !raw_key.is_empty() && !super::db::is_keep_sentinel(raw_key) {
+        raw_key.to_string()
+    } else if let Some(p) = ref_provider {
+        resolve_provider_api_key(p, &real_dir)?
+    } else {
+        String::new()
+    };
+
+    let client = {
+        let conn = super::db::open_db_at(&real_dir)?;
+        get_cached_http_client(&conn, Some(6))?
+    };
+
+    let fut_openai = {
+        let client = client.clone();
+        let api_key = api_key.clone();
+        let norm = norm.clone();
+        async move {
+            let started = Instant::now();
+            let models_url = format!("{}/models", norm.v1_base);
+            let mut b = client.get(&models_url).header("accept", "application/json");
+            if !api_key.is_empty() {
+                b = b.bearer_auth(&api_key);
+            }
+            match b.send().await {
+                Ok(resp) => {
+                    let st = resp.status().as_u16();
+                    let text = resp.text().await.unwrap_or_default();
+                    let (ok, tier) = classify_http_probe(st, &text);
+                    if ok {
+                        let mut model_count = 0usize;
+                        let mut claude_only = false;
+                        if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+                            if let Some(arr) = doc
+                                .get("data")
+                                .and_then(Value::as_array)
+                                .or_else(|| doc.get("models").and_then(Value::as_array))
+                            {
+                                model_count = arr.len();
+                                if !arr.is_empty() {
+                                    claude_only = arr.iter().all(|m| {
+                                        m.get("id")
+                                            .or_else(|| m.get("name"))
+                                            .and_then(Value::as_str)
+                                            .or_else(|| m.as_str())
+                                            .unwrap_or("")
+                                            .to_ascii_lowercase()
+                                            .contains("claude")
+                                    });
+                                }
+                            }
+                        }
+                        let extra = if model_count > 0 {
+                            format!("{model_count} 个模型")
+                        } else {
+                            String::new()
+                        };
+                        return ProtoProbeCandidate {
+                            protocol: "openai-completions",
+                            ok: true,
+                            status_code: st,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            detail: build_probe_detail("GET", &models_url, st, &text, &extra),
+                            score: tier,
+                            claude_only,
+                            used_root_no_v1: false,
+                        };
+                    }
+                    if st == 404 || st == 405 || st == 501 {
+                        let body = json!({
+                            "model": "gpt-4o-mini",
+                            "max_tokens": 1,
+                            "stream": false,
+                            "messages": [{ "role": "user", "content": "hi" }],
+                        });
+                        let v1_chat_url = format!("{}/chat/completions", norm.v1_base);
+                        let mut cb = client
+                            .post(&v1_chat_url)
+                            .header("accept", "application/json")
+                            .json(&body);
+                        if !api_key.is_empty() {
+                            cb = cb.bearer_auth(&api_key);
+                        }
+                        if let Ok(r2) = cb.send().await {
+                            let st2 = r2.status().as_u16();
+                            let t2 = r2.text().await.unwrap_or_default();
+                            let (ok2, tier2) = classify_http_probe(st2, &t2);
+                            if tier2 > 0 || norm.v1_base == norm.base_root {
+                                return ProtoProbeCandidate {
+                                    protocol: "openai-completions",
+                                    ok: ok2,
+                                    status_code: st2,
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    detail: build_probe_detail("POST", &v1_chat_url, st2, &t2, ""),
+                                    score: tier2,
+                                    claude_only: false,
+                                    used_root_no_v1: false,
+                                };
+                            }
+                            let root_chat_url = format!("{}/chat/completions", norm.base_root);
+                            let mut cb3 = client
+                                .post(&root_chat_url)
+                                .header("accept", "application/json")
+                                .json(&body);
+                            if !api_key.is_empty() {
+                                cb3 = cb3.bearer_auth(&api_key);
+                            }
+                            if let Ok(r3) = cb3.send().await {
+                                let st3 = r3.status().as_u16();
+                                let t3 = r3.text().await.unwrap_or_default();
+                                let (ok3, tier3) = classify_http_probe(st3, &t3);
+                                return ProtoProbeCandidate {
+                                    protocol: "openai-completions",
+                                    ok: ok3,
+                                    status_code: st3,
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    detail: build_probe_detail(
+                                        "POST",
+                                        &root_chat_url,
+                                        st3,
+                                        &t3,
+                                        "",
+                                    ),
+                                    score: tier3,
+                                    claude_only: false,
+                                    used_root_no_v1: tier3 > 0,
+                                };
+                            }
+                        }
+                    }
+                    ProtoProbeCandidate {
+                        protocol: "openai-completions",
+                        ok: false,
+                        status_code: st,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        detail: build_probe_detail("GET", &models_url, st, &text, ""),
+                        score: tier,
+                        claude_only: false,
+                        used_root_no_v1: false,
+                    }
+                }
+                Err(e) => ProtoProbeCandidate {
+                    protocol: "openai-completions",
+                    ok: false,
+                    status_code: 0,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    detail: if e.is_timeout() {
+                        "连接超时".into()
+                    } else {
+                        e.to_string().chars().take(140).collect()
+                    },
+                    score: 0,
+                    claude_only: false,
+                    used_root_no_v1: false,
+                },
+            }
+        }
+    };
+
+    let fut_responses = {
+        let client = client.clone();
+        let api_key = api_key.clone();
+        let norm = norm.clone();
+        async move {
+            let started = Instant::now();
+            let url = format!("{}/responses", norm.v1_base);
+            let body = json!({
+                "model": "gpt-5",
+                "input": "hi",
+                "max_output_tokens": 16,
+                "stream": false,
+            });
+            let mut b = client
+                .post(&url)
+                .header("accept", "application/json")
+                .json(&body);
+            if !api_key.is_empty() {
+                b = b.bearer_auth(&api_key);
+            }
+            match b.send().await {
+                Ok(resp) => {
+                    let st = resp.status().as_u16();
+                    let text = resp.text().await.unwrap_or_default();
+                    let (ok, tier) = classify_http_probe(st, &text);
+                    if tier == 0
+                        && (st == 404 || st == 405)
+                        && !norm.had_v1
+                        && norm.base_root != norm.v1_base
+                    {
+                        let root_url = format!("{}/responses", norm.base_root);
+                        let mut rb = client
+                            .post(&root_url)
+                            .header("accept", "application/json")
+                            .json(&body);
+                        if !api_key.is_empty() {
+                            rb = rb.bearer_auth(&api_key);
+                        }
+                        if let Ok(r2) = rb.send().await {
+                            let st2 = r2.status().as_u16();
+                            let t2 = r2.text().await.unwrap_or_default();
+                            let (ok2, tier2) = classify_http_probe(st2, &t2);
+                            return ProtoProbeCandidate {
+                                protocol: "openai-responses",
+                                ok: ok2,
+                                status_code: st2,
+                                latency_ms: started.elapsed().as_millis() as u64,
+                                detail: build_probe_detail("POST", &root_url, st2, &t2, ""),
+                                score: tier2,
+                                claude_only: false,
+                                used_root_no_v1: tier2 > 0,
+                            };
+                        }
+                    }
+                    ProtoProbeCandidate {
+                        protocol: "openai-responses",
+                        ok,
+                        status_code: st,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        detail: build_probe_detail("POST", &url, st, &text, ""),
+                        score: tier,
+                        claude_only: false,
+                        used_root_no_v1: false,
+                    }
+                }
+                Err(e) => ProtoProbeCandidate {
+                    protocol: "openai-responses",
+                    ok: false,
+                    status_code: 0,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    detail: if e.is_timeout() {
+                        "连接超时".into()
+                    } else {
+                        e.to_string().chars().take(140).collect()
+                    },
+                    score: 0,
+                    claude_only: false,
+                    used_root_no_v1: false,
+                },
+            }
+        }
+    };
+
+    let fut_anthropic = {
+        let client = client.clone();
+        let api_key = api_key.clone();
+        let norm = norm.clone();
+        async move {
+            let started = Instant::now();
+            let models_url = format!("{}/models", norm.v1_base);
+            let mut b = client
+                .get(&models_url)
+                .header("accept", "application/json")
+                .header("anthropic-version", "2023-06-01");
+            if !api_key.is_empty() {
+                b = b.header("x-api-key", &api_key);
+            }
+            match b.send().await {
+                Ok(resp) => {
+                    let st = resp.status().as_u16();
+                    let text = resp.text().await.unwrap_or_default();
+                    let (ok, tier) = classify_http_probe(st, &text);
+                    if ok {
+                        let mut model_count = 0usize;
+                        let mut has_claude = false;
+                        if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+                            if let Some(arr) = doc.get("data").and_then(Value::as_array) {
+                                model_count = arr.len();
+                                has_claude = arr.iter().any(|m| {
+                                    m.get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_ascii_lowercase()
+                                        .contains("claude")
+                                });
+                            }
+                        }
+                        let extra = if model_count > 0 {
+                            format!("{model_count} 个模型")
+                        } else {
+                            String::new()
+                        };
+                        return ProtoProbeCandidate {
+                            protocol: "anthropic-messages",
+                            ok: true,
+                            status_code: st,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            detail: build_probe_detail("GET", &models_url, st, &text, &extra),
+                            score: tier + if has_claude { 6 } else { 0 },
+                            claude_only: has_claude,
+                            used_root_no_v1: false,
+                        };
+                    }
+                    if st == 404 || st == 405 || st == 501 {
+                        let msg_url = format!("{}/messages", norm.v1_base);
+                        let body = json!({
+                            "model": "claude-3-5-sonnet-20241022",
+                            "max_tokens": 1,
+                            "stream": false,
+                            "messages": [{ "role": "user", "content": "hi" }],
+                        });
+                        let mut mb = client
+                            .post(&msg_url)
+                            .header("accept", "application/json")
+                            .header("anthropic-version", "2023-06-01")
+                            .json(&body);
+                        if !api_key.is_empty() {
+                            mb = mb.header("x-api-key", &api_key);
+                        }
+                        if let Ok(r2) = mb.send().await {
+                            let st2 = r2.status().as_u16();
+                            let t2 = r2.text().await.unwrap_or_default();
+                            let (ok2, tier2) = classify_http_probe(st2, &t2);
+                            return ProtoProbeCandidate {
+                                protocol: "anthropic-messages",
+                                ok: ok2,
+                                status_code: st2,
+                                latency_ms: started.elapsed().as_millis() as u64,
+                                detail: build_probe_detail("POST", &msg_url, st2, &t2, ""),
+                                score: tier2,
+                                claude_only: false,
+                                used_root_no_v1: false,
+                            };
+                        }
+                    }
+                    ProtoProbeCandidate {
+                        protocol: "anthropic-messages",
+                        ok: false,
+                        status_code: st,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        detail: build_probe_detail("GET", &models_url, st, &text, ""),
+                        score: tier,
+                        claude_only: false,
+                        used_root_no_v1: false,
+                    }
+                }
+                Err(e) => ProtoProbeCandidate {
+                    protocol: "anthropic-messages",
+                    ok: false,
+                    status_code: 0,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    detail: if e.is_timeout() {
+                        "连接超时".into()
+                    } else {
+                        e.to_string().chars().take(140).collect()
+                    },
+                    score: 0,
+                    claude_only: false,
+                    used_root_no_v1: false,
+                },
+            }
+        }
+    };
+
+    let fut_gemini = {
+        let client = client.clone();
+        let api_key = api_key.clone();
+        let norm = norm.clone();
+        async move {
+            let started = Instant::now();
+            let display_url = format!("{}/models", norm.gemini_base);
+            let url = if api_key.is_empty() {
+                display_url.clone()
+            } else {
+                format!("{display_url}?key={}", urlencoding::encode(&api_key))
+            };
+            match client
+                .get(&url)
+                .header("accept", "application/json")
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let st = resp.status().as_u16();
+                    let text = resp.text().await.unwrap_or_default();
+                    let (ok, tier) = classify_http_probe(st, &text);
+                    let mut model_count = 0usize;
+                    if ok {
+                        if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+                            if let Some(arr) = doc.get("models").and_then(Value::as_array) {
+                                model_count = arr.len();
+                            }
+                        }
+                    }
+                    let extra = if model_count > 0 {
+                        format!("{model_count} 个模型")
+                    } else {
+                        String::new()
+                    };
+                    ProtoProbeCandidate {
+                        protocol: "google-generative-ai",
+                        ok,
+                        status_code: st,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        detail: build_probe_detail("GET", &display_url, st, &text, &extra),
+                        score: tier + if model_count > 0 { 5 } else { 0 },
+                        claude_only: false,
+                        used_root_no_v1: false,
+                    }
+                }
+                Err(e) => ProtoProbeCandidate {
+                    protocol: "google-generative-ai",
+                    ok: false,
+                    status_code: 0,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    detail: if e.is_timeout() {
+                        "连接超时".into()
+                    } else {
+                        e.to_string().chars().take(140).collect()
+                    },
+                    score: 0,
+                    claude_only: false,
+                    used_root_no_v1: false,
+                },
+            }
+        }
+    };
+
+    let (c1, c2, c3, c4) = tokio::join!(fut_openai, fut_responses, fut_anthropic, fut_gemini);
+    let raw_candidates = [c1, c2, c3, c4];
+    let domain_hint = url_domain_hint(&norm.original_url);
+
+    let mut best_idx = 0usize;
+    let mut best_score = -1i32;
+    for (idx, c) in raw_candidates.iter().enumerate() {
+        let mut s = c.score;
+        if !norm.endpoint_hint.is_empty() && c.protocol == norm.endpoint_hint {
+            s += 15;
+        } else if !domain_hint.is_empty() && c.protocol == domain_hint {
+            s += 10;
+        }
+        if c.protocol == "openai-completions" && s > 0 && !c.claude_only {
+            s += 4;
+        }
+        if s > best_score {
+            best_score = s;
+            best_idx = idx;
+        }
+    }
+
+    let best = &raw_candidates[best_idx];
+    let recommended_protocol = if best_score > 0 {
+        best.protocol
+    } else if !norm.endpoint_hint.is_empty() {
+        norm.endpoint_hint.as_str()
+    } else if !domain_hint.is_empty() {
+        domain_hint
+    } else {
+        "openai-completions"
+    };
+
+    let normalized_url = if norm.had_suffix {
+        if recommended_protocol == "anthropic-messages" {
+            norm.base_root.clone()
+        } else if recommended_protocol == "google-generative-ai" {
+            norm.gemini_base.clone()
+        } else {
+            let winner = raw_candidates
+                .iter()
+                .find(|c| c.protocol == recommended_protocol);
+            if winner.is_some_and(|w| w.used_root_no_v1)
+                || (!norm.had_v1 && norm.stripped == norm.base_root)
+            {
+                norm.base_root.clone()
+            } else if norm.had_v1 || norm.v1_base != norm.base_root {
+                norm.v1_base.clone()
+            } else {
+                norm.base_root.clone()
+            }
+        }
+    } else if recommended_protocol == "google-generative-ai"
+        && !norm.had_v1_beta
+        && best.score >= 100
+    {
+        norm.gemini_base.clone()
+    } else {
+        norm.trimmed.clone()
+    };
+
+    let candidates: Vec<Value> = raw_candidates
+        .iter()
+        .map(|c| {
+            json!({
+                "protocol": c.protocol,
+                "ok": c.ok,
+                "statusCode": c.status_code,
+                "latencyMs": c.latency_ms,
+                "detail": c.detail,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "ok": true,
+        "originalUrl": norm.original_url,
+        "normalizedUrl": normalized_url,
+        "wasNormalized": normalized_url != norm.original_url,
+        "recommendedProtocol": recommended_protocol,
+        "candidates": candidates,
+    }))
+}
+
+pub async fn detect_provider_protocol(req: &Value) -> Result<Value, String> {
+    detect_provider_protocol_in(None, req).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1124,5 +1845,63 @@ mod tests {
         assert!(validate_outbound_url("http://127.0.0.1:11434/v1").is_ok());
         assert!(validate_outbound_url("http://localhost:8000/v1").is_ok());
         assert!(validate_outbound_url("https://api.openai.com/v1").is_ok());
+    }
+
+    #[tokio::test]
+    async fn detect_provider_protocol_normalizes_urls_and_probes_endpoints() {
+        use axum::{
+            routing::{get, post},
+            Router,
+        };
+        use std::net::Ipv4Addr;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new()
+            .route(
+                "/v1/responses",
+                post(|| async { axum::Json(json!({ "id": "resp_1", "output_text": "ok" })) }),
+            )
+            .route(
+                "/v1beta/models",
+                get(|| async {
+                    axum::Json(json!({ "models": [{ "name": "models/gemini-2.5-flash" }] }))
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "clawpanel-rs-proto-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _conn = super::super::db::open_db_at(&dir).unwrap();
+
+        let base = format!("http://127.0.0.1:{port}");
+        let res_resp = detect_provider_protocol_in(
+            Some(&dir),
+            &json!({ "baseUrl": format!("{base}/v1/responses/"), "apiKey": "sk-resp" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_resp["wasNormalized"], true);
+        assert_eq!(res_resp["normalizedUrl"], format!("{base}/v1"));
+        assert_eq!(res_resp["recommendedProtocol"], "openai-responses");
+
+        let res_gem = detect_provider_protocol_in(
+            Some(&dir),
+            &json!({ "baseUrl": format!("{base}/v1beta/models"), "apiKey": "sk-gem" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_gem["wasNormalized"], true);
+        assert_eq!(res_gem["normalizedUrl"], format!("{base}/v1beta"));
+        assert_eq!(res_gem["recommendedProtocol"], "google-generative-ai");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

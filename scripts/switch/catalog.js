@@ -136,6 +136,21 @@ export function detectDesktopAppInstalled(appId, homeDir = os.homedir(), opts = 
       if (isMac) return hasMacApp(applicationsDir, 'CodeBuddy.app', 'WorkBuddy.app')
       if (isWin) return hasWinSubpath(localAppData, ['Programs/CodeBuddy', 'Programs/WorkBuddy'])
       return false
+    case 'xintian-claw':
+      if (fs.existsSync(path.join(homeDir, '.xintian-claw'))) return true
+      if (isMac) {
+        return hasMacApp(applicationsDir, '心甜Claw.app', 'XinTianClaw.app')
+          || hasMacApp(path.join(homeDir, 'Applications'), '心甜Claw.app', 'XinTianClaw.app')
+      }
+      if (isWin) {
+        return hasWinSubpath(localAppData, [
+          '心甜Claw/xintian-claw.exe',
+          '心甜Claw/xtcli.exe',
+          'Programs/心甜Claw/xintian-claw.exe',
+          'Programs/XinTianClaw/xintian-claw.exe',
+        ])
+      }
+      return false
     default:
       return false
   }
@@ -436,6 +451,51 @@ export function resolveAppPaths(
       const dir = custom || path.join(homeDir, '.step-code')
       const settings = path.join(dir, 'settings.json')
       return { configDir: dir, settings, primaryConfig: settings, mcpFile: path.join(dir, 'mcp.json'), promptFile: path.join(dir, 'AGENTS.md'), skillsDir: path.join(dir, 'skills'), extraSkillsDirs: [] }
+    }
+    case 'xintian-claw': {
+      const dir = custom || path.join(homeDir, '.xintian-claw')
+      let launchPath = ''
+      let cliPath = ''
+      if (process.platform === 'win32') {
+        const localAppData = envPath('LOCALAPPDATA') || path.join(homeDir, 'AppData', 'Local')
+        const primaryLaunch = path.join(localAppData, '心甜Claw', 'xintian-claw.exe')
+        const altLaunch = [
+          path.join(localAppData, 'Programs', '心甜Claw', 'xintian-claw.exe'),
+          path.join(localAppData, 'Programs', 'XinTianClaw', 'xintian-claw.exe'),
+        ].find(p => fs.existsSync(p))
+        launchPath = fs.existsSync(primaryLaunch) ? primaryLaunch : (altLaunch || primaryLaunch)
+        cliPath = path.join(localAppData, '心甜Claw', 'xtcli.exe')
+      } else if (process.platform === 'darwin') {
+        const appCandidates = [
+          '/Applications/心甜Claw.app',
+          '/Applications/XinTianClaw.app',
+          path.join(homeDir, 'Applications', '心甜Claw.app'),
+          path.join(homeDir, 'Applications', 'XinTianClaw.app'),
+        ]
+        launchPath = appCandidates.find(p => fs.existsSync(p)) || '/Applications/心甜Claw.app'
+        const macCliCandidates = [
+          path.join(launchPath, 'Contents', 'MacOS', 'xtcli'),
+          path.join(homeDir, '.local', 'bin', 'xtcli'),
+        ]
+        cliPath = macCliCandidates.find(p => fs.existsSync(p)) || macCliCandidates[0]
+      } else {
+        const linuxCandidates = [
+          path.join(homeDir, '.local', 'bin', 'xintian-claw'),
+          '/usr/bin/xintian-claw',
+        ]
+        launchPath = linuxCandidates.find(p => fs.existsSync(p)) || linuxCandidates[0]
+        cliPath = path.join(homeDir, '.local', 'bin', 'xtcli')
+      }
+      return {
+        configDir: dir,
+        primaryConfig: path.join(dir, '.claw-edition.json'),
+        mcpFile: null,
+        promptFile: null,
+        skillsDir: null,
+        extraSkillsDirs: [],
+        launchPath,
+        cliPath,
+      }
     }
     default:
       throw new Error(`未知工具: ${appId}`)

@@ -356,6 +356,32 @@ pub async fn switch_app_install(app: AppHandle, app_id: String) -> Result<Value,
 }
 
 #[tauri::command]
+pub async fn switch_app_check_update(app_id: String) -> Result<Value, String> {
+    adapters::check_app_update(app_id).await
+}
+
+#[tauri::command]
+pub async fn switch_app_launch(app_id: String) -> Result<Value, String> {
+    adapters::launch_app(&app_id)
+}
+
+#[tauri::command]
+pub async fn switch_app_compat_check(
+    app_id: String,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    route_mode: Option<String>,
+) -> Result<Value, String> {
+    adapters::app_compat_check(
+        app_id,
+        provider_id.unwrap_or_default(),
+        model_id.unwrap_or_default(),
+        route_mode.unwrap_or_default(),
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn switch_get_common_config(app_id: Option<String>) -> Result<Value, String> {
     let conn = db::open_default_db()?;
     adapters::get_common_config_in(&conn, app_id.as_deref())
@@ -780,6 +806,20 @@ pub async fn switch_fetch_provider_models(request: Value) -> Result<Value, Strin
 #[tauri::command]
 pub async fn switch_test_provider_endpoints(request: Value) -> Result<Value, String> {
     presets_net::test_provider_endpoints(&request).await
+}
+
+#[tauri::command]
+pub async fn switch_detect_provider_protocol(
+    base_url: Option<String>,
+    api_key: Option<String>,
+    provider_id: Option<String>,
+) -> Result<Value, String> {
+    presets_net::detect_provider_protocol(&json!({
+        "baseUrl": base_url.unwrap_or_default(),
+        "apiKey": api_key.unwrap_or_default(),
+        "providerId": provider_id.unwrap_or_default(),
+    }))
+    .await
 }
 
 #[tauri::command]
