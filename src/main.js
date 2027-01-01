@@ -5,12 +5,12 @@
 // 标记 JS 模块已加载（供 index.html 多阶段启动检测使用）
 window._jsLoaded = true
 
-import { registerRoute, initRouter, navigate, setDefaultRoute } from './router.js'
+import { registerRoute, initRouter, navigate, setDefaultRoute, getCurrentRoute, reloadCurrentRoute } from './router.js'
 import { renderSidebar, updateSidebarAccount, openMobileSidebar } from './components/sidebar.js'
 import { initTheme } from './lib/theme.js'
 import { detectOpenclawStatus, isOpenclawReady, isUpgrading, isGatewayRunning, isGatewayForeign, onGatewayChange, startGatewayPoll, onGuardianGiveUp, resetAutoRestart, loadActiveInstance, getActiveInstance, onInstanceChange } from './lib/app-state.js'
 import { wsClient } from './lib/ws-client.js'
-import { api, checkBackendHealth, getBackendHealth, invalidate, isBackendOnline, isTauriRuntime, onBackendStatusChange } from './lib/tauri-api.js'
+import { api, checkBackendHealth, getBackendHealth, invalidate, isBackendOnline, isTauriRuntime, onBackendStatusChange, safeTauriListen } from './lib/tauri-api.js'
 const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0'
 import { statusIcon } from './lib/icons.js'
 import { isForeignGatewayError, showGatewayConflictGuidance } from './lib/gateway-ownership.js'
@@ -710,6 +710,51 @@ async function boot() {
     onPlatformAccountChange(() => updateSidebarAccount(sidebar))
     void restorePlatformAccount().catch(() => {})
     installPlatformAccountReturnRefresh()
+
+    // 桌面端深链接与系统托盘热切联动（含冷启动 / 轻量模式队列补收）
+    const handledDeeplinks = new Set()
+    const openIncomingDeeplink = async rawUrl => {
+      const url = typeof rawUrl === 'string' ? rawUrl.trim() : String(rawUrl?.url || '').trim()
+      if (!url || handledDeeplinks.has(url)) return
+      handledDeeplinks.add(url)
+      setTimeout(() => handledDeeplinks.delete(url), 3000)
+      try {
+        const { openDeeplinkImportModal } = await import('./components/deeplink-import-modal.js')
+        const res = await openDeeplinkImportModal(url)
+        if (res) {
+          invalidate('switch_providers_list', 'switch_apps_status', 'switch_mcp_list', 'switch_prompts_list', 'switch_skills_list')
+          if (['/apps', '/router', '/assets'].includes(getCurrentRoute())) {
+            reloadCurrentRoute()
+          }
+        }
+      } catch (err) {
+        console.warn('[main] openIncomingDeeplink 失败:', err)
+      }
+    }
+
+    let trayRefreshTimer = null
+    const scheduleSwitchRefresh = () => {
+      invalidate('switch_apps_status', 'switch_providers_list', 'switch_router_status', 'switch_traffic_query', 'switch_snapshots_list')
+      clearTimeout(trayRefreshTimer)
+      trayRefreshTimer = setTimeout(() => {
+        if (['/apps', '/router', '/assets', '/activity'].includes(getCurrentRoute())) {
+          reloadCurrentRoute()
+        }
+      }, 120)
+    }
+
+    safeTauriListen('switch://deeplink', e => {
+      openIncomingDeeplink(e?.payload ?? e)
+    }).then(async () => {
+      const pending = await api.takePendingDeeplinks().catch(() => [])
+      for (const url of Array.isArray(pending) ? pending : []) {
+        await openIncomingDeeplink(url)
+      }
+    }).catch(() => {})
+
+    safeTauriListen('switch://tray-updated', () => {
+      scheduleSwitchRefresh()
+    }).catch(() => {})
   }
 
   // 移动端顶栏（汉堡菜单 + 标题）
@@ -1386,41 +1431,6 @@ function startAnnouncementChecker() {
 
     registerPageContext('/setup', () => {
       return { detail: '用户正在进行 OpenClaw 初始安装，请帮助检查 Node.js 环境和网络状况' }
-    })
-
-    registerPageContext('/activity', async () => {
-      const { api } = await import('./lib/tauri-api.js')
-      try {
-        const [st, tr] = await Promise.all([
-          api.switchRouterStatus(),
-          api.switchTrafficQuery({ statusFilter: 'error', limit: 5 }),
-        ])
-        const lines = [
-          '## 本地智能路由与最近失败请求快照',
-          `- 本地路由: ${st?.running ? `运行中 (${st.baseUrl})` : '已停止'}`,
-          `- 今日请求: ${st?.today?.requests || 0} 次 · 成功率 ${st?.today?.successRate ?? 100}%`,
-        ]
-        for (const item of tr?.items || []) {
-          lines.push(`- 失败: [${item.appId}] ${item.providerName || item.providerId} / ${item.modelId} -> HTTP ${item.statusCode || 'ERR'} (${item.errorCode}): ${String(item.errorSummary || '').slice(0, 140)}`)
-        }
-        return { detail: lines.join('\n') }
-      } catch { return null }
-    })
-
-    registerPageContext('/router', async () => {
-      const { api } = await import('./lib/tauri-api.js')
-      try {
-        const [st, pv] = await Promise.all([api.switchRouterStatus(), api.switchProvidersList()])
-        const lines = [
-          '## 线路与智能路由配置快照',
-          `- 代理状态: ${st?.running ? `运行中 (${st.baseUrl})` : '未运行'}`,
-          `- 已配置线路数: ${(pv?.providers || []).length}`,
-        ]
-        for (const p of pv?.providers || []) {
-          lines.push(`- 线路 ${p.name} (${p.id}): ${p.protocol} · ${p.baseUrl} · 健康=${p.health?.state || 'closed'}`)
-        }
-        return { detail: lines.join('\n') }
-      } catch { return null }
     })
 
     // 挂到全局，供安装/升级失败时调用

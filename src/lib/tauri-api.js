@@ -214,15 +214,33 @@ export function deleteSwitchRemoteNode(id) {
   return list
 }
 
+// 仅在本地执行的 Switch 命令（绝不转发至远程 Headless 节点）
+const LOCAL_ONLY_SWITCH_CMDS = new Set([
+  'switch_open_terminal',
+  'switch_list_terminals',
+  'switch_save_preferred_terminal',
+  'switch_get_lightweight_mode',
+  'switch_set_lightweight_mode',
+])
+
 async function remoteSwitchInvoke(node, cmd, args) {
   const headers = { 'Content-Type': 'application/json' }
   if (node.token) headers.Authorization = `Bearer ${node.token}`
-  const resp = await fetch(`${node.url.replace(/\/+$/, '')}/__api/${cmd}`, {
+  const fetchOpts = {
     method: 'POST',
     headers,
     credentials: 'include',
     body: JSON.stringify(args || {}),
-  })
+  }
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    fetchOpts.signal = AbortSignal.timeout(15000)
+  }
+  let resp
+  try {
+    resp = await fetch(`${node.url.replace(/\/+$/, '')}/__api/${cmd}`, fetchOpts)
+  } catch (err) {
+    throw new Error(`远程节点 [${node.name}] 无法连接：${err?.message || String(err)}`)
+  }
   if (!resp.ok) {
     const data = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }))
     throw new Error(`远程节点 [${node.name}] ${data.error || `HTTP ${resp.status}`}`)
@@ -232,7 +250,7 @@ async function remoteSwitchInvoke(node, cmd, args) {
 
 async function invoke(cmd, args = {}) {
   const start = Date.now()
-  if (cmd.startsWith('switch_')) {
+  if (cmd.startsWith('switch_') && !LOCAL_ONLY_SWITCH_CMDS.has(cmd)) {
     const activeNode = getActiveSwitchNode()
     if (activeNode.id !== 'local' && activeNode.url) {
       const result = await remoteSwitchInvoke(activeNode, cmd, args)
@@ -493,6 +511,34 @@ export const api = {
     invalidate('switch_apps_status')
     return invoke('switch_app_install', { appId })
   },
+  switchGetCommonConfig: (arg = '') => {
+    const appId = typeof arg === 'string' ? arg : (arg?.appId || '')
+    return cachedInvoke('switch_get_common_config', { appId: appId || null }, 5000)
+  },
+  switchSaveCommonConfig: ({ appId = '', snippet, global, apps } = {}) => {
+    invalidate('switch_get_common_config', 'switch_apps_status')
+    const payload = { appId: appId || null }
+    if (snippet !== undefined) payload.snippet = snippet
+    if (global !== undefined) payload.global = global
+    if (apps !== undefined) payload.apps = apps
+    return invoke('switch_save_common_config', payload)
+  },
+  switchStreamCheckProvider: ({ providerId, modelId = '' } = {}) =>
+    invoke('switch_stream_check_provider', { providerId, modelId: modelId || null }),
+  switchGetLightweightMode: () => {
+    if (!isTauriRuntime()) return Promise.resolve({ enabled: false, supported: false })
+    return cachedInvoke('switch_get_lightweight_mode', {}, 5000)
+  },
+  switchSetLightweightMode: (arg) => {
+    const enabled = typeof arg === 'boolean' ? arg : Boolean(arg?.enabled)
+    if (!isTauriRuntime()) return Promise.resolve({ enabled: false, supported: false })
+    invalidate('switch_get_lightweight_mode')
+    return invoke('switch_set_lightweight_mode', { enabled })
+  },
+  takePendingDeeplinks: () => {
+    if (!isTauriRuntime()) return Promise.resolve([])
+    return invoke('take_pending_deeplinks').catch(() => [])
+  },
   switchTrafficQuery: (args = {}) => cachedInvoke('switch_traffic_query', args, 2000),
   switchSnapshotsList: (appId = '', limit = 50) => cachedInvoke('switch_snapshots_list', { appId: appId || null, limit }, 3000),
   switchSnapshotRestore: (snapshotId) => {
@@ -606,6 +652,10 @@ export const api = {
     invalidate()
     return invoke('switch_webdav_pull')
   },
+  switchTestWebdav: (arg = null) => {
+    const config = arg && typeof arg === 'object' && 'config' in arg ? arg.config : arg
+    return invoke('switch_test_webdav', { config: config || null })
+  },
   // Milestone 5: 厂商预设 / 拉取模型 / 多端点测速 / 余额查询 / 出站代理 / 终端 / Skills 仓库与 ZIP / 官方多账号中心
   switchListProviderPresets: () => cachedInvoke('switch_list_provider_presets', {}, 60000),
   switchFetchProviderModels: (request) => invoke('switch_fetch_provider_models', { request }),
@@ -620,8 +670,22 @@ export const api = {
     return invoke('switch_save_outbound_proxy', { config })
   },
   switchListTerminals: () => cachedInvoke('switch_list_terminals', {}, 30000),
-  switchOpenTerminal: ({ terminalId = '', command = '', cwd = '' } = {}) =>
-    invoke('switch_open_terminal', { terminalId: terminalId || null, command: command || null, cwd: cwd || null }),
+  switchSavePreferredTerminal: (arg) => {
+    const terminalId = typeof arg === 'string' ? arg : (arg?.terminalId || '')
+    invalidate('switch_list_terminals')
+    return invoke('switch_save_preferred_terminal', { terminalId })
+  },
+  switchOpenTerminal: ({ terminalId = '', command = '', cwd = '' } = {}) => {
+    const activeNode = getActiveSwitchNode()
+    if (activeNode.id !== 'local') {
+      return Promise.reject(new Error(t('sw.remoteTerminalUnsupported')))
+    }
+    return invoke('switch_open_terminal', {
+      terminalId: terminalId || null,
+      command: command || null,
+      cwd: cwd || null,
+    })
+  },
   switchSkillsListRepos: () => cachedInvoke('switch_skills_list_repos', {}, 10000),
   switchSkillsSaveRepos: (repos) => {
     invalidate('switch_skills_list_repos')

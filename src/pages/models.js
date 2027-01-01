@@ -1275,9 +1275,9 @@ async function importClientConfigs(page, state) {
 
 // 添加服务商(带预设快捷选择)
 function addProvider(page, state) {
-  // 构建预设按钮 HTML
-  const presetsHtml = PROVIDER_PRESETS.filter(p => !p.hidden).map(p =>
-    `<button class="btn btn-sm btn-secondary preset-btn" data-preset="${p.key}" style="margin:0 6px 6px 0">${p.label}${p.badge ? ' <span style="font-size:9px;background:var(--accent);color:#fff;padding:1px 5px;border-radius:8px;margin-left:4px">' + p.badge + '</span>' : ''}</button>`
+  // 构建官方与通用协议预设按钮 HTML
+  const presetsHtml = PROVIDER_PRESETS.map(p =>
+    `<button class="btn btn-sm btn-secondary preset-btn" data-preset="${p.key}" style="margin:0 6px 6px 0">${p.label}</button>`
   ).join('')
 
   const overlay = document.createElement('div')
@@ -1329,19 +1329,31 @@ function addProvider(page, state) {
       const preset = PROVIDER_PRESETS.find(p => p.key === btn.dataset.preset)
       if (!preset) return
       overlay.querySelector('[data-name="key"]').value = preset.key
-      overlay.querySelector('[data-name="baseUrl"]').value = preset.baseUrl
+      const urlInput = overlay.querySelector('[data-name="baseUrl"]')
+      if (urlInput) {
+        urlInput.value = preset.baseUrl || ''
+        if (preset.placeholderUrl) urlInput.placeholder = preset.placeholderUrl
+      }
       overlay.querySelector('[data-name="api"]').value = preset.api
       // 高亮选中的预设
       overlay.querySelectorAll('.preset-btn').forEach(b => b.style.opacity = '0.5')
       btn.style.opacity = '1'
-      // 显示服务商详情(官网、描述)
+      // 显示详情说明（官方通道提示前往账户页一键接入）
       const detailEl = overlay.querySelector('#preset-detail')
       if (detailEl) {
         if (preset.desc || preset.site) {
           let html = preset.desc ? `<div style="color:var(--text-secondary);line-height:1.6">${preset.desc}</div>` : ''
-          if (preset.site) html += `<a href="${preset.site}" target="_blank" style="color:var(--accent);text-decoration:none;font-size:12px;margin-top:4px;display:inline-block">→ ${t('models.visitSite', { name: preset.label })}</a>`
+          if (preset.official) {
+            html += `<div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn btn-xs btn-primary" data-go-official-account>${t('platform.title')} →</button>${preset.site ? `<a href="${preset.site}" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-size:12px;align-self:center">→ ${t('models.visitSite', { name: preset.label })}</a>` : ''}</div>`
+          } else if (preset.site) {
+            html += `<a href="${preset.site}" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-size:12px;margin-top:4px;display:inline-block">→ ${t('models.visitSite', { name: preset.label })}</a>`
+          }
           detailEl.innerHTML = html
           detailEl.style.display = 'block'
+          detailEl.querySelector('[data-go-official-account]')?.addEventListener('click', () => {
+            overlay.remove()
+            window.location.hash = '#/account'
+          })
         } else {
           detailEl.style.display = 'none'
         }

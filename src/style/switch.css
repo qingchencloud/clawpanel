@@ -2,7 +2,9 @@
  * 设计原则：克制高对比、层级清晰、渐进式披露、零视觉噪音、亮/暗双主题精致打磨
  */
 
-.sw-page {
+/* 挂载到 document.body 的弹窗与抽屉也需要继承完整的亮/暗设计令牌 */
+:root,
+[data-theme="light"] {
   --sw-ink: #18181b;
   --sw-ink-fg: #ffffff;
   --sw-ink-hover: #27272a;
@@ -13,15 +15,9 @@
   --sw-shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 0 0 1px rgba(15, 23, 42, 0.02);
   --sw-shadow-hover: 0 6px 20px -6px rgba(15, 23, 42, 0.1), 0 2px 6px -2px rgba(15, 23, 42, 0.05);
   --sw-ease: cubic-bezier(0.16, 1, 0.3, 1);
-
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  padding-bottom: 48px;
-  max-width: 1360px;
 }
 
-[data-theme="dark"] .sw-page {
+[data-theme="dark"] {
   --sw-ink: #f4f4f5;
   --sw-ink-fg: #09090b;
   --sw-ink-hover: #e4e4e7;
@@ -29,6 +25,14 @@
   --sw-border-strong: rgba(255, 255, 255, 0.16);
   --sw-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.04);
   --sw-shadow-hover: 0 10px 28px -8px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+.sw-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-bottom: 48px;
+  max-width: 1360px;
 }
 
 /* 克制高质感按钮体系（打破满屏蓝紫按钮的视觉疲劳） */
@@ -261,8 +265,9 @@
   color: var(--text-tertiary);
 }
 
-/* 专属品牌图标徽章 */
+/* 专属品牌图标徽章（适配 29 款本地官方矢量/位图图标及亮暗双主题） */
 .sw-brand-badge,
+.sw-app-badge,
 .sw-app-icon {
   width: 36px;
   height: 36px;
@@ -277,6 +282,34 @@
   font-weight: 700;
   flex-shrink: 0;
   border: 1px solid var(--sw-border);
+  box-sizing: border-box;
+  user-select: none;
+}
+
+.sw-brand-icon {
+  display: block;
+  flex-shrink: 0;
+  transition: transform 150ms var(--sw-ease);
+}
+
+.sw-brand-icon--mono {
+  color: var(--text-primary);
+}
+
+[data-theme="dark"] .sw-brand-badge.sw-brand-icon--mono {
+  background: rgba(255, 255, 255, 0.07) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #f4f4f5 !important;
+}
+
+.sw-brand-img {
+  display: block;
+  object-fit: contain;
+  flex-shrink: 0;
+}
+
+.sw-brand-corner {
+  backdrop-filter: blur(4px);
 }
 
 /* 去表单化应用控制卡片网格 */
@@ -482,7 +515,8 @@
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 /* 精致自定义表单控件 */
@@ -576,16 +610,7 @@
 }
 
 .sw-drawer {
-  --sw-ink: #18181b;
-  --sw-ink-fg: #ffffff;
-  --sw-ink-hover: #27272a;
-  --sw-surface: var(--bg-secondary);
-  --sw-surface-subtle: var(--bg-primary);
-  --sw-border: rgba(15, 23, 42, 0.1);
-  --sw-border-strong: rgba(15, 23, 42, 0.18);
-  --sw-ease: cubic-bezier(0.16, 1, 0.3, 1);
-
-  width: min(500px, 94vw);
+  width: min(520px, 94vw);
   height: 100%;
   background: var(--sw-surface);
   border-left: 1px solid var(--sw-border);
@@ -594,14 +619,6 @@
   flex-direction: column;
   transform: translateX(28px);
   transition: transform 220ms var(--sw-ease);
-}
-
-[data-theme="dark"] .sw-drawer {
-  --sw-ink: #f4f4f5;
-  --sw-ink-fg: #09090b;
-  --sw-ink-hover: #e4e4e7;
-  --sw-border: rgba(255, 255, 255, 0.1);
-  --sw-border-strong: rgba(255, 255, 255, 0.18);
 }
 
 .sw-drawer-backdrop.is-open .sw-drawer {
@@ -825,6 +842,75 @@
 
 .sw-provider-card:hover {
   border-color: var(--sw-border-strong);
+}
+
+.sw-provider-card.is-disabled {
+  opacity: 0.66;
+  background: var(--bg-card);
+}
+
+/* 可视化 Failover 优先级链 */
+.sw-fo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sw-fo-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--sw-border);
+  background: var(--sw-surface);
+}
+
+.sw-fo-item-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sw-fo-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* 表格行可点击态与请求详情键值网格 */
+.sw-table tr.is-clickable {
+  cursor: pointer;
+}
+
+.sw-detail-kv {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sw-detail-cell {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--sw-border);
+  background: var(--sw-surface-subtle);
+}
+
+.sw-detail-label {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.sw-detail-val {
+  margin-top: 2px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  word-break: break-all;
 }
 
 .sw-provider-url {
@@ -1156,6 +1242,48 @@
   grid-column: 1 / -1;
 }
 
+.sw-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sw-grid-auto-160 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 12px;
+}
+
+.sw-grid-auto-230 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+}
+
+.sw-grid-pricing {
+  display: grid;
+  grid-template-columns: 2fr repeat(4, minmax(0, 1fr)) auto;
+  gap: 12px;
+}
+
+.sw-grid-node-add {
+  display: grid;
+  grid-template-columns: 1fr 1.6fr 1fr auto;
+  gap: 12px;
+}
+
+.sw-grid-repo {
+  display: grid;
+  grid-template-columns: 1fr 1fr 0.7fr 0.8fr auto;
+  gap: 12px;
+}
+
+.sw-grid-14-12-1 {
+  display: grid;
+  grid-template-columns: 1.4fr 1.2fr 1fr;
+  gap: 12px;
+}
+
 .sw-textarea {
   width: 100%;
   min-height: 88px;
@@ -1186,7 +1314,13 @@
   .sw-app-grid,
   .sw-provider-grid,
   .sw-form-grid,
-  .sw-proto-grid {
+  .sw-proto-grid,
+  .sw-grid-3,
+  .sw-grid-pricing,
+  .sw-grid-node-add,
+  .sw-grid-repo,
+  .sw-grid-14-12-1,
+  .sw-detail-kv {
     grid-template-columns: 1fr;
   }
 }

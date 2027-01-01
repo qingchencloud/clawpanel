@@ -2,10 +2,10 @@
  * 流量观测、消费趋势分析、AI 排障与跨工具历史会话中心（#/activity）
  *
  * 2 大核心标签页：
- * 1. 流量观测与花费：4 格 KPI（支持 USD/CNY 自动换算）+ 纯 SVG 14 天趋势图 + 按工具/线路花费分布 + CSV/JSON 导出 + 实时请求表（一键 AI 排障）
- * 2. 跨工具历史会话：统一只读浏览 Claude Code / Codex / ChatGPT / Gemini CLI 真实会话、全文搜索、消息预览、一键复制 Resume 命令与安全清理
+ * 1. 流量观测与花费：4 格 KPI（含缓存 Token 统计与 USD/CNY 自动换算）+ 纯 SVG 14 天趋势图 + 点击任意请求查看完整详情弹窗 + 一键 AI 排障
+ * 2. 跨工具历史会话：统一只读浏览 Claude Code / Codex / Gemini / OpenCode / Hermes / Pi / Qwen / Kimi 会话、真实 cwd 一键 Resume 与安全清理
  */
-import { api } from '../lib/tauri-api.js'
+import { api, getActiveSwitchNode, setActiveSwitchNode } from '../lib/tauri-api.js'
 import { navigate } from '../router.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
@@ -24,7 +24,7 @@ function esc(s) {
 function shortTime(iso) {
   if (!iso) return '—'
   try {
-    return new Date(iso).toLocaleTimeString('zh-CN', { hour12: false })
+    return new Date(iso).toLocaleTimeString(undefined, { hour12: false })
   } catch {
     return String(iso).slice(11, 19)
   }
@@ -39,7 +39,7 @@ function formatMoney(usd, currency = 'USD', cnyRate = 7.25) {
 /** 零依赖轻量纯 SVG 柱状趋势图 */
 function renderDailySvgChart(daily, currency, cnyRate) {
   if (!daily.length) {
-    return '<div style="padding:18px;text-align:center;font-size:12.5px;color:var(--text-tertiary)">近 14 天暂无本地路由流量数据，使用「本地路由」模式发起请求后将自动绘制消费与请求趋势。</div>'
+    return `<div style="padding:18px;text-align:center;font-size:12.5px;color:var(--text-tertiary)">${esc(t('sw.actChartEmpty'))}</div>`
   }
   const maxReq = Math.max(1, ...daily.map(d => d.requests || 0))
   const w = 680
@@ -57,7 +57,7 @@ function renderDailySvgChart(daily, currency, cnyRate) {
     const x = padX + i * step + (step - barW) / 2
     const y = padTop + plotH - bh
     const label = String(d.day || '').slice(5)
-    const tip = `${d.day}: ${d.requests} 次请求 · ${formatMoney(d.costUsd, currency, cnyRate)}`
+    const tip = `${d.day}: ${d.requests} · ${formatMoney(d.costUsd, currency, cnyRate)}`
     return `
       <g>
         <title>${esc(tip)}</title>
@@ -85,6 +85,119 @@ function downloadText(filename, content, mime) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
+function openTrafficDetailModal(item, providers, currency, cnyRate, onDiagnose) {
+  const old = document.getElementById('sw-act-detail-overlay')
+  if (old) old.remove()
+
+  const failed = item.statusCode >= 400 || item.statusCode === 0
+  const prov = providers.find(p => p.id === item.providerId)
+  const mult = Number.isFinite(Number(item.costMultiplier))
+    ? Number(item.costMultiplier)
+    : (Number.isFinite(Number(prov?.costMultiplier)) ? Number(prov.costMultiplier) : 1.0)
+  const protoText = item.inboundProto === item.upstreamProto
+    ? item.inboundProto
+    : `${item.inboundProto} → ${item.upstreamProto}`
+
+  const overlay = document.createElement('div')
+  overlay.id = 'sw-act-detail-overlay'
+  overlay.className = 'modal-overlay'
+  overlay.setAttribute('role', 'dialog')
+  overlay.setAttribute('aria-modal', 'true')
+  overlay.innerHTML = `
+    <div class="modal" style="max-width:640px;width:min(640px,calc(100vw - 32px))" tabindex="-1">
+      <div class="modal-title" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
+        <span>${esc(t('sw.actDetailModalTitle'))}</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="act-detail-close" aria-label="${esc(t('common.close'))}">✕</button>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+        <div class="sw-detail-kv">
+          <div class="sw-detail-cell">
+            <div class="sw-detail-label">${esc(t('sw.actFieldTime'))}</div>
+            <div class="sw-detail-val sw-mono">${esc(String(item.createdAt || '—').replace('T', ' ').slice(0, 23))}</div>
+          </div>
+          <div class="sw-detail-cell">
+            <div class="sw-detail-label">${esc(t('sw.actFieldStatus'))}</div>
+            <div class="sw-detail-val">
+              <span class="sw-pill ${failed ? 'is-err' : 'is-ok'} sw-mono">${item.statusCode || 'ERR'}</span>
+              ${item.isFailover ? '<span class="sw-pill is-warn" style="margin-left:4px">Failover</span>' : ''}
+              ${item.isOfficialFallback ? `<span class="sw-pill is-router" style="margin-left:4px">${esc(t('sw.providerOfficialName'))}</span>` : ''}
+            </div>
+          </div>
+          <div class="sw-detail-cell">
+            <div class="sw-detail-label">${esc(t('sw.colApp'))} / ${esc(t('sw.colProvider'))}</div>
+            <div class="sw-detail-val">${esc(item.appId)} · ${esc(item.providerName || item.providerId)}</div>
+          </div>
+          <div class="sw-detail-cell">
+            <div class="sw-detail-label">${esc(t('sw.colModel'))}</div>
+            <div class="sw-detail-val sw-mono">${esc(item.modelId || '—')}</div>
+          </div>
+          <div class="sw-detail-cell">
+            <div class="sw-detail-label">${esc(t('sw.colProto'))}</div>
+            <div class="sw-detail-val sw-mono">${esc(protoText || '—')}</div>
+          </div>
+          <div class="sw-detail-cell">
+            <div class="sw-detail-label">${esc(t('sw.actFieldLatency'))}</div>
+            <div class="sw-detail-val sw-mono">${item.ttfbMs || 0}ms / ${item.totalMs || 0}ms</div>
+          </div>
+          <div class="sw-detail-cell">
+            <div class="sw-detail-label">${esc(t('sw.actFieldTokens'))}</div>
+            <div class="sw-detail-val sw-mono">${(item.inputTokens || 0).toLocaleString()} / ${(item.outputTokens || 0).toLocaleString()}</div>
+          </div>
+          <div class="sw-detail-cell">
+            <div class="sw-detail-label">${esc(t('sw.actFieldCache'))}</div>
+            <div class="sw-detail-val sw-mono">${(item.cacheReadTokens || 0).toLocaleString()} / ${(item.cacheWriteTokens || 0).toLocaleString()}</div>
+          </div>
+          <div class="sw-detail-cell">
+            <div class="sw-detail-label">${esc(t('sw.actFieldMultiplier'))}</div>
+            <div class="sw-detail-val sw-mono">${mult}x</div>
+          </div>
+          <div class="sw-detail-cell">
+            <div class="sw-detail-label">${esc(t('sw.actFieldCost'))} (${esc(currency)})</div>
+            <div class="sw-detail-val sw-mono">${esc(formatMoney(item.estimatedCostUsd, currency, cnyRate))}</div>
+          </div>
+        </div>
+
+        ${item.errorCode ? `
+          <div class="sw-detail-cell">
+            <div class="sw-detail-label">${esc(t('sw.actFieldErrorCode'))}</div>
+            <div class="sw-detail-val sw-mono" style="color:var(--error)">${esc(item.errorCode)}</div>
+          </div>
+        ` : ''}
+
+        <div class="sw-detail-cell">
+          <div class="sw-detail-label">${esc(t('sw.actFieldErrorSummary'))}</div>
+          <pre class="sw-diff-pre" style="margin-top:6px;max-height:180px;border-radius:6px;white-space:pre-wrap;word-break:break-word">${esc(item.errorSummary || t('sw.actNoError'))}</pre>
+        </div>
+      </div>
+      <div class="modal-actions" style="margin-top:16px">
+        <button type="button" class="btn btn-secondary btn-sm" id="act-detail-close-2">${esc(t('common.close'))}</button>
+        ${failed ? `<button type="button" class="btn btn-primary btn-sm" id="act-detail-diagnose">${esc(t('sw.aiDiagnose'))}</button>` : ''}
+      </div>
+    </div>
+  `
+
+  const onKeyDown = e => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      close()
+    }
+  }
+  const close = () => {
+    document.removeEventListener('keydown', onKeyDown)
+    overlay.remove()
+  }
+
+  document.addEventListener('keydown', onKeyDown)
+  document.body.appendChild(overlay)
+  overlay.querySelector('#act-detail-close')?.addEventListener('click', close)
+  overlay.querySelector('#act-detail-close-2')?.addEventListener('click', close)
+  overlay.addEventListener('click', e => { if (e.target === overlay) close() })
+  overlay.querySelector('#act-detail-diagnose')?.addEventListener('click', () => {
+    close()
+    onDiagnose(item)
+  })
+}
+
 export async function render() {
   const page = document.createElement('div')
   page.className = 'page sw-page'
@@ -94,10 +207,10 @@ export async function render() {
     appId: '',
     statusFilter: '',
     apps: [],
+    providers: [],
     items: [],
     today: {},
     analytics: { days: 14, daily: [], byApp: [], byProvider: [], currency: 'USD', cnyRate: 7.25 },
-    // 会话中心
     sessApp: '',
     sessQuery: '',
     sessions: [],
@@ -113,8 +226,8 @@ export async function render() {
         <p class="page-desc">${esc(t('sw.activityDesc'))}</p>
       </div>
       <div class="sw-tabs" role="tablist">
-        <button type="button" class="sw-tab is-active" data-act-tab="traffic">流量与花费分析</button>
-        <button type="button" class="sw-tab" data-act-tab="sessions">跨工具历史会话</button>
+        <button type="button" class="sw-tab is-active" data-act-tab="traffic">${esc(t('sw.actTabTraffic'))}</button>
+        <button type="button" class="sw-tab" data-act-tab="sessions">${esc(t('sw.actTabSessions'))}</button>
       </div>
     </div>
     <div id="sw-act-root">
@@ -129,7 +242,7 @@ export async function render() {
 
 async function loadTraffic(page, state) {
   try {
-    const [res, analyticsRes, appsRes] = await Promise.all([
+    const [res, analyticsRes, appsRes, provRes] = await Promise.all([
       api.switchTrafficQuery({
         appId: state.appId || null,
         statusFilter: state.statusFilter || null,
@@ -137,9 +250,13 @@ async function loadTraffic(page, state) {
       }),
       api.switchTrafficAnalytics(14).catch(() => null),
       state.apps.length ? Promise.resolve({ apps: state.apps }) : api.switchAppsStatus().catch(() => ({ apps: [] })),
+      state.providers.length ? Promise.resolve({ providers: state.providers }) : api.switchProvidersList().catch(() => ({ providers: [] })),
     ])
     if (!state.apps.length && Array.isArray(appsRes?.apps) && appsRes.apps.length) {
       state.apps = appsRes.apps.filter(a => a.capabilities?.provider !== false)
+    }
+    if (!state.providers.length && Array.isArray(provRes?.providers)) {
+      state.providers = provRes.providers
     }
     state.items = Array.isArray(res?.items) ? res.items : []
     state.today = res?.today || {}
@@ -147,7 +264,17 @@ async function loadTraffic(page, state) {
     renderBody(page, state)
   } catch (err) {
     const root = page.querySelector('#sw-act-root')
-    if (root) root.innerHTML = `<div class="sw-empty">${esc(err?.message || String(err))}</div>`
+    const activeNode = getActiveSwitchNode()
+    if (root) {
+      root.innerHTML = `
+        <div class="sw-empty">
+          <div>${esc(activeNode.id !== 'local'
+            ? t('sw.remoteNodeLoadFailed', { error: err?.message || String(err) })
+            : (err?.message || String(err)))}</div>
+          ${activeNode.id !== 'local' ? `<div style="margin-top:12px"><button type="button" class="btn btn-primary btn-sm" id="btn-node-back-local">${esc(t('sw.backToLocal'))}</button></div>` : ''}
+        </div>
+      `
+    }
   }
 }
 
@@ -175,6 +302,8 @@ function renderTrafficTab(state) {
   const cur = an.currency || 'USD'
   const rate = an.cnyRate || 7.25
   const totalTok = (td.inputTokens || 0) + (td.outputTokens || 0)
+  const cacheRead = td.cacheReadTokens || 0
+  const cacheWrite = td.cacheWriteTokens || 0
 
   return `
     <div style="display:flex;flex-direction:column;gap:14px">
@@ -192,7 +321,7 @@ function renderTrafficTab(state) {
           </select>
         </div>
         <div class="sw-head-actions">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-act-export-csv">导出 CSV</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-act-export-csv">${esc(t('sw.actExportCsv'))}</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-act-refresh">${esc(t('common.refresh'))}</button>
         </div>
       </div>
@@ -211,24 +340,24 @@ function renderTrafficTab(state) {
         <div class="sw-kpi-card">
           <div class="sw-kpi-label">${esc(t('sw.kpiAvgTtfb'))}</div>
           <div class="sw-kpi-value">${td.avgTtfbMs || 0} ms</div>
-          <div class="sw-kpi-sub">首字节响应均值</div>
+          <div class="sw-kpi-sub">${esc(t('sw.actAvgTtfbSub'))}</div>
         </div>
         <div class="sw-kpi-card">
           <div class="sw-kpi-label">${esc(t('sw.kpiCost'))} (${esc(cur)})</div>
           <div class="sw-kpi-value">${esc(formatMoney(td.estimatedCostUsd, cur, rate))}</div>
-          <div class="sw-kpi-sub sw-mono">${totalTok.toLocaleString()} tokens</div>
+          <div class="sw-kpi-sub sw-mono">${totalTok.toLocaleString()} tok${(cacheRead || cacheWrite) ? ` · ${esc(t('sw.actCacheSub', { read: cacheRead.toLocaleString(), write: cacheWrite.toLocaleString() }))}` : ''}</div>
         </div>
       </div>
 
       <div class="sw-panel">
         <div class="sw-panel-head">
-          <span class="sw-panel-title">近 14 天请求与花费趋势</span>
-          <span class="sw-pill sw-mono">${(an.byApp || []).length} 工具 · ${(an.byProvider || []).length} 渠道</span>
+          <span class="sw-panel-title">${esc(t('sw.actChartTitle'))}</span>
+          <span class="sw-pill sw-mono">${esc(t('sw.actChartMeta', { apps: (an.byApp || []).length, providers: (an.byProvider || []).length }))}</span>
         </div>
         ${renderDailySvgChart(an.daily || [], cur, rate)}
         ${(an.byApp || []).length ? `
           <div class="sw-chip-row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border-secondary)">
-            ${an.byApp.map(a => `<span class="sw-pill sw-mono">${esc(a.appId)}: ${a.requests} 次 · ${esc(formatMoney(a.costUsd, cur, rate))}</span>`).join('')}
+            ${an.byApp.map(a => `<span class="sw-pill sw-mono">${esc(a.appId)}: ${a.requests} · ${esc(formatMoney(a.costUsd, cur, rate))}</span>`).join('')}
           </div>
         ` : ''}
       </div>
@@ -253,15 +382,17 @@ function renderTrafficTab(state) {
               <tbody>
                 ${state.items.map((item, idx) => {
                   const failed = item.statusCode >= 400 || item.statusCode === 0
+                  const itemTokens = (item.inputTokens || 0) + (item.outputTokens || 0)
+                  const itemCache = (item.cacheReadTokens || 0) + (item.cacheWriteTokens || 0)
                   return `
-                    <tr>
+                    <tr class="is-clickable" data-log-detail-idx="${idx}">
                       <td class="sw-mono">${esc(shortTime(item.createdAt))}</td>
                       <td><span class="sw-pill">${esc(item.appId)}</span></td>
                       <td>
                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                           <span>${esc(item.providerName || item.providerId)}</span>
                           ${item.isFailover ? '<span class="sw-pill is-warn">Failover</span>' : ''}
-                          ${item.isOfficialFallback ? '<span class="sw-pill is-router">官方兜底</span>' : ''}
+                          ${item.isOfficialFallback ? `<span class="sw-pill is-router">${esc(t('sw.providerOfficialName'))}</span>` : ''}
                         </div>
                       </td>
                       <td class="sw-mono">${esc(item.modelId || '—')}</td>
@@ -272,9 +403,14 @@ function renderTrafficTab(state) {
                         <span class="sw-pill ${failed ? 'is-err' : 'is-ok'} sw-mono">${item.statusCode || 'ERR'}</span>
                       </td>
                       <td class="sw-mono">${item.ttfbMs}ms / ${item.totalMs}ms</td>
-                      <td class="sw-mono">${(item.inputTokens || 0) + (item.outputTokens || 0)} · ${esc(formatMoney(item.estimatedCostUsd, cur, rate))}</td>
+                      <td class="sw-mono" title="${itemCache ? `Cache R:${item.cacheReadTokens || 0} W:${item.cacheWriteTokens || 0}` : ''}">
+                        ${itemTokens}${itemCache ? ` (+${itemCache}c)` : ''} · ${esc(formatMoney(item.estimatedCostUsd, cur, rate))}
+                      </td>
                       <td>
-                        ${failed ? `<button type="button" class="btn btn-secondary btn-sm" data-diagnose-idx="${idx}">${esc(t('sw.aiDiagnose'))}</button>` : '—'}
+                        <div style="display:flex;gap:4px;flex-wrap:wrap">
+                          <button type="button" class="btn btn-ghost btn-sm" data-log-detail-idx="${idx}">${esc(t('sw.actDetailBtn'))}</button>
+                          ${failed ? `<button type="button" class="btn btn-secondary btn-sm" data-diagnose-idx="${idx}">${esc(t('sw.aiDiagnose'))}</button>` : ''}
+                        </div>
                       </td>
                     </tr>
                   `
@@ -289,17 +425,23 @@ function renderTrafficTab(state) {
 }
 
 function renderSessionsTab(state) {
+  const isRemoteNode = getActiveSwitchNode().id !== 'local'
   return `
     <div style="display:flex;flex-direction:column;gap:14px">
       <div class="sw-panel" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
         <div class="sw-head-actions">
           <select class="sw-select" id="sess-app-filter" style="width:170px">
-            <option value="">全部 CLI 会话</option>
+            <option value="">${esc(t('sw.sessAllCli'))}</option>
             <option value="claude-code" ${state.sessApp === 'claude-code' ? 'selected' : ''}>Claude Code</option>
             <option value="codex" ${state.sessApp === 'codex' ? 'selected' : ''}>Codex / ChatGPT</option>
             <option value="gemini-cli" ${state.sessApp === 'gemini-cli' ? 'selected' : ''}>Gemini CLI</option>
+            <option value="opencode" ${state.sessApp === 'opencode' ? 'selected' : ''}>OpenCode</option>
+            <option value="hermes" ${state.sessApp === 'hermes' ? 'selected' : ''}>Hermes Agent</option>
+            <option value="pi" ${state.sessApp === 'pi' ? 'selected' : ''}>Pi</option>
+            <option value="qwen-code" ${state.sessApp === 'qwen-code' ? 'selected' : ''}>Qwen Code</option>
+            <option value="kimi-code" ${state.sessApp === 'kimi-code' ? 'selected' : ''}>Kimi Code</option>
           </select>
-          <input class="sw-input" id="sess-search" style="width:240px" value="${esc(state.sessQuery)}" placeholder="搜索会话标题、项目或 ID…">
+          <input class="sw-input" id="sess-search" style="width:240px" value="${esc(state.sessQuery)}" placeholder="${esc(t('sw.sessSearchPh'))}">
         </div>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-sess-refresh">${esc(t('common.refresh'))}</button>
       </div>
@@ -308,7 +450,7 @@ function renderSessionsTab(state) {
         state.sessions.length ? `
           <div class="sw-prompt-layout">
             <div class="sw-panel" style="display:flex;flex-direction:column;gap:8px;padding:12px;max-height:560px;overflow:auto">
-              <div class="sw-section-title">发现 ${state.sessions.length} 条本地会话</div>
+              <div class="sw-section-title">${esc(t('sw.sessFoundCount', { count: state.sessions.length }))}</div>
               ${state.sessions.map((s, idx) => `
                 <button type="button" class="sw-preset-item ${state.selectedSession?.filePath === s.filePath ? 'is-active' : ''}" data-sess-idx="${idx}" style="width:100%;min-width:0;flex-shrink:0;text-align:left">
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0">
@@ -316,7 +458,7 @@ function renderSessionsTab(state) {
                     <span class="sw-mono" style="font-size:10.5px;color:var(--text-tertiary);flex-shrink:0">${esc(String(s.updatedAt || '').slice(0, 10))}</span>
                   </div>
                   <strong class="sw-clamp-2" style="font-size:12.5px;margin-top:2px;overflow-wrap:anywhere;word-break:break-word">${esc(s.title)}</strong>
-                  <span class="sw-mono" style="font-size:11px;color:var(--text-tertiary);display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.project || s.id)} · ${s.messageCount} 条</span>
+                  <span class="sw-mono" style="font-size:11px;color:var(--text-tertiary);display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.project || s.id)} · ${esc(t('sw.sessMsgCount', { count: s.messageCount }))}</span>
                 </button>
               `).join('')}
             </div>
@@ -326,12 +468,13 @@ function renderSessionsTab(state) {
                 <div class="sw-panel-head" style="margin-bottom:0">
                   <div style="min-width:0;flex:1">
                     <strong style="font-size:14px;overflow-wrap:anywhere;word-break:break-word">${esc(state.selectedSession.title)}</strong>
+                    ${state.selectedSession.cwd ? `<div class="sw-mono" style="font-size:11px;color:var(--text-secondary);margin-top:2px;word-break:break-all">${esc(state.selectedSession.cwd)}</div>` : ''}
                     <div class="sw-mono" style="font-size:11.5px;color:var(--text-tertiary);margin-top:3px;word-break:break-all">${esc(state.selectedSession.resumeCmd)}</div>
                   </div>
                   <div class="sw-head-actions">
-                    <button type="button" class="btn btn-primary btn-sm" id="btn-sess-resume-term">在终端 Resume</button>
-                    <button type="button" class="btn btn-secondary btn-sm" id="btn-sess-copy">复制 Resume 命令</button>
-                    <button type="button" class="btn btn-ghost btn-sm" style="color:var(--error)" id="btn-sess-delete">清理此会话</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-sess-resume-term" ${isRemoteNode ? 'disabled' : ''} title="${esc(isRemoteNode ? t('sw.remoteTerminalUnsupported') : '')}">${esc(t('sw.sessResumeTerm'))}</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-sess-copy">${esc(t('sw.sessCopyCmd'))}</button>
+                    <button type="button" class="btn btn-ghost btn-sm" style="color:var(--error)" id="btn-sess-delete">${esc(t('sw.sessDeleteBtn'))}</button>
                   </div>
                 </div>
                 <div style="display:flex;flex-direction:column;gap:8px;max-height:460px;overflow:auto;padding-top:8px;border-top:1px solid var(--border-secondary)">
@@ -340,12 +483,12 @@ function renderSessionsTab(state) {
                       <div class="sw-mono" style="font-size:11px;font-weight:600;color:${m.role === 'user' ? 'var(--accent)' : 'var(--success)'};margin-bottom:4px">${esc(m.role)}</div>
                       <div style="font-size:12.5px;white-space:pre-wrap;word-break:break-word;line-height:1.55">${esc(m.text)}</div>
                     </div>
-                  `).join('') || '<div class="sw-empty">暂无可预览的文本消息</div>'}
+                  `).join('') || `<div class="sw-empty">${esc(t('sw.sessNoMessages'))}</div>`}
                 </div>
-              ` : '<div class="sw-empty">点击左侧任意历史会话查看对话摘要与一键 Resume 命令。</div>'}
+              ` : `<div class="sw-empty">${esc(t('sw.sessSelectHint'))}</div>`}
             </div>
           </div>
-        ` : '<div class="sw-empty">未扫描到 Claude Code / Codex / Gemini CLI 的本地历史会话。</div>'
+        ` : `<div class="sw-empty">${esc(t('sw.sessEmpty'))}</div>`
       )}
     </div>
   `
@@ -358,6 +501,17 @@ function renderBody(page, state) {
   const root = page.querySelector('#sw-act-root')
   if (!root) return
   root.innerHTML = state.tab === 'sessions' ? renderSessionsTab(state) : renderTrafficTab(state)
+}
+
+function triggerDiagnose(item) {
+  const enhanced = enhanceModelCallError(item.errorSummary || item.errorCode || `HTTP ${item.statusCode}`)
+  openAIDrawerWithError({
+    scene: 'switch-router-traffic',
+    title: t('sw.diagnoseFailTitle', { app: item.appId, status: item.statusCode || 'ERR' }),
+    hint: `${item.appId} / ${item.providerName || item.providerId} / ${item.modelId} (${item.inboundProto}→${item.upstreamProto})`,
+    error: enhanced,
+  })
+  navigate('/assistant')
 }
 
 function bindEvents(page, state) {
@@ -379,6 +533,13 @@ function bindEvents(page, state) {
   })
 
   page.addEventListener('click', async e => {
+    if (e.target.closest('#btn-node-back-local')) {
+      setActiveSwitchNode('local')
+      toast(t('sw.switchedBackLocal'), 'success')
+      await loadTraffic(page, state)
+      return
+    }
+
     const tabBtn = e.target.closest('[data-act-tab]')
     if (tabBtn) {
       state.tab = tabBtn.dataset.actTab
@@ -393,29 +554,31 @@ function bindEvents(page, state) {
     if (e.target.closest('#btn-sess-refresh')) { loadSessions(page, state); return }
 
     if (e.target.closest('#btn-act-export-csv')) {
-      const header = 'time,app,provider,model,inbound,upstream,status,ttfb_ms,total_ms,input_tokens,output_tokens,cost_usd'
+      const header = 'time,app,provider,model,inbound,upstream,status,ttfb_ms,total_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_usd'
       const rows = state.items.map(i => [
         i.createdAt, i.appId, i.providerName || i.providerId, i.modelId,
         i.inboundProto, i.upstreamProto, i.statusCode, i.ttfbMs, i.totalMs,
-        i.inputTokens, i.outputTokens, i.estimatedCostUsd,
+        i.inputTokens, i.outputTokens, i.cacheReadTokens || 0, i.cacheWriteTokens || 0, i.estimatedCostUsd,
       ].map(v => JSON.stringify(v ?? '')).join(','))
       downloadText(`clawpanel-traffic-${new Date().toISOString().slice(0, 10)}.csv`, [header, ...rows].join('\n'), 'text/csv;charset=utf-8')
-      toast('已导出 CSV 流量报表', 'success')
+      toast(t('sw.actCsvExported'), 'success')
       return
     }
 
     const diagBtn = e.target.closest('[data-diagnose-idx]')
     if (diagBtn) {
       const item = state.items[Number(diagBtn.dataset.diagnoseIdx)]
-      if (!item) return
-      const enhanced = enhanceModelCallError(item.errorSummary || item.errorCode || `HTTP ${item.statusCode}`)
-      openAIDrawerWithError({
-        scene: 'switch-router-traffic',
-        title: `本地路由请求失败 · ${item.appId} (${item.statusCode || 'ERR'})`,
-        hint: `工具=${item.appId} 渠道=${item.providerName || item.providerId} 模型=${item.modelId} 协议=${item.inboundProto}→${item.upstreamProto}`,
-        error: enhanced,
-      })
-      navigate('/assistant')
+      if (item) triggerDiagnose(item)
+      return
+    }
+
+    const detailTarget = e.target.closest('[data-log-detail-idx]')
+    if (detailTarget) {
+      const item = state.items[Number(detailTarget.dataset.logDetailIdx)]
+      if (item) {
+        const an = state.analytics || {}
+        openTrafficDetailModal(item, state.providers, an.currency || 'USD', an.cnyRate || 7.25, triggerDiagnose)
+      }
       return
     }
 
@@ -440,9 +603,9 @@ function bindEvents(page, state) {
       try {
         const res = await api.switchOpenTerminal({
           command: state.selectedSession.resumeCmd,
-          cwd: state.selectedSession.project || '',
+          cwd: state.selectedSession.cwd || '',
         })
-        toast(`已在终端 (${res?.terminal || '默认'}) 启动恢复会话`, 'success')
+        toast(t('sw.sessResumed', { terminal: res?.terminal || 'default' }), 'success')
       } catch (err) {
         toast(err?.message || String(err), 'error')
       }
@@ -451,18 +614,18 @@ function bindEvents(page, state) {
 
     if (e.target.closest('#btn-sess-copy') && state.selectedSession) {
       await navigator.clipboard?.writeText(state.selectedSession.resumeCmd).catch(() => {})
-      toast(`已复制：${state.selectedSession.resumeCmd}`, 'success')
+      toast(t('sw.sessCopied', { cmd: state.selectedSession.resumeCmd }), 'success')
       return
     }
 
     if (e.target.closest('#btn-sess-delete') && state.selectedSession) {
-      const ok = await showConfirm(`确定清理本地会话文件？\n${state.selectedSession.filePath}`)
+      const ok = await showConfirm(t('sw.sessDeleteConfirm', { path: state.selectedSession.filePath }))
       if (!ok) return
       try {
         await api.switchSessionsDelete(state.selectedSession.filePath)
         state.selectedSession = null
         state.selectedMessages = []
-        toast('会话已安全清理', 'success')
+        toast(t('sw.sessDeleted'), 'success')
         await loadSessions(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')

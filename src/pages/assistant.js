@@ -4121,7 +4121,7 @@ function showSettings() {
           <div class="form-group" style="margin-bottom:8px">
             <label class="form-label">${t('assistant.quickSelect')}</label>
             <div id="ast-provider-presets" style="display:flex;flex-wrap:wrap;gap:6px">
-              ${PROVIDER_PRESETS.filter(p => !p.hidden).map(p => `<button class="btn btn-sm btn-secondary ast-preset-btn" data-key="${p.key}" data-url="${escHtml(p.baseUrl)}" data-api="${p.api}" style="font-size:12px;padding:3px 10px">${p.label}${p.badge ? ' <span style="font-size:9px;background:var(--accent);color:#fff;padding:1px 4px;border-radius:6px;margin-left:3px">' + p.badge + '</span>' : ''}</button>`).join('')}
+              ${PROVIDER_PRESETS.map(p => `<button class="btn btn-sm btn-secondary ast-preset-btn" data-key="${p.key}" data-url="${escHtml(p.baseUrl || '')}" data-api="${p.api}" style="font-size:12px;padding:3px 10px">${p.label}</button>`).join('')}
             </div>
             <div id="ast-preset-detail" style="display:none;margin-top:6px;padding:8px 12px;background:var(--bg-tertiary);border-radius:var(--radius-md);font-size:12px"></div>
           </div>
@@ -4471,16 +4471,11 @@ function showSettings() {
       last?.select()
     }, 30)
   }
-  // 渲染厂商预设按钮，默认展示常用厂商
-  const TOP_PRESETS = ['openai', 'anthropic', 'deepseek', 'google', 'ollama']
-  let showAllPresets = false
+  // 渲染通用协议预设快捷添加按钮（无第三方推广预设）
   const renderPresetButtons = () => {
-    const shown = showAllPresets
-      ? PROVIDER_PRESETS.filter(p => !p.hidden)
-      : PROVIDER_PRESETS.filter(p => TOP_PRESETS.includes(p.key))
+    const shown = PROVIDER_PRESETS.filter(p => !p.official)
     const presetBtnHtml = shown.map(p => `
       <button type="button" class="btn btn-xs btn-secondary ast-fb-preset-btn" data-preset-key="${p.key}" style="padding:4px 10px;font-size:11px;gap:4px">
-        ${p.badge ? `<span style="color:var(--warning);font-size:9px;margin-right:2px">★</span>` : ''}
         ${escHtml(p.label)}
       </button>
     `).join('')
@@ -4491,7 +4486,6 @@ function showSettings() {
       <button type="button" class="btn btn-xs btn-ghost" id="ast-fb-custom" style="padding:4px 10px;font-size:11px;border:1px dashed var(--border-primary);color:var(--text-secondary)">
         ${icon('plus', 11)} ${t('assistant.fallbackAddCustom')}
       </button>
-      ${!showAllPresets ? `<button type="button" class="btn btn-xs btn-ghost" id="ast-fb-more" style="padding:4px 10px;font-size:11px;color:var(--text-tertiary)">${t('assistant.fallbackMoreProviders')}</button>` : ''}
     `
     fallbackPresetsEl.innerHTML = presetBtnHtml + extraBtnHtml
 
@@ -4520,11 +4514,6 @@ function showSettings() {
         last?.focus()
       }, 30)
     }
-    // 更多服务商（展开全部）
-    fallbackPresetsEl.querySelector('#ast-fb-more')?.addEventListener('click', () => {
-      showAllPresets = true
-      renderPresetButtons()
-    })
   }
   // 主模型表单任一字段变更时，同步主模型只读行
   ;['#ast-baseurl', '#ast-model', '#ast-apikey', '#ast-apitype'].forEach(sel => {
@@ -4558,7 +4547,9 @@ function showSettings() {
   const apiKeyInput = overlay.querySelector('#ast-apikey')
   overlay.querySelectorAll('.ast-preset-btn').forEach(btn => {
     btn.onclick = () => {
-      baseUrlInput.value = btn.dataset.url
+      const preset = PROVIDER_PRESETS.find(p => p.key === btn.dataset.key)
+      baseUrlInput.value = btn.dataset.url || ''
+      if (preset?.placeholderUrl) baseUrlInput.placeholder = preset.placeholderUrl
       apiTypeSelect.value = btn.dataset.api
       apiTypeSelect.dispatchEvent(new Event('change'))
       // 切换服务商时清空模型和下拉列表，让用户重新选择或拉取
@@ -4569,12 +4560,11 @@ function showSettings() {
       // 高亮选中
       overlay.querySelectorAll('.ast-preset-btn').forEach(b => b.style.opacity = '0.5')
       btn.style.opacity = '1'
-      // 显示服务商详情
-      const preset = PROVIDER_PRESETS.find(p => p.key === btn.dataset.key)
+      // 显示详情说明
       const detailEl = overlay.querySelector('#ast-preset-detail')
       if (detailEl && preset && (preset.desc || preset.site)) {
         let html = preset.desc ? `<div style="color:var(--text-secondary);line-height:1.5">${preset.desc}</div>` : ''
-        if (preset.site) html += `<a href="${preset.site}" target="_blank" style="color:var(--accent);text-decoration:none;font-size:11px;margin-top:3px;display:inline-block">→ ${t('assistant.visitSite', { name: preset.label })}</a>`
+        if (preset.site) html += `<a href="${preset.site}" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-size:11px;margin-top:3px;display:inline-block">→ ${t('assistant.visitSite', { name: preset.label })}</a>`
         detailEl.innerHTML = html
         detailEl.style.display = 'block'
       } else if (detailEl) {

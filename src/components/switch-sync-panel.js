@@ -1,6 +1,7 @@
 /**
- * M4 云同步、AES-256-GCM 加密整包备份与远程 Headless 节点切换面板
+ * M4 云同步、AES-256-GCM 加密整包备份、首选终端持久化与远程 Headless 节点切换面板
  * 挂载至 `src/pages/settings.js`，支持桌面端与 Web 端统一多机管控。
+ * （全局出站代理统一在 settings.js 顶部网络代理区配置并双向同步至 switch.db，此处不再重复展示代理表单）
  */
 import {
   api,
@@ -13,6 +14,7 @@ import {
 import { toast } from './toast.js'
 import { showConfirm } from './modal.js'
 import { showDeeplinkImportModal } from './deeplink-import-modal.js'
+import { t } from '../lib/i18n.js'
 
 function esc(s) {
   return String(s ?? '')
@@ -34,20 +36,35 @@ function downloadJsonFile(filename, text) {
 
 export async function mountSwitchSyncPanel(container) {
   if (!container) return
-  let webdav = { url: '', username: '', passwordSaved: false, passwordMask: '', remotePath: 'clawpanel-switch-bundle.json', encryptPassphraseSaved: false, lastSyncAt: '' }
-  let proxyCfg = { enabled: false, url: '', noProxy: 'localhost,127.0.0.1,::1' }
+  let webdav = {
+    url: '',
+    username: '',
+    passwordSaved: false,
+    passwordMask: '',
+    remotePath: 'clawpanel-switch-bundle.json',
+    encryptPassphraseSaved: false,
+    lastSyncAt: '',
+  }
   let termInfo = { terminals: [], preferred: '' }
+  let testingWebdav = false
 
   const refresh = async () => {
-    const [wdRes, pxRes, tmRes] = await Promise.all([
+    const [wdRes, tmRes] = await Promise.all([
       api.switchWebdavConfigGet().catch(() => null),
-      api.switchGetOutboundProxy().catch(() => null),
       api.switchListTerminals().catch(() => null),
     ])
     if (wdRes) webdav = wdRes
-    if (pxRes) proxyCfg = pxRes
     if (tmRes) termInfo = tmRes
     renderInner()
+  }
+
+  const persistPreferredTerminal = async terminalId => {
+    if (!terminalId) return
+    const res = await api.switchSavePreferredTerminal({ terminalId })
+    if (res?.terminals) termInfo = res
+    else termInfo.preferred = terminalId
+    const termName = termInfo.terminals?.find(x => x.id === terminalId)?.name || terminalId
+    toast(t('sw.termSaved', { name: termName }), 'success')
   }
 
   const renderInner = () => {
@@ -59,31 +76,21 @@ export async function mountSwitchSyncPanel(container) {
         <div class="sw-panel">
           <div class="sw-panel-head">
             <div>
-              <span class="sw-panel-title">全局出站代理与默认终端（路由 / 模型拉取 / 余额 / WebDAV / GitHub Skills 共用）</span>
+              <span class="sw-panel-title">${esc(t('sw.termPanelTitle'))}</span>
               <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
-                支持 HTTP / HTTPS 出站代理（如 Clash / V2Ray 本地端口 http://127.0.0.1:7890），并设置一键启动 CLI 的首选终端。
+                ${esc(t('sw.termPanelDesc'))}
+                ${active.id !== 'local' ? `<span style="color:var(--warning);margin-left:6px">${esc(t('sw.termRemoteHint'))}</span>` : ''}
               </div>
             </div>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-px-save">保存网络与终端</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-px-save">${esc(t('sw.termSaveBtn'))}</button>
           </div>
-          <div class="sw-form-grid" style="grid-template-columns:1.4fr 1.2fr 1fr">
+          <div class="sw-form-grid">
             <div>
-              <label class="sw-field-label">
-                <input type="checkbox" id="px-enabled" ${proxyCfg.enabled ? 'checked' : ''} style="margin-right:6px">
-                启用全局出站代理（HTTP / HTTPS）
-              </label>
-              <input class="sw-input sw-mono" id="px-url" value="${esc(proxyCfg.url || '')}" placeholder="http://127.0.0.1:7890">
-            </div>
-            <div>
-              <label class="sw-field-label">绕过代理列表 (NO_PROXY)</label>
-              <input class="sw-input sw-mono" id="px-noproxy" value="${esc(proxyCfg.noProxy || 'localhost,127.0.0.1,::1')}" placeholder="localhost,127.0.0.1,::1">
-            </div>
-            <div>
-              <label class="sw-field-label">首选启动终端</label>
+              <label class="sw-field-label">${esc(t('sw.termPreferredLabel'))}</label>
               <select class="sw-select" id="px-terminal">
                 ${(termInfo.terminals || []).length
-                  ? termInfo.terminals.map(t => `<option value="${esc(t.id)}" ${t.id === termInfo.preferred ? 'selected' : ''}>${esc(t.name)}</option>`).join('')
-                  : '<option value="">未检测到桌面终端</option>'}
+                  ? termInfo.terminals.map(item => `<option value="${esc(item.id)}" ${item.id === termInfo.preferred ? 'selected' : ''}>${esc(item.name)}</option>`).join('')
+                  : `<option value="">${esc(t('sw.termNotFound'))}</option>`}
               </select>
             </div>
           </div>
@@ -92,17 +99,17 @@ export async function mountSwitchSyncPanel(container) {
         <div class="sw-panel">
           <div class="sw-panel-head">
             <div>
-              <span class="sw-panel-title">远程 Headless 节点切换（多机统一管控）</span>
+              <span class="sw-panel-title">${esc(t('sw.nodesTitle'))}</span>
               <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
-                当前控制目标：<strong>${esc(active.name)}</strong>${active.url ? `（<span class="sw-mono">${esc(active.url)}</span>）` : '（本机环境）'}
+                ${esc(t('sw.nodesCurrentTarget', { name: active.name }))}${active.url ? `（<span class="sw-mono">${esc(active.url)}</span>）` : esc(t('sw.nodesLocalEnv'))}
               </div>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" id="sw-sync-deeplink">深链接导入 (ccswitch://)</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="sw-sync-deeplink">${esc(t('sw.deeplinkImport'))} (ccswitch://)</button>
           </div>
 
           <div class="sw-chip-row" style="margin-bottom:12px">
             <button type="button" class="sw-chip-toggle ${active.id === 'local' ? 'is-on' : ''}" data-node-select="local">
-              <span>本机 (Local)</span>
+              <span>${esc(t('sw.nodesLocalLabel'))}</span>
             </button>
             ${nodes.map(n => `
               <span class="sw-chip-toggle ${active.id === n.id ? 'is-on' : ''}" style="padding-right:6px">
@@ -112,72 +119,85 @@ export async function mountSwitchSyncPanel(container) {
             `).join('')}
           </div>
 
-          <div class="sw-form-grid" style="grid-template-columns:1fr 1.6fr 1fr auto">
-            <input class="sw-input" id="rn-name" placeholder="节点名称（如 腾讯云 Linux）">
-            <input class="sw-input sw-mono" id="rn-url" placeholder="http://192.168.1.10:1420">
-            <input class="sw-input sw-mono" type="password" id="rn-token" placeholder="访问令牌（可选）">
-            <button type="button" class="btn btn-primary btn-sm" id="btn-rn-add">添加节点</button>
+          <div class="sw-grid-node-add">
+            <input class="sw-input" id="rn-name" placeholder="${esc(t('sw.nodesAddNamePh'))}">
+            <input class="sw-input sw-mono" id="rn-url" placeholder="${esc(t('sw.nodesAddUrlPh'))}">
+            <input class="sw-input sw-mono" type="password" id="rn-token" placeholder="${esc(t('sw.nodesAddTokenPh'))}">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-rn-add">${esc(t('sw.nodesAddBtn'))}</button>
           </div>
         </div>
 
         <div class="sw-panel">
           <div class="sw-panel-head">
             <div>
-              <span class="sw-panel-title">WebDAV 双向云同步（坚果云 / Nextcloud / Alist / 群晖）</span>
+              <span class="sw-panel-title">${esc(t('sw.webdavTitle'))}</span>
               <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
-                支持 AES-256-GCM 端到端加密同步；拉取前自动在本地备份防覆盖。${webdav.lastSyncAt ? `最近同步：${esc(webdav.lastSyncAt.replace('T', ' ').slice(0, 19))}` : ''}
+                ${esc(t('sw.webdavDesc'))}${webdav.lastSyncAt ? ` ${esc(t('sw.webdavLastSync', { time: webdav.lastSyncAt.replace('T', ' ').slice(0, 19) }))}` : ''}
               </div>
             </div>
             <div class="sw-head-actions">
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-wd-pull">从云端拉取</button>
-              <button type="button" class="btn btn-primary btn-sm" id="btn-wd-push">推送至云端</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-wd-test" ${testingWebdav ? 'disabled' : ''}>${esc(t('sw.webdavTestBtn'))}</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-wd-pull">${esc(t('sw.webdavPullBtn'))}</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-wd-push">${esc(t('sw.webdavPushBtn'))}</button>
             </div>
           </div>
           <div class="sw-form-grid">
             <div>
-              <label class="sw-field-label">WebDAV 目录地址</label>
+              <label class="sw-field-label">${esc(t('sw.webdavUrlLabel'))}</label>
               <input class="sw-input sw-mono" id="wd-url" value="${esc(webdav.url)}" placeholder="https://dav.jianguoyun.com/dav/clawpanel">
             </div>
             <div>
-              <label class="sw-field-label">远端文件名</label>
+              <label class="sw-field-label">${esc(t('sw.webdavPathLabel'))}</label>
               <input class="sw-input sw-mono" id="wd-path" value="${esc(webdav.remotePath || 'clawpanel-switch-bundle.json')}">
             </div>
             <div>
-              <label class="sw-field-label">用户名</label>
+              <label class="sw-field-label">${esc(t('sw.webdavUserLabel'))}</label>
               <input class="sw-input" id="wd-user" value="${esc(webdav.username)}">
             </div>
             <div>
-              <label class="sw-field-label">密码 / 应用专用密码</label>
-              <input class="sw-input sw-mono" type="password" id="wd-pass" placeholder="${esc(webdav.passwordSaved ? `已保存 (${webdav.passwordMask})，留空保留` : '输入密码')}">
+              <label class="sw-field-label">${esc(t('sw.webdavPassLabel'))}</label>
+              <input class="sw-input sw-mono" type="password" id="wd-pass" placeholder="${esc(webdav.passwordSaved ? t('sw.webdavPassSavedPh', { mask: webdav.passwordMask }) : t('sw.webdavPassPh'))}">
+              ${webdav.passwordSaved ? `
+                <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-secondary);margin-top:5px;cursor:pointer">
+                  <input type="checkbox" id="wd-clear-pass">
+                  <span>${esc(t('sw.webdavClearPass'))}</span>
+                </label>
+              ` : ''}
             </div>
             <div class="wide">
-              <label class="sw-field-label">端到端加密口令（AES-256-GCM，推荐填写以安全同步 API Key）</label>
-              <input class="sw-input sw-mono" type="password" id="wd-enc" placeholder="${esc(webdav.encryptPassphraseSaved ? '已设置加密口令，留空保留' : '留空则同步时自动剥离 API Key')}">
+              <label class="sw-field-label">${esc(t('sw.webdavEncLabel'))}</label>
+              <input class="sw-input sw-mono" type="password" id="wd-enc" placeholder="${esc(webdav.encryptPassphraseSaved ? t('sw.webdavEncSavedPh') : t('sw.webdavEncPh'))}">
+              ${webdav.encryptPassphraseSaved ? `
+                <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--text-secondary);margin-top:5px;cursor:pointer">
+                  <input type="checkbox" id="wd-clear-enc">
+                  <span>${esc(t('sw.webdavClearEnc'))}</span>
+                </label>
+              ` : ''}
             </div>
           </div>
           <div style="display:flex;justify-content:flex-end;margin-top:10px">
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-wd-save">保存 WebDAV 配置</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-wd-save">${esc(t('sw.webdavSaveBtn'))}</button>
           </div>
         </div>
 
         <div class="sw-panel">
           <div class="sw-panel-head">
             <div>
-              <span class="sw-panel-title">整包加密导出与恢复（Desktop Rust ↔ Web Node 互通）</span>
+              <span class="sw-panel-title">${esc(t('sw.backupTitle'))}</span>
               <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
-                包含全部渠道、应用绑定与偏好、MCP 矩阵、全局 Prompts、整流器与定价规则。
+                ${esc(t('sw.backupDesc'))}
               </div>
             </div>
           </div>
           <div class="sw-form-grid">
             <div>
-              <label class="sw-field-label">备份加密 / 解密口令（留空导出时自动剥离密钥）</label>
-              <input class="sw-input sw-mono" type="password" id="bk-pass" placeholder="可选加密口令">
+              <label class="sw-field-label">${esc(t('sw.backupPassLabel'))}</label>
+              <input class="sw-input sw-mono" type="password" id="bk-pass" placeholder="${esc(t('sw.backupPassPh'))}">
             </div>
             <div style="display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap">
-              <button type="button" class="btn btn-primary btn-sm" id="btn-bk-export">导出备份包 (.json)</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-bk-export">${esc(t('sw.backupExportBtn'))}</button>
               <label class="btn btn-secondary btn-sm" style="cursor:pointer;margin:0">
-                选择备份包导入
+                ${esc(t('sw.backupImportBtn'))}
                 <input type="file" id="bk-import-file" accept=".json,application/json" style="display:none">
               </label>
             </div>
@@ -187,20 +207,59 @@ export async function mountSwitchSyncPanel(container) {
     `
   }
 
+  const readWebdavForm = () => {
+    const clearPassword = Boolean(container.querySelector('#wd-clear-pass')?.checked)
+    const clearEncryptPassphrase = Boolean(container.querySelector('#wd-clear-enc')?.checked)
+    return {
+      url: container.querySelector('#wd-url')?.value?.trim() || '',
+      remotePath: container.querySelector('#wd-path')?.value?.trim() || 'clawpanel-switch-bundle.json',
+      username: container.querySelector('#wd-user')?.value?.trim() || '',
+      password: clearPassword ? '' : (container.querySelector('#wd-pass')?.value || '__KEEP__'),
+      clearPassword,
+      encryptPassphrase: clearEncryptPassphrase ? '' : (container.querySelector('#wd-enc')?.value || '__KEEP__'),
+      clearEncryptPassphrase,
+    }
+  }
+
+  container.addEventListener('change', async e => {
+    if (e.target.id === 'px-terminal') {
+      const chosenTerm = e.target.value || ''
+      if (chosenTerm) {
+        try {
+          await persistPreferredTerminal(chosenTerm)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      }
+      return
+    }
+    if (e.target.id === 'bk-import-file' && e.target.files?.[0]) {
+      const file = e.target.files[0]
+      e.target.value = ''
+      const passphrase = container.querySelector('#bk-pass')?.value || ''
+      try {
+        const bundleText = await file.text()
+        const res = await api.switchBundleImport({ bundleText, passphrase })
+        toast(t('sw.backupImported', {
+          providers: res?.imported?.providers || 0,
+          mcp: res?.imported?.mcpServers || 0,
+          prompts: res?.imported?.promptPresets || 0,
+        }), 'success')
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+    }
+  })
+
   container.addEventListener('click', async e => {
     if (e.target.closest('#btn-px-save')) {
       try {
-        proxyCfg = await api.switchSaveOutboundProxy({
-          enabled: Boolean(container.querySelector('#px-enabled')?.checked),
-          url: container.querySelector('#px-url')?.value?.trim() || '',
-          noProxy: container.querySelector('#px-noproxy')?.value?.trim() || 'localhost,127.0.0.1,::1',
-        })
         const chosenTerm = container.querySelector('#px-terminal')?.value || ''
         if (chosenTerm) {
-          termInfo.preferred = chosenTerm
+          await persistPreferredTerminal(chosenTerm)
+        } else {
+          toast(t('sw.termNotFound'), 'warning')
         }
-        toast('全局出站代理与终端配置已保存', 'success')
-        renderInner()
       } catch (err) {
         toast(err?.message || String(err), 'error')
       }
@@ -213,14 +272,14 @@ export async function mountSwitchSyncPanel(container) {
     const selNode = e.target.closest('[data-node-select]')
     if (selNode) {
       setActiveSwitchNode(selNode.dataset.nodeSelect)
-      toast(`已切换至节点：${getActiveSwitchNode().name}`, 'success')
+      toast(t('sw.nodesSwitched', { name: getActiveSwitchNode().name }), 'success')
       await refresh()
       return
     }
     const delNode = e.target.closest('[data-node-del]')
     if (delNode) {
       deleteSwitchRemoteNode(delNode.dataset.nodeDel)
-      toast('已移除远程节点', 'success')
+      toast(t('sw.nodesRemoved'), 'success')
       renderInner()
       return
     }
@@ -231,23 +290,32 @@ export async function mountSwitchSyncPanel(container) {
           url: container.querySelector('#rn-url')?.value,
           token: container.querySelector('#rn-token')?.value,
         })
-        toast('远程节点已添加', 'success')
+        toast(t('sw.nodesAdded'), 'success')
         renderInner()
       } catch (err) {
         toast(err?.message || String(err), 'error')
       }
       return
     }
+    if (e.target.closest('#btn-wd-test')) {
+      testingWebdav = true
+      const btn = e.target.closest('#btn-wd-test')
+      if (btn) btn.disabled = true
+      try {
+        const res = await api.switchTestWebdav({ config: readWebdavForm() })
+        toast(res?.message || t('sw.webdavTestOk'), 'success')
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      } finally {
+        testingWebdav = false
+        if (btn) btn.disabled = false
+      }
+      return
+    }
     if (e.target.closest('#btn-wd-save')) {
       try {
-        webdav = await api.switchWebdavConfigSave({
-          url: container.querySelector('#wd-url')?.value?.trim() || '',
-          remotePath: container.querySelector('#wd-path')?.value?.trim() || 'clawpanel-switch-bundle.json',
-          username: container.querySelector('#wd-user')?.value?.trim() || '',
-          password: container.querySelector('#wd-pass')?.value || '__KEEP__',
-          encryptPassphrase: container.querySelector('#wd-enc')?.value || '__KEEP__',
-        })
-        toast('WebDAV 配置已保存', 'success')
+        webdav = await api.switchWebdavConfigSave(readWebdavForm())
+        toast(t('sw.webdavSaved'), 'success')
         renderInner()
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -257,7 +325,7 @@ export async function mountSwitchSyncPanel(container) {
     if (e.target.closest('#btn-wd-push')) {
       try {
         await api.switchWebdavPush()
-        toast('已成功推送配置至 WebDAV 云端', 'success')
+        toast(t('sw.webdavPushed'), 'success')
         await refresh()
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -265,10 +333,14 @@ export async function mountSwitchSyncPanel(container) {
       return
     }
     if (e.target.closest('#btn-wd-pull')) {
-      if (!await showConfirm('从 WebDAV 拉取并合并配置？拉取前会自动保留一份本地备份。')) return
+      if (!await showConfirm(t('sw.webdavPullConfirm'))) return
       try {
         const res = await api.switchWebdavPull()
-        toast(`云端同步成功：渠道 ${res?.imported?.providers || 0}、MCP ${res?.imported?.mcpServers || 0}、Prompts ${res?.imported?.promptPresets || 0}`, 'success')
+        toast(t('sw.webdavPulled', {
+          providers: res?.imported?.providers || 0,
+          mcp: res?.imported?.mcpServers || 0,
+          prompts: res?.imported?.promptPresets || 0,
+        }), 'success')
         await refresh()
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -281,22 +353,7 @@ export async function mountSwitchSyncPanel(container) {
         const res = await api.switchBundleExport({ passphrase, includeSecrets: false })
         const name = `clawpanel-switch-backup-${new Date().toISOString().slice(0, 10)}.json`
         downloadJsonFile(name, res.bundleText)
-        toast(passphrase ? '已导出 AES-256-GCM 加密备份包' : '已导出脱敏备份包（不含明文 Key）', 'success')
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
-    }
-  })
-
-  container.addEventListener('change', async e => {
-    if (e.target.id === 'bk-import-file' && e.target.files?.[0]) {
-      const file = e.target.files[0]
-      e.target.value = ''
-      const passphrase = container.querySelector('#bk-pass')?.value || ''
-      try {
-        const bundleText = await file.text()
-        const res = await api.switchBundleImport({ bundleText, passphrase })
-        toast(`导入完成：渠道 ${res?.imported?.providers || 0}、MCP ${res?.imported?.mcpServers || 0}、Prompts ${res?.imported?.promptPresets || 0}`, 'success')
+        toast(passphrase ? t('sw.backupExportedEncrypted') : t('sw.backupExportedSanitized'), 'success')
       } catch (err) {
         toast(err?.message || String(err), 'error')
       }

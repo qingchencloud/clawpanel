@@ -2,12 +2,12 @@
  * 跨工具统一共享资产中心（#/assets）
  *
  * 4 大核心标签页：
- * 1. MCP 矩阵（stdio / http / sse 跨 15 款工具勾选同步、内置模板、从本机工具一键导入、Diff + 快照写入）
- * 2. 全局 Prompts（多套 Markdown 规则预设、实时预览、从现有工具反向导入、Diff + 快照应用）
- * 3. Skills 中心仓（统一 SSOT 目录、自动发现本机未纳管 Skill、一键纳管与跨工具安全分发）
- * 4. 配置快照与回滚（覆盖 Provider / MCP / Prompt 的 SHA-256 原子快照一键字节级回滚）
+ * 1. MCP 矩阵（quote-aware args 分词、Diff + 快照写入、同步删除确认文案对齐）
+ * 2. 全局 Prompts（未保存草稿预览 Diff 绝不提前写 DB，确认后才落盘）
+ * 3. Skills 中心仓（FileReader 异步 base64 导入 ZIP、symlink/copy 模式选择、仓库描述预览与更新提示、IME 安全搜索）
+ * 4. 配置快照与回滚（按应用过滤只增量拉取快照列表，字节级一键回滚）
  */
-import { api } from '../lib/tauri-api.js'
+import { api, getActiveSwitchNode, setActiveSwitchNode } from '../lib/tauri-api.js'
 import { navigate } from '../router.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
@@ -20,6 +20,67 @@ function esc(s) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
+}
+
+/** 支持引号与空格路径的 Shell 参数解析（保留 `"C:\Program Files\..."`） */
+function splitShellArgs(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return []
+  const out = []
+  let cur = ''
+  let quote = ''
+  let hasToken = false
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (quote) {
+      if (ch === '\\' && quote === '"' && (s[i + 1] === '"' || s[i + 1] === '\\')) {
+        cur += s[++i]
+      } else if (ch === quote) {
+        quote = ''
+      } else {
+        cur += ch
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      hasToken = true
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken || cur.length > 0) {
+        out.push(cur)
+        cur = ''
+        hasToken = false
+      }
+      continue
+    }
+    cur += ch
+    hasToken = true
+  }
+  if (hasToken || cur.length > 0) out.push(cur)
+  return out
+}
+
+function formatShellArgs(args) {
+  if (!Array.isArray(args)) return ''
+  return args.map(arg => {
+    const str = String(arg ?? '')
+    return /[\s"']/.test(str) ? `"${str.replace(/"/g, '\\"')}"` : str
+  }).join(' ')
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '')
+      const comma = dataUrl.indexOf(',')
+      resolve(comma >= 0 ? dataUrl.slice(comma + 1) : '')
+    }
+    reader.onerror = () => reject(reader.error || new Error('Failed to read ZIP file'))
+    reader.readAsDataURL(file)
+  })
 }
 
 /** 零依赖轻量 Markdown 实时预览（仅处理标题、列表、行内代码、加粗与段落，全部先做 HTML 转义防 XSS） */
@@ -55,7 +116,7 @@ function renderSimpleMarkdown(md) {
     }
   }
   if (inList) out.push('</ul>')
-  return out.join('') || '<span style="color:var(--text-tertiary)">（空内容）</span>'
+  return out.join('') || '<span style="color:var(--text-tertiary)">—</span>'
 }
 
 function parseKvLines(text) {
@@ -77,6 +138,53 @@ function formatKvLines(obj) {
   return Object.entries(obj).map(([k, v]) => `${k}=${v}`).join('\n')
 }
 
+function isPromptDraftClean(state) {
+  const d = state.promptDraft
+  if (!d?.id) return false
+  const saved = state.prompts.find(p => p.id === d.id)
+  if (!saved) return false
+  return saved.name === d.name
+    && (saved.description || '') === (d.description || '')
+    && (saved.content || '') === (d.content || '')
+}
+
+function buildUnsavedPromptDiffPlan(state, targets) {
+  const byPath = new Map()
+  for (const appId of targets) {
+    const live = state.promptLiveApps.find(a => a.appId === appId)
+    if (!live?.promptFile) continue
+    if (!byPath.has(live.promptFile)) {
+      byPath.set(live.promptFile, live)
+    }
+  }
+  const content = String(state.promptDraft?.content || '')
+  const lines = content.replace(/\r\n/g, '\n').split('\n')
+  const files = []
+  for (const live of byPath.values()) {
+    const isMdc = live.promptFile.toLowerCase().endsWith('.mdc')
+    const rendered = isMdc && !content.trimStart().startsWith('---')
+      ? ['---', 'alwaysApply: true', '---', '', ...lines]
+      : lines
+    const diffText = [
+      `--- ${live.promptFile}`,
+      `+++ ${live.promptFile}`,
+      `@@ -0,0 +1,${rendered.length} @@`,
+      ...rendered.map(l => `+${l}`),
+    ].join('\n')
+    files.push({
+      path: live.promptFile,
+      exists: live.exists,
+      changed: true,
+      summary: t('sw.diffWillChange'),
+      diff: diffText,
+    })
+  }
+  return {
+    files,
+    warnings: [t('sw.promptsDraftDiffWarning')],
+  }
+}
+
 export async function render() {
   const page = document.createElement('div')
   page.className = 'page sw-page'
@@ -87,31 +195,29 @@ export async function render() {
   const state = {
     tab: ['mcp', 'prompts', 'skills', 'snapshots'].includes(initialTab) ? initialTab : 'mcp',
     apps: [],
-    // MCP
     mcpServers: [],
     mcpApps: [],
     mcpTemplates: [],
     mcpDirty: false,
     editingMcp: null,
-    // Prompts
     prompts: [],
     promptLiveApps: [],
     promptTemplates: [],
     selectedPromptId: '',
     promptDraft: null,
     promptTargetApps: new Set(),
-    // Skills
     skillsCentralDir: '',
     skills: [],
     discoveredSkills: [],
     discoveredQuery: '',
+    discoveredComposing: false,
     skillApps: [],
     skillRepos: [],
     repoBrowse: null,
     repoLoading: false,
     showSkillInstall: false,
     skillInstallMode: 'github',
-    // Snapshots
+    skillDistributeMode: 'symlink',
     appFilter: '',
     snapshots: [],
   }
@@ -142,7 +248,7 @@ export async function render() {
 async function loadData(page, state) {
   try {
     const [appsRes, mcpRes, promptsRes, skillsRes, snapsRes, reposRes] = await Promise.all([
-      api.switchAppsStatus().catch(() => ({ apps: [] })),
+      api.switchAppsStatus(),
       api.switchMcpList().catch(() => ({ servers: [], supportedApps: [], templates: [] })),
       api.switchPromptsList().catch(() => ({ presets: [], liveApps: [], templates: [] })),
       api.switchSkillsList().catch(() => ({ skills: [], discovered: [], supportedApps: [] })),
@@ -174,7 +280,17 @@ async function loadData(page, state) {
     renderBody(page, state)
   } catch (err) {
     const root = page.querySelector('#sw-assets-root')
-    if (root) root.innerHTML = `<div class="sw-empty">${esc(err?.message || String(err))}</div>`
+    const activeNode = getActiveSwitchNode()
+    if (root) {
+      root.innerHTML = `
+        <div class="sw-empty">
+          <div>${esc(activeNode.id !== 'local'
+            ? t('sw.remoteNodeLoadFailed', { error: err?.message || String(err) })
+            : (err?.message || String(err)))}</div>
+          ${activeNode.id !== 'local' ? `<div style="margin-top:12px"><button type="button" class="btn btn-primary btn-sm" id="btn-node-back-local">${esc(t('sw.backToLocal'))}</button></div>` : ''}
+        </div>
+      `
+    }
   }
 }
 
@@ -198,11 +314,11 @@ function renderMcpEditor(draft, state) {
   return `
     <div class="sw-panel" id="sw-mcp-editor">
       <div class="sw-panel-head">
-        <span class="sw-panel-title">${esc(draft.id ? `编辑 MCP · ${draft.id}` : t('sw.mcpNew'))}</span>
+        <span class="sw-panel-title">${esc(draft.id ? t('sw.mcpEditTitle', { id: draft.id }) : t('sw.mcpNew'))}</span>
         <div class="sw-head-actions">
           ${!draft.id && state.mcpTemplates.length ? `
             <select class="sw-select" id="mcp-tpl-select" style="width:210px">
-              <option value="">从常用模板快速填充…</option>
+              <option value="">${esc(t('sw.mcpTplQuickFill'))}</option>
               ${state.mcpTemplates.map(tpl => `<option value="${esc(tpl.id)}">${esc(tpl.name)}</option>`).join('')}
             </select>
           ` : ''}
@@ -212,52 +328,52 @@ function renderMcpEditor(draft, state) {
 
       <div class="sw-form-grid">
         <div>
-          <label class="sw-field-label">服务器名称</label>
-          <input class="sw-input" id="mcp-name" value="${esc(draft.name || '')}" placeholder="例如 Context7 文档检索">
+          <label class="sw-field-label">${esc(t('sw.mcpServerName'))}</label>
+          <input class="sw-input" id="mcp-name" value="${esc(draft.name || '')}" placeholder="Context7">
         </div>
         <div>
-          <label class="sw-field-label">唯一标识 ID（写入配置键名）</label>
-          <input class="sw-input sw-mono" id="mcp-id" value="${esc(draft.id || '')}" placeholder="例如 context7" ${draft._existing ? 'readonly' : ''}>
+          <label class="sw-field-label">${esc(t('sw.mcpServerId'))}</label>
+          <input class="sw-input sw-mono" id="mcp-id" value="${esc(draft.id || '')}" placeholder="context7" ${draft._existing ? 'readonly' : ''}>
         </div>
         <div>
-          <label class="sw-field-label">传输协议</label>
+          <label class="sw-field-label">${esc(t('sw.mcpTransport'))}</label>
           <select class="sw-select" id="mcp-transport">
-            <option value="stdio" ${isStdio ? 'selected' : ''}>stdio（本地命令行）</option>
-            <option value="http" ${draft.transport === 'http' ? 'selected' : ''}>HTTP（Streamable HTTP）</option>
-            <option value="sse" ${draft.transport === 'sse' ? 'selected' : ''}>SSE（Server-Sent Events）</option>
+            <option value="stdio" ${isStdio ? 'selected' : ''}>stdio (CLI)</option>
+            <option value="http" ${draft.transport === 'http' ? 'selected' : ''}>HTTP (Streamable HTTP)</option>
+            <option value="sse" ${draft.transport === 'sse' ? 'selected' : ''}>SSE (Server-Sent Events)</option>
           </select>
         </div>
         <div>
-          <label class="sw-field-label">说明（可选）</label>
-          <input class="sw-input" id="mcp-desc" value="${esc(draft.description || '')}" placeholder="用途简介">
+          <label class="sw-field-label">${esc(t('sw.mcpDesc'))}</label>
+          <input class="sw-input" id="mcp-desc" value="${esc(draft.description || '')}" placeholder="...">
         </div>
 
         ${isStdio ? `
           <div>
-            <label class="sw-field-label">启动命令（command）</label>
+            <label class="sw-field-label">${esc(t('sw.mcpCommand'))}</label>
             <input class="sw-input sw-mono" id="mcp-cmd" value="${esc(draft.command || '')}" placeholder="npx / uvx / node">
           </div>
           <div>
-            <label class="sw-field-label">参数（每行一个或空格分隔）</label>
-            <input class="sw-input sw-mono" id="mcp-args" value="${esc((draft.args || []).join(' '))}" placeholder="-y @upstash/context7-mcp">
+            <label class="sw-field-label">${esc(t('sw.mcpArgs'))}</label>
+            <input class="sw-input sw-mono" id="mcp-args" value="${esc(formatShellArgs(draft.args))}" placeholder='-y @upstash/context7-mcp "C:\\Program Files\\..."'>
           </div>
           <div class="wide">
-            <label class="sw-field-label">环境变量（每行 KEY=VALUE）</label>
+            <label class="sw-field-label">${esc(t('sw.mcpEnv'))}</label>
             <textarea class="sw-textarea" id="mcp-env" style="min-height:66px" placeholder="GITHUB_PERSONAL_ACCESS_TOKEN=ghp_...">${esc(formatKvLines(draft.env))}</textarea>
           </div>
         ` : `
           <div class="wide">
-            <label class="sw-field-label">远程端点 URL</label>
+            <label class="sw-field-label">${esc(t('sw.mcpUrl'))}</label>
             <input class="sw-input sw-mono" id="mcp-url" value="${esc(draft.url || '')}" placeholder="https://mcp.example.com/v1">
           </div>
           <div class="wide">
-            <label class="sw-field-label">请求头 Headers（每行 Key=Value）</label>
+            <label class="sw-field-label">${esc(t('sw.mcpHeaders'))}</label>
             <textarea class="sw-textarea" id="mcp-headers" style="min-height:66px" placeholder="Authorization=Bearer ...">${esc(formatKvLines(draft.headers))}</textarea>
           </div>
         `}
 
         <div class="wide">
-          <label class="sw-field-label">启用到哪些工具（勾选后同步写入对应原生格式）</label>
+          <label class="sw-field-label">${esc(t('sw.mcpEnableApps'))}</label>
           <div class="sw-chip-row">
             ${matrixApps.map(a => `
               <button type="button" class="sw-chip-toggle ${enabledSet.has(a.id) ? 'is-on' : ''}" data-ed-mcp-app="${esc(a.id)}">
@@ -271,7 +387,7 @@ function renderMcpEditor(draft, state) {
 
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
         <button type="button" class="btn btn-secondary btn-sm" id="btn-mcp-cancel-2">${esc(t('common.cancel'))}</button>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-mcp-save">保存至中心库</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-mcp-save">${esc(t('sw.mcpSaveCenter'))}</button>
       </div>
     </div>
   `
@@ -285,9 +401,9 @@ function renderMcpTab(state) {
     <div style="display:flex;flex-direction:column;gap:14px">
       <div class="sw-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
         <div>
-          <span class="sw-panel-title">跨工具 MCP 矩阵（${state.mcpServers.length} 项）</span>
+          <span class="sw-panel-title">${esc(t('sw.mcpMatrixTitle', { count: state.mcpServers.length }))}</span>
           <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
-            一处编辑，自动按各工具原生格式同步（JSON / Codex 无损 TOML / Gemini httpUrl / OpenCode / Hermes YAML），绝不删除未纳管的手动配置。
+            ${esc(t('sw.mcpMatrixDesc'))}
           </div>
         </div>
         <div class="sw-head-actions">
@@ -311,7 +427,7 @@ function renderMcpTab(state) {
           ${state.mcpServers.map(srv => {
             const enabledSet = new Set(srv.enabledApps || [])
             const targetSummary = srv.transport === 'stdio'
-              ? `${srv.command} ${(srv.args || []).join(' ')}`.trim()
+              ? `${srv.command} ${formatShellArgs(srv.args)}`.trim()
               : srv.url
             return `
               <div class="sw-panel" style="padding:14px 16px">
@@ -321,7 +437,7 @@ function renderMcpTab(state) {
                       <strong style="font-size:14px">${esc(srv.name)}</strong>
                       <span class="sw-pill sw-mono">${esc(srv.id)}</span>
                       <span class="sw-pill is-router sw-mono">${esc(srv.transport)}</span>
-                      <span class="sw-pill">已勾选 ${enabledSet.size} 个工具</span>
+                      <span class="sw-pill">${esc(t('sw.mcpCheckedApps', { count: enabledSet.size }))}</span>
                     </div>
                     <div class="sw-mono" style="font-size:11.5px;color:var(--text-secondary);margin-top:4px;word-break:break-all">
                       ${esc(targetSummary)}
@@ -354,7 +470,7 @@ function renderMcpTab(state) {
         </div>
       ` : `
         <div class="sw-panel" style="display:flex;flex-direction:column;gap:12px;align-items:center;padding:28px 18px;text-align:center">
-          <div style="font-size:13.5px;color:var(--text-secondary)">中心库尚未添加 MCP 服务器。你可以直接扫描本机已安装的 Claude Code / Codex / Antigravity / Cursor 一键导入，或从常用模板快速添加。</div>
+          <div style="font-size:13.5px;color:var(--text-secondary)">${esc(t('sw.mcpEmptyHint'))}</div>
           <div class="sw-head-actions">
             <button type="button" class="btn btn-primary btn-sm" id="btn-mcp-import-empty">${esc(t('sw.mcpImportApps'))}</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-mcp-add-empty">+ ${esc(t('sw.mcpNew'))}</button>
@@ -375,9 +491,9 @@ function renderPromptsTab(state) {
     <div style="display:flex;flex-direction:column;gap:14px">
       <div class="sw-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
         <div>
-          <span class="sw-panel-title">跨工具全局 Prompts / 规则预设</span>
+          <span class="sw-panel-title">${esc(t('sw.promptsTitle'))}</span>
           <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
-            统一维护 CLAUDE.md / AGENTS.md / GEMINI.md / QWEN.md / SOUL.md，应用前自动留存快照随时回滚。
+            ${esc(t('sw.promptsDesc'))}
           </div>
         </div>
         <div class="sw-head-actions">
@@ -393,17 +509,17 @@ function renderPromptsTab(state) {
 
       <div class="sw-prompt-layout">
         <div class="sw-panel" style="display:flex;flex-direction:column;gap:8px;padding:12px">
-          <div class="sw-section-title" style="margin-bottom:2px">已保存预设 (${state.prompts.length})</div>
+          <div class="sw-section-title" style="margin-bottom:2px">${esc(t('sw.promptsSavedList', { count: state.prompts.length }))}</div>
           ${state.prompts.map(p => `
             <button type="button" class="sw-preset-item ${state.selectedPromptId === p.id ? 'is-active' : ''}" data-prompt-select="${esc(p.id)}">
               <strong style="font-size:13px">${esc(p.name)}</strong>
-              <span style="font-size:11.5px;color:var(--text-secondary)">${esc(p.description || `${(p.content || '').length} 字符`)}</span>
-              ${p.activeApps?.length ? `<span class="sw-mono" style="font-size:10.5px;color:var(--accent)">生效：${esc(p.activeApps.join(', '))}</span>` : ''}
+              <span style="font-size:11.5px;color:var(--text-secondary)">${esc(p.description || `${(p.content || '').length} chars`)}</span>
+              ${p.activeApps?.length ? `<span class="sw-mono" style="font-size:10.5px;color:var(--accent)">${esc(t('sw.promptsActiveOn', { apps: p.activeApps.join(', ') }))}</span>` : ''}
             </button>
           `).join('')}
-          ${!state.prompts.length ? '<div style="font-size:12px;color:var(--text-tertiary);padding:8px 2px">暂无已保存预设，可点下方模板或从本机工具导入。</div>' : ''}
+          ${!state.prompts.length ? `<div style="font-size:12px;color:var(--text-tertiary);padding:8px 2px">${esc(t('sw.promptsEmptyList'))}</div>` : ''}
 
-          <div class="sw-section-title" style="margin-top:8px">快速模板</div>
+          <div class="sw-section-title" style="margin-top:8px">${esc(t('sw.promptsQuickTemplates'))}</div>
           ${state.promptTemplates.map(tpl => `
             <button type="button" class="sw-preset-item" data-prompt-tpl="${esc(tpl.id)}">
               <strong style="font-size:12.5px">+ ${esc(tpl.name)}</strong>
@@ -415,19 +531,19 @@ function renderPromptsTab(state) {
         <div class="sw-panel" style="display:flex;flex-direction:column;gap:12px">
           <div class="sw-form-grid">
             <div>
-              <label class="sw-field-label">预设名称</label>
-              <input class="sw-input" id="pr-name" value="${esc(draft.name || '')}" placeholder="例如：主力全栈工程规范">
+              <label class="sw-field-label">${esc(t('sw.promptsNameLabel'))}</label>
+              <input class="sw-input" id="pr-name" value="${esc(draft.name || '')}">
             </div>
             <div>
-              <label class="sw-field-label">简介</label>
-              <input class="sw-input" id="pr-desc" value="${esc(draft.description || '')}" placeholder="简述适用场景">
+              <label class="sw-field-label">${esc(t('sw.promptsDescLabel'))}</label>
+              <input class="sw-input" id="pr-desc" value="${esc(draft.description || '')}">
             </div>
           </div>
 
           <div>
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-              <label class="sw-field-label" style="margin:0">Markdown 规则正文（左编辑 · 右实时预览）</label>
-              <span class="sw-mono" id="pr-counter" style="font-size:11px;color:var(--text-tertiary)">${chars} 字符 · ~${estTokens} tokens</span>
+              <label class="sw-field-label" style="margin:0">${esc(t('sw.promptsContentLabel'))}</label>
+              <span class="sw-mono" id="pr-counter" style="font-size:11px;color:var(--text-tertiary)">${esc(t('sw.promptsCounter', { chars, tokens: estTokens }))}</span>
             </div>
             <div class="sw-md-split">
               <textarea class="sw-textarea" id="pr-content" style="min-height:240px;font-size:12.5px">${esc(draft.content || '')}</textarea>
@@ -436,7 +552,7 @@ function renderPromptsTab(state) {
           </div>
 
           <div>
-            <label class="sw-field-label">选择要写入同步的目标工具（带 ✓ 表示当前磁盘文件与此预设一致）</label>
+            <label class="sw-field-label">${esc(t('sw.promptsTargetsLabel'))}</label>
             <div class="sw-chip-row">
               ${state.promptLiveApps.map(a => {
                 const selected = state.promptTargetApps.has(a.appId)
@@ -457,7 +573,7 @@ function renderPromptsTab(state) {
               ${draft.id ? `<button type="button" class="btn btn-ghost btn-sm" style="color:var(--error)" id="btn-pr-delete">${esc(t('common.delete'))}</button>` : ''}
             </div>
             <div class="sw-head-actions">
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-pr-save">仅保存预设</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-pr-save">${esc(t('sw.promptsSaveOnly'))}</button>
               <button type="button" class="btn btn-primary btn-sm" id="btn-pr-apply">${esc(t('sw.promptApplyDiff'))}</button>
             </div>
           </div>
@@ -467,22 +583,51 @@ function renderPromptsTab(state) {
   `
 }
 
+function renderDiscoveredSkillsHtml(state) {
+  const q = (state.discoveredQuery || '').trim().toLowerCase()
+  const filtered = q
+    ? state.discoveredSkills.filter(item =>
+        `${item.name} ${item.slug} ${item.description} ${item.sourceAppName}`.toLowerCase().includes(q)
+      )
+    : state.discoveredSkills
+  return {
+    title: t('sw.skillsDiscoveredTitle', { shown: filtered.length, total: state.discoveredSkills.length }),
+    listHtml: filtered.slice(0, 40).map(item => `
+      <div class="sw-catalog-row">
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:13px">${esc(item.name)}</strong>
+            ${item.name.toLowerCase() !== item.slug.toLowerCase() ? `<span class="sw-pill sw-mono">${esc(item.slug)}</span>` : ''}
+            <span class="sw-pill is-ok">${esc(t('sw.skillsFromApp', { app: item.sourceAppName }))}</span>
+          </div>
+          <div class="sw-clamp-2" style="font-size:12px;color:var(--text-secondary);margin-top:2px" title="${esc(item.description || item.sourcePath)}">${esc(item.description || item.sourcePath)}</div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" style="flex-shrink:0"
+          data-skill-adopt-path="${esc(item.sourcePath)}" data-skill-adopt-app="${esc(item.sourceAppId)}">
+          ${esc(t('sw.skillsAdopt'))}
+        </button>
+      </div>
+    `).join('') || `<div class="sw-empty">${esc(t('sw.noMatchingReadyApps', { query: state.discoveredQuery }))}</div>`,
+  }
+}
+
 function renderSkillsTab(state) {
   const matrixApps = orderedMatrixApps(state.skillApps, state.apps)
   const readySet = new Set(state.apps.filter(a => a.installed || a.configExists).map(a => a.id))
+  const discoveredView = state.discoveredSkills.length ? renderDiscoveredSkillsHtml(state) : null
 
   return `
     <div style="display:flex;flex-direction:column;gap:14px">
       <div class="sw-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
         <div>
-          <span class="sw-panel-title">跨工具 Skills 中心仓（${state.skills.length} 已纳管 · ${state.discoveredSkills.length} 本机可纳管）</span>
+          <span class="sw-panel-title">${esc(t('sw.skillsHubTitle', { managed: state.skills.length, discovered: state.discoveredSkills.length }))}</span>
           <div class="sw-mono" style="font-size:11.5px;color:var(--text-tertiary);margin-top:3px">
-            SSOT 目录：${esc(state.skillsCentralDir || '~/.openclaw/clawpanel/skills')}
+            SSOT: ${esc(state.skillsCentralDir || '~/.openclaw/clawpanel/skills')}
           </div>
         </div>
         <div class="sw-head-actions">
           <label class="btn btn-secondary btn-sm" style="cursor:pointer;margin:0">
-            导入 .zip 技能包
+            ${esc(t('sw.skillsImportZip'))}
             <input type="file" id="sk-zip-file" accept=".zip,application/zip" style="display:none">
           </label>
           <button type="button" class="btn btn-secondary btn-sm" data-go-asset="/skills">OpenClaw Skills →</button>
@@ -496,10 +641,10 @@ function renderSkillsTab(state) {
           <div class="sw-panel-head">
             <span class="sw-panel-title">${esc(t('sw.skillsNew'))}</span>
             <div class="sw-tabs">
-              <button type="button" class="sw-tab ${state.skillInstallMode === 'github' ? 'is-active' : ''}" data-sk-mode="github">GitHub 仓库发现</button>
-              <button type="button" class="sw-tab ${state.skillInstallMode === 'custom' ? 'is-active' : ''}" data-sk-mode="custom">自定义编写</button>
-              <button type="button" class="sw-tab ${state.skillInstallMode === 'local' ? 'is-active' : ''}" data-sk-mode="local">本地目录导入</button>
-              <button type="button" class="sw-tab ${state.skillInstallMode === 'skillhub' ? 'is-active' : ''}" data-sk-mode="skillhub">SkillHub Slug</button>
+              <button type="button" class="sw-tab ${state.skillInstallMode === 'github' ? 'is-active' : ''}" data-sk-mode="github">${esc(t('sw.skillsModeGithub'))}</button>
+              <button type="button" class="sw-tab ${state.skillInstallMode === 'custom' ? 'is-active' : ''}" data-sk-mode="custom">${esc(t('sw.skillsModeCustom'))}</button>
+              <button type="button" class="sw-tab ${state.skillInstallMode === 'local' ? 'is-active' : ''}" data-sk-mode="local">${esc(t('sw.skillsModeLocal'))}</button>
+              <button type="button" class="sw-tab ${state.skillInstallMode === 'skillhub' ? 'is-active' : ''}" data-sk-mode="skillhub">${esc(t('sw.skillsModeHub'))}</button>
             </div>
           </div>
           ${state.skillInstallMode === 'github' ? `
@@ -512,108 +657,100 @@ function renderSkillsTab(state) {
                   </button>
                 `).join('')}
               </div>
-              <div class="sw-form-grid" style="grid-template-columns:1fr 1fr 0.7fr 0.8fr auto">
-                <input class="sw-input sw-mono" id="sk-repo-owner" placeholder="owner (如 anthropics)">
-                <input class="sw-input sw-mono" id="sk-repo-name" placeholder="repo (如 skills)">
-                <input class="sw-input sw-mono" id="sk-repo-branch" value="main" placeholder="分支">
-                <input class="sw-input sw-mono" id="sk-repo-sub" placeholder="子目录(可选)">
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-sk-repo-add">添加并浏览</button>
+              <div class="sw-grid-repo">
+                <input class="sw-input sw-mono" id="sk-repo-owner" placeholder="owner (anthropics)">
+                <input class="sw-input sw-mono" id="sk-repo-name" placeholder="repo (skills)">
+                <input class="sw-input sw-mono" id="sk-repo-branch" value="main" placeholder="branch">
+                <input class="sw-input sw-mono" id="sk-repo-sub" placeholder="subpath">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-sk-repo-add">${esc(t('sw.skillsRepoAddBtn'))}</button>
               </div>
-              ${state.repoLoading ? '<div class="sw-empty">正在通过 GitHub API（遵循出站代理）扫描仓库 SKILL.md…</div>' : (
+              ${state.repoLoading ? `<div class="sw-empty">${esc(t('sw.skillsRepoScanning'))}</div>` : (
                 state.repoBrowse ? `
                   <div style="font-size:12px;color:var(--text-secondary)">
-                    仓库 <span class="sw-mono">${esc(state.repoBrowse.owner)}/${esc(state.repoBrowse.repo)}@${esc(state.repoBrowse.branch)}</span> 共发现 <strong>${state.repoBrowse.count || 0}</strong> 个技能：
+                    ${esc(t('sw.skillsRepoSummary', { owner: state.repoBrowse.owner, repo: state.repoBrowse.repo, branch: state.repoBrowse.branch, count: state.repoBrowse.count || 0 }))}
                   </div>
-                  <div class="sw-catalog-list" style="max-height:280px;overflow:auto">
+                  <div class="sw-catalog-list" style="max-height:320px;overflow:auto">
                     ${(state.repoBrowse.skills || []).map(sk => `
                       <div class="sw-catalog-row">
                         <div style="min-width:0;flex:1">
-                          <strong style="font-size:13px">${esc(sk.name)}</strong>
-                          <span class="sw-pill sw-mono" style="margin-left:6px">${esc(sk.skillDir || '/')}</span>
+                          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                            <strong style="font-size:13px">${esc(sk.name)}</strong>
+                            <span class="sw-pill sw-mono">${esc(sk.skillDir || '/')}</span>
+                            ${sk.hasUpdate ? `<span class="sw-pill is-warn">${esc(t('sw.skillsHasUpdate'))}</span>` : ''}
+                          </div>
+                          ${sk.description ? `<div class="sw-clamp-2" style="font-size:12px;color:var(--text-secondary);margin-top:3px">${esc(sk.description)}</div>` : ''}
                         </div>
                         <button type="button" class="btn ${sk.installed ? 'btn-secondary' : 'btn-primary'} btn-sm"
                           data-install-repo-skill="${esc(sk.skillDir)}"
                           data-repo-owner="${esc(sk.owner)}" data-repo-name="${esc(sk.repo)}" data-repo-branch="${esc(sk.branch)}">
-                          ${sk.installed ? '重新下载覆盖' : '一键安装到中心仓'}
+                          ${esc(sk.installed ? t('sw.skillsReinstall') : t('sw.skillsInstallOneClick'))}
                         </button>
                       </div>
-                    `).join('') || '<div class="sw-empty">该仓库路径下未找到 SKILL.md</div>'}
+                    `).join('') || `<div class="sw-empty">${esc(t('sw.skillsRepoEmpty'))}</div>`}
                   </div>
-                ` : '<div style="font-size:12px;color:var(--text-tertiary)">点击上方任意预设仓库卡片，或在输入框添加自定义 GitHub 技能仓库即可一键浏览安装。</div>'
+                ` : `<div style="font-size:12px;color:var(--text-tertiary)">${esc(t('sw.skillsRepoHint'))}</div>`
               )}
             </div>
-          ` : (state.skillInstallMode === 'custom' ? `
-            <div class="sw-form-grid">
-              <div>
-                <label class="sw-field-label">Skill 标识（slug）</label>
-                <input class="sw-input sw-mono" id="sk-slug" placeholder="例如 code-review-checklist">
-              </div>
-              <div>
-                <label class="sw-field-label">显示名称</label>
-                <input class="sw-input" id="sk-name" placeholder="例如 代码评审清单">
-              </div>
-              <div class="wide">
-                <label class="sw-field-label">简介</label>
-                <input class="sw-input" id="sk-desc" placeholder="一句话说明何时触发该技能">
-              </div>
-              <div class="wide">
-                <label class="sw-field-label">SKILL.md 正文</label>
-                <textarea class="sw-textarea" id="sk-content" style="min-height:110px" placeholder="在这里填写技能说明与执行步骤…"></textarea>
-              </div>
-            </div>
-          ` : (state.skillInstallMode === 'local' ? `
-            <div>
-              <label class="sw-field-label">包含 SKILL.md 的本地目录绝对路径</label>
-              <input class="sw-input sw-mono" id="sk-local-path" placeholder="例如 C:\\Users\\me\\.agents\\skills\\my-skill">
-            </div>
           ` : `
-            <div>
-              <label class="sw-field-label">SkillHub 技能 Slug</label>
-              <input class="sw-input sw-mono" id="sk-hub-slug" placeholder="例如 github-pr-reviewer">
+            <div style="display:flex;flex-direction:column;gap:12px">
+              ${state.skillInstallMode === 'custom' ? `
+                <div class="sw-form-grid">
+                  <div>
+                    <label class="sw-field-label">Slug</label>
+                    <input class="sw-input sw-mono" id="sk-slug" placeholder="code-review-checklist">
+                  </div>
+                  <div>
+                    <label class="sw-field-label">${esc(t('sw.promptsNameLabel'))}</label>
+                    <input class="sw-input" id="sk-name">
+                  </div>
+                  <div class="wide">
+                    <label class="sw-field-label">${esc(t('sw.promptsDescLabel'))}</label>
+                    <input class="sw-input" id="sk-desc">
+                  </div>
+                  <div class="wide">
+                    <label class="sw-field-label">SKILL.md</label>
+                    <textarea class="sw-textarea" id="sk-content" style="min-height:110px"></textarea>
+                  </div>
+                </div>
+              ` : (state.skillInstallMode === 'local' ? `
+                <div>
+                  <label class="sw-field-label">SKILL.md Path</label>
+                  <input class="sw-input sw-mono" id="sk-local-path" placeholder="C:\\Users\\me\\.agents\\skills\\my-skill">
+                </div>
+              ` : `
+                <div>
+                  <label class="sw-field-label">SkillHub Slug</label>
+                  <input class="sw-input sw-mono" id="sk-hub-slug" placeholder="github-pr-reviewer">
+                </div>
+              `)}
+              <div>
+                <label class="sw-field-label">${esc(t('sw.skillsInstallModeLabel'))}</label>
+                <select class="sw-select" id="sk-install-mode" style="max-width:340px">
+                  <option value="symlink" ${state.skillDistributeMode === 'symlink' ? 'selected' : ''}>${esc(t('sw.skillsInstallModeSymlink'))}</option>
+                  <option value="copy" ${state.skillDistributeMode === 'copy' ? 'selected' : ''}>${esc(t('sw.skillsInstallModeCopy'))}</option>
+                </select>
+              </div>
             </div>
-          `))}
+          `}
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
             <button type="button" class="btn btn-secondary btn-sm" id="btn-sk-cancel">${esc(t('common.cancel'))}</button>
-            ${state.skillInstallMode !== 'github' ? '<button type="button" class="btn btn-primary btn-sm" id="btn-sk-submit">添加到中心仓</button>' : ''}
+            ${state.skillInstallMode !== 'github' ? `<button type="button" class="btn btn-primary btn-sm" id="btn-sk-submit">${esc(t('sw.skillsAddToCenter'))}</button>` : ''}
           </div>
         </div>
       ` : ''}
 
-      ${state.discoveredSkills.length ? (() => {
-        const q = (state.discoveredQuery || '').trim().toLowerCase()
-        const filtered = q
-          ? state.discoveredSkills.filter(item =>
-              `${item.name} ${item.slug} ${item.description} ${item.sourceAppName}`.toLowerCase().includes(q)
-            )
-          : state.discoveredSkills
-        return `
+      ${discoveredView ? `
         <div class="sw-panel">
           <div class="sw-panel-head">
-            <span class="sw-panel-title">发现本机未纳管 Skills（${filtered.length} / ${state.discoveredSkills.length}）</span>
+            <span class="sw-panel-title" id="sk-discover-title">${esc(discoveredView.title)}</span>
             <input class="sw-input" id="sk-discover-search" style="width:240px;height:30px;font-size:12px"
-              value="${esc(state.discoveredQuery || '')}" placeholder="搜索本机可纳管 Skills…">
+              value="${esc(state.discoveredQuery || '')}" placeholder="${esc(t('sw.skillsDiscoverSearchPh'))}">
           </div>
           <div class="sw-catalog-list" id="sk-discover-list">
-            ${filtered.slice(0, 40).map(item => `
-              <div class="sw-catalog-row">
-                <div style="min-width:0;flex:1">
-                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                    <strong style="font-size:13px">${esc(item.name)}</strong>
-                    ${item.name.toLowerCase() !== item.slug.toLowerCase() ? `<span class="sw-pill sw-mono">${esc(item.slug)}</span>` : ''}
-                    <span class="sw-pill is-ok">来自 ${esc(item.sourceAppName)}</span>
-                  </div>
-                  <div class="sw-clamp-2" style="font-size:12px;color:var(--text-secondary);margin-top:2px" title="${esc(item.description || item.sourcePath)}">${esc(item.description || item.sourcePath)}</div>
-                </div>
-                <button type="button" class="btn btn-secondary btn-sm" style="flex-shrink:0"
-                  data-skill-adopt-path="${esc(item.sourcePath)}" data-skill-adopt-app="${esc(item.sourceAppId)}">
-                  ${esc(t('sw.skillsAdopt'))}
-                </button>
-              </div>
-            `).join('') || '<div class="sw-empty">未找到匹配的 Skill</div>'}
+            ${discoveredView.listHtml}
           </div>
         </div>
-      `
-      })() : ''}
+      ` : ''}
 
       ${state.skills.length ? `
         <div style="display:flex;flex-direction:column;gap:10px">
@@ -627,7 +764,7 @@ function renderSkillsTab(state) {
                       <strong style="font-size:14px">${esc(sk.name)}</strong>
                       <span class="sw-pill sw-mono">${esc(sk.slug)}</span>
                       <span class="sw-pill">${esc(sk.installMode || 'symlink')}</span>
-                      <span class="sw-pill is-router">已分发 ${enabledSet.size} 个工具</span>
+                      <span class="sw-pill is-router">${esc(t('sw.skillsDistributedCount', { count: enabledSet.size }))}</span>
                     </div>
                     ${sk.description ? `<div style="font-size:12px;color:var(--text-secondary);margin-top:4px">${esc(sk.description)}</div>` : ''}
                   </div>
@@ -651,7 +788,7 @@ function renderSkillsTab(state) {
             `
           }).join('')}
         </div>
-      ` : '<div class="sw-empty">中心仓暂无已纳管的 Skill；可从上方「发现本机未纳管 Skills」一键纳管，或点击「新建 / 安装 Skill」。</div>'}
+      ` : `<div class="sw-empty">${esc(t('sw.skillsEmptyHub'))}</div>`}
     </div>
   `
 }
@@ -683,8 +820,8 @@ function renderSnapshotsTab(state) {
             <tr>
               <th>${esc(t('sw.colTime'))}</th>
               <th>${esc(t('sw.colApp'))}</th>
-              <th>目标文件</th>
-              <th>原因 / 校验和</th>
+              <th>${esc(t('sw.snapColTarget'))}</th>
+              <th>${esc(t('sw.snapColReason'))}</th>
               <th>${esc(t('sw.colAction'))}</th>
             </tr>
           </thead>
@@ -731,7 +868,7 @@ async function runMcpDiffSync(page, state) {
     const res = await api.switchMcpSync()
     state.mcpDirty = false
     const count = res?.filesWritten?.length || 0
-    toast(count ? `已安全同步 ${count} 个配置文件并生成回滚快照` : '所有目标配置文件已是最新', 'success')
+    toast(count ? t('sw.mcpSyncWritten', { count }) : t('sw.mcpSyncUpToDate'), 'success')
     await loadData(page, state)
   } catch (err) {
     toast(err?.message || String(err), 'error')
@@ -739,26 +876,49 @@ async function runMcpDiffSync(page, state) {
 }
 
 function bindEvents(page, state) {
+  page.addEventListener('compositionstart', e => {
+    if (e.target.id === 'sk-discover-search') state.discoveredComposing = true
+  })
+
+  page.addEventListener('compositionend', e => {
+    if (e.target.id === 'sk-discover-search') {
+      state.discoveredComposing = false
+      state.discoveredQuery = e.target.value
+      const view = renderDiscoveredSkillsHtml(state)
+      const titleEl = page.querySelector('#sk-discover-title')
+      const listEl = page.querySelector('#sk-discover-list')
+      if (titleEl) titleEl.textContent = view.title
+      if (listEl) listEl.innerHTML = view.listHtml
+    }
+  })
+
   page.addEventListener('change', async e => {
     if (e.target.id === 'sk-zip-file' && e.target.files?.[0]) {
       const file = e.target.files[0]
       e.target.value = ''
       try {
-        const buf = new Uint8Array(await file.arrayBuffer())
-        let bin = ''
-        for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i])
-        const zipBase64 = btoa(bin)
+        const zipBase64 = await readFileAsBase64(file)
         const res = await api.switchSkillsInstallZip({ filename: file.name, zipBase64 })
-        toast(`已从 ${file.name} 导入 ${res?.count || 0} 个 Skill 至中心仓`, 'success')
+        toast(t('sw.skillsZipImported', { file: file.name, count: res?.count || 0 }), 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
       }
       return
     }
+    if (e.target.id === 'sk-install-mode') {
+      state.skillDistributeMode = e.target.value === 'copy' ? 'copy' : 'symlink'
+      return
+    }
     if (e.target.id === 'snap-app-filter') {
       state.appFilter = e.target.value
-      loadData(page, state)
+      try {
+        const snapRes = await api.switchSnapshotsList(state.appFilter, 60)
+        state.snapshots = Array.isArray(snapRes?.snapshots) ? snapRes.snapshots : []
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
       return
     }
     if (e.target.id === 'mcp-transport' && state.editingMcp) {
@@ -792,7 +952,7 @@ function bindEvents(page, state) {
       try {
         const res = await api.switchPromptsImportFromApp({ appId })
         if (res?.preset) selectPrompt(state, res.preset)
-        toast('已导入现有规则为预设', 'success')
+        toast(t('sw.promptsImportedToast'), 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -808,24 +968,31 @@ function bindEvents(page, state) {
       const counter = page.querySelector('#pr-counter')
       if (counter) {
         const chars = e.target.value.length
-        counter.textContent = `${chars} 字符 · ~${Math.ceil(chars / 3.2)} tokens`
+        counter.textContent = t('sw.promptsCounter', { chars, tokens: Math.ceil(chars / 3.2) })
       }
     }
     if (e.target.id === 'pr-name' && state.promptDraft) state.promptDraft.name = e.target.value
     if (e.target.id === 'pr-desc' && state.promptDraft) state.promptDraft.description = e.target.value
     if (e.target.id === 'sk-discover-search') {
       state.discoveredQuery = e.target.value
-      const caret = e.target.selectionStart
-      renderBody(page, state)
-      const nextInput = page.querySelector('#sk-discover-search')
-      if (nextInput) {
-        nextInput.focus()
-        if (typeof caret === 'number') nextInput.setSelectionRange(caret, caret)
+      if (!state.discoveredComposing) {
+        const view = renderDiscoveredSkillsHtml(state)
+        const titleEl = page.querySelector('#sk-discover-title')
+        const listEl = page.querySelector('#sk-discover-list')
+        if (titleEl) titleEl.textContent = view.title
+        if (listEl) listEl.innerHTML = view.listHtml
       }
     }
   })
 
   page.addEventListener('click', async e => {
+    if (e.target.closest('#btn-node-back-local')) {
+      setActiveSwitchNode('local')
+      toast(t('sw.switchedBackLocal'), 'success')
+      await loadData(page, state)
+      return
+    }
+
     const tabBtn = e.target.closest('[data-tab]')
     if (tabBtn) {
       state.tab = tabBtn.dataset.tab
@@ -881,7 +1048,7 @@ function bindEvents(page, state) {
         transport,
         description: page.querySelector('#mcp-desc')?.value?.trim() || '',
         command: transport === 'stdio' ? (page.querySelector('#mcp-cmd')?.value?.trim() || '') : '',
-        args: transport === 'stdio' && argsRaw ? argsRaw.split(/\s+/).filter(Boolean) : [],
+        args: transport === 'stdio' && argsRaw ? splitShellArgs(argsRaw) : [],
         env: transport === 'stdio' ? parseKvLines(page.querySelector('#mcp-env')?.value) : {},
         url: transport !== 'stdio' ? (page.querySelector('#mcp-url')?.value?.trim() || '') : '',
         headers: transport !== 'stdio' ? parseKvLines(page.querySelector('#mcp-headers')?.value) : {},
@@ -891,7 +1058,7 @@ function bindEvents(page, state) {
         await api.switchMcpSave(payload, false)
         state.editingMcp = null
         state.mcpDirty = true
-        toast('MCP 已保存至中心库，请点击「预览 Diff 并同步」写入各工具', 'success')
+        toast(t('sw.mcpSavedCenter'), 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -910,10 +1077,10 @@ function bindEvents(page, state) {
     const delMcpBtn = e.target.closest('[data-mcp-del]')
     if (delMcpBtn) {
       const id = delMcpBtn.dataset.mcpDel
-      if (!await showConfirm(`确定删除 MCP「${id}」？如需同步从各工具配置中移除，删除后点击「预览 Diff 并同步」或直接确认。`)) return
+      if (!await showConfirm(t('sw.mcpDeleteConfirm', { id }))) return
       try {
         await api.switchMcpDelete(id, true)
-        toast('已删除并同步清理受管配置', 'success')
+        toast(t('sw.mcpDeletedSynced'), 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -941,7 +1108,7 @@ function bindEvents(page, state) {
     if (e.target.closest('#btn-mcp-import') || e.target.closest('#btn-mcp-import-empty')) {
       try {
         const res = await api.switchMcpImportFromApps()
-        toast(`扫描完成：新增 ${res?.imported || 0} 项，合并 ${res?.merged || 0} 项`, 'success')
+        toast(t('sw.mcpImportSummary', { imported: res?.imported || 0, merged: res?.merged || 0 }), 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -974,6 +1141,7 @@ function bindEvents(page, state) {
       if (tpl) {
         state.selectedPromptId = ''
         state.promptDraft = { id: '', name: tpl.name, description: tpl.description, content: tpl.content }
+        state.promptTargetApps = new Set()
         renderBody(page, state)
       }
       return
@@ -993,7 +1161,7 @@ function bindEvents(page, state) {
           targetApps: Array.from(state.promptTargetApps),
         })
         if (res?.preset) selectPrompt(state, res.preset)
-        toast('Prompt 预设已保存', 'success')
+        toast(t('sw.promptsSavedToast'), 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -1003,21 +1171,36 @@ function bindEvents(page, state) {
     if (e.target.closest('#btn-pr-apply') && state.promptDraft) {
       const targets = Array.from(state.promptTargetApps)
       if (!targets.length) {
-        toast('请先勾选至少一个目标工具', 'warning')
+        toast(t('sw.promptsNeedTarget'), 'warning')
         return
       }
       try {
+        const cleanSaved = isPromptDraftClean(state)
+        let plan
+        if (cleanSaved) {
+          plan = await api.switchPromptsApply({
+            presetId: state.promptDraft.id,
+            appIds: targets,
+            dryRun: true,
+          })
+        } else {
+          // 未保存草稿在弹窗预览阶段绝不提前写入数据库；仅当用户明确点击确认后才保存并落盘
+          plan = buildUnsavedPromptDiffPlan(state, targets)
+        }
+        const ok = await showConfigDiffModal({
+          files: plan?.files || [],
+          warnings: plan?.warnings || [],
+        })
+        if (!ok) return
+
         const saved = await api.switchPromptsSave({
           ...state.promptDraft,
           targetApps: targets,
         })
         const presetId = saved?.preset?.id
-        const plan = await api.switchPromptsApply({ presetId, appIds: targets, dryRun: true })
-        const ok = await showConfigDiffModal({ files: plan?.files || [], warnings: [] })
-        if (!ok) return
         await api.switchPromptsApply({ presetId, appIds: targets, dryRun: false })
         selectPrompt(state, saved.preset)
-        toast('全局规则已安全写入并生成快照', 'success')
+        toast(t('sw.promptsAppliedToast'), 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -1025,11 +1208,11 @@ function bindEvents(page, state) {
       return
     }
     if (e.target.closest('#btn-pr-delete') && state.promptDraft?.id) {
-      if (!await showConfirm(`确定删除预设「${state.promptDraft.name}」？（不会删除磁盘上已生效的规则文件）`)) return
+      if (!await showConfirm(t('sw.promptsDeleteConfirm', { name: state.promptDraft.name }))) return
       try {
         await api.switchPromptsDelete(state.promptDraft.id)
         selectPrompt(state, null)
-        toast('预设已删除', 'success')
+        toast(t('sw.promptsDeletedToast'), 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -1080,15 +1263,18 @@ function bindEvents(page, state) {
       const repo = page.querySelector('#sk-repo-name')?.value?.trim() || ''
       const branch = page.querySelector('#sk-repo-branch')?.value?.trim() || 'main'
       const subpath = page.querySelector('#sk-repo-sub')?.value?.trim() || ''
-      if (!owner || !repo) { toast('请填写 GitHub owner 与 repo', 'warning'); return }
+      if (!owner || !repo) { toast(t('sw.skillsRepoNeedInput'), 'warning'); return }
       state.repoLoading = true
       renderBody(page, state)
       try {
-        const nextRepos = [...state.skillRepos.filter(r => !(r.owner === owner && r.repo === repo)), { owner, repo, branch, subpath, name: `${owner}/${repo}` }]
+        const nextRepos = [
+          ...state.skillRepos.filter(r => !(r.owner === owner && r.repo === repo && (r.subpath || '') === subpath)),
+          { owner, repo, branch, subpath, name: subpath ? `${owner}/${repo}/${subpath}` : `${owner}/${repo}` },
+        ]
         const saved = await api.switchSkillsSaveRepos(nextRepos)
         state.skillRepos = saved?.repos || nextRepos
         state.repoBrowse = await api.switchSkillsBrowseRepo({ owner, repo, branch, subpath })
-        toast(`已添加并扫描 ${owner}/${repo}`, 'success')
+        toast(t('sw.skillsRepoScanned', { owner, repo }), 'success')
       } catch (err) {
         toast(err?.message || String(err), 'error')
       } finally {
@@ -1106,7 +1292,7 @@ function bindEvents(page, state) {
           branch: instRepoBtn.dataset.repoBranch || 'main',
           skillDir: instRepoBtn.dataset.installRepoSkill,
         })
-        toast(`已安装 ${res?.skill?.slug || 'Skill'} 到中心仓（${res?.filesCount || 1} 个文件）`, 'success')
+        toast(t('sw.skillsRepoInstalled', { slug: res?.skill?.slug || 'Skill', count: res?.filesCount || 1 }), 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -1115,11 +1301,20 @@ function bindEvents(page, state) {
     }
     if (e.target.closest('#btn-sk-submit')) {
       try {
+        const installMode = page.querySelector('#sk-install-mode')?.value || state.skillDistributeMode || 'symlink'
         let payload
         if (state.skillInstallMode === 'local') {
-          payload = { sourceType: 'local', sourcePath: page.querySelector('#sk-local-path')?.value?.trim() || '' }
+          payload = {
+            sourceType: 'local',
+            sourcePath: page.querySelector('#sk-local-path')?.value?.trim() || '',
+            installMode,
+          }
         } else if (state.skillInstallMode === 'skillhub') {
-          payload = { sourceType: 'skillhub', slug: page.querySelector('#sk-hub-slug')?.value?.trim() || '' }
+          payload = {
+            sourceType: 'skillhub',
+            slug: page.querySelector('#sk-hub-slug')?.value?.trim() || '',
+            installMode,
+          }
         } else {
           payload = {
             sourceType: 'custom',
@@ -1127,11 +1322,12 @@ function bindEvents(page, state) {
             name: page.querySelector('#sk-name')?.value?.trim() || '',
             description: page.querySelector('#sk-desc')?.value?.trim() || '',
             content: page.querySelector('#sk-content')?.value || '',
+            installMode,
           }
         }
         await api.switchSkillsInstall(payload)
         state.showSkillInstall = false
-        toast('Skill 已添加到中心仓，可勾选分发至各工具', 'success')
+        toast(t('sw.skillsAddedToast'), 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -1145,7 +1341,7 @@ function bindEvents(page, state) {
           sourcePath: adoptBtn.dataset.skillAdoptPath,
           sourceAppId: adoptBtn.dataset.skillAdoptApp || '',
         })
-        toast('已纳管进 Skills 中心仓', 'success')
+        toast(t('sw.skillsAdoptedToast'), 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -1164,7 +1360,7 @@ function bindEvents(page, state) {
       try {
         const res = await api.switchSkillsToggle({ slug, enabledApps: Array.from(next) })
         if (res?.warnings?.length) toast(res.warnings[0], 'warning')
-        else toast(`已更新 ${slug} 分发目标`, 'success')
+        else toast(t('sw.skillsTargetsUpdated', { slug }), 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -1174,10 +1370,10 @@ function bindEvents(page, state) {
     const skDelBtn = e.target.closest('[data-skill-del]')
     if (skDelBtn) {
       const slug = skDelBtn.dataset.skillDel
-      if (!await showConfirm(`确定从中心仓移除 Skill「${slug}」并清理已分发的托管链接？`)) return
+      if (!await showConfirm(t('sw.skillsDeleteConfirm', { slug }))) return
       try {
         await api.switchSkillsDelete(slug)
-        toast('已从中心仓移除', 'success')
+        toast(t('sw.skillsDeletedToast'), 'success')
         await loadData(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
@@ -1187,7 +1383,13 @@ function bindEvents(page, state) {
 
     // --- 快照事件 ---
     if (e.target.closest('#btn-snap-refresh')) {
-      loadData(page, state)
+      try {
+        const snapRes = await api.switchSnapshotsList(state.appFilter, 60)
+        state.snapshots = Array.isArray(snapRes?.snapshots) ? snapRes.snapshots : []
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
       return
     }
     const restoreBtn = e.target.closest('[data-restore-snap]')

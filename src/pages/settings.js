@@ -6,7 +6,7 @@ import { api } from '../lib/tauri-api.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
 import { mountSwitchSyncPanel } from '../components/switch-sync-panel.js'
-import { t, getLang, setLang, getAvailableLangs, onLangChange } from '../lib/i18n.js'
+import { t, getLang, setLang, getAvailableLangs } from '../lib/i18n.js'
 import { isMacPlatform } from '../lib/app-state.js'
 import { renderSidebar } from '../components/sidebar.js'
 import { getActiveEngineId } from '../lib/engine-manager.js'
@@ -133,6 +133,10 @@ export async function render() {
     ${window.__TAURI_INTERNALS__ ? `<div class="config-section" id="autostart-section">
       <div class="config-section-title">${t('settings.autostart')}</div>
       <div id="autostart-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
+    </div>
+    <div class="config-section" id="lightweight-section">
+      <div class="config-section-title">${t('sw.lightweightTitle')}</div>
+      <div id="lightweight-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
     </div>` : ''}
 
     <div class="config-section" id="switch-sync-section">
@@ -169,29 +173,42 @@ async function loadAll(page) {
   if (!isHermes) {
     tasks.push(loadOpenclawDir(page), loadOpenclawSearchPaths(page), loadDockerDefaults(page), loadGitPath(page), loadCliBinding(page), loadPortableMigration(page), loadRegistry(page))
   }
-  if (window.__TAURI_INTERNALS__) tasks.push(loadAutostart(page))
+  if (window.__TAURI_INTERNALS__) tasks.push(loadAutostart(page), loadLightweightMode(page))
   await Promise.all(tasks)
   loadLanguageSwitcher(page)
 }
 
-// ===== 网络代理 =====
+// ===== 统一网络代理（同时同步 clawpanel.json 与 switch.db outbound_proxy） =====
 
 async function loadProxyConfig(page) {
   const bar = page.querySelector('#proxy-bar')
   if (!bar) return
   try {
-    const cfg = await api.readPanelConfig()
-    const proxyUrl = cfg?.networkProxy?.url || ''
+    const [cfg, swProxy] = await Promise.all([
+      api.readPanelConfig(),
+      api.switchGetOutboundProxy().catch(() => null),
+    ])
+    const panelUrl = cfg?.networkProxy?.url || ''
+    const proxyUrl = panelUrl || swProxy?.url || ''
+    const enabled = Boolean(swProxy ? (swProxy.enabled && (swProxy.url || panelUrl)) : panelUrl)
+    const noProxy = swProxy?.noProxy || 'localhost,127.0.0.1,::1'
     bar.innerHTML = `
-      <div style="display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap">
-        <input class="form-input" data-name="proxy-url" placeholder="http://127.0.0.1:7897" value="${escapeHtml(proxyUrl)}" style="max-width:360px">
-        <button class="btn btn-primary btn-sm" data-action="save-proxy">${t('common.save')}</button>
-        <button class="btn btn-secondary btn-sm" data-action="test-proxy" ${proxyUrl ? '' : 'disabled'}>${t('settings.testProxy')}</button>
-        <button class="btn btn-secondary btn-sm" data-action="clear-proxy" ${proxyUrl ? '' : 'disabled'}>${t('settings.clearProxy')}</button>
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:var(--font-size-sm);cursor:pointer">
+          <input type="checkbox" data-name="proxy-enabled" ${enabled ? 'checked' : ''}>
+          <span>${t('sw.proxyEnableSwitch')}</span>
+        </label>
+        <div style="display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap">
+          <input class="form-input" data-name="proxy-url" placeholder="http://127.0.0.1:7897" value="${escapeHtml(proxyUrl)}" style="max-width:300px">
+          <input class="form-input sw-mono" data-name="proxy-noproxy" placeholder="localhost,127.0.0.1,::1" value="${escapeHtml(noProxy)}" title="${escapeHtml(t('sw.proxyNoProxyLabel'))}" style="max-width:260px">
+          <button class="btn btn-primary btn-sm" data-action="save-proxy">${t('common.save')}</button>
+          <button class="btn btn-secondary btn-sm" data-action="test-proxy" ${proxyUrl ? '' : 'disabled'}>${t('settings.testProxy')}</button>
+          <button class="btn btn-secondary btn-sm" data-action="clear-proxy" ${proxyUrl || enabled ? '' : 'disabled'}>${t('settings.clearProxy')}</button>
+        </div>
       </div>
       <div id="proxy-test-result" style="margin-top:var(--space-xs);font-size:var(--font-size-xs);min-height:20px"></div>
       <div class="form-hint" style="margin-top:var(--space-xs)">
-        ${t('settings.proxyHint')}
+        ${t('sw.proxyUnifiedHint')}
       </div>
     `
   } catch (e) {
@@ -570,19 +587,33 @@ async function handleTestProxy(page) {
 }
 
 async function handleSaveProxy(page) {
+  const enabledEl = page.querySelector('[data-name="proxy-enabled"]')
   const input = page.querySelector('[data-name="proxy-url"]')
-  const proxyUrl = normalizeProxyUrl(input?.value || '')
-  if (!proxyUrl) {
+  const noProxyEl = page.querySelector('[data-name="proxy-noproxy"]')
+  const enabled = enabledEl ? Boolean(enabledEl.checked) : true
+  const rawUrl = (input?.value || '').trim()
+  const proxyUrl = rawUrl ? normalizeProxyUrl(rawUrl) : ''
+  const noProxy = (noProxyEl?.value || '').trim() || 'localhost,127.0.0.1,::1'
+  if (enabled && !proxyUrl) {
     toast(t('settings.proxyUrlEmpty'), 'error')
     return
   }
   const cfg = await api.readPanelConfig()
-  if (!cfg.networkProxy || typeof cfg.networkProxy !== 'object') {
-    cfg.networkProxy = {}
+  if (enabled && proxyUrl) {
+    if (!cfg.networkProxy || typeof cfg.networkProxy !== 'object') {
+      cfg.networkProxy = {}
+    }
+    cfg.networkProxy.url = proxyUrl
+  } else {
+    delete cfg.networkProxy
   }
-  cfg.networkProxy.url = proxyUrl
   await api.writePanelConfig(cfg)
-  toast(t('settings.proxySaved'), 'success')
+  await api.switchSaveOutboundProxy({
+    enabled: Boolean(enabled && proxyUrl),
+    url: proxyUrl,
+    noProxy,
+  }).catch(() => {})
+  toast(enabled && proxyUrl ? t('settings.proxySaved') : t('settings.proxyCleared'), 'success')
   await loadProxyConfig(page)
   await loadModelProxyConfig(page)
 }
@@ -591,6 +622,11 @@ async function handleClearProxy(page) {
   const cfg = await api.readPanelConfig()
   delete cfg.networkProxy
   await api.writePanelConfig(cfg)
+  await api.switchSaveOutboundProxy({
+    enabled: false,
+    url: '',
+    noProxy: 'localhost,127.0.0.1,::1',
+  }).catch(() => {})
   toast(t('settings.proxyCleared'), 'success')
   await loadProxyConfig(page)
   await loadModelProxyConfig(page)
@@ -1075,5 +1111,40 @@ async function loadAutostart(page) {
     })
   } catch {
     bar.innerHTML = `<div style="color:var(--text-tertiary);font-size:var(--font-size-sm)">${t('settings.autostartUnavailable')}</div>`
+  }
+}
+
+// ===== 桌面轻量模式 =====
+
+async function loadLightweightMode(page) {
+  const bar = page.querySelector('#lightweight-bar')
+  if (!bar) return
+  try {
+    const res = await api.switchGetLightweightMode()
+    const supported = res?.supported !== false
+    const enabled = Boolean(res?.enabled)
+    bar.innerHTML = `
+      <div style="display:flex;align-items:center;gap:var(--space-sm)">
+        <label style="display:flex;align-items:center;gap:6px;font-size:var(--font-size-sm);cursor:${supported ? 'pointer' : 'not-allowed'}">
+          <input type="checkbox" id="lightweight-toggle" ${enabled ? 'checked' : ''} ${supported ? '' : 'disabled'}>
+          <span>${t('sw.lightweightToggle')}</span>
+        </label>
+      </div>
+      <div class="form-hint" style="margin-top:var(--space-xs)">
+        ${supported ? t('sw.lightweightHint') : t('sw.lightweightUnsupported')}
+      </div>
+    `
+    bar.querySelector('#lightweight-toggle')?.addEventListener('change', async (e) => {
+      const next = Boolean(e.target.checked)
+      try {
+        const updated = await api.switchSetLightweightMode({ enabled: next })
+        toast(updated?.enabled ? t('sw.lightweightEnabled') : t('sw.lightweightDisabled'), 'success')
+      } catch (err) {
+        e.target.checked = !next
+        toast(err?.message || String(err), 'error')
+      }
+    })
+  } catch {
+    bar.innerHTML = `<div style="color:var(--text-tertiary);font-size:var(--font-size-sm)">${t('sw.lightweightUnsupported')}</div>`
   }
 }

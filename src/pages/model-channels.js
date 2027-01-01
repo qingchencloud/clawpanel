@@ -352,7 +352,10 @@ function bindEvents(page, state) {
       if (preset) {
         const baseUrlInput = page.querySelector('#mch-base-url')
         const apiTypeSelect = page.querySelector('#mch-api-type')
-        if (baseUrlInput && preset.baseUrl) baseUrlInput.value = preset.baseUrl
+        if (baseUrlInput) {
+          if (preset.baseUrl) baseUrlInput.value = preset.baseUrl
+          if (preset.placeholderUrl) baseUrlInput.placeholder = preset.placeholderUrl
+        }
         if (apiTypeSelect && preset.api) apiTypeSelect.value = preset.api
         const nameInput = page.querySelector('#mch-name')
         if (nameInput && !nameInput.value.trim()) nameInput.value = preset.label
