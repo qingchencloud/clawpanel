@@ -35,6 +35,7 @@ import aiderPng from '../assets/app-icons/aider.png'
 import grokBuildSvg from '../assets/app-icons/grok-build.svg?raw'
 import zcodePng from '../assets/app-icons/zcode.png'
 import stepCodeSvg from '../assets/app-icons/step-code.svg?raw'
+import xintianClawPng from '../assets/app-icons/xintian-claw.png'
 import clawpanelOfficialPng from '../assets/app-icons/clawpanel-official.png'
 
 const DESKTOP_CORNER_SVG = '<svg viewBox="0 0 16 16" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.8" y="2.2" width="12.4" height="8.8" rx="1.6"/><path d="M5.5 13.8h5M8 11v2.8"/></svg>'
@@ -298,6 +299,16 @@ const BRAND_META = {
     format: 'svg',
     svg: stepCodeSvg,
   },
+  'xintian-claw': {
+    id: 'xintian-claw',
+    name: '心甜Claw',
+    color: '#f97316',
+    bg: 'rgba(249, 115, 22, 0.12)',
+    mono: false,
+    format: 'png',
+    src: xintianClawPng,
+    roundedImg: true,
+  },
   'clawpanel-official': {
     id: 'clawpanel-official',
     name: 'ClawPanel 官方通道',
@@ -327,7 +338,7 @@ function injectSvgSize(rawSvg, iconSize, mono) {
 }
 
 function renderCornerBadge(cornerBadge, size) {
-  if (!cornerBadge) return ''
+  if (!cornerBadge || size < 20) return ''
   const badgeSize = Math.max(11, Math.round(size * 0.36))
   return `<span class="sw-brand-corner" style="position:absolute;right:-3px;bottom:-3px;width:${badgeSize}px;height:${badgeSize}px;border-radius:4px;display:inline-flex;align-items:center;justify-content:center;background:var(--bg-secondary,#ffffff);color:${cornerBadge.color};border:1px solid var(--sw-border,rgba(15,23,42,0.14));box-shadow:0 1px 2px rgba(0,0,0,0.12);pointer-events:none" aria-hidden="true">${cornerBadge.svg}</span>`
 }
