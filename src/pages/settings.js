@@ -1,12 +1,12 @@
 /**
- * 面板设置页面
- * 统一管理 ClawPanel 的网络代理、npm 源、模型代理等配置
+ * 面板设置页面（2 栏 xtclaw 风格工作台：外观显示 / 通用与代理 / 多节点与同步 / 受管引擎高级 / 实验室）
  */
 import { api } from '../lib/tauri-api.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
 import { enhanceSwSelects } from '../components/sw-select.js'
 import { mountSwitchSyncPanel } from '../components/switch-sync-panel.js'
+import { mountAppearancePanel } from '../components/appearance-panel.js'
 import { withButtonLoading } from '../lib/sw-loading.js'
 import { t, getLang, setLang, getAvailableLangs } from '../lib/i18n.js'
 import { isMacPlatform } from '../lib/app-state.js'
@@ -15,10 +15,34 @@ import { getActiveEngineId } from '../lib/engine-manager.js'
 import { icon } from '../lib/icons.js'
 
 const isTauri = !!window.__TAURI_INTERNALS__
+const VALID_SECTIONS = new Set(['appearance', 'general', 'sync', 'engines', 'labs'])
+
+let _appearanceCleanup = null
 
 function escapeHtml(str) {
   if (!str) return ''
   return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
+function getInitialSection() {
+  try {
+    const hash = window.location.hash || ''
+    const qIdx = hash.indexOf('?')
+    if (qIdx >= 0) {
+      const params = new URLSearchParams(hash.slice(qIdx + 1))
+      const sec = params.get('section')
+      if (sec && VALID_SECTIONS.has(sec)) return sec
+    }
+  } catch {}
+  return 'appearance'
+}
+
+const RAIL_ICONS = {
+  appearance: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r="0.8" fill="currentColor"/><circle cx="17.5" cy="10.5" r="0.8" fill="currentColor"/><circle cx="8.5" cy="7.5" r="0.8" fill="currentColor"/><circle cx="6.5" cy="12.5" r="0.8" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg>',
+  general: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>',
+  sync: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>',
+  engines: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+  labs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.6 4.4L18 9l-4.4 1.6L12 15l-1.6-4.4L6 9l4.4-1.6L12 3z"/><path d="M19 14l.8 2.2L22 17l-2.2.8L19 20l-.8-2.2L16 17l2.2-.8L19 14z"/></svg>',
 }
 
 function platformDefaultDockerEndpoint() {
@@ -65,110 +89,213 @@ const REGISTRIES = [
   { label: () => t('settings.registryHuawei'), value: 'https://repo.huaweicloud.com/repository/npm/' },
 ]
 
+export function cleanup() {
+  if (_appearanceCleanup) {
+    try { _appearanceCleanup() } catch {}
+    _appearanceCleanup = null
+  }
+}
+
 export async function render() {
+  cleanup()
+
   const page = document.createElement('div')
-  page.className = 'page'
+  page.className = 'page settings-workbench-page'
 
   const isHermes = getActiveEngineId() === 'hermes'
+  const initialSection = getInitialSection()
+
+  const categories = [
+    { id: 'appearance', label: t('settings.tabAppearance'), icon: RAIL_ICONS.appearance },
+    { id: 'general', label: t('settings.tabGeneral'), icon: RAIL_ICONS.general },
+    { id: 'sync', label: t('settings.tabSync'), icon: RAIL_ICONS.sync },
+    { id: 'engines', label: t('settings.tabEngines'), icon: RAIL_ICONS.engines },
+    { id: 'labs', label: t('settings.tabLabs'), icon: RAIL_ICONS.labs },
+  ]
 
   page.innerHTML = `
     <div class="page-header">
-      <h1 class="page-title">${t('settings.title')}</h1>
-      <p class="page-desc">${t('settings.desc')}</p>
+      <h1 class="page-title">${escapeHtml(t('settings.title'))}</h1>
+      <p class="page-desc">${escapeHtml(t('settings.desc'))}</p>
     </div>
 
-    <div class="config-section" id="proxy-section">
-      <div class="config-section-title">${t('settings.networkProxy')}</div>
-      <div id="proxy-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
-    </div>
+    <div class="settings-workbench">
+      <nav class="settings-nav-rail" aria-label="${escapeHtml(t('settings.title'))}">
+        ${categories.map((cat) => `
+          <button
+            type="button"
+            class="settings-nav-btn${cat.id === initialSection ? ' is-active' : ''}"
+            data-settings-tab="${cat.id}"
+            aria-current="${cat.id === initialSection ? 'page' : 'false'}"
+          >
+            ${cat.icon}
+            <span>${escapeHtml(cat.label)}</span>
+          </button>
+        `).join('')}
+      </nav>
 
-    <div class="config-section" id="model-proxy-section">
-      <div class="config-section-title">${t('settings.modelProxy')}</div>
-      <div id="model-proxy-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
-    </div>
+      <div class="settings-pane-host">
+        <!-- 1. 外观显示 -->
+        <section class="settings-pane${initialSection === 'appearance' ? ' is-active' : ''}" data-settings-pane="appearance">
+          <div class="settings-pane-head">
+            <h2 class="settings-pane-title">${escapeHtml(t('settings.appearanceTitle'))}</h2>
+            <p class="settings-pane-desc">${escapeHtml(t('settings.appearanceDesc'))}</p>
+          </div>
+          <div id="appearance-panel-mount"></div>
+        </section>
 
-    <details class="config-section sw-advanced-details" id="engine-advanced-section">
-      <summary class="sw-advanced-summary">
-        <span class="config-section-title">${t('settings.engineAdvancedTitle')}</span>
-        <span class="sw-advanced-hint">${t('settings.engineAdvancedHint')}</span>
-      </summary>
-      <div class="sw-advanced-body">
-    ${isHermes ? '' : `<div class="config-section" id="registry-section">
-      <div class="config-section-title">${t('settings.npmRegistry')}</div>
-      <div id="registry-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
-    </div>
+        <!-- 2. 通用与代理 -->
+        <section class="settings-pane${initialSection === 'general' ? ' is-active' : ''}" data-settings-pane="general">
+          <div class="settings-pane-head">
+            <h2 class="settings-pane-title">${escapeHtml(t('settings.tabGeneral'))}</h2>
+            <p class="settings-pane-desc">${escapeHtml(t('settings.generalDesc'))}</p>
+          </div>
 
-    <div class="config-section" id="openclaw-dir-section">
-      <div class="config-section-title">${t('settings.openclawDir')}</div>
-      <div id="openclaw-dir-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
-    </div>
+          <div class="config-section" id="proxy-section">
+            <div class="config-section-title">${t('settings.networkProxy')}</div>
+            <div id="proxy-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
+          </div>
 
-    <div class="config-section" id="openclaw-search-section">
-      <div class="config-section-title">${t('settings.openclawSearchPaths')}</div>
-      <div id="openclaw-search-bar"><div class="stat-card loading-placeholder" style="height:96px"></div></div>
-    </div>
+          <div class="config-section" id="model-proxy-section">
+            <div class="config-section-title">${t('settings.modelProxy')}</div>
+            <div id="model-proxy-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
+          </div>
 
-    <div class="config-section" id="docker-defaults-section">
-      <div class="config-section-title">${t('settings.dockerDefaults')}</div>
-      <div id="docker-defaults-bar"><div class="stat-card loading-placeholder" style="height:84px"></div></div>
-    </div>
+          <div class="config-section" id="language-section">
+            <div class="config-section-title">${t('settings.language')}</div>
+            <div id="language-bar"></div>
+          </div>
 
-    <div class="config-section" id="git-path-section">
-      <div class="config-section-title">${t('settings.gitPath')}</div>
-      <div id="git-path-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
-    </div>
+          ${window.__TAURI_INTERNALS__ ? `<div class="config-section" id="autostart-section">
+            <div class="config-section-title">${t('settings.autostart')}</div>
+            <div id="autostart-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
+          </div>
+          <div class="config-section" id="lightweight-section">
+            <div class="config-section-title">${t('sw.lightweightTitle')}</div>
+            <div id="lightweight-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
+          </div>` : ''}
+        </section>
 
-    <div class="config-section" id="cli-binding-section">
-      <div class="config-section-title">${t('settings.openclawCli')}</div>
-      <div id="cli-binding-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
-    </div>
+        <!-- 3. 多节点与同步 -->
+        <section class="settings-pane${initialSection === 'sync' ? ' is-active' : ''}" data-settings-pane="sync">
+          <div class="settings-pane-head">
+            <h2 class="settings-pane-title">${escapeHtml(t('settings.syncBackupTitle'))}</h2>
+            <p class="settings-pane-desc">${escapeHtml(t('settings.syncDesc'))}</p>
+          </div>
+          <div class="config-section" id="switch-sync-section">
+            <div id="switch-sync-bar"><div class="stat-card loading-placeholder" style="height:64px"></div></div>
+          </div>
+        </section>
 
-    <div class="config-section" id="portable-section">
-      <div class="config-section-title">${t('settings.portableMode')}</div>
-      <div id="portable-bar"><div class="stat-card loading-placeholder" style="height:64px"></div></div>
-    </div>`}
+        <!-- 4. 受管引擎高级 -->
+        <section class="settings-pane${initialSection === 'engines' ? ' is-active' : ''}" data-settings-pane="engines" id="engine-advanced-section">
+          <div class="settings-pane-head">
+            <h2 class="settings-pane-title">${escapeHtml(t('settings.engineAdvancedTitle'))}</h2>
+            <p class="settings-pane-desc">${escapeHtml(t('settings.engineAdvancedHint'))}</p>
+          </div>
 
-    <div class="config-section" id="hermes-mirror-section">
-      <div class="config-section-title">${t('settings.hermesMirror')}</div>
-      <div id="hermes-mirror-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
-    </div>
+          ${isHermes ? '' : `<div class="config-section" id="registry-section">
+            <div class="config-section-title">${t('settings.npmRegistry')}</div>
+            <div id="registry-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
+          </div>
+
+          <div class="config-section" id="openclaw-dir-section">
+            <div class="config-section-title">${t('settings.openclawDir')}</div>
+            <div id="openclaw-dir-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
+          </div>
+
+          <div class="config-section" id="openclaw-search-section">
+            <div class="config-section-title">${t('settings.openclawSearchPaths')}</div>
+            <div id="openclaw-search-bar"><div class="stat-card loading-placeholder" style="height:96px"></div></div>
+          </div>
+
+          <div class="config-section" id="docker-defaults-section">
+            <div class="config-section-title">${t('settings.dockerDefaults')}</div>
+            <div id="docker-defaults-bar"><div class="stat-card loading-placeholder" style="height:84px"></div></div>
+          </div>
+
+          <div class="config-section" id="git-path-section">
+            <div class="config-section-title">${t('settings.gitPath')}</div>
+            <div id="git-path-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
+          </div>
+
+          <div class="config-section" id="cli-binding-section">
+            <div class="config-section-title">${t('settings.openclawCli')}</div>
+            <div id="cli-binding-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
+          </div>
+
+          <div class="config-section" id="portable-section">
+            <div class="config-section-title">${t('settings.portableMode')}</div>
+            <div id="portable-bar"><div class="stat-card loading-placeholder" style="height:64px"></div></div>
+          </div>`}
+
+          <div class="config-section" id="hermes-mirror-section">
+            <div class="config-section-title">${t('settings.hermesMirror')}</div>
+            <div id="hermes-mirror-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
+          </div>
+        </section>
+
+        <!-- 5. 实验室 -->
+        <section class="settings-pane${initialSection === 'labs' ? ' is-active' : ''}" data-settings-pane="labs">
+          <div class="settings-pane-head">
+            <h2 class="settings-pane-title">${escapeHtml(t('sw.labsSection'))}</h2>
+            <p class="settings-pane-desc">${escapeHtml(t('settings.labsDesc'))}</p>
+          </div>
+          <div class="config-section" id="labs-section">
+            <div class="sw-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+              <div>
+                <div style="font-weight:600;font-size:13.5px">${t('sw.labsMediaTitle')}</div>
+                <div style="font-size:12px;color:var(--text-secondary);margin-top:3px">${t('sw.labsMediaDesc')}</div>
+              </div>
+              <a class="btn btn-secondary btn-sm" href="#/media">${t('sw.openLab')} →</a>
+            </div>
+          </div>
+        </section>
       </div>
-    </details>
-
-    <div class="config-section" id="language-section">
-      <div class="config-section-title">${t('settings.language')}</div>
-      <div id="language-bar"></div>
     </div>
-
-    ${window.__TAURI_INTERNALS__ ? `<div class="config-section" id="autostart-section">
-      <div class="config-section-title">${t('settings.autostart')}</div>
-      <div id="autostart-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
-    </div>
-    <div class="config-section" id="lightweight-section">
-      <div class="config-section-title">${t('sw.lightweightTitle')}</div>
-      <div id="lightweight-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
-    </div>` : ''}
-
-    <div class="config-section" id="switch-sync-section">
-      <div class="config-section-title">${t('settings.syncBackupTitle')}</div>
-      <div id="switch-sync-bar"><div class="stat-card loading-placeholder" style="height:64px"></div></div>
-    </div>
-
-    <div class="config-section" id="labs-section">
-      <div class="config-section-title">${t('sw.labsSection')}</div>
-      <div class="sw-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-        <div>
-          <div style="font-weight:600;font-size:13.5px">${t('sw.labsMediaTitle')}</div>
-          <div style="font-size:12px;color:var(--text-secondary);margin-top:3px">${t('sw.labsMediaDesc')}</div>
-        </div>
-        <a class="btn btn-secondary btn-sm" href="#/media">${t('sw.openLab')} →</a>
-      </div>
-    </div>
-
   `
+
+  let enginesLoaded = false
+  const ensureEnginesLoaded = () => {
+    if (enginesLoaded) return
+    enginesLoaded = true
+    const container = page.querySelector('#engine-advanced-section')
+    if (container) loadEngineAdvanced(page, container)
+  }
+
+  const switchTab = (tabId) => {
+    if (!VALID_SECTIONS.has(tabId)) return
+    page.querySelectorAll('[data-settings-tab]').forEach((btn) => {
+      const active = btn.dataset.settingsTab === tabId
+      btn.classList.toggle('is-active', active)
+      btn.setAttribute('aria-current', active ? 'page' : 'false')
+    })
+    page.querySelectorAll('[data-settings-pane]').forEach((pane) => {
+      pane.classList.toggle('is-active', pane.dataset.settingsPane === tabId)
+    })
+    try {
+      const targetHash = `#/settings?section=${tabId}`
+      if (window.location.hash !== targetHash) {
+        history.replaceState(null, '', targetHash)
+      }
+      const paletteBtn = document.getElementById('btn-appearance-shortcut')
+      if (paletteBtn) paletteBtn.classList.toggle('is-active', tabId === 'appearance')
+    } catch {}
+    if (tabId === 'engines') ensureEnginesLoaded()
+  }
+
+  page.querySelector('.settings-nav-rail')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-settings-tab]')
+    if (btn) switchTab(btn.dataset.settingsTab)
+  })
+
+  // 挂载 Figure 5 外观显示面板
+  _appearanceCleanup = mountAppearancePanel(page.querySelector('#appearance-panel-mount'))
 
   bindEvents(page)
   loadAll(page)
+  if (initialSection === 'engines') ensureEnginesLoaded()
+
   return page
 }
 
@@ -182,15 +309,20 @@ async function loadAll(page) {
   await Promise.all(tasks)
   loadLanguageSwitcher(page)
   enhanceSwSelects(page)
-  // 受管引擎高级设置默认折叠：首次展开时才探测 OpenClaw / Hermes 环境，避免每次进入设置页都扫描安装与目录
-  const advanced = page.querySelector('#engine-advanced-section')
-  advanced?.addEventListener('toggle', () => { if (advanced.open) loadEngineAdvanced(page, advanced) }, { once: true })
 }
 
 async function loadEngineAdvanced(page, container) {
   const tasks = [loadHermesMirror(page)]
   if (getActiveEngineId() !== 'hermes') {
-    tasks.push(loadOpenclawDir(page), loadOpenclawSearchPaths(page), loadDockerDefaults(page), loadGitPath(page), loadCliBinding(page), loadPortableMigration(page), loadRegistry(page))
+    tasks.push(
+      loadOpenclawDir(page),
+      loadOpenclawSearchPaths(page),
+      loadDockerDefaults(page),
+      loadGitPath(page),
+      loadCliBinding(page),
+      loadPortableMigration(page),
+      loadRegistry(page),
+    )
   }
   await Promise.all(tasks)
   enhanceSwSelects(container)
@@ -269,6 +401,7 @@ async function loadModelProxyConfig(page) {
 
 async function loadRegistry(page) {
   const bar = page.querySelector('#registry-bar')
+  if (!bar) return
   try {
     const current = await api.getNpmRegistry()
     const isPreset = REGISTRIES.some(r => r.value === current)
@@ -311,7 +444,7 @@ async function loadOpenclawDir(page) {
         <span class="form-hint">${t('settings.currentPath')}:</span>
         <strong style="font-size:var(--font-size-sm)">${escapeHtml(info.path)}</strong>
         <span style="margin-left:var(--space-xs);font-size:var(--font-size-xs)">${statusText}</span>
-        ${info.isCustom ? `<span class="clawhub-badge" style="margin-left:var(--space-xs);background:rgba(99,102,241,0.14);color:#6366f1;font-size:var(--font-size-xs)">${t('settings.customBadge')}</span>` : ''}
+        ${info.isCustom ? `<span class="clawhub-badge" style="margin-left:var(--space-xs);background:var(--accent-muted);color:var(--accent);font-size:var(--font-size-xs)">${t('settings.customBadge')}</span>` : ''}
       </div>
       <div style="display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap">
         <input class="form-input" data-name="openclaw-dir" placeholder="${t('settings.dirPlaceholder')}" value="${escapeHtml(customValue)}" style="max-width:420px">
@@ -592,7 +725,6 @@ function bindEvents(page) {
       }
     })
   })
-
 }
 
 function normalizeProxyUrl(value) {
@@ -843,19 +975,17 @@ async function loadCliBinding(page) {
       html += `<div style="margin-bottom:var(--space-sm);font-size:var(--font-size-sm)">
         <span style="color:var(--text-secondary)">${t('settings.cliCurrent')}:</span>
         <code style="font-size:var(--font-size-xs)">${escapeHtml(currentPath)}</code>
-        ${boundPath ? `<span class="clawhub-badge" style="margin-left:var(--space-xs);background:rgba(99,102,241,0.14);color:#6366f1;font-size:var(--font-size-xs)">${t('settings.cliBound')}</span>` : ''}
+        ${boundPath ? `<span class="clawhub-badge" style="margin-left:var(--space-xs);background:var(--accent-muted);color:var(--accent);font-size:var(--font-size-xs)">${t('settings.cliBound')}</span>` : ''}
       </div>`
     }
 
     if (installations.length > 0) {
       html += '<div style="display:flex;flex-direction:column;gap:var(--space-xs)">'
-      // Auto-detect option
       html += `<div style="display:flex;align-items:center;gap:var(--space-sm);padding:6px 10px;border-radius:var(--radius-sm);border:1px solid var(--border);${!boundPath ? 'background:var(--bg-active);border-color:var(--accent)' : ''}">
         <span style="flex:1;font-size:var(--font-size-sm)">${t('settings.cliAutoDetect')}</span>
         ${boundPath ? '<button class="btn btn-secondary btn-xs" data-action="unbind-cli">' + t('common.reset') + '</button>' : '<span style="color:var(--success);font-size:var(--font-size-xs)">✓ ' + t('settings.cliActive') + '</span>'}
       </div>`
       for (const inst of installations) {
-        const isActive = inst.active
         const isBound = boundPath && inst.path === boundPath
         html += `<div style="display:flex;align-items:center;gap:var(--space-sm);padding:6px 10px;border-radius:var(--radius-sm);border:1px solid var(--border);${isBound ? 'background:var(--bg-active);border-color:var(--accent)' : ''}">
           <div style="flex:1;min-width:0">
@@ -904,7 +1034,6 @@ function portableTargetPlaceholder() {
   return isWin ? 'E:\\ClawPanelPortable' : '/Volumes/USB/ClawPanelPortable'
 }
 
-// 迁移方向示意：高亮当前迁移方向（本机 ⇄ U 盘），一眼看懂数据往哪走
 function renderPortableDirection(toPortable) {
   const node = (label, iconName, active) => `
     <span style="display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:var(--radius-md,8px);border:1px solid ${active ? 'color-mix(in srgb,var(--primary) 45%,var(--border-primary))' : 'var(--border-primary)'};background:${active ? 'color-mix(in srgb,var(--primary) 8%,var(--bg-primary))' : 'var(--bg-primary)'};font-size:var(--font-size-sm);font-weight:600;color:var(--text-primary)">
@@ -933,7 +1062,6 @@ async function loadPortableMigration(page) {
       <div style="border:1px solid var(--border-primary);border-radius:var(--radius-md,10px);background:var(--bg-secondary);padding:14px 16px">${inner}</div>`
 
     if (status?.enabled) {
-      // 便携模式：U 盘 → 本机
       bar.innerHTML = card(`
         <div style="display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap">
           <span style="width:8px;height:8px;border-radius:999px;background:var(--success);flex:0 0 auto"></span>
@@ -951,7 +1079,6 @@ async function loadPortableMigration(page) {
       return
     }
 
-    // 本机模式：本机 → U 盘
     bar.innerHTML = card(`
       <div style="display:flex;align-items:center;gap:var(--space-sm);flex-wrap:wrap">
         <span style="width:8px;height:8px;border-radius:999px;background:var(--text-tertiary);flex:0 0 auto"></span>
@@ -999,7 +1126,6 @@ function renderPortableMigrationResult(report) {
   `
 }
 
-// 便携模式 → 本机：本机已有数据整体备份后以 U 盘数据替换，引擎不迁移
 async function handleMigrateToLocal(page) {
   const resultEl = page.querySelector('#portable-restore-result')
   const ok = await showConfirm({
@@ -1022,7 +1148,6 @@ async function handleMigrateToLocal(page) {
   try {
     report = await api.migrateToLocal()
   } catch (e) {
-    // 失败必须把结果框切到错误态，不能停留在"迁移中"
     if (resultEl) {
       resultEl.innerHTML = `<div style="color:var(--error);font-size:var(--font-size-sm)">${escapeHtml(e?.message || String(e))}</div>`
     }
@@ -1066,7 +1191,6 @@ async function handleMigrateToPortable(page) {
   try {
     report = await api.migrateToPortable(targetRoot)
   } catch (e) {
-    // 失败时必须把结果框从"正在迁移"切到错误态，否则用户会以为迁移仍在进行
     if (resultEl) {
       resultEl.innerHTML = `<div style="color:var(--error);font-size:var(--font-size-sm)">${escapeHtml(e?.message || String(e))}</div>`
     }
@@ -1098,10 +1222,8 @@ function loadLanguageSwitcher(page) {
   const select = bar.querySelector('#lang-select')
   select.onchange = async () => {
     await setLang(select.value)
-    // Re-render sidebar + current page
     const sidebarEl = document.getElementById('sidebar')
     if (sidebarEl) renderSidebar(sidebarEl)
-    // Re-render settings page
     const pageEl = page.closest('.page') || page
     render().then(newPage => {
       pageEl.replaceWith(newPage)

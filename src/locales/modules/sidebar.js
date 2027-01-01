@@ -5,6 +5,7 @@ export default {
   closeMenu: _('关闭菜单', 'Close menu', '關閉菜單', 'メニューを閉じる', '메뉴 닫기', 'Đóng menu', 'Cerrar menú', 'Fechar menu', 'Закрыть меню', 'Fermer le menu', 'Menü schließen'),
   themeLight: _('日间模式', 'Light Mode', '日間模式', 'ライトモード', '라이트 모드', 'Sáng', 'Claro', 'Claro', 'Светлая', 'Clair', 'Hell'),
   themeDark: _('夜间模式', 'Dark Mode', '夜間模式', 'ダークモード', '다크 모드', 'Tối', 'Oscuro', 'Escuro', 'Тёмная', 'Sombre', 'Dunkel'),
+  appearance: _('外观显示', 'Appearance', '外觀顯示', '外観と表示', '외관 및 표시', 'Giao diện', 'Apariencia', 'Aparência', 'Внешний вид', 'Apparence', 'Erscheinungsbild'),
   sectionMonitor: _('监控', 'Monitor', '監控', 'モニター', '모니터링', 'Giám sát', 'Monitoreo', 'Monitoramento', 'Мониторинг', 'Surveillance', 'Überwachung'),
   sectionConfig: _('配置', 'Config', '設定', '設定', '설정', 'Cấu hình', 'Configuración', 'Configuração', 'Настройки', 'Configuration', 'Konfiguration'),
   sectionData: _('数据', 'Data', '資料', 'データ', '데이터', 'Dữ liệu', 'Datos', 'Dados', 'Данные', 'Données', 'Daten'),

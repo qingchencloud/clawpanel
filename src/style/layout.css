@@ -2,40 +2,13 @@
 #sidebar {
   width: var(--sidebar-width);
   height: 100vh;
-  background: var(--bg-secondary);
+  background: var(--bg-sidebar, var(--bg-secondary));
   border-right: 1px solid var(--border-primary);
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
-  transition: width var(--transition-normal);
+  transition: width var(--transition-normal), background var(--transition-fast), border-color var(--transition-fast);
   overflow: hidden;
-}
-
-/* 桌面端折叠态 */
-#sidebar.sidebar-collapsed {
-  width: var(--sidebar-collapsed);
-}
-#sidebar.sidebar-collapsed .sidebar-title,
-#sidebar.sidebar-collapsed .nav-section-title,
-#sidebar.sidebar-collapsed .nav-item span,
-#sidebar.sidebar-collapsed .sidebar-meta,
-#sidebar.sidebar-collapsed .instance-switcher,
-#sidebar.sidebar-collapsed #sidebar-portable-badge {
-  display: none;
-}
-#sidebar.sidebar-collapsed .sidebar-header {
-  justify-content: center;
-}
-#sidebar.sidebar-collapsed .nav-item {
-  justify-content: center;
-  padding-left: 0;
-  padding-right: 0;
-}
-#sidebar.sidebar-collapsed .nav-item svg {
-  opacity: 0.9;
-}
-#sidebar.sidebar-collapsed .sidebar-footer {
-  padding: var(--space-sm) 6px;
 }
 
 .sidebar-header {
@@ -314,17 +287,6 @@
   background: rgba(0,0,0,0.06);
   color: var(--text-secondary);
 }
-/* 折叠态：仅显示图标 */
-#sidebar.sidebar-collapsed .kernel-upgrade-hint {
-  margin: 8px 6px;
-  padding: 8px;
-  justify-content: center;
-}
-#sidebar.sidebar-collapsed .kernel-upgrade-hint-body,
-#sidebar.sidebar-collapsed .kernel-upgrade-hint-arrow,
-#sidebar.sidebar-collapsed .kernel-upgrade-hint-dismiss {
-  display: none;
-}
 
 .sidebar-meta {
   display: flex;
@@ -446,41 +408,6 @@
 .lang-option-check {
   color: var(--primary);
   flex-shrink: 0;
-}
-
-/* Collapsed sidebar: stack tool icons */
-#sidebar.sidebar-collapsed .sidebar-tools {
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  padding: 0;
-}
-#sidebar.sidebar-collapsed .sidebar-tools > .sidebar-tool-btn,
-#sidebar.sidebar-collapsed .sidebar-tools > .lang-switcher > .sidebar-tool-btn {
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
-  min-height: 34px;
-  max-width: 34px;
-  max-height: 34px;
-  flex-basis: 34px;
-}
-#sidebar.sidebar-collapsed .sidebar-tools > .lang-switcher {
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
-  min-height: 34px;
-  max-width: 34px;
-  max-height: 34px;
-  flex-basis: 34px;
-}
-#sidebar.sidebar-collapsed .lang-dropdown {
-  left: 100%;
-  bottom: 0;
-  right: auto;
-  min-width: 180px;
-  margin-bottom: 0;
-  margin-left: 4px;
 }
 
 /* Mobile: ensure dropdown doesn't overflow viewport */
@@ -995,12 +922,6 @@ body.has-password-change-banner #content {
   transform: translateX(-50%);
   pointer-events: none;
 }
-
-#sidebar.sidebar-collapsed ~ #main-col .password-change-banner,
-body:has(#sidebar.sidebar-collapsed) .password-change-banner {
-  left: calc(var(--sidebar-collapsed) + ((100vw - var(--sidebar-collapsed)) / 2));
-  width: min(620px, calc(100vw - var(--sidebar-collapsed) - 24px));
-}
 .password-change-text {
   min-width: 0;
   display: inline-flex;
@@ -1091,21 +1012,6 @@ body:has(#sidebar.sidebar-collapsed) .password-change-banner {
   font-weight: 600;
   color: var(--text-primary);
 }
-.sidebar-collapse-btn {
-  margin-left: auto;
-  font-size: 14px;
-  color: var(--text-secondary);
-  background: none;
-  border: 1px solid var(--border-secondary);
-  cursor: pointer;
-  padding: 2px 8px;
-  border-radius: 8px;
-  line-height: 1.2;
-}
-.sidebar-collapse-btn:hover {
-  color: var(--text-primary);
-  background: var(--bg-glass-hover);
-}
 
 .sidebar-close-btn {
   display: none;
@@ -1171,9 +1077,6 @@ body:has(#sidebar.sidebar-collapsed) .password-change-banner {
   }
   .mobile-topbar {
     display: flex;
-  }
-  .sidebar-collapse-btn {
-    display: none;
   }
   .sidebar-close-btn {
     display: block;

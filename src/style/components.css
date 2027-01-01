@@ -42,8 +42,9 @@
 .card {
   background: var(--bg-card);
   border: 1px solid var(--border-primary);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-card, var(--radius-lg));
   padding: var(--space-lg);
+  box-shadow: var(--shadow-sm);
   transition: all var(--transition-fast);
 }
 
@@ -63,8 +64,9 @@
 .stat-card {
   background: var(--bg-card);
   border: 1px solid var(--border-primary);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-card, var(--radius-lg));
   padding: var(--space-lg);
+  box-shadow: var(--shadow-sm);
 }
 
 .stat-card-header {

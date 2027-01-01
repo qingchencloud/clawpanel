@@ -5,49 +5,74 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ClawPanel</title>
   <link rel="icon" href="/favicon.ico">
+  <!-- 首帧同步主题态，消除冷蓝闪烁 -->
+  <script>
+    (function () {
+      try {
+        var savedTheme = localStorage.getItem('clawpanel-theme');
+        if (savedTheme === 'dark' || savedTheme === 'light') {
+          document.documentElement.dataset.theme = savedTheme;
+        }
+      } catch (_) {}
+    })();
+  </script>
   <!-- 样式由 main.js 通过 Vite 统一加载 -->
   <style>
-    /* Splash · Boot Manifest · 零依赖、内联渲染、双语支持（zh-CN / en，与应用 localStorage('clawpanel_lang') 共享） */
+    /* Splash · Switch-First Boot Manifest · 零依赖、内联渲染、与温润纸墨 / 极简精密首帧无缝衔接 */
     #splash {
       position: fixed; inset: 0; z-index: 99999;
       display: flex; align-items: center; justify-content: center;
       overflow: hidden;
-      background: #FAFAFA; color: #18181B;
-      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      background: #FAF9F5; color: #141413;
+      font-family: "Inter", ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif;
       transition: opacity .4s ease, visibility .4s ease;
-      animation: sp-fade-in .4s ease;
+      animation: sp-fade-in .38s ease;
     }
     @keyframes sp-fade-in { from { opacity: 0; } to { opacity: 1; } }
-    @media (prefers-color-scheme: dark) { #splash { background: #09090B; color: #F4F4F5; } }
+    html[data-theme="dark"] #splash { background: #101113; color: #F7F8F8; }
+    @media (prefers-color-scheme: dark) {
+      html:not([data-theme="light"]) #splash { background: #101113; color: #F7F8F8; }
+    }
     #splash.hide { opacity: 0; visibility: hidden; pointer-events: none; }
     #splash [hidden] { display: none !important; }
 
-    /* ambient grid background */
+    /* ambient warm paper / precision grid background */
     #splash::before {
       content: ''; position: absolute; inset: 0; pointer-events: none;
       background-image:
-        linear-gradient(rgba(24,24,27,.045) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(24,24,27,.045) 1px, transparent 1px);
+        linear-gradient(rgba(20,20,19,.04) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(20,20,19,.04) 1px, transparent 1px);
       background-size: 48px 48px;
       mask-image: radial-gradient(ellipse 60% 60% at center, #000, transparent 78%);
       -webkit-mask-image: radial-gradient(ellipse 60% 60% at center, #000, transparent 78%);
     }
+    html[data-theme="dark"] #splash::before {
+      background-image:
+        linear-gradient(rgba(247,248,248,.04) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(247,248,248,.04) 1px, transparent 1px);
+    }
     @media (prefers-color-scheme: dark) {
-      #splash::before {
+      html:not([data-theme="light"]) #splash::before {
         background-image:
-          linear-gradient(rgba(244,244,245,.04) 1px, transparent 1px),
-          linear-gradient(90deg, rgba(244,244,245,.04) 1px, transparent 1px);
+          linear-gradient(rgba(247,248,248,.04) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(247,248,248,.04) 1px, transparent 1px);
       }
     }
+
     /* subtle accent glow under the panel */
     #splash::after {
       content: ''; position: absolute; left: 50%; top: 50%; width: 520px; height: 280px;
       transform: translate(-50%, -50%); pointer-events: none; z-index: 1;
-      background: radial-gradient(ellipse, rgba(99,102,241,.10), transparent 70%);
-      filter: blur(40px);
+      background: radial-gradient(ellipse, rgba(204,106,61,.11), transparent 70%);
+      filter: blur(42px);
+    }
+    html[data-theme="dark"] #splash::after {
+      background: radial-gradient(ellipse, rgba(117,130,232,.18), transparent 70%);
     }
     @media (prefers-color-scheme: dark) {
-      #splash::after { background: radial-gradient(ellipse, rgba(99,102,241,.18), transparent 70%); }
+      html:not([data-theme="light"]) #splash::after {
+        background: radial-gradient(ellipse, rgba(117,130,232,.18), transparent 70%);
+      }
     }
 
     /* panel */
@@ -56,112 +81,148 @@
       width: min(540px, calc(100vw - 40px));
       padding: 30px 34px 26px;
       border-radius: 16px;
-      background: rgba(255,255,255,.72);
-      border: 1px solid rgba(24,24,27,.08);
+      background: rgba(255,255,255,.82);
+      border: 1px solid #E6DFD8;
       backdrop-filter: blur(24px) saturate(140%); -webkit-backdrop-filter: blur(24px) saturate(140%);
       box-shadow:
-        0 1px 0 0 rgba(255,255,255,.7) inset,
-        0 24px 56px -28px rgba(24,24,27,.22),
-        0 4px 16px -8px rgba(24,24,27,.08);
+        0 1px 0 0 rgba(255,255,255,.85) inset,
+        0 24px 56px -28px rgba(32,26,20,.18),
+        0 4px 16px -8px rgba(32,26,20,.08);
       text-align: left;
-      animation: sp-panel-in .5s cubic-bezier(.22,.61,.36,1);
+      animation: sp-panel-in .48s cubic-bezier(.22,.61,.36,1);
     }
     @keyframes sp-panel-in {
       from { opacity: 0; transform: translateY(8px) scale(.985); }
       to   { opacity: 1; transform: translateY(0) scale(1); }
     }
+    html[data-theme="dark"] .sp-panel {
+      background: rgba(23,24,27,.84);
+      border-color: #23252A;
+      box-shadow:
+        0 1px 0 0 rgba(255,255,255,.06) inset,
+        0 24px 56px -28px #000,
+        0 4px 16px -8px rgba(0,0,0,.45);
+    }
     @media (prefers-color-scheme: dark) {
-      .sp-panel {
-        background: rgba(15,15,18,.74);
-        border-color: rgba(244,244,245,.08);
+      html:not([data-theme="light"]) .sp-panel {
+        background: rgba(23,24,27,.84);
+        border-color: #23252A;
         box-shadow:
-          0 1px 0 0 rgba(255,255,255,.05) inset,
+          0 1px 0 0 rgba(255,255,255,.06) inset,
           0 24px 56px -28px #000,
-          0 4px 16px -8px rgba(0,0,0,.4);
+          0 4px 16px -8px rgba(0,0,0,.45);
       }
     }
 
     /* head */
     .sp-head { display: flex; align-items: center; gap: 12px; margin-bottom: 24px; }
-    .sp-head svg { width: 22px; height: 22px; flex-shrink: 0; color: inherit; opacity: .85; }
+    .sp-head svg { width: 22px; height: 22px; flex-shrink: 0; color: #CC6A3D; }
+    html[data-theme="dark"] .sp-head svg { color: #7582E8; }
+    @media (prefers-color-scheme: dark) {
+      html:not([data-theme="light"]) .sp-head svg { color: #7582E8; }
+    }
     .sp-name { font: 700 17px/1 ui-sans-serif, system-ui, 'PingFang SC', 'Microsoft YaHei'; letter-spacing: -.02em; flex: 1; }
     .sp-version {
-      padding: 4px 9px; border-radius: 5px;
+      padding: 4px 9px; border-radius: 6px;
       font: 600 11px/1 ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace;
       letter-spacing: .02em;
-      background: rgba(24,24,27,.06); color: rgba(24,24,27,.7);
+      background: #EFEAE1; color: #4A4945;
     }
+    html[data-theme="dark"] .sp-version { background: #1E2025; color: #B8C0CC; }
     @media (prefers-color-scheme: dark) {
-      .sp-version { background: rgba(244,244,245,.06); color: rgba(244,244,245,.7); }
+      html:not([data-theme="light"]) .sp-version { background: #1E2025; color: #B8C0CC; }
     }
 
     /* steps */
     .sp-steps { display: grid; gap: 11px; font: 500 13px/1.4 ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace; }
     .sp-step {
       display: flex; align-items: center; gap: 12px;
-      color: rgba(24,24,27,.5);
+      color: #7A776F;
       opacity: 0; transform: translateY(4px);
-      animation: sp-step-in .45s cubic-bezier(.22,.61,.36,1) forwards;
+      animation: sp-step-in .42s cubic-bezier(.22,.61,.36,1) forwards;
     }
-    .sp-step:nth-child(1) { animation-delay: .15s; }
-    .sp-step:nth-child(2) { animation-delay: .65s; }
-    .sp-step:nth-child(3) { animation-delay: 1.20s; }
-    .sp-step:nth-child(4) { animation-delay: 1.75s; }
+    .sp-step:nth-child(1) { animation-delay: .12s; }
+    .sp-step:nth-child(2) { animation-delay: .52s; }
+    .sp-step:nth-child(3) { animation-delay: .96s; }
+    .sp-step:nth-child(4) { animation-delay: 1.40s; }
     @keyframes sp-step-in { to { opacity: 1; transform: translateY(0); } }
-    @media (prefers-color-scheme: dark) { .sp-step { color: rgba(244,244,245,.5); } }
-    .sp-step.is-active { color: #18181B; }
-    @media (prefers-color-scheme: dark) { .sp-step.is-active { color: #F4F4F5; } }
+    html[data-theme="dark"] .sp-step { color: #727883; }
+    @media (prefers-color-scheme: dark) {
+      html:not([data-theme="light"]) .sp-step { color: #727883; }
+    }
+    .sp-step.is-active { color: #141413; }
+    html[data-theme="dark"] .sp-step.is-active { color: #F7F8F8; }
+    @media (prefers-color-scheme: dark) {
+      html:not([data-theme="light"]) .sp-step.is-active { color: #F7F8F8; }
+    }
 
     .sp-tick { width: 14px; height: 14px; flex-shrink: 0; color: #16A34A; }
-    .sp-tick--indigo { color: #6366F1; }
-    .sp-tick--gold { color: #C8A24A; }
+    .sp-tick--accent { color: #CC6A3D; }
+    .sp-tick--sage { color: #2B7A57; }
+    html[data-theme="dark"] .sp-tick { color: #4ADE80; }
+    html[data-theme="dark"] .sp-tick--accent { color: #7582E8; }
+    html[data-theme="dark"] .sp-tick--sage { color: #3ECF8E; }
     @media (prefers-color-scheme: dark) {
-      .sp-tick { color: #4ADE80; }
-      .sp-tick--indigo { color: #A5B4FC; }
-      .sp-tick--gold { color: #E1C26A; }
+      html:not([data-theme="light"]) .sp-tick { color: #4ADE80; }
+      html:not([data-theme="light"]) .sp-tick--accent { color: #7582E8; }
+      html:not([data-theme="light"]) .sp-tick--sage { color: #3ECF8E; }
     }
     .sp-spinner {
       width: 12px; height: 12px; flex-shrink: 0;
       border: 1.5px solid currentColor; border-top-color: transparent;
       border-radius: 50%; animation: sp-spin .8s linear infinite;
-      color: #6366F1;
+      color: #CC6A3D;
     }
-    @media (prefers-color-scheme: dark) { .sp-spinner { color: #A5B4FC; } }
+    html[data-theme="dark"] .sp-spinner { color: #7582E8; }
+    @media (prefers-color-scheme: dark) {
+      html:not([data-theme="light"]) .sp-spinner { color: #7582E8; }
+    }
     @keyframes sp-spin { to { transform: rotate(360deg); } }
 
     /* divider */
     .sp-divider {
       margin: 22px 0 14px;
       height: 1px;
-      background: linear-gradient(90deg, transparent, rgba(24,24,27,.10), transparent);
+      background: linear-gradient(90deg, transparent, rgba(20,20,19,.10), transparent);
     }
-    @media (prefers-color-scheme: dark) { .sp-divider { background: linear-gradient(90deg, transparent, rgba(244,244,245,.10), transparent); } }
+    html[data-theme="dark"] .sp-divider { background: linear-gradient(90deg, transparent, rgba(247,248,248,.10), transparent); }
+    @media (prefers-color-scheme: dark) {
+      html:not([data-theme="light"]) .sp-divider { background: linear-gradient(90deg, transparent, rgba(247,248,248,.10), transparent); }
+    }
 
     /* status */
     .sp-phase {
       font: 600 11px/1 ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace;
       letter-spacing: .14em; text-transform: uppercase;
-      color: rgba(24,24,27,.5);
+      color: #7A776F;
       margin-bottom: 6px;
     }
-    @media (prefers-color-scheme: dark) { .sp-phase { color: rgba(244,244,245,.5); } }
+    html[data-theme="dark"] .sp-phase { color: #727883; }
+    @media (prefers-color-scheme: dark) {
+      html:not([data-theme="light"]) .sp-phase { color: #727883; }
+    }
     .sp-status {
       font: 500 13px/1.55 ui-sans-serif, system-ui, 'PingFang SC', 'Microsoft YaHei';
-      color: rgba(24,24,27,.7); min-height: 21px;
+      color: #4A4945; min-height: 21px;
     }
-    @media (prefers-color-scheme: dark) { .sp-status { color: rgba(244,244,245,.72); } }
+    html[data-theme="dark"] .sp-status { color: #B8C0CC; }
+    @media (prefers-color-scheme: dark) {
+      html:not([data-theme="light"]) .sp-status { color: #B8C0CC; }
+    }
 
     /* diagnostics */
     .sp-diagnostics {
       margin-top: 14px; padding: 14px 16px; border-radius: 10px;
-      background: rgba(99,102,241,.06); border: 1px solid rgba(99,102,241,.20);
-      color: rgba(24,24,27,.78);
+      background: rgba(204,106,61,.07); border: 1px solid rgba(204,106,61,.22);
+      color: #4A4945;
       font: 500 12px/1.65 ui-sans-serif, system-ui, 'PingFang SC', 'Microsoft YaHei';
     }
-    .sp-diagnostics strong { color: #18181B; font-weight: 700; }
+    .sp-diagnostics strong { color: #141413; font-weight: 700; }
+    html[data-theme="dark"] .sp-diagnostics { background: rgba(117,130,232,.12); border-color: rgba(117,130,232,.26); color: #B8C0CC; }
+    html[data-theme="dark"] .sp-diagnostics strong { color: #F7F8F8; }
     @media (prefers-color-scheme: dark) {
-      .sp-diagnostics { background: rgba(99,102,241,.12); border-color: rgba(165,180,252,.25); color: rgba(244,244,245,.85); }
-      .sp-diagnostics strong { color: #F4F4F5; }
+      html:not([data-theme="light"]) .sp-diagnostics { background: rgba(117,130,232,.12); border-color: rgba(117,130,232,.26); color: #B8C0CC; }
+      html:not([data-theme="light"]) .sp-diagnostics strong { color: #F7F8F8; }
     }
 
     /* actions */
@@ -171,35 +232,42 @@
       min-height: 32px; padding: 7px 14px; border-radius: 8px;
       font: 600 12px/1 ui-sans-serif, system-ui, 'PingFang SC', 'Microsoft YaHei';
       text-decoration: none; cursor: pointer;
-      border: 1px solid rgba(99,102,241,.32); background: transparent; color: #6366F1;
+      border: 1px solid rgba(204,106,61,.35); background: transparent; color: #CC6A3D;
       transition: background .2s, border-color .2s, transform .2s, color .2s;
     }
-    .sp-btn:hover { background: rgba(99,102,241,.08); border-color: #6366F1; transform: translateY(-1px); }
-    .sp-btn-primary { background: #6366F1; color: #fff; border-color: #6366F1; }
-    .sp-btn-primary:hover { background: #4F46E5; border-color: #4F46E5; color: #fff; }
+    .sp-btn:hover { background: rgba(204,106,61,.08); border-color: #CC6A3D; transform: translateY(-1px); }
+    .sp-btn-primary { background: #CC6A3D; color: #fff; border-color: #CC6A3D; }
+    .sp-btn-primary:hover { background: #B55B32; border-color: #B55B32; color: #fff; }
+    html[data-theme="dark"] .sp-btn { color: #A5B4FC; border-color: rgba(117,130,232,.36); }
+    html[data-theme="dark"] .sp-btn:hover { background: rgba(117,130,232,.12); border-color: #7582E8; }
+    html[data-theme="dark"] .sp-btn-primary { background: #7582E8; color: #101113; border-color: #7582E8; }
+    html[data-theme="dark"] .sp-btn-primary:hover { background: #8C97EE; border-color: #8C97EE; }
     @media (prefers-color-scheme: dark) {
-      .sp-btn { color: #A5B4FC; border-color: rgba(165,180,252,.32); }
-      .sp-btn:hover { background: rgba(165,180,252,.10); border-color: #A5B4FC; }
-      .sp-btn-primary { background: #6366F1; color: #fff; border-color: #6366F1; }
-      .sp-btn-primary:hover { background: #818CF8; border-color: #818CF8; }
+      html:not([data-theme="light"]) .sp-btn { color: #A5B4FC; border-color: rgba(117,130,232,.36); }
+      html:not([data-theme="light"]) .sp-btn:hover { background: rgba(117,130,232,.12); border-color: #7582E8; }
+      html:not([data-theme="light"]) .sp-btn-primary { background: #7582E8; color: #101113; border-color: #7582E8; }
+      html:not([data-theme="light"]) .sp-btn-primary:hover { background: #8C97EE; border-color: #8C97EE; }
     }
 
     /* footer */
     .sp-footer {
       margin-top: 22px; padding-top: 14px;
-      border-top: 1px dashed rgba(24,24,27,.10);
+      border-top: 1px dashed rgba(20,20,19,.12);
       display: flex; justify-content: space-between; align-items: center; gap: 12px;
       font: 500 11px/1 ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace;
-      color: rgba(24,24,27,.45); letter-spacing: .04em;
+      color: #7A776F; letter-spacing: .04em;
     }
+    html[data-theme="dark"] .sp-footer { border-top-color: rgba(247,248,248,.10); color: #727883; }
     @media (prefers-color-scheme: dark) {
-      .sp-footer { border-top-color: rgba(244,244,245,.10); color: rgba(244,244,245,.45); }
+      html:not([data-theme="light"]) .sp-footer { border-top-color: rgba(247,248,248,.10); color: #727883; }
     }
-    .sp-footer a { color: #6366F1; text-decoration: none; transition: color .2s; }
-    .sp-footer a:hover { color: #4F46E5; text-decoration: underline; }
+    .sp-footer a { color: #CC6A3D; text-decoration: none; transition: color .2s; }
+    .sp-footer a:hover { color: #B55B32; text-decoration: underline; }
+    html[data-theme="dark"] .sp-footer a { color: #8C97EE; }
+    html[data-theme="dark"] .sp-footer a:hover { color: #A5B4FC; }
     @media (prefers-color-scheme: dark) {
-      .sp-footer a { color: #A5B4FC; }
-      .sp-footer a:hover { color: #C7D2FE; }
+      html:not([data-theme="light"]) .sp-footer a { color: #8C97EE; }
+      html:not([data-theme="light"]) .sp-footer a:hover { color: #A5B4FC; }
     }
 
     /* language toggle (top-right pill) */
@@ -207,26 +275,30 @@
       position: absolute; right: 22px; top: 22px; z-index: 5;
       display: flex; align-items: center; padding: 3px;
       border-radius: 999px;
-      background: rgba(255,255,255,.7);
-      border: 1px solid rgba(24,24,27,.08);
+      background: rgba(255,255,255,.78);
+      border: 1px solid #E6DFD8;
       backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
-      box-shadow: 0 2px 12px -6px rgba(24,24,27,.12);
+      box-shadow: 0 2px 12px -6px rgba(32,26,20,.12);
       font: 600 11px/1 ui-sans-serif, system-ui, 'PingFang SC', 'Microsoft YaHei';
       letter-spacing: .04em;
     }
     #sp-lang button {
       all: unset; cursor: pointer;
       padding: 6px 12px; border-radius: 999px;
-      color: rgba(24,24,27,.6);
+      color: #4A4945;
       transition: background .2s, color .2s;
     }
-    #sp-lang button:hover { color: #18181B; }
-    #sp-lang button.is-on { background: #18181B; color: #FAFAFA; }
+    #sp-lang button:hover { color: #141413; }
+    #sp-lang button.is-on { background: #141413; color: #FAF9F5; }
+    html[data-theme="dark"] #sp-lang { background: rgba(23,24,27,.78); border-color: #23252A; }
+    html[data-theme="dark"] #sp-lang button { color: #B8C0CC; }
+    html[data-theme="dark"] #sp-lang button:hover { color: #F7F8F8; }
+    html[data-theme="dark"] #sp-lang button.is-on { background: #F7F8F8; color: #101113; }
     @media (prefers-color-scheme: dark) {
-      #sp-lang { background: rgba(15,15,18,.7); border-color: rgba(244,244,245,.08); }
-      #sp-lang button { color: rgba(244,244,245,.6); }
-      #sp-lang button:hover { color: #F4F4F5; }
-      #sp-lang button.is-on { background: #F4F4F5; color: #09090B; }
+      html:not([data-theme="light"]) #sp-lang { background: rgba(23,24,27,.78); border-color: #23252A; }
+      html:not([data-theme="light"]) #sp-lang button { color: #B8C0CC; }
+      html:not([data-theme="light"]) #sp-lang button:hover { color: #F7F8F8; }
+      html:not([data-theme="light"]) #sp-lang button.is-on { background: #F7F8F8; color: #101113; }
     }
 
     @media (max-width: 540px) {
@@ -247,16 +319,18 @@
   </style>
 </head>
 <body>
-  <!-- 启动加载屏 · Boot Manifest，双语（zh-CN / en，默认中文） -->
+  <!-- 启动加载屏 · Switch-First Boot Manifest，双语（zh-CN / en，默认中文） -->
   <div id="splash">
     <div class="sp-panel" role="status" aria-live="polite">
       <div class="sp-head">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polyline points="4 17 10 11 4 5"/>
-          <line x1="12" y1="19" x2="20" y2="19"/>
+          <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+          <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+          <rect x="14" y="14" width="7" height="7" rx="1.5"/>
         </svg>
         <span class="sp-name">ClawPanel</span>
-        <span class="sp-version" data-i18n="version">多引擎</span>
+        <span class="sp-version" data-i18n="version">AI 工具台</span>
       </div>
       <div class="sp-steps">
         <div class="sp-step is-active">
@@ -264,12 +338,12 @@
           <span data-i18n="step.frontend">前端模块已就绪</span>
         </div>
         <div class="sp-step">
-          <svg class="sp-tick sp-tick--indigo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
-          <span data-i18n="step.openclaw">引擎 · openclaw</span>
+          <svg class="sp-tick sp-tick--accent" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+          <span data-i18n="step.store">本地配置库与智能路由</span>
         </div>
         <div class="sp-step">
-          <svg class="sp-tick sp-tick--gold" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
-          <span data-i18n="step.hermes">引擎 · hermes</span>
+          <svg class="sp-tick sp-tick--sage" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+          <span data-i18n="step.workbench">AI 工具台已就绪</span>
         </div>
         <div class="sp-step is-active">
           <span class="sp-spinner" aria-hidden="true"></span>
@@ -278,11 +352,11 @@
       </div>
       <div class="sp-divider"></div>
       <div class="sp-phase" data-i18n="phase.boot">启动</div>
-      <div class="sp-status" data-i18n="status.boot">正在加载前端资源，请稍候…</div>
+      <div class="sp-status" data-i18n="status.boot">正在加载工作空间资源，请稍候…</div>
       <div class="sp-diagnostics" hidden></div>
       <div class="sp-actions" hidden></div>
       <div class="sp-footer">
-        <span data-i18n="footer.left">启动 · 多引擎</span>
+        <span data-i18n="footer.left">启动 · SWITCH WORKBENCH</span>
         <a href="https://claw.qt.cool" target="_blank" rel="noopener">claw.qt.cool</a>
       </div>
     </div>
@@ -296,19 +370,19 @@
     // ─── i18n strings (splash 自带迷你 i18n，与应用 localStorage('clawpanel_lang') 共享) ───
     var STRINGS = {
       'zh-CN': {
-        'version': '多引擎',
+        'version': 'AI 工具台',
         'step.frontend': '前端模块已就绪',
-        'step.openclaw': '引擎 · openclaw',
-        'step.hermes': '引擎 · hermes',
+        'step.store': '本地配置库与智能路由',
+        'step.workbench': 'AI 工具台已就绪',
         'step.preparing': '正在准备工作空间…',
         'phase.boot': '启动',
-        'status.boot': '正在加载前端资源，请稍候…',
-        'footer.left': '启动 · 多引擎',
+        'status.boot': '正在加载工作空间资源，请稍候…',
+        'footer.left': '启动 · SWITCH WORKBENCH',
         'phase.slow': '正在唤醒前端资源',
         'status.slow': '这次启动比平时稍久，系统仍在等待资源响应… ({s}s)',
         'diag.slow': '<strong>你可以继续等待。</strong> 如果长期停留在这里，通常与 WebView2 运行时、安装完整性或安全软件拦截有关。',
         'phase.init': '正在初始化工作空间',
-        'status.init': '前端资源已就绪，正在连接配置、引擎和运行环境… ({s}s)',
+        'status.init': '前端资源已就绪，正在连接本地配置库与工具台… ({s}s)',
         'phase.timeout': '启动仍未完成',
         'status.timeout': '应用等待时间较长，建议刷新重试；如果反复出现，请检查运行环境。',
         'diag.timeout': '<strong>可尝试的处理方式</strong> · 刷新当前窗口、重启 ClawPanel、检查 WebView2 Runtime，或前往官网下载最新版本。',
@@ -317,19 +391,19 @@
         'btn.site': '访问官网'
       },
       'en': {
-        'version': 'multi-engine',
-        'step.frontend': 'frontend modules ready',
-        'step.openclaw': 'engine · openclaw',
-        'step.hermes': 'engine · hermes',
-        'step.preparing': 'preparing workspace…',
+        'version': 'AI Workbench',
+        'step.frontend': 'Frontend modules ready',
+        'step.store': 'Local config store & smart router',
+        'step.workbench': 'AI workbench ready',
+        'step.preparing': 'Preparing workspace…',
         'phase.boot': 'BOOT',
-        'status.boot': 'Loading frontend assets, please wait…',
-        'footer.left': 'STARTUP · MULTI-ENGINE',
+        'status.boot': 'Loading workspace assets, please wait…',
+        'footer.left': 'STARTUP · SWITCH WORKBENCH',
         'phase.slow': 'Waking the frontend',
         'status.slow': 'This boot is taking a little longer than usual… ({s}s)',
         'diag.slow': '<strong>You can keep waiting.</strong> If it stays here, it usually relates to the WebView2 runtime, installation integrity, or security software interference.',
         'phase.init': 'Initializing workspace',
-        'status.init': 'Frontend ready, connecting config, engines and runtime… ({s}s)',
+        'status.init': 'Frontend ready, connecting local config store & workbench… ({s}s)',
         'phase.timeout': 'Boot did not complete',
         'status.timeout': 'The app has been waiting for a while. Try refreshing; if it keeps happening, check your runtime environment.',
         'diag.timeout': '<strong>Things to try</strong> · refresh this window, restart ClawPanel, verify WebView2 Runtime, or download the latest build from the official website.',
@@ -366,7 +440,6 @@
       for (var j = 0; j < btns.length; j++) {
         btns[j].classList.toggle('is-on', btns[j].getAttribute('data-lang') === lang);
       }
-      // re-render dynamic state if state machine has fired
       if (window._splashLastState) window._setSplashState.apply(null, window._splashLastState);
     }
     function setLang(newLang) {
@@ -374,7 +447,6 @@
       lang = newLang;
       try { localStorage.setItem('clawpanel_lang', newLang); } catch (_) {}
       applyI18n();
-      // 通知应用 i18n 模块（若已加载）同步切换语言
       try { window.dispatchEvent(new CustomEvent('clawpanel-lang-change', { detail: newLang })); } catch (_) {}
     }
 

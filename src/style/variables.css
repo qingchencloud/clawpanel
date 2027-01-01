@@ -1,25 +1,34 @@
-/* 亮色主题（默认） */
+/* 亮色默认（温润纸墨 paper_ink — 启动零冷紫闪烁） */
 :root, [data-theme="light"] {
-  --bg-primary: #f8f9fb;
-  --bg-secondary: #ffffff;
-  --bg-tertiary: #f0f1f3;
-  --bg-card: rgba(0, 0, 0, 0.02);
-  --bg-card-hover: rgba(0, 0, 0, 0.04);
-  --bg-glass: rgba(0, 0, 0, 0.03);
-  --bg-glass-hover: rgba(0, 0, 0, 0.06);
+  --bg-sidebar: #F2EFE9;
+  --bg-primary: #FAF9F5;
+  --bg-secondary: #FFFFFF;
+  --bg-tertiary: #EFEAE1;
+  --bg-card: #FFFFFF;
+  --bg-card-hover: #F7F4EE;
+  --bg-glass: #EFEAE1;
+  --bg-glass-hover: #E6DFD8;
+  --bg-hover: rgba(20, 20, 19, 0.045);
+  --bg-active: rgba(204, 106, 61, 0.12);
 
-  --border-primary: rgba(0, 0, 0, 0.08);
-  --border-secondary: rgba(0, 0, 0, 0.04);
-  --border-focus: rgba(99, 102, 241, 0.5);
+  --border-primary: #E6DFD8;
+  --border-secondary: rgba(230, 223, 216, 0.65);
+  --border: #E6DFD8;
+  --border-focus: rgba(204, 106, 61, 0.52);
 
-  --text-primary: #18181b;
-  --text-secondary: #52525b;
-  --text-tertiary: #a1a1aa;
-  --text-inverse: #ffffff;
+  --text-primary: #141413;
+  --text-secondary: #4A4945;
+  --text-tertiary: #7A776F;
+  --text-inverse: #FFFFFF;
 
-  --accent: #6366f1;
-  --accent-hover: #4f46e5;
-  --accent-muted: rgba(99, 102, 241, 0.1);
+  --accent: #CC6A3D;
+  --primary: #CC6A3D;
+  --accent-hover: #B55B32;
+  --accent-muted: rgba(204, 106, 61, 0.12);
+
+  --cta-bg: #CC6A3D;
+  --cta-fg: #FFFFFF;
+  --cta-hover: #B55B32;
 
   --success: #16a34a;
   --success-muted: rgba(22, 163, 74, 0.1);
@@ -30,34 +39,43 @@
   --info: #2563eb;
   --info-muted: rgba(37, 99, 235, 0.1);
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
-  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.08);
-  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.12);
-  --shadow-glow: 0 0 20px rgba(99, 102, 241, 0.1);
+  --shadow-sm: 0 1px 3px rgba(20, 20, 19, 0.04);
+  --shadow-md: 0 6px 20px -10px rgba(32, 26, 20, 0.09);
+  --shadow-lg: 0 16px 40px -14px rgba(32, 26, 20, 0.13);
+  --shadow-glow: 0 0 20px rgba(204, 106, 61, 0.12);
 }
 
-/* 暗色主题 */
+/* 暗色默认（极简精密 linear_precision） */
 [data-theme="dark"] {
-  --bg-primary: #0a0a0f;
-  --bg-secondary: #12121a;
-  --bg-tertiary: #1a1a26;
-  --bg-card: rgba(255, 255, 255, 0.03);
-  --bg-card-hover: rgba(255, 255, 255, 0.06);
-  --bg-glass: rgba(255, 255, 255, 0.05);
-  --bg-glass-hover: rgba(255, 255, 255, 0.08);
+  --bg-sidebar: #0B0C0E;
+  --bg-primary: #101113;
+  --bg-secondary: #17181B;
+  --bg-tertiary: #1E2025;
+  --bg-card: #17181B;
+  --bg-card-hover: #1C1E23;
+  --bg-glass: #1E2025;
+  --bg-glass-hover: #252830;
+  --bg-hover: rgba(247, 248, 248, 0.065);
+  --bg-active: rgba(117, 130, 232, 0.18);
 
-  --border-primary: rgba(255, 255, 255, 0.08);
-  --border-secondary: rgba(255, 255, 255, 0.04);
-  --border-focus: rgba(129, 140, 248, 0.5);
+  --border-primary: #23252A;
+  --border-secondary: rgba(35, 37, 42, 0.65);
+  --border: #23252A;
+  --border-focus: rgba(117, 130, 232, 0.55);
 
-  --text-primary: #e4e4e7;
-  --text-secondary: #a1a1aa;
-  --text-tertiary: #71717a;
-  --text-inverse: #0a0a0f;
+  --text-primary: #F7F8F8;
+  --text-secondary: #B8C0CC;
+  --text-tertiary: #727883;
+  --text-inverse: #111113;
 
-  --accent: #818cf8;
-  --accent-hover: #a5b4fc;
-  --accent-muted: rgba(99, 102, 241, 0.15);
+  --accent: #7582E8;
+  --primary: #7582E8;
+  --accent-hover: #8C97EE;
+  --accent-muted: rgba(117, 130, 232, 0.18);
+
+  --cta-bg: #F7F8F8;
+  --cta-fg: #111113;
+  --cta-hover: #E2E5EB;
 
   --success: #22c55e;
   --success-muted: rgba(34, 197, 94, 0.15);
@@ -68,13 +86,13 @@
   --info: #3b82f6;
   --info-muted: rgba(59, 130, 246, 0.15);
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
-  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.4);
-  --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.5);
-  --shadow-glow: 0 0 20px rgba(99, 102, 241, 0.15);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-md: 0 6px 20px -8px rgba(0, 0, 0, 0.62);
+  --shadow-lg: 0 16px 40px -14px rgba(0, 0, 0, 0.78);
+  --shadow-glow: 0 0 22px rgba(117, 130, 232, 0.18);
 }
 
-/* 共享变量（不随主题变化） */
+/* 共享变量（默认尺寸与排版令牌，由主题包动态覆盖） */
 :root {
   --space-xs: 4px;
   --space-sm: 8px;
@@ -85,12 +103,14 @@
   --space-3xl: 48px;
 
   --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
+  --radius-md: 9px;
+  --radius-lg: 14px;
+  --radius-card: 14px;
   --radius-xl: 16px;
 
-  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif;
-  --font-mono: 'SF Mono', 'Fira Code', 'JetBrains Mono', monospace;
+  --font-hero: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STZhongsong", "Georgia", serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", "Fira Code", Consolas, monospace;
   --font-size-xs: 11px;
   --font-size-sm: 13px;
   --font-size-md: 14px;
@@ -102,9 +122,8 @@
   --transition-normal: 250ms ease;
   --transition-slow: 350ms ease;
 
-  --sidebar-width: 220px;
-  --sidebar-collapsed: 60px;
-  --header-height: 52px;
+  --sidebar-width: 224px;
+  --header-height: 54px;
 }
 
 /* 主题切换圆形扩散动画 (View Transitions API) */
@@ -116,7 +135,7 @@
 
 ::view-transition-new(root) {
   z-index: 1;
-  animation: themeCircleReveal 0.7s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+  animation: themeCircleReveal 0.65s cubic-bezier(0.4, 0, 0.2, 1) forwards;
 }
 
 ::view-transition-old(root) {

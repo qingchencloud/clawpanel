@@ -47,6 +47,7 @@ import './style/assistant.css'
 import './style/ai-drawer.css'
 import './style/site-message-center.css'
 import './style/switch.css'
+import './style/theme-packs.css'
 // 引擎专属样式（scope 到 [data-engine="<id>"] 子树，不影响其他引擎）
 import './engines/hermes/style/hermes.css'
 import './engines/xintian/style/xintian.css'

@@ -1,16 +1,25 @@
 /**
- * 侧边导航栏
+ * 侧边导航栏（适配 4 套主题布局：left_rail / floating_island / top_bar / compact_dock）
  */
 import { navigate, getCurrentRoute, reloadCurrentRoute } from '../router.js'
-import { toggleTheme, getTheme } from '../lib/theme.js'
+import { toggleTheme, getTheme, onThemeChange } from '../lib/theme.js'
 import { isOpenclawReady } from '../lib/app-state.js'
-import { api, isTauriRuntime } from '../lib/tauri-api.js'
+import { api } from '../lib/tauri-api.js'
 import { getPlatformAccount, formatCredits, onPlatformAccountChange, restorePlatformAccount, installPlatformAccountReturnRefresh } from '../lib/platform-account.js'
 import { showInvitationDialog } from './engagement.js'
 import { SWITCH_HUB_ROUTES, isSwitchHubRoute } from '../lib/hub-routes.js'
+import { t, getLang, setLang, getAvailableLangs } from '../lib/i18n.js'
+import { isFeatureAvailable } from '../lib/feature-gates.js'
+import { getKernelSnapshot, recommendedIsNewer } from '../lib/kernel.js'
+import { triggerKernelUpgrade } from '../lib/kernel-upgrade.js'
+import { getActiveEngine, getActiveEngineId } from '../lib/engine-manager.js'
+
+const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0'
 
 let _sidebarAccountEl = null
 let _offSidebarAccount = null
+let _offThemeChange = null
+let _dockTooltipEl = null
 
 function _sidebarPlatformCopy(account = getPlatformAccount()) {
   if (account?.phase === 'bound' && account?.member) {
@@ -36,12 +45,6 @@ function _sidebarPlatformCopy(account = getPlatformAccount()) {
     bound: false,
   }
 }
-const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0'
-import { t, getLang, setLang, getAvailableLangs } from '../lib/i18n.js'
-import { isFeatureAvailable } from '../lib/feature-gates.js'
-import { getKernelSnapshot, recommendedIsNewer } from '../lib/kernel.js'
-import { triggerKernelUpgrade } from '../lib/kernel-upgrade.js'
-import { getActiveEngine, getActiveEngineId } from '../lib/engine-manager.js'
 
 // 当用户点 "暂时不升级" 时，本地会话内不再显示升级提示
 const SS_DISMISSED_KERNEL_UPGRADE = 'clawpanel_kernel_upgrade_dismissed'
@@ -50,9 +53,7 @@ let _kernelPolicyInfo = null
 let _kernelPolicyFetchedAt = 0
 let _kernelPolicyLoading = false
 
-// 便携模式状态在进程生命周期内不变，只需请求一次；缓存后每次渲染侧边栏直接同步取用，
-// 避免用户看到设置向导之外的任何页面（一旦 OpenClaw 已配置，向导会被跳过）时
-// 完全没有线索判断当前连的是便携盘还是本机安装
+// 便携模式状态在进程生命周期内不变，只需请求一次
 let _portableStatus = null
 let _portableStatusPromise = null
 function _ensurePortableStatusLoaded(onReady) {
@@ -137,23 +138,6 @@ function NAV_ITEMS_SETUP() { return [
   }
 ] }
 
-function NAV_ITEMS_ENGINE_SELECT() { return [
-  {
-    section: '',
-    items: [
-      { route: '/engine-select', label: t('engine.choiceNav'), icon: 'setup' },
-      { route: '/assistant', label: t('sidebar.assistant'), icon: 'assistant' },
-    ]
-  },
-  {
-    section: '',
-    items: [
-      { route: '/settings', label: t('sidebar.settings'), icon: 'settings' },
-      { route: '/about', label: t('sidebar.about'), icon: 'about' },
-    ]
-  }
-] }
-
 function NAV_ITEMS_SWITCH_HUB() {
   return [
     {
@@ -201,7 +185,8 @@ const ICONS = {
   models: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 00-1-1.73l-7-4a2 2 0 00-2 0l-7 4A2 2 0 003 8v8a2 2 0 001 1.73l7 4a2 2 0 002 0l7-4A2 2 0 0021 16z"/><path d="M3.27 6.96L12 12.01l8.73-5.05M12 22.08V12"/></svg>',
   agents: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75"/></svg>',
   media: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10.5" r="1.5"/><path d="M21 15l-5-5L5 21"/><path d="M15 5l4 4"/><path d="M19 5l-4 4"/></svg>',
-  'channels-hub': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22v-5"/><path d="M9 8V1h6v7"/><path d="M7 8h10a0 0 0 010 0 5 5 0 01-10 0 0 0 0 010 0z"/><path d="M12 8v5"/></svg>',  gateway: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>',
+  'channels-hub': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22v-5"/><path d="M9 8V1h6v7"/><path d="M7 8h10a0 0 0 010 0 5 5 0 01-10 0 0 0 0 010 0z"/><path d="M12 8v5"/></svg>',
+  gateway: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>',
   memory: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 3h6a4 4 0 014 4v14a3 3 0 00-3-3H2z"/><path d="M22 3h-6a4 4 0 00-4 4v14a3 3 0 013-3h7z"/></svg>',
   inbox: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11L2 12v6a2 2 0 002 2h16a2 2 0 002-2v-6l-3.45-6.89A2 2 0 0016.76 4H7.24a2 2 0 00-1.79 1.11z"/></svg>',
   folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/></svg>',
@@ -223,20 +208,26 @@ const ICONS = {
 
 let _delegated = false
 
-const LS_SIDEBAR_COLLAPSED = 'clawpanel_sidebar_collapsed'
-
-function _isDesktopSidebarCollapsed() {
-  try { return localStorage.getItem(LS_SIDEBAR_COLLAPSED) === '1' } catch { return false }
+function _showDockTooltip(target) {
+  if (document.documentElement.dataset.navLayout !== 'compact_dock') return
+  if (window.matchMedia?.('(max-width: 768px)').matches) return
+  const text = target?.getAttribute?.('data-tooltip')
+  if (!text) return
+  if (!_dockTooltipEl) {
+    _dockTooltipEl = document.createElement('div')
+    _dockTooltipEl.className = 'dock-floating-tooltip'
+    _dockTooltipEl.setAttribute('role', 'tooltip')
+    document.body.appendChild(_dockTooltipEl)
+  }
+  const rect = target.getBoundingClientRect()
+  _dockTooltipEl.textContent = text
+  _dockTooltipEl.style.left = `${Math.round(rect.right + 10)}px`
+  _dockTooltipEl.style.top = `${Math.round(rect.top + rect.height / 2 - 13)}px`
+  _dockTooltipEl.classList.add('visible')
 }
 
-function _setDesktopSidebarCollapsed(collapsed) {
-  try { localStorage.setItem(LS_SIDEBAR_COLLAPSED, collapsed ? '1' : '0') } catch {}
-  const sidebar = document.getElementById('sidebar')
-  if (sidebar) {
-    sidebar.classList.toggle('sidebar-collapsed', !!collapsed)
-  }
-  const btn = document.getElementById('btn-sidebar-collapse')
-  if (btn) btn.textContent = collapsed ? '»' : '«'
+function _hideDockTooltip() {
+  if (_dockTooltipEl) _dockTooltipEl.classList.remove('visible')
 }
 
 // 账户通知只影响已有账户文案，避免后台刷新打断菜单、搜索与滚动。
@@ -253,10 +244,11 @@ export function updateSidebarAccount(el) {
 }
 
 export function renderSidebar(el) {
-  const current = (getCurrentRoute() || '/apps').split('?')[0]
+  const fullRoute = getCurrentRoute() || '/apps'
+  const current = fullRoute.split('?')[0]
   el.classList.remove('lang-menu-open')
+  _hideDockTooltip()
 
-  const collapsed = _isDesktopSidebarCollapsed()
   const engine = getActiveEngine()
   const inHubMode = SWITCH_HUB_ROUTES.has(current) || isSwitchHubRoute(current)
 
@@ -266,11 +258,10 @@ export function renderSidebar(el) {
         <img src="/images/logo.png" alt="ClawPanel">
       </div>
       <span class="sidebar-title">ClawPanel</span>
-      <button class="sidebar-collapse-btn" id="btn-sidebar-collapse" title="${t('sidebar.collapse')}">${collapsed ? '»' : '«'}</button>
-      <button class="sidebar-close-btn" id="btn-sidebar-close" title="${t('sidebar.closeMenu')}">&times;</button>
+      <button class="sidebar-close-btn" id="btn-sidebar-close" title="${_escSidebar(t('sidebar.closeMenu'))}">&times;</button>
     </div>
     <div id="sidebar-portable-badge">${_renderPortableBadge()}</div>
-    ${inHubMode ? '' : `<button type="button" class="sidebar-deep-back" id="btn-back-to-hub"><span>← ${_escSidebar(t('sw.backToHub'))}</span><span style="opacity:0.75">${_escSidebar(engine?.name || '')}</span></button>`}
+    ${inHubMode ? '' : `<button type="button" class="sidebar-deep-back" id="btn-back-to-hub" title="${_escSidebar(t('sw.backToHub'))}" data-tooltip="${_escSidebar(t('sw.backToHub'))}"><span>← ${_escSidebar(t('sw.backToHub'))}</span><span style="opacity:0.75">${_escSidebar(engine?.name || '')}</span></button>`}
     <nav class="sidebar-nav">
   `
 
@@ -281,16 +272,17 @@ export function renderSidebar(el) {
 
   for (const section of navItems) {
     html += `<div class="nav-section">
-      <div class="nav-section-title">${section.section}</div>`
+      ${section.section ? `<div class="nav-section-title">${_escSidebar(section.section)}</div>` : ''}`
 
     for (const item of section.items) {
       if (item.gate && engine && !engine.isFeatureAvailable(item.gate)) continue
       if (item.gate && !engine && !isFeatureAvailable(item.gate)) continue
       const active = current === item.route ? ' active' : ''
       const assistantEntry = item.route === '/assistant'
-      html += `<${assistantEntry ? 'a' : 'div'} class="nav-item${active}" data-route="${item.route}"${assistantEntry ? ' href="#/assistant" data-platform-assistant-entry' : ''}>
+      const safeLabel = _escSidebar(item.label)
+      html += `<${assistantEntry ? 'a' : 'div'} class="nav-item${active}" data-route="${item.route}" title="${safeLabel}" data-tooltip="${safeLabel}"${assistantEntry ? ' href="#/assistant" data-platform-assistant-entry' : ''}>
         ${ICONS[item.icon] || ''}
-        <span>${item.label}</span>
+        <span>${safeLabel}</span>
       </${assistantEntry ? 'a' : 'div'}>`
     }
     html += '</div>'
@@ -298,11 +290,13 @@ export function renderSidebar(el) {
 
   html += '</nav>'
 
-  // 主题切换按钮
+  // 工具栏图标
   const isDark = getTheme() === 'dark'
+  const isAppearanceActive = fullRoute.startsWith('/settings?section=appearance')
   const sunIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>'
   const moonIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/></svg>'
   const bellIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8a6 6 0 10-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M13.73 21a2 2 0 01-3.46 0"/></svg>'
+  const paletteIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="13.5" cy="6.5" r="0.8" fill="currentColor"/><circle cx="17.5" cy="10.5" r="0.8" fill="currentColor"/><circle cx="8.5" cy="7.5" r="0.8" fill="currentColor"/><circle cx="6.5" cy="12.5" r="0.8" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg>'
 
   const langCode = getLang()
   const langs = getAvailableLangs()
@@ -322,20 +316,27 @@ export function renderSidebar(el) {
   html += _renderKernelUpgradeHint(current)
 
   const platformCopy = _sidebarPlatformCopy(getPlatformAccount())
+  const appearanceLabel = _escSidebar(t('sidebar.appearance'))
+  const themeToggleLabel = _escSidebar(isDark ? t('sidebar.themeLight') : t('sidebar.themeDark'))
+  const messageTitle = _escSidebar(t('siteMessages.title'))
+
   html += `
     <div class="sidebar-footer">
-      <button class="sidebar-platform-account sidebar-invitation-entry" type="button" data-invitation-entry title="${_escSidebar(t('platform.invite'))}" aria-label="${_escSidebar(t('platform.invite'))}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 12v9H4v-9M2 7h20v5H2zM12 7v14"/><path d="M12 7H7.5a2.5 2.5 0 112.45-3C10.6 5.2 12 7 12 7zm0 0h4.5a2.5 2.5 0 10-2.45-3C13.4 5.2 12 7 12 7z"/></svg><span>${_escSidebar(t('platform.invite'))}</span></button>
-      <button type="button" class="sidebar-platform-account ${platformCopy.bound ? 'is-bound' : 'is-guest'}" data-platform-account title="${_escSidebar(t('platform.title'))}" aria-label="${_escSidebar(t('platform.title'))}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0116 0v2"/></svg><span class="sidebar-platform-copy"><strong>${_escSidebar(platformCopy.title)}</strong><small>${_escSidebar(platformCopy.subtitle)}</small></span></button>
+      <button class="sidebar-platform-account sidebar-invitation-entry" type="button" data-invitation-entry title="${_escSidebar(t('platform.invite'))}" data-tooltip="${_escSidebar(t('platform.invite'))}" aria-label="${_escSidebar(t('platform.invite'))}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 12v9H4v-9M2 7h20v5H2zM12 7v14"/><path d="M12 7H7.5a2.5 2.5 0 112.45-3C10.6 5.2 12 7 12 7zm0 0h4.5a2.5 2.5 0 10-2.45-3C13.4 5.2 12 7 12 7z"/></svg><span>${_escSidebar(t('platform.invite'))}</span></button>
+      <button type="button" class="sidebar-platform-account ${platformCopy.bound ? 'is-bound' : 'is-guest'}" data-platform-account title="${_escSidebar(t('platform.title'))}" data-tooltip="${_escSidebar(t('platform.title'))}" aria-label="${_escSidebar(t('platform.title'))}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0116 0v2"/></svg><span class="sidebar-platform-copy"><strong>${_escSidebar(platformCopy.title)}</strong><small>${_escSidebar(platformCopy.subtitle)}</small></span></button>
       <div class="sidebar-tools" aria-label="ClawPanel tools">
-        <button class="sidebar-tool-btn site-message-trigger" type="button" title="${t('siteMessages.title')}" aria-label="${t('siteMessages.title')}">
+        <button class="sidebar-tool-btn site-message-trigger" type="button" title="${messageTitle}" data-tooltip="${messageTitle}" aria-label="${messageTitle}">
           ${bellIcon}
           <span class="site-message-tool-badge" aria-hidden="true"></span>
         </button>
-        <button class="sidebar-tool-btn" id="btn-theme-toggle" type="button" title="${isDark ? t('sidebar.themeLight') : t('sidebar.themeDark')}" aria-label="${isDark ? t('sidebar.themeLight') : t('sidebar.themeDark')}">
+        <button class="sidebar-tool-btn" id="btn-theme-toggle" type="button" title="${themeToggleLabel}" data-tooltip="${themeToggleLabel}" aria-label="${themeToggleLabel}">
           ${isDark ? sunIcon : moonIcon}
         </button>
+        <button class="sidebar-tool-btn${isAppearanceActive ? ' is-active' : ''}" id="btn-appearance-shortcut" type="button" title="${appearanceLabel}" data-tooltip="${appearanceLabel}" aria-label="${appearanceLabel}">
+          ${paletteIcon}
+        </button>
         <div class="lang-switcher" id="lang-switcher">
-          <button class="sidebar-tool-btn lang-trigger" id="btn-lang-toggle" type="button" title="${currentLang.label}" aria-label="${currentLang.label}" aria-expanded="false" aria-controls="lang-dropdown">
+          <button class="sidebar-tool-btn lang-trigger" id="btn-lang-toggle" type="button" title="${_escSidebar(currentLang.label)}" data-tooltip="${_escSidebar(currentLang.label)}" aria-label="${_escSidebar(currentLang.label)}" aria-expanded="false" aria-controls="lang-dropdown">
             ${globeIcon}
           </button>
           <div class="lang-dropdown" id="lang-dropdown">
@@ -360,6 +361,21 @@ export function renderSidebar(el) {
     installPlatformAccountReturnRefresh()
     void restorePlatformAccount().catch(() => {})
   }
+  if (typeof window !== 'undefined' && !_offThemeChange) {
+    _offThemeChange = onThemeChange(() => {
+      if (_sidebarAccountEl?.isConnected) {
+        const btn = _sidebarAccountEl.querySelector('#btn-theme-toggle')
+        if (btn) {
+          const dark = getTheme() === 'dark'
+          const label = dark ? t('sidebar.themeLight') : t('sidebar.themeDark')
+          btn.innerHTML = dark ? sunIcon : moonIcon
+          btn.title = label
+          btn.setAttribute('data-tooltip', label)
+          btn.setAttribute('aria-label', label)
+        }
+      }
+    })
+  }
   window.dispatchEvent(new CustomEvent('clawpanel:site-message-launcher-mounted'))
   _ensureKernelPolicyInfo(el, current)
   _ensurePortableStatusLoaded(() => {
@@ -367,20 +383,43 @@ export function renderSidebar(el) {
     if (badgeEl) badgeEl.innerHTML = _renderPortableBadge()
   })
 
-  // 应用折叠态（桌面端）
-  _setDesktopSidebarCollapsed(collapsed)
-
   // 事件委托：只绑定一次，避免重复绑定
   if (!_delegated) {
     _delegated = true
+
+    el.addEventListener('mouseover', (e) => {
+      const target = e.target.closest('[data-tooltip]')
+      if (target && el.contains(target)) _showDockTooltip(target)
+      else _hideDockTooltip()
+    })
+    el.addEventListener('mouseleave', _hideDockTooltip)
+    el.addEventListener('focusin', (e) => {
+      const target = e.target.closest('[data-tooltip]')
+      if (target && el.contains(target)) _showDockTooltip(target)
+    })
+    el.addEventListener('focusout', _hideDockTooltip)
+
     el.addEventListener('click', async (e) => {
       if (e.target.closest('#btn-back-to-hub')) {
         navigate('/apps')
         _closeMobileSidebar()
         return
       }
-      if (e.target.closest('[data-platform-account]')) { navigate('/account'); return }
-      if (e.target.closest('[data-invitation-entry]')) { showInvitationDialog({ manual: true }); return }
+      if (e.target.closest('[data-platform-account]')) {
+        navigate('/account')
+        _closeMobileSidebar()
+        return
+      }
+      if (e.target.closest('[data-invitation-entry]')) {
+        showInvitationDialog({ manual: true })
+        return
+      }
+      // 外观显示快捷入口
+      if (e.target.closest('#btn-appearance-shortcut')) {
+        navigate('/settings?section=appearance')
+        _closeMobileSidebar()
+        return
+      }
       // 导航点击
       const navItem = e.target.closest('.nav-item[data-route]')
       if (navItem) {
@@ -394,17 +433,10 @@ export function renderSidebar(el) {
         _closeMobileSidebar()
         return
       }
-      // 侧边栏折叠
-      const collapseBtn = e.target.closest('#btn-sidebar-collapse')
-      if (collapseBtn) {
-        _setDesktopSidebarCollapsed(!_isDesktopSidebarCollapsed())
-        // 不需要整体重渲染
-        return
-      }
-      // 主题切换
+      // 主题切换（在当前主题包内切换明/暗变体）
       const themeBtn = e.target.closest('#btn-theme-toggle')
       if (themeBtn) {
-        toggleTheme(() => renderSidebar(el))
+        toggleTheme(null, { x: e.clientX, y: e.clientY })
         return
       }
       // 内核升级提示卡：dismiss 按钮 → 仅当前会话不再显示
@@ -422,7 +454,6 @@ export function renderSidebar(el) {
       if (hintCard) {
         triggerKernelUpgrade({
           onDone: () => {
-            // 升级完成后清除会话内的 dismiss 标记并刷新 sidebar
             try { sessionStorage.removeItem(SS_DISMISSED_KERNEL_UPGRADE) } catch {}
             renderSidebar(el)
           },
@@ -470,11 +501,16 @@ export function renderSidebar(el) {
         document.getElementById('btn-lang-toggle')?.focus({ preventScroll: true })
       }
     })
-
   }
 }
 
-function _escSidebar(s) { return String(s || '').replace(/</g, '&lt;').replace(/>/g, '&gt;') }
+function _escSidebar(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
 
 function _kernelPolicyTarget(snap) {
   return _kernelPolicyInfo?.recommended || snap?.target || ''
@@ -505,19 +541,6 @@ function _ensureKernelPolicyInfo(el, currentRoute) {
     .finally(() => { _kernelPolicyLoading = false })
 }
 
-/**
- * 渲染"内核可升级"卡片。
- *
- * 显示条件（同时满足）：
- * - 不处于 Switch Hub 路由（Hub 页保持与单个受管引擎无关的纯粹控制体验）
- * - 当前引擎是 openclaw
- * - 已成功握手 Gateway（snapshot 有 version）
- * - 高于硬地板（< floor 由 floor-blocker 接管）
- * - 运行中的 Gateway 低于推荐目标
- * - 用户未在本会话中点击过 "暂不升级"
- *
- * 不满足任何一条返回空串。
- */
 function _renderKernelUpgradeHint(currentRoute) {
   if (isSwitchHubRoute(currentRoute)) return ''
   if (getActiveEngineId() !== 'openclaw') return ''
@@ -525,8 +548,8 @@ function _renderKernelUpgradeHint(currentRoute) {
 
   const snap = getKernelSnapshot()
   if (!snap || !snap.version) return ''
-  if (!snap.aboveFloor) return ''   // floor-blocker 处理
-  if (!_isRunningGatewayBelowTarget(snap)) return '' // 运行中的 Gateway 已经达到推荐目标
+  if (!snap.aboveFloor) return ''
+  if (!_isRunningGatewayBelowTarget(snap)) return ''
 
   const arrowIcon = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>'
   const sparkIcon = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L13.5 8.5 20 10l-6.5 1.5L12 18l-1.5-6.5L4 10l6.5-1.5z"/></svg>'
