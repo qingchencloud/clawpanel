@@ -705,6 +705,9 @@ function bindEvents(page, state) {
     }
     if (e.target.closest('#btn-sw-quick-add') || e.target.closest('#btn-apps-zero-paste')) {
       sessionStorage.setItem('clawpanel_router_open_add', '1')
+      if (e.target.closest('#btn-apps-zero-paste')) {
+        sessionStorage.setItem('clawpanel_router_focus_paste', '1')
+      }
       navigate('/router')
       return
     }

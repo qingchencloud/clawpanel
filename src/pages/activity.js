@@ -120,7 +120,7 @@ function openTrafficDetailModal(item, providers, currency, cnyRate, onDiagnose) 
             <div class="sw-detail-label">${esc(t('sw.actFieldStatus'))}</div>
             <div class="sw-detail-val">
               <span class="sw-pill ${failed ? 'is-err' : 'is-ok'} sw-mono">${item.statusCode || 'ERR'}</span>
-              ${item.isFailover ? '<span class="sw-pill is-warn" style="margin-left:4px">Failover</span>' : ''}
+              ${item.isFailover ? `<span class="sw-pill is-warn" style="margin-left:4px">${esc(t('sw.badgeFailover'))}</span>` : ''}
               ${item.isOfficialFallback ? `<span class="sw-pill is-router" style="margin-left:4px">${esc(t('sw.providerOfficialName'))}</span>` : ''}
             </div>
           </div>
@@ -331,7 +331,7 @@ function renderTrafficTab(state) {
         <div class="sw-kpi-card">
           <div class="sw-kpi-label">${esc(t('sw.kpiRequests'))}</div>
           <div class="sw-kpi-value">${td.requests || 0}</div>
-          <div class="sw-kpi-sub">Failover: ${td.failoverCount || 0}</div>
+          <div class="sw-kpi-sub">${esc(t('sw.actFailoverSub', { count: td.failoverCount || 0 }))}</div>
         </div>
         <div class="sw-kpi-card">
           <div class="sw-kpi-label">${esc(t('sw.kpiSuccessRate'))}</div>
@@ -392,7 +392,7 @@ function renderTrafficTab(state) {
                       <td>
                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                           <span>${esc(item.providerName || item.providerId)}</span>
-                          ${item.isFailover ? '<span class="sw-pill is-warn">Failover</span>' : ''}
+                          ${item.isFailover ? `<span class="sw-pill is-warn">${esc(t('sw.badgeFailover'))}</span>` : ''}
                           ${item.isOfficialFallback ? `<span class="sw-pill is-router">${esc(t('sw.providerOfficialName'))}</span>` : ''}
                         </div>
                       </td>

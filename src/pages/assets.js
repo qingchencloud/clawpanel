@@ -623,7 +623,7 @@ function renderSkillsTab(state) {
         <div>
           <span class="sw-panel-title">${esc(t('sw.skillsHubTitle', { managed: state.skills.length, discovered: state.discoveredSkills.length }))}</span>
           <div class="sw-mono" style="font-size:11.5px;color:var(--text-tertiary);margin-top:3px">
-            SSOT: ${esc(state.skillsCentralDir || '~/.openclaw/clawpanel/skills')}
+            ${esc(t('sw.skillsCentralDirLabel'))}: ${esc(state.skillsCentralDir || '~/.openclaw/clawpanel/skills')}
           </div>
         </div>
         <div class="sw-head-actions">

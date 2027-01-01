@@ -129,6 +129,8 @@ export async function render() {
 
   const autoOpenAdd = sessionStorage.getItem('clawpanel_router_open_add') === '1'
   if (autoOpenAdd) sessionStorage.removeItem('clawpanel_router_open_add')
+  const focusPasteOnOpen = sessionStorage.getItem('clawpanel_router_focus_paste') === '1'
+  if (focusPasteOnOpen) sessionStorage.removeItem('clawpanel_router_focus_paste')
 
   const state = {
     tab: 'providers', // providers | routing | billing
@@ -140,6 +142,7 @@ export async function render() {
     streamCheckingId: '',
     probing: false,
     editing: autoOpenAdd ? emptyDraft() : null,
+    focusSmartPaste: focusPasteOnOpen,
     selectedAppId: 'claude-code',
     rectifier: null,
     pricing: { rules: [], prefs: { currency: 'USD', cnyRate: 7.25 } },
@@ -654,10 +657,10 @@ function renderProvidersTab(state) {
                   <div style="display:flex;gap:6px;flex-wrap:wrap">
                     <span class="sw-pill sw-mono">${esc(p.protocol)}</span>
                     <span class="sw-pill sw-mono">${esc(p.apiKeySaved ? p.apiKeyMask : '—')}</span>
-                    <span class="sw-pill">${(p.models || []).length} models</span>
+                    <span class="sw-pill">${esc(t('sw.modelsCountBadge', { count: (p.models || []).length }))}</span>
                     ${Number.isFinite(mult) && mult !== 1 ? `<span class="sw-pill is-router sw-mono">${mult}x</span>` : ''}
                     ${p.providerConfig?.balanceSnapshot?.summary ? `<span class="sw-pill is-ok sw-mono" title="${esc(p.providerConfig.balanceSnapshot.checkedAt || '')}">${esc(p.providerConfig.balanceSnapshot.summary)}</span>` : ''}
-                    ${Array.isArray(p.providerConfig?.endpoints) && p.providerConfig.endpoints.length ? `<span class="sw-pill">${p.providerConfig.endpoints.length + 1} EP</span>` : ''}
+                    ${Array.isArray(p.providerConfig?.endpoints) && p.providerConfig.endpoints.length ? `<span class="sw-pill">${esc(t('sw.endpointsCountBadge', { count: p.providerConfig.endpoints.length + 1 }))}</span>` : ''}
                   </div>
                   <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:2px;padding-top:8px;border-top:1px solid var(--border-secondary)">
                     <span class="sw-mono" style="font-size:11px;color:var(--text-tertiary)">${esc(p.defaultModel || p.id)}</span>
@@ -1054,6 +1057,10 @@ function renderBody(page, state) {
     }
   }
   enhanceSwSelects(page)
+  if (state.focusSmartPaste && state.tab === 'providers' && state.editing) {
+    state.focusSmartPaste = false
+    requestAnimationFrame(() => page.querySelector('#ed-smart-paste')?.focus())
+  }
 }
 
 function bindEvents(page, state) {

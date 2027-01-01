@@ -45,7 +45,10 @@ export function showConfigDiffModal(plan, { title = '', confirmLabel = '' } = {}
     overlay.setAttribute('aria-modal', 'true')
     overlay.innerHTML = `
       <div class="modal sw-diff-modal" tabindex="-1">
-        <div class="modal-title">${esc(title || t('sw.diffTitle'))}</div>
+        <div class="modal-title" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <span>${esc(title || t('sw.diffTitle'))}</span>
+          <button type="button" class="btn btn-ghost btn-sm" id="sw-diff-close" aria-label="${esc(t('common.close'))}">✕</button>
+        </div>
         <div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:12px">
           ${esc(t('sw.diffSafetyNotice'))}
         </div>
@@ -88,6 +91,7 @@ export function showConfigDiffModal(plan, { title = '', confirmLabel = '' } = {}
     document.addEventListener('keydown', onKeyDown)
     document.body.appendChild(overlay)
     overlay.querySelector('#sw-diff-cancel')?.addEventListener('click', () => finish(false))
+    overlay.querySelector('#sw-diff-close')?.addEventListener('click', () => finish(false))
     overlay.querySelector('#sw-diff-confirm')?.addEventListener('click', () => finish(true))
     overlay.addEventListener('click', e => { if (e.target === overlay) finish(false) })
     overlay.querySelector('#sw-diff-confirm')?.focus()

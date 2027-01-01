@@ -204,7 +204,7 @@ export function openAppConfigDrawer({
   return new Promise(resolve => {
     const binding = app.binding || {}
     const initialProviderId = binding.activeProviderId || ''
-    const initialMode = binding.routeMode || (app.liveMode === 'direct' ? 'direct' : 'router')
+    const initialMode = binding.routeMode || (app.liveMode === 'router' ? 'router' : 'direct')
     const state = {
       app,
       activeTab: 'config', // provider 类型下：config | details
@@ -553,11 +553,11 @@ export function openAppConfigDrawer({
       <div>
         <label class="sw-field-label">${esc(t('sw.fieldMode'))}</label>
         <div class="sw-segmented">
+          <button type="button" class="sw-seg-btn ${state.routeMode === 'direct' ? 'is-active' : ''}" data-dr-mode="direct">${esc(t('sw.drawerModeDirect'))}</button>
           <button type="button" class="sw-seg-btn ${state.routeMode === 'router' ? 'is-active' : ''}" data-dr-mode="router">${esc(t('sw.drawerModeRouter'))}</button>
           <button type="button" class="sw-seg-btn ${state.routeMode === 'aggregate' ? 'is-active' : ''}" data-dr-mode="aggregate">${esc(t('sw.drawerModeAggregate'))}</button>
-          <button type="button" class="sw-seg-btn ${state.routeMode === 'direct' ? 'is-active' : ''}" data-dr-mode="direct">${esc(t('sw.drawerModeDirect'))}</button>
         </div>
-        <div style="font-size:11.5px;color:var(--text-secondary);margin-top:6px;line-height:1.5">
+        <div class="sw-field-hint" style="margin-top:6px">
           ${esc(modeHintText(state.routeMode))}
         </div>
       </div>
@@ -565,47 +565,45 @@ export function openAppConfigDrawer({
       <div>
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
           <label class="sw-field-label" style="margin:0">${esc(t('sw.drawerSelectPrimary'))}</label>
-          <button type="button" class="btn btn-ghost btn-sm" id="dr-add-third" style="height:24px;padding:0 8px;font-size:11.5px">${esc(t('sw.drawerQuickAddThird'))}</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="dr-add-third" data-dr-add-third style="height:24px;padding:0 8px;font-size:11.5px">${esc(t('sw.drawerQuickAddThird'))}</button>
         </div>
 
         <div class="sw-choice-list">
-          <button type="button" class="sw-choice-card is-official ${isOfficialSelected ? 'is-selected' : ''}" data-dr-prov="clawpanel-official">
-            <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1">
-              ${renderOfficialBrandIcon(28)}
-              <div style="min-width:0;flex:1">
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                  <strong style="font-size:12.5px">${esc(t('sw.providerOfficialName'))}</strong>
-                  <span class="sw-pill is-router">${esc(t('sw.officialBuiltInBadge'))}</span>
-                  ${officialBound ? `<span class="sw-pill is-ok">${esc(account.member?.email_masked || t('sw.officialBoundBadge'))}</span>` : ''}
-                </div>
-                <div style="font-size:11px;color:var(--text-secondary);margin-top:2px;line-height:1.45">
-                  ${esc(isOfficialSelected
-                    ? t('sw.officialDrawerSelectedDesc')
-                    : (officialBound ? t('sw.officialDrawerReadyDesc') : t('sw.officialDrawerGuestDesc')))}
+          <div class="sw-choice-card is-official ${isOfficialSelected ? 'is-selected' : ''}" data-dr-prov="clawpanel-official" role="button" tabindex="0">
+            <div class="sw-choice-card-main">
+              <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1">
+                ${renderOfficialBrandIcon(28)}
+                <div style="min-width:0;flex:1">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <strong style="font-size:12.5px">${esc(t('sw.providerOfficialName'))}</strong>
+                    <span class="sw-pill is-router">${esc(t('sw.officialBuiltInBadge'))}</span>
+                    ${officialBound ? `<span class="sw-pill is-ok">${esc(account.member?.email_masked || t('sw.officialBoundBadge'))}</span>` : ''}
+                  </div>
+                  <div style="font-size:11px;color:var(--text-secondary);margin-top:2px;line-height:1.45">
+                    ${esc(isOfficialSelected
+                      ? t('sw.officialDrawerSelectedDesc')
+                      : (officialBound ? t('sw.officialDrawerReadyDesc') : t('sw.officialDrawerGuestDesc')))}
+                  </div>
                 </div>
               </div>
+              <div class="sw-choice-card-side">
+                ${isTauriRuntime() ? (
+                  !officialBound ? `<button type="button" class="btn btn-secondary btn-sm sw-choice-inline-btn" id="dr-go-account">${esc(t('sw.goLoginBtn'))} →</button>` : ''
+                ) : `
+                  <a class="btn btn-ghost btn-sm sw-choice-inline-btn" href="https://claw.qt.cool" target="_blank" rel="noopener">${esc(t('sw.officialWebsiteBtn'))} →</a>
+                `}
+                <span class="sw-choice-status ${isOfficialSelected ? 'is-selected' : ''}">
+                  ${esc(isOfficialSelected ? t('sw.selectedCheck') : t('sw.selectAction'))}
+                </span>
+              </div>
             </div>
-            <span style="font-size:12px;color:${isOfficialSelected ? 'var(--accent)' : 'var(--text-tertiary)'};font-weight:600;flex-shrink:0">
-              ${esc(isOfficialSelected ? t('sw.selectedCheck') : t('sw.selectAction'))}
-            </span>
-          </button>
-
-          ${isTauriRuntime() ? (
-            officialBound ? (!isOfficialSelected ? `
-              <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-secondary);padding:2px 4px;cursor:pointer">
+            ${isTauriRuntime() && officialBound && !isOfficialSelected ? `
+              <label class="sw-choice-subcheck">
                 <input type="checkbox" id="dr-official-fb" ${state.officialFallback ? 'checked' : ''}>
                 <span>${esc(t('sw.officialFallbackToggle'))}</span>
               </label>
-            ` : '') : `
-              <div style="display:flex;justify-content:flex-end">
-                <button type="button" class="btn btn-secondary btn-sm" id="dr-go-account" style="height:26px;font-size:11.5px">${esc(t('sw.goLoginBtn'))} →</button>
-              </div>
-            `
-          ) : `
-            <div style="display:flex;justify-content:flex-end">
-              <a class="btn btn-secondary btn-sm" href="https://claw.qt.cool" target="_blank" rel="noopener" style="height:26px;font-size:11.5px">${esc(t('sw.officialWebsiteBtn'))} →</a>
-            </div>
-          `}
+            ` : ''}
+          </div>
 
           ${providers.length ? providers.map(p => {
             const selected = state.providerId === p.id
@@ -627,8 +625,11 @@ export function openAppConfigDrawer({
               </button>
             `
           }).join('') : `
-            <div class="sw-empty" style="padding:16px 14px;font-size:12px">
-              ${esc(t('sw.drawerEmptyProviders'))}
+            <div class="sw-empty sw-empty-compact">
+              <div style="font-size:12px;color:var(--text-secondary)">${esc(t('sw.drawerEmptyProviders'))}</div>
+              <div style="margin-top:10px;display:flex;justify-content:center">
+                <button type="button" class="btn btn-primary btn-sm" data-dr-add-third>${esc(t('sw.drawerEmptyAddProviderBtn'))}</button>
+              </div>
             </div>
           `}
         </div>
@@ -637,6 +638,7 @@ export function openAppConfigDrawer({
       <div>
         <label class="sw-field-label">${esc(t('sw.fieldModel'))}</label>
         <div id="dr-model-host"></div>
+        <div class="sw-field-hint">${esc(t('sw.drawerModelHint'))}</div>
       </div>
 
       <div>
@@ -670,7 +672,7 @@ export function openAppConfigDrawer({
         ` : ''}
       </div>
 
-      ${currentApp.id === 'claude-code' ? `
+      ${currentApp.id === 'claude-code' && state.routeMode !== 'direct' ? `
         <div>
           <label class="sw-field-label">${esc(t('sw.drawerTierTitle'))}</label>
           <div class="sw-grid-3">
@@ -713,14 +715,14 @@ export function openAppConfigDrawer({
       ${renderSnapshotsSection()}
     `
 
-    const renderDrawerFooter = (currentApp, tier, canHotSwitch) => {
+    const renderDrawerFooter = (currentApp, tier) => {
       if (tier === 'provider' && state.activeTab === 'config') {
         return `
-          <button type="button" class="btn btn-ghost btn-sm" id="dr-cancel">${esc(t('common.cancel'))}</button>
-          <div style="display:flex;gap:8px">
-            ${canHotSwitch ? `<button type="button" class="btn btn-secondary btn-sm" id="dr-hotswitch" ${state.busy ? 'disabled' : ''}>${esc(t('sw.hotSwitchOnlyBtn'))}</button>` : ''}
-            <button type="button" class="btn btn-primary btn-sm" id="dr-apply" ${state.busy ? 'disabled' : ''}>${esc(t('sw.previewApply'))}</button>
+          <div style="display:flex;align-items:center;gap:6px">
+            <button type="button" class="btn btn-ghost btn-sm" id="dr-cancel">${esc(t('common.cancel'))}</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="dr-preview-changes" ${state.busy ? 'disabled' : ''}>${esc(t('sw.drawerPreviewChanges'))}</button>
           </div>
+          <button type="button" class="btn btn-primary btn-sm" id="dr-apply" ${state.busy ? 'disabled' : ''}>${esc(state.busy ? t('sw.drawerApplyingNow') : t('sw.drawerApplyNow'))}</button>
         `
       }
       if (tier === 'provider' && state.activeTab === 'details') {
@@ -792,8 +794,6 @@ export function openAppConfigDrawer({
       const isOfficialSelected = state.providerId === 'clawpanel-official'
       const selectedProv = isOfficialSelected ? null : providers.find(p => p.id === state.providerId)
       const modelSuggestions = buildDrawerModelList(selectedProv, isOfficialSelected, officialModels, state.modelId)
-      const usesRouter = state.routeMode === 'router' || state.routeMode === 'aggregate'
-      const canHotSwitch = currentApp.liveMode === 'router' && usesRouter && state.routeMode === (binding.routeMode || 'router')
       const compatMeta = state.compatResult ? compatOverallMeta(state.compatResult.overall) : null
       const isTomlCommonApp = state.commonScope === 'app' && ['codex', 'chatgpt', 'kimi-code'].includes(currentApp.id)
 
@@ -888,7 +888,7 @@ export function openAppConfigDrawer({
         ` : ''}
 
         <div class="sw-drawer-body">${bodyHtml}</div>
-        <div class="sw-drawer-foot">${renderDrawerFooter(currentApp, tier, canHotSwitch)}</div>
+        <div class="sw-drawer-foot">${renderDrawerFooter(currentApp, tier)}</div>
       `
 
       const modelHost = drawer.querySelector('#dr-model-host')
@@ -939,6 +939,13 @@ export function openAppConfigDrawer({
         } catch (err) {
           toast(err?.message || String(err), 'error')
         }
+      }
+    })
+
+    backdrop.addEventListener('keydown', e => {
+      if ((e.key === 'Enter' || e.key === ' ') && e.target.matches?.('[data-dr-prov]')) {
+        e.preventDefault()
+        e.target.click()
       }
     })
 
@@ -1123,9 +1130,10 @@ export function openAppConfigDrawer({
         await goRoute('/account')
         return
       }
-      if (e.target.closest('#dr-add-third')) {
+      if (e.target.closest('#dr-add-third') || e.target.closest('[data-dr-add-third]')) {
         close(null)
         sessionStorage.setItem('clawpanel_router_open_add', '1')
+        sessionStorage.setItem('clawpanel_router_focus_paste', '1')
         await goRoute('/router')
         return
       }
@@ -1197,7 +1205,7 @@ export function openAppConfigDrawer({
         renderDrawer()
         return
       }
-      const provBtn = e.target.closest('[data-dr-prov]')
+      const provBtn = !e.target.closest('a, input, label.sw-choice-subcheck') ? e.target.closest('[data-dr-prov]') : null
       if (provBtn) {
         syncInputsFromDom()
         const prevPid = state.providerId
@@ -1239,21 +1247,50 @@ export function openAppConfigDrawer({
         }
         return
       }
-      if (e.target.closest('#dr-hotswitch')) {
+      const buildApplyPayload = () => ({
+        appId: state.app.id,
+        routeMode: state.routeMode,
+        providerId: state.providerId,
+        modelId: state.modelId,
+        tierModels: state.tierModels,
+        officialFallback: state.officialFallback,
+      })
+
+      const executeApply = async payload => {
+        await api.switchAppApply(payload)
+        toast(t('sw.drawerAppliedBackedUp'), 'success')
+        if (state.app.id === 'openclaw') {
+          const wantReload = await showConfirm(t('sw.openclawReloadConfirm'))
+          if (wantReload) {
+            await api.reloadGateway().then(() => {
+              toast(t('sw.openclawReloaded'), 'success')
+            }).catch(err => {
+              toast(err?.message || String(err), 'warning')
+            })
+          }
+        }
+        await onSaved()
+        close({ applied: true })
+      }
+
+      if (e.target.closest('#dr-preview-changes')) {
         syncInputsFromDom()
+        if (state.routeMode === 'direct' && !state.providerId) {
+          toast(t('sw.directNeedsProvider'), 'warning')
+          return
+        }
         state.busy = true
         renderDrawer()
         try {
-          await api.switchAppUpdateRouting({
-            appId: state.app.id,
-            activeProviderId: state.providerId,
-            activeModelId: state.modelId,
-            tierModels: state.tierModels,
-            officialFallback: state.officialFallback,
-          })
-          toast(t('sw.hotSwitchAppSuccess', { name: state.app.name }), 'success')
-          await onSaved()
-          close({ hotSwitched: true })
+          const payload = buildApplyPayload()
+          const plan = await api.switchAppPlanApply(payload)
+          const ok = await showConfigDiffModal(plan)
+          if (!ok) {
+            state.busy = false
+            if (!closed) renderDrawer()
+            return
+          }
+          await executeApply(payload)
         } catch (err) {
           toast(err?.message || String(err), 'error')
           state.busy = false
@@ -1261,6 +1298,7 @@ export function openAppConfigDrawer({
         }
         return
       }
+
       if (e.target.closest('#dr-apply')) {
         syncInputsFromDom()
         if (state.routeMode === 'direct' && !state.providerId) {
@@ -1270,35 +1308,7 @@ export function openAppConfigDrawer({
         state.busy = true
         renderDrawer()
         try {
-          const payload = {
-            appId: state.app.id,
-            routeMode: state.routeMode,
-            providerId: state.providerId,
-            modelId: state.modelId,
-            tierModels: state.tierModels,
-            officialFallback: state.officialFallback,
-          }
-          const plan = await api.switchAppPlanApply(payload)
-          const ok = await showConfigDiffModal(plan)
-          if (!ok) {
-            state.busy = false
-            if (!closed) renderDrawer()
-            return
-          }
-          await api.switchAppApply(payload)
-          toast(t('sw.appliedAppSuccess', { name: state.app.name }), 'success')
-          if (state.app.id === 'openclaw') {
-            const wantReload = await showConfirm(t('sw.openclawReloadConfirm'))
-            if (wantReload) {
-              await api.reloadGateway().then(() => {
-                toast(t('sw.openclawReloaded'), 'success')
-              }).catch(err => {
-                toast(err?.message || String(err), 'warning')
-              })
-            }
-          }
-          await onSaved()
-          close({ applied: true })
+          await executeApply(buildApplyPayload())
         } catch (err) {
           toast(err?.message || String(err), 'error')
           state.busy = false

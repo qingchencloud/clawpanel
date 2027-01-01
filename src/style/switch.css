@@ -624,6 +624,13 @@
   margin-bottom: 5px;
 }
 
+.sw-field-hint {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  line-height: 1.5;
+  margin-top: 5px;
+}
+
 .sw-select,
 .sw-input {
   width: 100%;
@@ -1396,6 +1403,59 @@
 
 .sw-choice-card.is-official {
   border-color: color-mix(in srgb, var(--accent) 34%, var(--sw-border));
+  flex-direction: column;
+  align-items: stretch;
+  gap: 9px;
+}
+
+.sw-choice-card:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-muted);
+}
+
+.sw-choice-card-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sw-choice-card-side {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.sw-choice-inline-btn {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
+.sw-choice-status {
+  font-size: 12px;
+  color: var(--text-tertiary);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.sw-choice-status.is-selected {
+  color: var(--accent);
+}
+
+.sw-choice-subcheck {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  padding-top: 8px;
+  border-top: 1px solid var(--border-secondary);
+  cursor: pointer;
 }
 
 /* 官方唯一内置通道 Hero 卡片 */
@@ -2016,6 +2076,12 @@
   color: var(--text-tertiary);
   font-size: 13px;
   line-height: 1.7;
+}
+
+.sw-empty.sw-empty-compact {
+  padding: 18px 16px;
+  font-size: 12.5px;
+  line-height: 1.55;
 }
 
 /* 会话详情头部修复：两行垂直结构，标题占满整行不与按钮互相挤压 */
