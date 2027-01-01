@@ -234,7 +234,14 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
 
     async switch_app_apply(args = {}) {
       const { store, router } = await ensureReady()
-      if (args?.routeMode === 'router' && !router.running) {
+      const mode = args?.routeMode === 'router'
+        ? 'router'
+        : (args?.routeMode === 'aggregate' ? 'aggregate' : 'direct')
+      const pid = String(args?.providerId || '').trim()
+      const needsRouter = mode === 'router'
+        || mode === 'aggregate'
+        || (mode === 'direct' && pid === 'clawpanel-official')
+      if (needsRouter && !router.running) {
         await router.start()
       }
       return applyAppPlan(store, args, {

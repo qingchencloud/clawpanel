@@ -274,9 +274,13 @@ pub async fn switch_app_apply(
     official_fallback: Option<bool>,
 ) -> Result<Value, String> {
     let mode = route_mode.unwrap_or_else(|| "direct".into());
+    let needs_router = mode == "router"
+        || mode == "aggregate"
+        || (mode == "direct"
+            && provider_id.as_deref().map(str::trim) == Some("clawpanel-official"));
     let r = router::global_router();
     let mut r_status = r.status().await?;
-    if mode == "router" && r_status["running"] != true {
+    if needs_router && r_status["running"] != true {
         r_status = r.start(None).await?;
     }
     let active_port = r_status

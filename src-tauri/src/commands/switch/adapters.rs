@@ -1442,16 +1442,25 @@ pub fn plan_app_apply_in(
     active_router_port: Option<u16>,
 ) -> Result<ApplyPlan, String> {
     let app_id = intent.app_id.trim();
+    let raw_provider_id = intent.provider_id.trim();
+    let mut warnings = Vec::new();
     let route_mode = match intent.route_mode.as_str() {
         "router" => "router",
         "aggregate" => "aggregate",
-        _ => "direct",
+        _ => {
+            if raw_provider_id == "clawpanel-official" {
+                warnings.push("官方通道凭据受本机保险库保护，已自动切换为本地路由模式接入".into());
+                "router"
+            } else {
+                "direct"
+            }
+        }
     };
     let uses_router = route_mode == "router" || route_mode == "aggregate";
-    let provider = if intent.provider_id.trim().is_empty() {
+    let provider = if raw_provider_id.is_empty() || raw_provider_id == "clawpanel-official" {
         None
     } else {
-        get_provider_private_conn(conn, &intent.provider_id)?
+        get_provider_private_conn(conn, raw_provider_id)?
     };
     if route_mode == "direct" && provider.is_none() {
         return Err("直连模式必须选择一个有效的模型渠道".into());
@@ -1472,7 +1481,6 @@ pub fn plan_app_apply_in(
     let common_env_pairs = collect_common_env_pairs(&common_doc, app_id);
     let resolved_paths = resolve_app_paths(app_id, home_dir, openclaw_dir, pref.as_ref())?;
     let mut files = Vec::new();
-    let mut warnings = Vec::new();
 
     let mut push_file = |path: PathBuf, before: String, after: String, summary: String| {
         let label = path
@@ -2822,6 +2830,31 @@ mod tests {
         assert_eq!(ag["installed"], false);
         let dsh = apps.iter().find(|a| a["id"] == "deepseek-harness").unwrap();
         assert_eq!(dsh["liveMode"], "router");
+
+        // 5. 直连模式下选中官方通道必须自动提升为本地路由模式并携带提示警告
+        std::fs::write(home.join(".claude").join("settings.json"), "{}\n").unwrap();
+        let official_plan = plan_app_apply_in(
+            &conn,
+            &ApplyIntent {
+                app_id: "claude-code".into(),
+                route_mode: "direct".into(),
+                provider_id: "clawpanel-official".into(),
+                model_id: "claude-sonnet-4-5".into(),
+                tier_models: json!({}),
+                failover_chain: None,
+                failover_enabled: None,
+                official_fallback: None,
+            },
+            &home,
+            &openclaw_dir,
+            Some(18799),
+        )
+        .unwrap();
+        assert_eq!(official_plan.route_mode, "router");
+        assert!(official_plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("本地路由模式")));
 
         let _ = std::fs::remove_dir_all(&home);
     }

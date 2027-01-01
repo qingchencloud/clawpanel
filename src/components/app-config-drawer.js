@@ -46,9 +46,11 @@ function formatSnippetText(val) {
 export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} }) {
   return new Promise(resolve => {
     const binding = app.binding || {}
+    const initialProviderId = binding.activeProviderId || ''
+    const initialMode = binding.routeMode || (app.liveMode === 'direct' ? 'direct' : 'router')
     const state = {
-      routeMode: binding.routeMode || (app.liveMode === 'direct' ? 'direct' : 'router'),
-      providerId: binding.activeProviderId || '',
+      routeMode: initialProviderId === 'clawpanel-official' && initialMode === 'direct' ? 'router' : initialMode,
+      providerId: initialProviderId,
       modelId: binding.activeModelId || app.detectedModel || '',
       officialFallback: Boolean(binding.officialFallback),
       tierModels: { ...(binding.tierModels || {}) },
@@ -360,6 +362,9 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
         const prevPid = state.providerId
         const pid = provBtn.dataset.drProv
         state.providerId = pid
+        if (pid === 'clawpanel-official' && state.routeMode === 'direct') {
+          state.routeMode = 'router'
+        }
         if (pid !== prevPid) {
           if (pid === 'clawpanel-official') {
             const account = isTauriRuntime() ? getPlatformAccount() : null

@@ -749,16 +749,21 @@ export function detectAllApps(store, opts = {}) {
 /** 计划写入目标工具的精准文件变更（Dry-run，零磁盘副作用） */
 export function planAppApply(store, intent, opts = {}) {
   const appId = String(intent?.appId || '').trim()
-  const routeMode = intent?.routeMode === 'router'
+  const providerId = String(intent?.providerId || '').trim()
+  const warnings = []
+  let routeMode = intent?.routeMode === 'router'
     ? 'router'
     : (intent?.routeMode === 'aggregate' ? 'aggregate' : 'direct')
+  if (routeMode === 'direct' && providerId === 'clawpanel-official') {
+    routeMode = 'router'
+    warnings.push('官方通道凭据受本机保险库保护，已自动切换为本地路由模式接入')
+  }
   const usesRouter = routeMode === 'router' || routeMode === 'aggregate'
-  const providerId = String(intent?.providerId || '').trim()
   const tierModels = intent?.tierModels && typeof intent.tierModels === 'object' ? intent.tierModels : {}
   const homeDir = opts.homeDir || os.homedir()
   const openclawDir = opts.openclawDir || store.openclawDir
 
-  const provider = providerId ? store.getProviderPrivate(providerId) : null
+  const provider = providerId && providerId !== 'clawpanel-official' ? store.getProviderPrivate(providerId) : null
   if (routeMode === 'direct' && !provider) {
     throw new Error('直连模式必须选择一个有效的模型渠道')
   }
@@ -771,7 +776,6 @@ export function planAppApply(store, intent, opts = {}) {
   const paths = resolveAppPaths(appId, { homeDir, openclawDir, pref })
 
   const plannedFiles = []
-  const warnings = []
 
   const pushFile = (filePath, before, after, summary) => {
     plannedFiles.push({

@@ -3,12 +3,14 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { openSwitchStore, normalizeProviderInput } from '../scripts/switch/db.js'
+import { createSwitchRuntime } from '../scripts/switch/index.js'
 import { applyAppPlan, planAppApply } from '../scripts/switch/adapters.js'
 import { captureSnapshot } from '../scripts/switch/snapshot.js'
 import { LocalRouter } from '../scripts/switch/router.js'
@@ -121,6 +123,7 @@ test('P0-1: Web read_model_channels / write_model_channels 与 switch.db 非破�
   const script = `
     import assert from 'node:assert/strict'
     import http from 'node:http'
+import net from 'node:net'
     import { _apiMiddleware, _disposeSwitchRuntime } from ${JSON.stringify(devApiUrl)}
     const srv = http.createServer((req, res) => _apiMiddleware(req, res, () => { res.statusCode = 404; res.end() }))
     await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
@@ -660,4 +663,55 @@ test('Icons & Presets 审计：29 个本地品牌图标全存在且零外链；P
     switchPresets.presets.map(p => p.id),
     ['openai-compatible', 'anthropic-compatible', 'openai-responses', 'google-gemini', 'local-ollama']
   )
+})
+
+test('Seam 回归：直连选官方通道自动提升为 router + aggregate/官方提升模式 switch_app_apply 自动启动路由', async () => {
+  const openclawDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-seam-official-'))
+  const rt = createSwitchRuntime({ getOpenclawDir: () => openclawDir })
+  try {
+    const { store, router } = await rt.ensureReady()
+    const freePort = await new Promise((resolve, reject) => {
+      const probeSrv = net.createServer()
+      probeSrv.once('error', reject)
+      probeSrv.listen(0, '127.0.0.1', () => {
+        const port = probeSrv.address().port
+        probeSrv.close(err => (err ? reject(err) : resolve(port)))
+      })
+    })
+    store.saveRouterSettings({ ...store.getRouterSettings(), port: freePort })
+
+    // 1. aggregate 模式调用 switch_app_apply 必须自动拉起本地路由
+    const aggReceipt = await rt.handlers.switch_app_apply({
+      appId: 'deepseek-harness',
+      routeMode: 'aggregate',
+      modelId: 'deepseek-chat',
+    })
+    assert.equal(router.running, true)
+    assert.equal(aggReceipt.binding.routeMode, 'aggregate')
+    await router.stop()
+    assert.equal(router.running, false)
+
+    // 2. direct 模式选择 clawpanel-official 必须自动提升为 router 并启动本地路由
+    const offPlan = await rt.handlers.switch_app_plan_apply({
+      appId: 'deepseek-harness',
+      routeMode: 'direct',
+      providerId: 'clawpanel-official',
+      modelId: 'gpt-5',
+    })
+    assert.equal(offPlan.routeMode, 'router')
+    assert.ok(offPlan.warnings.some(w => w.includes('本地路由模式')))
+
+    const offReceipt = await rt.handlers.switch_app_apply({
+      appId: 'deepseek-harness',
+      routeMode: 'direct',
+      providerId: 'clawpanel-official',
+      modelId: 'gpt-5',
+    })
+    assert.equal(router.running, true)
+    assert.equal(offReceipt.binding.routeMode, 'router')
+    assert.equal(offReceipt.binding.activeProviderId, 'clawpanel-official')
+  } finally {
+    await rt.dispose()
+    fs.rmSync(openclawDir, { recursive: true, force: true })
+  }
 })
