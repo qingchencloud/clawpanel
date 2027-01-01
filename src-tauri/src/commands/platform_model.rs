@@ -46,25 +46,27 @@ fn admission_rejected(status: u16, code: &str, has_request_reference: bool) -> b
             ))
 }
 
-fn validate_body(body: &Value) -> Result<(), String> {
+fn validate_body(body: &Value, is_cli_engine: bool) -> Result<(), String> {
     let object = body.as_object().ok_or("invalid_official_request")?;
-    let allowed = [
-        "model",
-        "messages",
-        "stream",
-        "stream_options",
-        "max_tokens",
-        "max_completion_tokens",
-        "temperature",
-        "top_p",
-        "stop",
-        "tools",
-        "tool_choice",
-        "n",
-        "parallel_tool_calls",
-    ];
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err("unsupported_official_request".into());
+    if !is_cli_engine {
+        let allowed = [
+            "model",
+            "messages",
+            "stream",
+            "stream_options",
+            "max_tokens",
+            "max_completion_tokens",
+            "temperature",
+            "top_p",
+            "stop",
+            "tools",
+            "tool_choice",
+            "n",
+            "parallel_tool_calls",
+        ];
+        if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+            return Err("unsupported_official_request".into());
+        }
     }
     if !body["model"]
         .as_str()
@@ -72,47 +74,79 @@ fn validate_body(body: &Value) -> Result<(), String> {
     {
         return Err("invalid_official_request".into());
     }
+    let max_messages = if is_cli_engine { 4096 } else { 256 };
     let messages = body["messages"]
         .as_array()
-        .filter(|v| !v.is_empty() && v.len() <= 256)
+        .filter(|v| !v.is_empty() && v.len() <= max_messages)
         .ok_or("invalid_official_request")?;
     for message in messages {
         let role = message["role"].as_str().ok_or("invalid_official_request")?;
-        if !["system", "user", "assistant", "tool"].contains(&role) {
-            return Err("unsupported_official_request".into());
-        }
-        if !(message["content"].is_string()
-            || role == "assistant"
-                && message["tool_calls"].is_array()
-                && message["content"].is_null())
-        {
-            return Err("unsupported_official_request".into());
+        if is_cli_engine {
+            if !["system", "developer", "user", "assistant", "tool"].contains(&role) {
+                return Err("unsupported_official_request".into());
+            }
+            let content = &message["content"];
+            let valid_content = content.is_string()
+                || content.is_array()
+                || (content.is_null()
+                    && (role == "assistant"
+                        && (message["tool_calls"].is_array()
+                            || message["function_call"].is_object())
+                        || role == "tool"));
+            if !valid_content {
+                return Err("unsupported_official_request".into());
+            }
+        } else {
+            if !["system", "user", "assistant", "tool"].contains(&role) {
+                return Err("unsupported_official_request".into());
+            }
+            if !(message["content"].is_string()
+                || role == "assistant"
+                    && message["tool_calls"].is_array()
+                    && message["content"].is_null())
+            {
+                return Err("unsupported_official_request".into());
+            }
         }
     }
-    if body.get("n").is_some_and(|v| v.as_i64() != Some(1))
-        || body
+    if body.get("n").is_some_and(|v| v.as_i64() != Some(1)) {
+        return Err("unsupported_official_request".into());
+    }
+    if is_cli_engine {
+        if body
             .get("parallel_tool_calls")
-            .is_some_and(|v| v.as_bool() != Some(false))
+            .is_some_and(|v| !v.is_boolean())
+        {
+            return Err("invalid_official_request".into());
+        }
+    } else if body
+        .get("parallel_tool_calls")
+        .is_some_and(|v| v.as_bool() != Some(false))
     {
         return Err("unsupported_official_request".into());
     }
     if body.get("stream").is_some_and(|v| !v.is_boolean()) {
         return Err("invalid_official_request".into());
     }
-    if body.get("max_tokens").is_some() && body.get("max_completion_tokens").is_some() {
+    if !is_cli_engine
+        && body.get("max_tokens").is_some()
+        && body.get("max_completion_tokens").is_some()
+    {
         return Err("invalid_official_request".into());
     }
+    let max_tok_limit = if is_cli_engine { 1_000_000 } else { 8192 };
     for key in ["max_tokens", "max_completion_tokens"] {
         if body
             .get(key)
-            .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=8192).contains(&n)))
+            .is_some_and(|v| !v.as_u64().is_some_and(|n| (1..=max_tok_limit).contains(&n)))
         {
             return Err("invalid_official_request".into());
         }
     }
+    let max_tools = if is_cli_engine { 512 } else { 32 };
     if body
         .get("tools")
-        .is_some_and(|v| v.as_array().is_none_or(|v| v.len() > 32))
+        .is_some_and(|v| v.as_array().is_none_or(|v| v.len() > max_tools))
     {
         return Err("invalid_official_request".into());
     }
@@ -470,7 +504,9 @@ impl Platform {
             .ok_or("invalid_operation_id")?
             .to_string();
         let body = args.get("body").ok_or("invalid_official_request")?;
-        if let Err(error) = validate_body(body) {
+        // 仅内置 assistant 保持极简对话校验；Coding CLI 与本地路由引擎放行标准多模态/长上下文/多工具负载
+        let is_cli_engine = runtime != "assistant";
+        if let Err(error) = validate_body(body, is_cli_engine) {
             #[cfg(debug_assertions)]
             self.transport.engine_trace(json!({"phase":"engine_body_rejected","operationId":id,"engine":runtime,"code":error,"bodyKeys":body.as_object().map(|value|value.keys().map(|key|if key.len()<=64 && key.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'){key.as_str()}else{"other"}).collect::<Vec<_>>()),"messageTypes":body["messages"].as_array().map(|messages|messages.iter().map(|message|json!({"role":match message["role"].as_str(){Some("system"|"user"|"assistant"|"tool")=>message["role"].clone(),_=>json!("other")},"content":if message["content"].is_string(){"string"}else if message["content"].is_null(){"null"}else if message["content"].is_array(){"array"}else{"other"}})).collect::<Vec<_>>()),"toolCount":body["tools"].as_array().map(Vec::len),"parallelToolCalls":body["parallel_tool_calls"].as_bool()}));
             return Err(error);
@@ -1036,5 +1072,33 @@ impl Platform {
         .await;
         self.emit_snapshot().await;
         Ok(projected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_engine_validate_body_accepts_coding_cli_payloads() {
+        let tools: Vec<Value> = (0..45)
+            .map(|i| json!({ "type": "function", "function": { "name": format!("tool_{i}"), "parameters": {} } }))
+            .collect();
+        let cli_body = json!({
+            "model": "official/deepseek-v3",
+            "max_tokens": 32768,
+            "parallel_tool_calls": true,
+            "reasoning_effort": "high",
+            "tools": tools,
+            "messages": [
+                { "role": "developer", "content": [{ "type": "text", "text": "System prompt" }] },
+                { "role": "user", "content": [{ "type": "text", "text": "Check files" }] },
+                { "role": "assistant", "content": null, "tool_calls": [{ "id": "call_1", "type": "function", "function": { "name": "tool_0", "arguments": "{}" } }] },
+                { "role": "tool", "tool_call_id": "call_1", "content": [{ "type": "text", "text": "ok" }] }
+            ],
+            "stream": true
+        });
+        assert!(validate_body(&cli_body, true).is_ok());
+        assert!(validate_body(&cli_body, false).is_err());
     }
 }

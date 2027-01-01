@@ -4,8 +4,9 @@
 //! - 仅监听 127.0.0.1 回环，校验本机令牌并拒绝浏览器 `Origin`（防 DNS Rebinding / CSRF）；
 //! - 原生支持 `Transfer-Encoding: chunked` 与最大 64MB 请求体；
 //! - 4 协议入口（Anthropic / OpenAI Chat / OpenAI Responses / Gemini）+ `/app/:app_id/...` 归因；
-//! - 同协议零拷贝流式直通、跨协议 Canonical IR 转换（含 Anthropic <- OpenAI 实时 SSE 流转译）；
-//! - 首字节前 3 态熔断 Failover + 可选官网账号兜底；首字节发出后绝不中途切换上游；
+//! - 官方通道（`clawpanel-official`）一等主线路与兜底支持 + 非白名单模型自动映射；
+//! - 全矩阵 12 组跨协议实时 SSE 流转译 + 增量 UTF-8/行缓冲 + Prompt Cache 计费与渠道倍率；
+//! - 翻译后执行 Rectifier、伪 200 拦截与 `HalfOpen` 探针 RAII 防死锁守卫；
 //! - 全量元数据写入 `switch.db` 的 `request_logs`（不记录对话正文）。
 
 pub mod circuit_breaker;
@@ -13,21 +14,22 @@ pub mod probe;
 pub mod rectifier;
 pub mod wire_codec;
 
-use self::circuit_breaker::{
-    estimate_cost_usd, is_failover_status, now_ms, CircuitBreakerRegistry,
-};
+use self::circuit_breaker::{is_failover_status, now_ms, CircuitBreakerRegistry};
 use self::rectifier::{
-    detect_fake_200_error, estimate_cost_with_cache, rectify_request, RectifierConfig,
+    detect_fake_200_error, detect_fake_200_in_sse_chunk, estimate_cost_with_multiplier,
+    match_custom_pricing, rectify_request, RectifierConfig,
 };
 use self::wire_codec::{
     decode_request_to_ir, decode_response_to_ir, encode_ir_to_request, encode_ir_to_response,
-    encode_ir_to_sse_frames, resolve_mapped_model, sniff_usage_from_sse_chunk, IrUsage,
-    OpenAiToAnthropicSseTranslator,
+    encode_ir_to_sse_frames, resolve_mapped_model, CrossProtocolSseTranslator, SseUsageSniffer,
 };
 use crate::commands::switch::db::{
-    get_app_binding_conn, get_router_settings_conn, insert_traffic_log_conn,
-    list_model_pricing_conn, list_providers_private_conn, open_db_at, query_today_summary_conn,
+    get_app_binding_conn, get_meta_json_conn, get_outbound_proxy_conn, get_router_settings_conn,
+    insert_traffic_log_conn, list_model_pricing_conn, list_providers_private_conn, open_db_at,
     AppBindingRecord, ProviderRecord, TrafficLogEntry,
+};
+use crate::commands::switch::presets_net::{
+    get_cached_http_client_for_proxy, resolve_official_provider, resolve_provider_api_key,
 };
 use axum::{
     body::{Body, Bytes},
@@ -37,18 +39,20 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use chrono::{DateTime, Local, NaiveTime, TimeZone, Utc};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_stream::wrappers::ReceiverStream;
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const OFFICIAL_PROVIDER_ID: &str = "clawpanel-official";
 
 struct RunningServer {
     port: u16,
@@ -57,9 +61,9 @@ struct RunningServer {
 
 pub struct LocalRouter {
     base_openclaw_dir: Option<PathBuf>,
-    client: reqwest::Client,
+    default_client: reqwest::Client,
     server: Mutex<Option<RunningServer>>,
-    breakers: Mutex<CircuitBreakerRegistry>,
+    breakers: StdMutex<CircuitBreakerRegistry>,
 }
 
 static GLOBAL_ROUTER: LazyLock<Arc<LocalRouter>> =
@@ -67,6 +71,40 @@ static GLOBAL_ROUTER: LazyLock<Arc<LocalRouter>> =
 
 pub fn global_router() -> Arc<LocalRouter> {
     GLOBAL_ROUTER.clone()
+}
+
+/// HalfOpen 探针 RAII 守卫：一旦请求被取消、超时或提前退出且尚未记录结果，立即释放 `probe_in_flight`
+struct ProbeLeaseGuard {
+    router: Arc<LocalRouter>,
+    provider_id: String,
+    active: bool,
+}
+
+impl ProbeLeaseGuard {
+    fn new(router: Arc<LocalRouter>, provider_id: String, active: bool) -> Self {
+        Self {
+            router,
+            provider_id,
+            active,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ProbeLeaseGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut cb = self
+                .router
+                .breakers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cb.release_probe_if_in_flight(&self.provider_id);
+        }
+    }
 }
 
 struct ChatInbound {
@@ -79,17 +117,93 @@ struct ChatInbound {
     body_bytes: Bytes,
 }
 
+fn map_wire_protocol(raw: &str) -> &'static str {
+    match raw {
+        "anthropic-messages" => "anthropic-messages",
+        "openai-responses" | "openai-chatgpt-responses" | "azure-openai-responses" => {
+            "openai-responses"
+        }
+        "google-generative-ai" => "google-generative-ai",
+        _ => "openai-completions",
+    }
+}
+
+fn local_day_utc_bounds() -> (String, String) {
+    let now_local = Local::now();
+    let today_date = now_local.date_naive();
+    let midnight = NaiveTime::from_hms_opt(0, 0, 0).unwrap_or_default();
+    let start_naive = today_date.and_time(midnight);
+    let start_local = Local
+        .from_local_datetime(&start_naive)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&start_naive).latest())
+        .unwrap_or(now_local);
+    let start_utc: DateTime<Utc> = start_local.with_timezone(&Utc);
+    let end_utc = start_utc + chrono::Duration::days(1);
+    (
+        start_utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        end_utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    )
+}
+
+fn query_local_today_summary(conn: &rusqlite::Connection) -> Result<Value, String> {
+    let (start_iso, end_iso) = local_day_utc_bounds();
+    conn.query_row(
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0),
+            COALESCE(AVG(CASE WHEN ttfb_ms > 0 THEN ttfb_ms END), 0),
+            COALESCE(SUM(input_tokens), 0),
+            COALESCE(SUM(output_tokens), 0),
+            COALESCE(SUM(cache_read_tokens), 0),
+            COALESCE(SUM(cache_write_tokens), 0),
+            COALESCE(SUM(estimated_cost_usd), 0.0),
+            COALESCE(SUM(is_failover), 0)
+         FROM request_logs WHERE created_at >= ?1 AND created_at < ?2",
+        rusqlite::params![start_iso, end_iso],
+        |r| {
+            let total: i64 = r.get(0)?;
+            let ok: i64 = r.get(1)?;
+            let avg_ttfb: f64 = r.get(2)?;
+            let input_tokens: i64 = r.get(3)?;
+            let output_tokens: i64 = r.get(4)?;
+            let cache_read_tokens: i64 = r.get(5)?;
+            let cache_write_tokens: i64 = r.get(6)?;
+            let cost_usd: f64 = r.get(7)?;
+            let failovers: i64 = r.get(8)?;
+            let success_rate = if total > 0 {
+                ((ok as f64 / total as f64) * 1000.0).round() / 10.0
+            } else {
+                100.0
+            };
+            Ok(json!({
+                "requests": total,
+                "successCount": ok,
+                "successRate": success_rate,
+                "avgTtfbMs": avg_ttfb.round() as i64,
+                "inputTokens": input_tokens,
+                "outputTokens": output_tokens,
+                "cacheReadTokens": cache_read_tokens,
+                "cacheWriteTokens": cache_write_tokens,
+                "estimatedCostUsd": (cost_usd * 10000.0).round() / 10000.0,
+                "failoverCount": failovers,
+            }))
+        },
+    )
+    .map_err(|e| format!("汇总今日流量失败: {e}"))
+}
+
 impl LocalRouter {
     pub fn new(base_openclaw_dir: Option<PathBuf>) -> Self {
-        let client = reqwest::Client::builder()
+        let default_client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .build()
-            .expect("build switch router reqwest client");
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             base_openclaw_dir,
-            client,
+            default_client,
             server: Mutex::new(None),
-            breakers: Mutex::new(CircuitBreakerRegistry::new(3, 30)),
+            breakers: StdMutex::new(CircuitBreakerRegistry::new(3, 30)),
         }
     }
 
@@ -103,10 +217,16 @@ impl LocalRouter {
         open_db_at(&self.resolved_openclaw_dir())
     }
 
+    #[allow(dead_code)]
+    pub async fn reset_breaker(&self, provider_id: &str) {
+        let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+        cb.reset(provider_id);
+    }
+
     pub async fn reload_settings(&self) {
         if let Ok(conn) = self.open_db() {
             if let Ok(s) = get_router_settings_conn(&conn) {
-                let mut cb = self.breakers.lock().await;
+                let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
                 cb.configure(s.failover_threshold, s.cooldown_secs);
             }
         }
@@ -115,8 +235,7 @@ impl LocalRouter {
     pub async fn status(&self) -> Result<Value, String> {
         let conn = self.open_db()?;
         let settings = get_router_settings_conn(&conn)?;
-        let today_prefix = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        let today = query_today_summary_conn(&conn, &today_prefix)?;
+        let today = query_local_today_summary(&conn)?;
         let (running, active_port) = {
             let guard = self.server.lock().await;
             match guard.as_ref() {
@@ -124,7 +243,11 @@ impl LocalRouter {
                 None => (false, settings.port),
             }
         };
-        let breakers = self.breakers.lock().await.snapshot(now_ms());
+        let breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot(now_ms());
         Ok(json!({
             "running": running,
             "port": active_port,
@@ -241,21 +364,70 @@ impl LocalRouter {
         }
     }
 
-    fn resolve_candidates(
+    /// 一次性读取路由所需 DB 上下文，避免单次请求多次重开 SQLite
+    fn load_request_context(
         &self,
         app_id: &str,
-    ) -> Result<(Option<AppBindingRecord>, Vec<ProviderRecord>), String> {
+    ) -> Result<
+        (
+            Option<AppBindingRecord>,
+            Vec<ProviderRecord>,
+            reqwest::Client,
+            RectifierConfig,
+        ),
+        String,
+    > {
         let conn = self.open_db()?;
         let all: Vec<ProviderRecord> = list_providers_private_conn(&conn)?
             .into_iter()
             .filter(|p| p.enabled && !p.base_url.is_empty())
             .collect();
         let binding = get_app_binding_conn(&conn, app_id)?;
+        let proxy_cfg = get_outbound_proxy_conn(&conn).unwrap_or_else(|_| json!({"enabled":false}));
+        let client = get_cached_http_client_for_proxy(&proxy_cfg, None)
+            .unwrap_or_else(|_| self.default_client.clone());
+        let rectifier_cfg: RectifierConfig = get_meta_json_conn(&conn, "router_rectifier")
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        Ok((binding, all, client, rectifier_cfg))
+    }
+
+    async fn assemble_candidates(
+        &self,
+        binding: Option<&AppBindingRecord>,
+        all: &[ProviderRecord],
+    ) -> (Vec<ProviderRecord>, Option<String>) {
+        let need_official = binding.is_some_and(|b| {
+            b.active_provider_id == OFFICIAL_PROVIDER_ID
+                || b.official_fallback
+                || (b.failover_enabled
+                    && b.failover_chain.iter().any(|id| id == OFFICIAL_PROVIDER_ID))
+                || b.route_mode == "aggregate"
+        }) || all.is_empty();
+
+        let (official_opt, official_err) = if need_official {
+            match resolve_official_provider(self.base_openclaw_dir.as_deref()).await {
+                Ok(p) => (Some(p), None),
+                Err(e) => (None, Some(e)),
+            }
+        } else {
+            (None, None)
+        };
+
         let mut ordered = Vec::new();
         let mut seen = HashSet::new();
 
         let mut push_by_id = |id: &str| {
             if id.is_empty() || seen.contains(id) {
+                return;
+            }
+            if id == OFFICIAL_PROVIDER_ID {
+                if let Some(ref off) = official_opt {
+                    seen.insert(id.to_string());
+                    ordered.push(off.clone());
+                }
                 return;
             }
             if let Some(p) = all.iter().find(|p| p.id == id) {
@@ -264,25 +436,35 @@ impl LocalRouter {
             }
         };
 
-        if let Some(b) = binding.as_ref() {
+        if let Some(b) = binding {
+            // 官方通道作为一等主线路时，直接位于候选队列首位
             push_by_id(&b.active_provider_id);
             if b.failover_enabled {
                 for id in &b.failover_chain {
                     push_by_id(id);
                 }
             }
-            // 聚合模式（aggregate）：把全部已启用渠道并入候选池，支持统一 /v1/models 列表与按模型名动态路由
             if b.route_mode == "aggregate" {
-                for p in &all {
+                for p in all {
                     push_by_id(&p.id);
                 }
+                push_by_id(OFFICIAL_PROVIDER_ID);
+            }
+            if b.official_fallback {
+                push_by_id(OFFICIAL_PROVIDER_ID);
             }
         }
         drop(push_by_id);
+
         if ordered.is_empty() {
-            ordered = all;
+            ordered = all.to_vec();
+            if ordered.is_empty() {
+                if let Some(off) = official_opt {
+                    ordered.push(off);
+                }
+            }
         }
-        Ok((binding, ordered))
+        (ordered, official_err)
     }
 
     fn check_auth(
@@ -310,8 +492,11 @@ impl LocalRouter {
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| {
-                s.strip_prefix("Bearer ")
-                    .or_else(|| s.strip_prefix("bearer "))
+                if s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer ") {
+                    Some(&s[7..])
+                } else {
+                    None
+                }
             })
             .map(str::trim)
             .or_else(|| {
@@ -338,45 +523,24 @@ impl LocalRouter {
         Ok(())
     }
 
-    fn record_log(&self, mut entry: TrafficLogEntry) {
+    fn record_log(&self, mut entry: TrafficLogEntry, cost_multiplier: f64) {
         if let Ok(conn) = self.open_db() {
-            if entry.input_tokens > 0 || entry.output_tokens > 0 {
-                let model_low = entry.model_id.to_ascii_lowercase();
-                let custom = list_model_pricing_conn(&conn).ok().and_then(|rows| {
-                    rows.into_iter().find_map(|row| {
-                        let pat = row
-                            .get("modelId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim()
-                            .to_ascii_lowercase();
-                        if !pat.is_empty() && (model_low == pat || model_low.contains(&pat)) {
-                            Some((
-                                row.get("inputPer1mUsd")
-                                    .and_then(Value::as_f64)
-                                    .unwrap_or(0.0),
-                                row.get("outputPer1mUsd")
-                                    .and_then(Value::as_f64)
-                                    .unwrap_or(0.0),
-                                row.get("cacheReadPer1mUsd")
-                                    .and_then(Value::as_f64)
-                                    .unwrap_or(0.0),
-                                row.get("cacheWritePer1mUsd")
-                                    .and_then(Value::as_f64)
-                                    .unwrap_or(0.0),
-                            ))
-                        } else {
-                            None
-                        }
-                    })
-                });
-                entry.estimated_cost_usd = estimate_cost_with_cache(
+            if entry.input_tokens > 0
+                || entry.output_tokens > 0
+                || entry.cache_read_tokens > 0
+                || entry.cache_write_tokens > 0
+            {
+                let custom = list_model_pricing_conn(&conn)
+                    .ok()
+                    .and_then(|rows| match_custom_pricing(&entry.model_id, &rows));
+                entry.estimated_cost_usd = estimate_cost_with_multiplier(
                     &entry.model_id,
                     entry.input_tokens,
                     entry.output_tokens,
-                    0,
-                    0,
+                    entry.cache_read_tokens,
+                    entry.cache_write_tokens,
                     custom,
+                    cost_multiplier,
                 );
             }
             let _ = insert_traffic_log_conn(&conn, &entry);
@@ -392,8 +556,8 @@ impl LocalRouter {
         if let Err(resp) = self.check_auth(headers, query) {
             return *resp;
         }
-        let (binding, candidates) = match self.resolve_candidates(app_id) {
-            Ok(pair) => pair,
+        let (binding, all, _, _) = match self.load_request_context(app_id) {
+            Ok(ctx) => ctx,
             Err(e) => {
                 return json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -402,6 +566,7 @@ impl LocalRouter {
                 )
             }
         };
+        let (candidates, _) = self.assemble_candidates(binding.as_ref(), &all).await;
         let is_aggregate = binding
             .as_ref()
             .is_some_and(|b| b.route_mode == "aggregate");
@@ -460,56 +625,30 @@ impl LocalRouter {
             }
         };
 
-        let (binding, mut candidates) = match self.resolve_candidates(&app_id) {
-            Ok(pair) => pair,
-            Err(e) => {
-                return json_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error":{"message":e}}),
-                    &[],
-                )
-            }
-        };
-
-        // 若用户显式开启官网兜底，且仅限真实桌面模式（非隔离测试目录），在候选链末尾追加官网通道
-        let official_enabled = binding.as_ref().is_some_and(|b| b.official_fallback);
-        if official_enabled && self.base_openclaw_dir.is_none() {
-            if let Ok(conn) = crate::commands::platform::engine_connection("openclaw").await {
-                if let (Some(base_url), Some(api_key)) =
-                    (conn["baseUrl"].as_str(), conn["apiKey"].as_str())
-                {
-                    let default_model = conn["models"]
-                        .as_array()
-                        .and_then(|a| a.first())
-                        .and_then(|m| m["id"].as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    candidates.push(ProviderRecord {
-                        id: "clawpanel-official".into(),
-                        name: "ClawPanel 官方兜底".into(),
-                        preset_key: "clawpanel-official".into(),
-                        protocol: "openai-completions".into(),
-                        base_url: base_url.to_string(),
-                        auth_mode: "official_vault".into(),
-                        api_key: api_key.to_string(),
-                        api_key_ref: None,
-                        provider_config: json!({}),
-                        models: Vec::new(),
-                        default_model,
-                        priority: 9999,
-                        enabled: true,
-                        credential_version: 0,
-                        cost_multiplier: 1.0,
-                        updated_at: String::new(),
-                    });
+        let (binding, all, outbound_client, rectifier_cfg) =
+            match self.load_request_context(&app_id) {
+                Ok(ctx) => ctx,
+                Err(e) => {
+                    return json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error":{"message":e}}),
+                        &[],
+                    )
                 }
-            }
-        }
-
+            };
+        let (candidates, official_err) = self.assemble_candidates(binding.as_ref(), &all).await;
         if candidates.is_empty() {
+            let msg = if binding
+                .as_ref()
+                .is_some_and(|b| b.active_provider_id == OFFICIAL_PROVIDER_ID)
+            {
+                official_err.unwrap_or_else(|| "ClawPanel 官方通道尚未登录或绑定设备".into())
+            } else {
+                "没有可用的上游模型渠道，请在 ClawPanel 线路与路由页添加".into()
+            };
             return json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error":{"code":"no_provider","message":"没有可用的上游模型渠道，请在 ClawPanel 线路与路由页添加"}}),
+                json!({"error":{"code":"no_provider","message":msg}}),
                 &[],
             );
         }
@@ -536,14 +675,14 @@ impl LocalRouter {
             .is_some_and(|b| b.route_mode == "aggregate");
         let (effective_requested_model, ordered_candidates) =
             if is_aggregate && !requested_model.is_empty() {
-                select_aggregate_candidates(&requested_model, &candidates)
+                select_aggregate_candidates(&requested_model, &candidates, binding.as_ref())
             } else {
                 (requested_model.clone(), candidates)
             };
         let started_at = Instant::now();
 
-        let attempt_list: Vec<ProviderRecord> = {
-            let mut cb = self.breakers.lock().await;
+        let (attempt_list, all_open_forced): (Vec<ProviderRecord>, bool) = {
+            let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
             let now = now_ms();
             let avail: Vec<ProviderRecord> = ordered_candidates
                 .iter()
@@ -551,40 +690,23 @@ impl LocalRouter {
                 .cloned()
                 .collect();
             if avail.is_empty() {
-                vec![ordered_candidates[0].clone()]
+                (vec![ordered_candidates[0].clone()], true)
             } else {
-                avail
+                (avail, false)
             }
         };
 
-        let outbound_client = self
-            .open_db()
-            .ok()
-            .and_then(|c| {
-                let enabled = crate::commands::switch::db::get_outbound_proxy_conn(&c)
-                    .ok()
-                    .and_then(|v| v.get("enabled").and_then(Value::as_bool))
-                    .unwrap_or(false);
-                if enabled {
-                    crate::commands::switch::db::build_http_client_with_proxy(&c, 180).ok()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| self.client.clone());
-
         let failover_enabled = binding.as_ref().is_none_or(|b| b.failover_enabled);
-        let rectifier_cfg: RectifierConfig = self
-            .open_db()
-            .ok()
-            .and_then(|c| {
-                crate::commands::switch::db::get_meta_json_conn(&c, "router_rectifier")
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        let (incoming, _) = rectify_request(inbound_proto, &incoming, &rectifier_cfg);
+        let official_fallback_enabled = binding.as_ref().is_some_and(|b| b.official_fallback);
+        let primary_is_official = binding
+            .as_ref()
+            .is_some_and(|b| b.active_provider_id == OFFICIAL_PROVIDER_ID);
+        let openclaw_dir = self.resolved_openclaw_dir();
+        let first_byte_timeout =
+            Duration::from_secs(rectifier_cfg.first_byte_timeout_secs.clamp(5, 300));
+        let stream_idle_timeout =
+            Duration::from_secs(rectifier_cfg.stream_idle_timeout_secs.clamp(10, 600));
+
         let mut last_status = StatusCode::BAD_GATEWAY;
         let mut last_code = "upstream_unavailable".to_string();
         let mut last_msg = "All upstream providers failed".to_string();
@@ -592,37 +714,60 @@ impl LocalRouter {
         let mut last_up_proto = attempt_list[0].protocol.clone();
 
         for (idx, provider) in attempt_list.iter().enumerate() {
+            let mut probe_guard =
+                ProbeLeaseGuard::new(self.clone(), provider.id.clone(), !all_open_forced);
             let is_failover = idx > 0;
-            let is_official = provider.id == "clawpanel-official";
-            let upstream_proto = if provider.protocol == "ollama" || provider.protocol.is_empty() {
-                "openai-completions"
-            } else {
-                provider.protocol.as_str()
-            };
-            let mapped_model = if is_aggregate && !effective_requested_model.is_empty() {
-                effective_requested_model.clone()
-            } else {
-                resolve_mapped_model(&effective_requested_model, binding.as_ref(), Some(provider))
-            };
+            let is_official = provider.id == OFFICIAL_PROVIDER_ID;
+            let is_official_fallback_hit =
+                is_official && (is_failover || (!primary_is_official && official_fallback_enabled));
+            let raw_protocol = provider.protocol.as_str();
+            let upstream_proto = map_wire_protocol(raw_protocol);
+            let next_is_official_fallback = attempt_list
+                .get(idx + 1)
+                .is_some_and(|n| n.id == OFFICIAL_PROVIDER_ID && official_fallback_enabled);
+            let can_failover_next =
+                idx + 1 < attempt_list.len() && (failover_enabled || next_is_official_fallback);
+
+            let mut mapped_model =
+                resolve_mapped_model(&effective_requested_model, binding.as_ref(), Some(provider));
+            if is_official {
+                mapped_model = rewrite_official_model(&mapped_model, binding.as_ref(), provider);
+            }
+
             last_provider = provider.clone();
             last_up_proto = upstream_proto.to_string();
 
+            let resolved_key = match resolve_provider_api_key(provider, &openclaw_dir) {
+                Ok(k) => k,
+                Err(err) => {
+                    last_status = StatusCode::BAD_GATEWAY;
+                    last_code = "secret_ref_unresolved".into();
+                    last_msg = err;
+                    {
+                        let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                        cb.record_failure(&provider.id, now_ms(), false, &last_msg);
+                    }
+                    probe_guard.commit();
+                    if can_failover_next {
+                        continue;
+                    }
+                    break;
+                }
+            };
+
             let passthrough = inbound_proto == upstream_proto;
-            let use_live_sse_translation = !passthrough
-                && is_stream
-                && inbound_proto == "anthropic-messages"
-                && upstream_proto == "openai-completions";
 
             let upstream_payload = if passthrough {
                 let mut copy = incoming.clone();
-                if !mapped_model.is_empty() && inbound_proto != "google-generative-ai" {
+                if !mapped_model.is_empty() {
                     copy["model"] = json!(mapped_model);
                 }
-                copy
+                rectify_request(upstream_proto, &copy, &rectifier_cfg).0
             } else {
+                let (pre_rectified, _) = rectify_request(inbound_proto, &incoming, &rectifier_cfg);
                 let mut ir = decode_request_to_ir(
                     inbound_proto,
-                    &incoming,
+                    &pre_rectified,
                     model_from_path.as_deref(),
                     stream_from_path,
                 );
@@ -633,37 +778,67 @@ impl LocalRouter {
                 } else {
                     provider.default_model.clone()
                 };
-                ir.stream = use_live_sse_translation;
-                encode_ir_to_request(upstream_proto, &ir)
+                ir.stream = is_stream;
+                let encoded = encode_ir_to_request(upstream_proto, &ir);
+                rectify_request(upstream_proto, &encoded, &rectifier_cfg).0
             };
 
-            let req_stream_flag = if passthrough {
-                is_stream
-            } else {
-                use_live_sse_translation
-            };
-            let (url, req_builder) = build_upstream_request(
+            let (url, req_builder) = match build_upstream_request(
                 &outbound_client,
                 provider,
+                raw_protocol,
                 upstream_proto,
+                &resolved_key,
+                &headers,
                 &upstream_payload,
-                req_stream_flag,
-            );
+                is_stream,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    last_status = StatusCode::BAD_REQUEST;
+                    last_code = "invalid_upstream_request".into();
+                    last_msg = err;
+                    {
+                        let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                        cb.record_failure(&provider.id, now_ms(), false, &last_msg);
+                    }
+                    probe_guard.commit();
+                    if can_failover_next {
+                        continue;
+                    }
+                    break;
+                }
+            };
 
             let attempt_start = Instant::now();
-            let upstream_resp = match req_builder.send().await {
-                Ok(r) => r,
-                Err(err) => {
+            let upstream_resp = match tokio::time::timeout(first_byte_timeout, req_builder.send())
+                .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(err)) => {
                     last_status = StatusCode::BAD_GATEWAY;
                     last_code = "connect_error".into();
                     last_msg = format!("{url}: {err}").chars().take(240).collect();
-                    self.breakers.lock().await.record_failure(
-                        &provider.id,
-                        now_ms(),
-                        false,
-                        &last_msg,
-                    );
-                    if failover_enabled && idx + 1 < attempt_list.len() {
+                    {
+                        let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                        cb.record_failure(&provider.id, now_ms(), false, &last_msg);
+                    }
+                    probe_guard.commit();
+                    if can_failover_next {
+                        continue;
+                    }
+                    break;
+                }
+                Err(_) => {
+                    last_status = StatusCode::GATEWAY_TIMEOUT;
+                    last_code = "first_byte_timeout".into();
+                    last_msg = format!("上游首字节响应超时 ({}s)", first_byte_timeout.as_secs());
+                    {
+                        let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                        cb.record_failure(&provider.id, now_ms(), false, &last_msg);
+                    }
+                    probe_guard.commit();
+                    if can_failover_next {
                         continue;
                     }
                     break;
@@ -680,7 +855,11 @@ impl LocalRouter {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("application/json; charset=utf-8")
                     .to_string();
-                let err_text = upstream_resp.text().await.unwrap_or_default();
+                let err_text = tokio::time::timeout(first_byte_timeout, upstream_resp.text())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
                 last_status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
                 last_code = format!("http_{status_u16}");
                 last_msg = if err_text.is_empty() {
@@ -689,53 +868,56 @@ impl LocalRouter {
                     err_text.chars().take(300).collect()
                 };
                 if is_failover_status(status_u16) {
-                    self.breakers.lock().await.record_failure(
+                    let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                    cb.record_failure(
                         &provider.id,
                         now_ms(),
                         status_u16 == 401 || status_u16 == 403,
                         &last_msg,
                     );
                 }
-                if failover_enabled
-                    && is_failover_status(status_u16)
-                    && idx + 1 < attempt_list.len()
-                {
+                probe_guard.commit();
+                if can_failover_next && is_failover_status(status_u16) {
                     continue;
                 }
-                self.record_log(TrafficLogEntry {
-                    id: 0,
-                    created_at: String::new(),
-                    app_id: app_id.clone(),
-                    provider_id: provider.id.clone(),
-                    provider_name: provider.name.clone(),
-                    model_id: mapped_model,
-                    inbound_proto: inbound_proto.into(),
-                    upstream_proto: upstream_proto.into(),
-                    status_code: status_u16,
-                    ttfb_ms,
-                    total_ms: started_at.elapsed().as_millis() as i64,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    estimated_cost_usd: 0.0,
-                    is_failover,
-                    is_official_fallback: is_official,
-                    error_code: last_code,
-                    error_summary: last_msg,
-                });
-                let mut builder = Response::builder()
-                    .status(last_status)
-                    .header("content-type", ct)
-                    .header("x-clawpanel-provider", &provider.id);
-                if is_failover {
-                    builder = builder.header("x-clawpanel-failover", "true");
-                }
-                return builder.body(Body::from(err_text)).unwrap();
+                self.record_log(
+                    TrafficLogEntry {
+                        id: 0,
+                        created_at: String::new(),
+                        app_id: app_id.clone(),
+                        provider_id: provider.id.clone(),
+                        provider_name: provider.name.clone(),
+                        model_id: mapped_model,
+                        inbound_proto: inbound_proto.into(),
+                        upstream_proto: upstream_proto.into(),
+                        status_code: status_u16,
+                        ttfb_ms,
+                        total_ms: started_at.elapsed().as_millis() as i64,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        estimated_cost_usd: 0.0,
+                        is_failover,
+                        is_official_fallback: is_official_fallback_hit,
+                        error_code: last_code,
+                        error_summary: last_msg,
+                    },
+                    provider.cost_multiplier,
+                );
+                return build_text_response(
+                    last_status,
+                    &ct,
+                    err_text,
+                    &[
+                        ("x-clawpanel-provider", provider.id.clone()),
+                        (
+                            "x-clawpanel-failover",
+                            if is_failover { "true" } else { "" }.to_string(),
+                        ),
+                    ],
+                );
             }
-
-            // 首字节成功：严禁中途 Failover，恢复熔断器状态
-            self.breakers.lock().await.record_success(&provider.id);
 
             let mut meta_headers: Vec<(&'static str, String)> = vec![
                 ("x-clawpanel-provider", provider.id.clone()),
@@ -744,150 +926,408 @@ impl LocalRouter {
             if is_failover {
                 meta_headers.push(("x-clawpanel-failover", "true".into()));
             }
-            if is_official {
+            if is_official_fallback_hit {
                 meta_headers.push(("x-clawpanel-route-fallback", "official".into()));
             }
 
-            if passthrough && is_stream {
-                let ct = upstream_resp
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("text/event-stream; charset=utf-8")
-                    .to_string();
-                let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
-                let router_clone = self.clone();
-                let app_clone = app_id.clone();
-                let provider_clone = provider.clone();
-                let model_clone = mapped_model.clone();
-                let up_proto_str = upstream_proto.to_string();
-                tokio::spawn(async move {
-                    let mut stream = upstream_resp.bytes_stream();
-                    let mut usage = IrUsage::default();
-                    while let Some(item) = stream.next().await {
-                        match item {
-                            Ok(chunk) => {
-                                if let Ok(txt) = std::str::from_utf8(&chunk) {
-                                    sniff_usage_from_sse_chunk(inbound_proto, txt, &mut usage);
-                                }
-                                if tx.send(Ok(chunk)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    router_clone.record_log(TrafficLogEntry {
-                        id: 0,
-                        created_at: String::new(),
-                        app_id: app_clone,
-                        provider_id: provider_clone.id,
-                        provider_name: provider_clone.name,
-                        model_id: model_clone.clone(),
-                        inbound_proto: inbound_proto.into(),
-                        upstream_proto: up_proto_str,
-                        status_code: 200,
-                        ttfb_ms,
-                        total_ms: started_at.elapsed().as_millis() as i64,
-                        input_tokens: usage.input_tokens,
-                        output_tokens: usage.output_tokens,
-                        cache_read_tokens: 0,
-                        cache_write_tokens: 0,
-                        estimated_cost_usd: estimate_cost_usd(
-                            &model_clone,
-                            usage.input_tokens,
-                            usage.output_tokens,
-                        ),
-                        is_failover,
-                        is_official_fallback: is_official,
-                        error_code: String::new(),
-                        error_summary: String::new(),
-                    });
-                });
-                return stream_response(&ct, rx, &meta_headers);
-            }
-
-            if use_live_sse_translation {
-                let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
-                let router_clone = self.clone();
-                let app_clone = app_id.clone();
-                let provider_clone = provider.clone();
-                let model_clone = mapped_model.clone();
-                let up_proto_str = upstream_proto.to_string();
-                tokio::spawn(async move {
-                    let mut stream = upstream_resp.bytes_stream();
-                    let mut translator = OpenAiToAnthropicSseTranslator::new(model_clone.clone());
-                    while let Some(item) = stream.next().await {
-                        match item {
-                            Ok(chunk) => {
-                                let txt = String::from_utf8_lossy(&chunk);
-                                for frame in translator.push(&txt) {
-                                    if tx.send(Ok(Bytes::from(frame))).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    for frame in translator.finish() {
-                        let _ = tx.send(Ok(Bytes::from(frame))).await;
-                    }
-                    let u = translator.usage;
-                    router_clone.record_log(TrafficLogEntry {
-                        id: 0,
-                        created_at: String::new(),
-                        app_id: app_clone,
-                        provider_id: provider_clone.id,
-                        provider_name: provider_clone.name,
-                        model_id: model_clone.clone(),
-                        inbound_proto: inbound_proto.into(),
-                        upstream_proto: up_proto_str,
-                        status_code: 200,
-                        ttfb_ms,
-                        total_ms: started_at.elapsed().as_millis() as i64,
-                        input_tokens: u.input_tokens,
-                        output_tokens: u.output_tokens,
-                        cache_read_tokens: 0,
-                        cache_write_tokens: 0,
-                        estimated_cost_usd: estimate_cost_usd(
-                            &model_clone,
-                            u.input_tokens,
-                            u.output_tokens,
-                        ),
-                        is_failover,
-                        is_official_fallback: is_official,
-                        error_code: String::new(),
-                        error_summary: String::new(),
-                    });
-                });
-                return stream_response("text/event-stream; charset=utf-8", rx, &meta_headers);
-            }
-
-            // 非流式直通 或 跨协议非实时投影
             let ct = upstream_resp
                 .headers()
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/json; charset=utf-8")
+                .unwrap_or(if is_stream {
+                    "text/event-stream; charset=utf-8"
+                } else {
+                    "application/json; charset=utf-8"
+                })
                 .to_string();
-            let resp_text = upstream_resp.text().await.unwrap_or_default();
+
+            // 上游在流式请求下返回 application/json 可能是伪 200 错误，先完整读出校验
+            let is_json_resp = ct.to_ascii_lowercase().contains("application/json");
+            if is_stream && !is_json_resp {
+                // 先窥探首包，确认非伪 200 错误且未立即超时再提交熔断成功与 HTTP 200
+                let mut stream = upstream_resp.bytes_stream();
+                let mut first_chunks: Vec<Bytes> = Vec::new();
+                let mut probe_buf = Vec::new();
+                let mut stream_err: Option<(&'static str, StatusCode, String)> = None;
+
+                loop {
+                    match tokio::time::timeout(first_byte_timeout, stream.next()).await {
+                        Ok(Some(Ok(chunk))) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            first_chunks.push(chunk.clone());
+                            if probe_buf.len() < 16384 {
+                                probe_buf.extend_from_slice(&chunk);
+                            }
+                            let probe_str = String::from_utf8_lossy(&probe_buf);
+                            let trimmed = probe_str.trim_start();
+                            // 若首包是纯 JSON 对象但尚未闭合，继续等下一分片（最多 16KB）
+                            if trimmed.starts_with('{')
+                                && probe_buf.len() < 16384
+                                && serde_json::from_str::<Value>(trimmed).is_err()
+                            {
+                                continue;
+                            }
+                            if rectifier_cfg.enabled && rectifier_cfg.detect_fake_200_error {
+                                if let Some(fake_err) = detect_fake_200_in_sse_chunk(&probe_str) {
+                                    stream_err =
+                                        Some(("fake_200_error", StatusCode::BAD_GATEWAY, fake_err));
+                                }
+                            }
+                            break;
+                        }
+                        Ok(Some(Err(e))) => {
+                            stream_err = Some((
+                                "stream_error",
+                                StatusCode::BAD_GATEWAY,
+                                format!("读取上游首包失败: {e}"),
+                            ));
+                            break;
+                        }
+                        Ok(None) => {
+                            if first_chunks.is_empty() {
+                                stream_err = Some((
+                                    "empty_stream",
+                                    StatusCode::BAD_GATEWAY,
+                                    "上游返回空流式响应".into(),
+                                ));
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            stream_err = Some((
+                                "first_byte_timeout",
+                                StatusCode::GATEWAY_TIMEOUT,
+                                format!("上游流式首包超时 ({}s)", first_byte_timeout.as_secs()),
+                            ));
+                            break;
+                        }
+                    }
+                }
+
+                if let Some((err_code, err_status, err_msg)) = stream_err {
+                    last_status = err_status;
+                    last_code = err_code.into();
+                    last_msg = err_msg;
+                    {
+                        let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                        cb.record_failure(&provider.id, now_ms(), false, &last_msg);
+                    }
+                    probe_guard.commit();
+                    if can_failover_next {
+                        continue;
+                    }
+                    self.record_log(
+                        TrafficLogEntry {
+                            id: 0,
+                            created_at: String::new(),
+                            app_id: app_id.clone(),
+                            provider_id: provider.id.clone(),
+                            provider_name: provider.name.clone(),
+                            model_id: mapped_model,
+                            inbound_proto: inbound_proto.into(),
+                            upstream_proto: upstream_proto.into(),
+                            status_code: err_status.as_u16(),
+                            ttfb_ms,
+                            total_ms: started_at.elapsed().as_millis() as i64,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cache_read_tokens: 0,
+                            cache_write_tokens: 0,
+                            estimated_cost_usd: 0.0,
+                            is_failover,
+                            is_official_fallback: is_official_fallback_hit,
+                            error_code: last_code.clone(),
+                            error_summary: last_msg.clone(),
+                        },
+                        provider.cost_multiplier,
+                    );
+                    return json_response(
+                        err_status,
+                        json!({"error":{"code":last_code,"message":last_msg}}),
+                        &meta_headers,
+                    );
+                }
+
+                // 首包确认健康：提交熔断成功，此后严禁中途切换渠道
+                {
+                    let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                    cb.record_success(&provider.id);
+                }
+                probe_guard.commit();
+
+                let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+                let router_clone = self.clone();
+                let app_clone = app_id.clone();
+                let provider_clone = provider.clone();
+                let model_clone = mapped_model.clone();
+                let up_proto_str = upstream_proto.to_string();
+
+                if passthrough {
+                    tokio::spawn(async move {
+                        let mut sniffer = SseUsageSniffer::new(inbound_proto);
+                        let mut client_aborted = false;
+                        let mut mid_err_code = String::new();
+                        let mut mid_err_msg = String::new();
+
+                        for c in first_chunks {
+                            sniffer.push_bytes(&c);
+                            if tx.send(Ok(c)).await.is_err() {
+                                client_aborted = true;
+                                break;
+                            }
+                        }
+                        if !client_aborted {
+                            loop {
+                                match tokio::time::timeout(stream_idle_timeout, stream.next()).await
+                                {
+                                    Ok(Some(Ok(chunk))) => {
+                                        sniffer.push_bytes(&chunk);
+                                        if tx.send(Ok(chunk)).await.is_err() {
+                                            client_aborted = true;
+                                            break;
+                                        }
+                                    }
+                                    Ok(Some(Err(e))) => {
+                                        mid_err_code = "stream_error".into();
+                                        mid_err_msg = e.to_string().chars().take(240).collect();
+                                        break;
+                                    }
+                                    Ok(None) => break,
+                                    Err(_) => {
+                                        mid_err_code = "stream_idle_timeout".into();
+                                        mid_err_msg = format!(
+                                            "流式空闲超时 ({}s)",
+                                            stream_idle_timeout.as_secs()
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        sniffer.finish();
+                        let (status_code, err_code, err_summary) = if client_aborted {
+                            (499, "client_aborted".into(), "客户端主动断开连接".into())
+                        } else if !mid_err_code.is_empty() {
+                            (502, mid_err_code, mid_err_msg)
+                        } else {
+                            (200, String::new(), String::new())
+                        };
+                        router_clone.record_log(
+                            TrafficLogEntry {
+                                id: 0,
+                                created_at: String::new(),
+                                app_id: app_clone,
+                                provider_id: provider_clone.id,
+                                provider_name: provider_clone.name,
+                                model_id: model_clone,
+                                inbound_proto: inbound_proto.into(),
+                                upstream_proto: up_proto_str,
+                                status_code,
+                                ttfb_ms,
+                                total_ms: started_at.elapsed().as_millis() as i64,
+                                input_tokens: sniffer.usage.input_tokens,
+                                output_tokens: sniffer.usage.output_tokens,
+                                cache_read_tokens: sniffer.usage.cache_read_tokens,
+                                cache_write_tokens: sniffer.usage.cache_write_tokens,
+                                estimated_cost_usd: 0.0,
+                                is_failover,
+                                is_official_fallback: is_official_fallback_hit,
+                                error_code: err_code,
+                                error_summary: err_summary,
+                            },
+                            provider_clone.cost_multiplier,
+                        );
+                    });
+                    return stream_response(&ct, rx, &meta_headers);
+                }
+
+                // 12 组全矩阵跨协议实时流式翻译
+                tokio::spawn(async move {
+                    let mut translator = CrossProtocolSseTranslator::new(
+                        &up_proto_str,
+                        inbound_proto,
+                        model_clone.clone(),
+                    );
+                    let mut client_aborted = false;
+                    let mut mid_err_code = String::new();
+                    let mut mid_err_msg = String::new();
+
+                    for c in first_chunks {
+                        for frame in translator.push_bytes(&c) {
+                            if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                                client_aborted = true;
+                                break;
+                            }
+                        }
+                        if client_aborted {
+                            break;
+                        }
+                    }
+                    if !client_aborted {
+                        loop {
+                            match tokio::time::timeout(stream_idle_timeout, stream.next()).await {
+                                Ok(Some(Ok(chunk))) => {
+                                    for frame in translator.push_bytes(&chunk) {
+                                        if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                                            client_aborted = true;
+                                            break;
+                                        }
+                                    }
+                                    if client_aborted {
+                                        break;
+                                    }
+                                }
+                                Ok(Some(Err(e))) => {
+                                    mid_err_code = "stream_error".into();
+                                    mid_err_msg = e.to_string().chars().take(240).collect();
+                                    break;
+                                }
+                                Ok(None) => break,
+                                Err(_) => {
+                                    mid_err_code = "stream_idle_timeout".into();
+                                    mid_err_msg = format!(
+                                        "流式空闲超时 ({}s)",
+                                        stream_idle_timeout.as_secs()
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !client_aborted && mid_err_code.is_empty() {
+                        for frame in translator.finish() {
+                            if tx.send(Ok(Bytes::from(frame))).await.is_err() {
+                                client_aborted = true;
+                                break;
+                            }
+                        }
+                    }
+                    let u = translator.usage;
+                    let (status_code, err_code, err_summary) = if client_aborted {
+                        (499, "client_aborted".into(), "客户端主动断开连接".into())
+                    } else if !mid_err_code.is_empty() {
+                        (502, mid_err_code, mid_err_msg)
+                    } else {
+                        (200, String::new(), String::new())
+                    };
+                    router_clone.record_log(
+                        TrafficLogEntry {
+                            id: 0,
+                            created_at: String::new(),
+                            app_id: app_clone,
+                            provider_id: provider_clone.id,
+                            provider_name: provider_clone.name,
+                            model_id: model_clone,
+                            inbound_proto: inbound_proto.into(),
+                            upstream_proto: up_proto_str,
+                            status_code,
+                            ttfb_ms,
+                            total_ms: started_at.elapsed().as_millis() as i64,
+                            input_tokens: u.input_tokens,
+                            output_tokens: u.output_tokens,
+                            cache_read_tokens: u.cache_read_tokens,
+                            cache_write_tokens: u.cache_write_tokens,
+                            estimated_cost_usd: 0.0,
+                            is_failover,
+                            is_official_fallback: is_official_fallback_hit,
+                            error_code: err_code,
+                            error_summary: err_summary,
+                        },
+                        provider_clone.cost_multiplier,
+                    );
+                });
+                return stream_response("text/event-stream; charset=utf-8", rx, &meta_headers);
+            }
+
+            // 非流式直通 / 流式收到 JSON 错体 / 跨协议单次响应
+            let resp_text =
+                match tokio::time::timeout(first_byte_timeout, upstream_resp.text()).await {
+                    Ok(Ok(t)) => t,
+                    Ok(Err(e)) => {
+                        last_status = StatusCode::BAD_GATEWAY;
+                        last_code = "read_body_error".into();
+                        last_msg = e.to_string().chars().take(240).collect();
+                        {
+                            let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                            cb.record_failure(&provider.id, now_ms(), false, &last_msg);
+                        }
+                        probe_guard.commit();
+                        if can_failover_next {
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        last_status = StatusCode::GATEWAY_TIMEOUT;
+                        last_code = "body_timeout".into();
+                        last_msg = "读取上游响应正文超时".into();
+                        {
+                            let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                            cb.record_failure(&provider.id, now_ms(), false, &last_msg);
+                        }
+                        probe_guard.commit();
+                        if can_failover_next {
+                            continue;
+                        }
+                        break;
+                    }
+                };
+
+            // 必须在 record_success() 之前检测伪 200 错误体；尾节点或禁 Failover 时也绝不穿透返回 200
             if rectifier_cfg.enabled && rectifier_cfg.detect_fake_200_error {
                 if let Some(fake_err) = detect_fake_200_error(&resp_text) {
                     last_status = StatusCode::BAD_GATEWAY;
                     last_code = "fake_200_error".into();
                     last_msg = fake_err;
-                    self.breakers.lock().await.record_failure(
-                        &provider.id,
-                        now_ms(),
-                        false,
-                        &last_msg,
-                    );
-                    if failover_enabled && idx + 1 < attempt_list.len() {
+                    {
+                        let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                        cb.record_failure(&provider.id, now_ms(), false, &last_msg);
+                    }
+                    probe_guard.commit();
+                    if can_failover_next {
                         continue;
                     }
+                    self.record_log(
+                        TrafficLogEntry {
+                            id: 0,
+                            created_at: String::new(),
+                            app_id,
+                            provider_id: provider.id.clone(),
+                            provider_name: provider.name.clone(),
+                            model_id: mapped_model,
+                            inbound_proto: inbound_proto.into(),
+                            upstream_proto: upstream_proto.into(),
+                            status_code: 502,
+                            ttfb_ms,
+                            total_ms: started_at.elapsed().as_millis() as i64,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cache_read_tokens: 0,
+                            cache_write_tokens: 0,
+                            estimated_cost_usd: 0.0,
+                            is_failover,
+                            is_official_fallback: is_official_fallback_hit,
+                            error_code: last_code.clone(),
+                            error_summary: last_msg.clone(),
+                        },
+                        provider.cost_multiplier,
+                    );
+                    return json_response(
+                        StatusCode::BAD_GATEWAY,
+                        json!({"error":{"code":last_code,"message":last_msg}}),
+                        &meta_headers,
+                    );
                 }
             }
+
+            {
+                let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                cb.record_success(&provider.id);
+            }
+            probe_guard.commit();
+
             let resp_json: Option<Value> = serde_json::from_str(&resp_text).ok();
 
             if passthrough {
@@ -895,44 +1335,48 @@ impl LocalRouter {
                     .as_ref()
                     .map(|v| decode_response_to_ir(inbound_proto, v).usage)
                     .unwrap_or_default();
-                self.record_log(TrafficLogEntry {
-                    id: 0,
-                    created_at: String::new(),
-                    app_id,
-                    provider_id: provider.id.clone(),
-                    provider_name: provider.name.clone(),
-                    model_id: mapped_model.clone(),
-                    inbound_proto: inbound_proto.into(),
-                    upstream_proto: upstream_proto.into(),
-                    status_code: 200,
-                    ttfb_ms,
-                    total_ms: started_at.elapsed().as_millis() as i64,
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    estimated_cost_usd: estimate_cost_usd(
-                        &mapped_model,
-                        usage.input_tokens,
-                        usage.output_tokens,
-                    ),
-                    is_failover,
-                    is_official_fallback: is_official,
-                    error_code: String::new(),
-                    error_summary: String::new(),
-                });
-                let mut builder = Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", ct);
-                for (k, v) in &meta_headers {
-                    if let (Ok(hn), Ok(hv)) = (
-                        HeaderName::from_bytes(k.as_bytes()),
-                        HeaderValue::from_str(v),
-                    ) {
-                        builder = builder.header(hn, hv);
+                self.record_log(
+                    TrafficLogEntry {
+                        id: 0,
+                        created_at: String::new(),
+                        app_id,
+                        provider_id: provider.id.clone(),
+                        provider_name: provider.name.clone(),
+                        model_id: mapped_model.clone(),
+                        inbound_proto: inbound_proto.into(),
+                        upstream_proto: upstream_proto.into(),
+                        status_code: 200,
+                        ttfb_ms,
+                        total_ms: started_at.elapsed().as_millis() as i64,
+                        input_tokens: usage.input_tokens,
+                        output_tokens: usage.output_tokens,
+                        cache_read_tokens: usage.cache_read_tokens,
+                        cache_write_tokens: usage.cache_write_tokens,
+                        estimated_cost_usd: 0.0,
+                        is_failover,
+                        is_official_fallback: is_official_fallback_hit,
+                        error_code: String::new(),
+                        error_summary: String::new(),
+                    },
+                    provider.cost_multiplier,
+                );
+                if is_stream {
+                    let mut ir = decode_response_to_ir(
+                        inbound_proto,
+                        resp_json.as_ref().unwrap_or(&json!({})),
+                    );
+                    if ir.model.is_empty() {
+                        ir.model = mapped_model;
                     }
+                    let sse_body = encode_ir_to_sse_frames(inbound_proto, &ir).join("");
+                    return build_text_response(
+                        StatusCode::OK,
+                        "text/event-stream; charset=utf-8",
+                        sse_body,
+                        &meta_headers,
+                    );
                 }
-                return builder.body(Body::from(resp_text)).unwrap();
+                return build_text_response(StatusCode::OK, &ct, resp_text, &meta_headers);
             }
 
             let mut ir =
@@ -940,48 +1384,40 @@ impl LocalRouter {
             if ir.model.is_empty() {
                 ir.model = mapped_model.clone();
             }
-            self.record_log(TrafficLogEntry {
-                id: 0,
-                created_at: String::new(),
-                app_id,
-                provider_id: provider.id.clone(),
-                provider_name: provider.name.clone(),
-                model_id: mapped_model.clone(),
-                inbound_proto: inbound_proto.into(),
-                upstream_proto: upstream_proto.into(),
-                status_code: 200,
-                ttfb_ms,
-                total_ms: started_at.elapsed().as_millis() as i64,
-                input_tokens: ir.usage.input_tokens,
-                output_tokens: ir.usage.output_tokens,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                estimated_cost_usd: estimate_cost_usd(
-                    &mapped_model,
-                    ir.usage.input_tokens,
-                    ir.usage.output_tokens,
-                ),
-                is_failover,
-                is_official_fallback: is_official,
-                error_code: String::new(),
-                error_summary: String::new(),
-            });
+            self.record_log(
+                TrafficLogEntry {
+                    id: 0,
+                    created_at: String::new(),
+                    app_id,
+                    provider_id: provider.id.clone(),
+                    provider_name: provider.name.clone(),
+                    model_id: mapped_model,
+                    inbound_proto: inbound_proto.into(),
+                    upstream_proto: upstream_proto.into(),
+                    status_code: 200,
+                    ttfb_ms,
+                    total_ms: started_at.elapsed().as_millis() as i64,
+                    input_tokens: ir.usage.input_tokens,
+                    output_tokens: ir.usage.output_tokens,
+                    cache_read_tokens: ir.usage.cache_read_tokens,
+                    cache_write_tokens: ir.usage.cache_write_tokens,
+                    estimated_cost_usd: 0.0,
+                    is_failover,
+                    is_official_fallback: is_official_fallback_hit,
+                    error_code: String::new(),
+                    error_summary: String::new(),
+                },
+                provider.cost_multiplier,
+            );
 
             if is_stream {
                 let body_str = encode_ir_to_sse_frames(inbound_proto, &ir).join("");
-                let mut builder = Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/event-stream; charset=utf-8")
-                    .header("cache-control", "no-cache");
-                for (k, v) in &meta_headers {
-                    if let (Ok(hn), Ok(hv)) = (
-                        HeaderName::from_bytes(k.as_bytes()),
-                        HeaderValue::from_str(v),
-                    ) {
-                        builder = builder.header(hn, hv);
-                    }
-                }
-                return builder.body(Body::from(body_str)).unwrap();
+                return build_text_response(
+                    StatusCode::OK,
+                    "text/event-stream; charset=utf-8",
+                    body_str,
+                    &meta_headers,
+                );
             }
             return json_response(
                 StatusCode::OK,
@@ -990,28 +1426,32 @@ impl LocalRouter {
             );
         }
 
-        self.record_log(TrafficLogEntry {
-            id: 0,
-            created_at: String::new(),
-            app_id,
-            provider_id: last_provider.id,
-            provider_name: last_provider.name,
-            model_id: requested_model,
-            inbound_proto: inbound_proto.into(),
-            upstream_proto: last_up_proto,
-            status_code: last_status.as_u16(),
-            ttfb_ms: started_at.elapsed().as_millis() as i64,
-            total_ms: started_at.elapsed().as_millis() as i64,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_write_tokens: 0,
-            estimated_cost_usd: 0.0,
-            is_failover: attempt_list.len() > 1,
-            is_official_fallback: false,
-            error_code: last_code.clone(),
-            error_summary: last_msg.clone(),
-        });
+        let last_is_official_fb = last_provider.id == OFFICIAL_PROVIDER_ID && !primary_is_official;
+        self.record_log(
+            TrafficLogEntry {
+                id: 0,
+                created_at: String::new(),
+                app_id,
+                provider_id: last_provider.id,
+                provider_name: last_provider.name,
+                model_id: requested_model,
+                inbound_proto: inbound_proto.into(),
+                upstream_proto: last_up_proto,
+                status_code: last_status.as_u16(),
+                ttfb_ms: started_at.elapsed().as_millis() as i64,
+                total_ms: started_at.elapsed().as_millis() as i64,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                estimated_cost_usd: 0.0,
+                is_failover: attempt_list.len() > 1,
+                is_official_fallback: last_is_official_fb,
+                error_code: last_code.clone(),
+                error_summary: last_msg.clone(),
+            },
+            last_provider.cost_multiplier,
+        );
         json_response(
             last_status,
             json!({"error":{"code":last_code,"message":last_msg}}),
@@ -1020,52 +1460,105 @@ impl LocalRouter {
     }
 }
 
-/// 聚合模式模型路由解析：优先 `<provider_id>/<model>` 显式前缀，其次精确模型匹配，最后兜底原候选顺序
+/// 当流向 ClawPanel 官方通道时，确保不向平台发送未授权的第三方模型名（避免 403 model_not_allowed）
+fn rewrite_official_model(
+    mapped_model: &str,
+    binding: Option<&AppBindingRecord>,
+    official_provider: &ProviderRecord,
+) -> String {
+    let eligible: Vec<&str> = official_provider
+        .models
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !eligible.is_empty() {
+        if !mapped_model.is_empty() && eligible.contains(&mapped_model) {
+            return mapped_model.to_string();
+        }
+        if let Some(active) = binding
+            .map(|b| b.active_model_id.trim())
+            .filter(|s| !s.is_empty() && eligible.contains(s))
+        {
+            return active.to_string();
+        }
+        if !official_provider.default_model.is_empty()
+            && eligible.contains(&official_provider.default_model.as_str())
+        {
+            return official_provider.default_model.clone();
+        }
+        return eligible[0].to_string();
+    }
+    if !official_provider.default_model.is_empty() && !mapped_model.starts_with("official/") {
+        return official_provider.default_model.clone();
+    }
+    mapped_model.to_string()
+}
+
+/// 聚合模式模型路由解析：支持 `tierModels` 映射，精确匹配后不追加不匹配渠道
 fn select_aggregate_candidates(
     requested_model: &str,
     candidates: &[ProviderRecord],
+    binding: Option<&AppBindingRecord>,
 ) -> (String, Vec<ProviderRecord>) {
     if let Some((pid, real_model)) = requested_model.split_once('/') {
         if let Some(pos) = candidates.iter().position(|p| p.id == pid) {
-            let mut out = vec![candidates[pos].clone()];
-            for (i, p) in candidates.iter().enumerate() {
-                if i != pos {
-                    out.push(p.clone());
-                }
-            }
-            return (real_model.to_string(), out);
+            return (real_model.to_string(), vec![candidates[pos].clone()]);
         }
     }
+    let mapped_target = resolve_mapped_model(requested_model, binding, None);
     let req_low = requested_model.trim().to_ascii_lowercase();
-    let mut exact = Vec::new();
-    let mut rest = Vec::new();
-    for p in candidates {
-        let owns_exact = p.default_model.eq_ignore_ascii_case(&req_low)
-            || p.models.iter().any(|m| {
-                m.get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&req_low))
-            });
-        if owns_exact {
-            exact.push(p.clone());
-        } else {
-            rest.push(p.clone());
-        }
-    }
+    let map_low = mapped_target.trim().to_ascii_lowercase();
+    let exact: Vec<ProviderRecord> = candidates
+        .iter()
+        .filter(|p| {
+            let matches_id = |id: &str| -> bool {
+                id.eq_ignore_ascii_case(&req_low)
+                    || (!map_low.is_empty() && id.eq_ignore_ascii_case(&map_low))
+            };
+            matches_id(&p.default_model)
+                || p.models.iter().any(|m| {
+                    m.as_str()
+                        .or_else(|| m.get("id").and_then(Value::as_str))
+                        .is_some_and(matches_id)
+                })
+        })
+        .cloned()
+        .collect();
     if !exact.is_empty() {
-        exact.extend(rest);
         return (requested_model.to_string(), exact);
     }
     (requested_model.to_string(), candidates.to_vec())
 }
 
+fn merge_beta_header(existing: Option<&str>, incoming: Option<&str>) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for src in [existing, incoming].into_iter().flatten() {
+        for item in src.split(',') {
+            let t = item.trim();
+            if !t.is_empty() && !parts.iter().any(|p| p.eq_ignore_ascii_case(t)) {
+                parts.push(t.to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_upstream_request(
     client: &reqwest::Client,
     provider: &ProviderRecord,
+    raw_protocol: &str,
     target_protocol: &str,
+    resolved_api_key: &str,
+    inbound_headers: &HeaderMap,
     payload: &Value,
     stream: bool,
-) -> (String, reqwest::RequestBuilder) {
+) -> Result<(String, reqwest::RequestBuilder), String> {
     let base = provider.base_url.trim_end_matches('/');
     let url = match target_protocol {
         "anthropic-messages" => {
@@ -1089,19 +1582,25 @@ fn build_upstream_request(
                 "generateContent"
             };
             let sep = if action.contains('?') { '&' } else { '?' };
-            if provider.api_key.is_empty() {
+            if resolved_api_key.is_empty() {
                 format!("{base}/models/{encoded}:{action}")
             } else {
                 format!(
                     "{base}/models/{encoded}:{action}{sep}key={}",
-                    urlencoding::encode(&provider.api_key)
+                    urlencoding::encode(resolved_api_key)
                 )
             }
         }
         _ => format!("{base}/chat/completions"),
     };
 
-    let mut req = client.post(&url).header("content-type", "application/json");
+    // 使用 HeaderMap::insert 保证所有请求头去重覆盖，避免重复追加 anthropic-version / x-api-key
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        reqwest::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+
     if let Some(extra) = provider
         .provider_config
         .get("headers")
@@ -1109,26 +1608,65 @@ fn build_upstream_request(
     {
         for (k, v) in extra {
             if let Some(s) = v.as_str() {
-                req = req.header(k.as_str(), s);
-            }
-        }
-    }
-    match target_protocol {
-        "anthropic-messages" => {
-            if !provider.api_key.is_empty() {
-                req = req.header("x-api-key", &provider.api_key);
-            }
-            req = req.header("anthropic-version", "2023-06-01");
-        }
-        "google-generative-ai" => {}
-        _ => {
-            if !provider.api_key.is_empty() {
-                req = req.bearer_auth(&provider.api_key);
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(s),
+                ) {
+                    hdrs.insert(hn, hv);
+                }
             }
         }
     }
 
-    let body = if target_protocol == "google-generative-ai" {
+    // 透传客户端 anthropic-beta / openai-beta 特性头（Prompt Caching / 1M 上下文 / 思考模式依赖）
+    for beta_key in ["anthropic-beta", "openai-beta"] {
+        let existing = hdrs
+            .get(beta_key)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let client_val = inbound_headers.get(beta_key).and_then(|v| v.to_str().ok());
+        if let Some(merged) = merge_beta_header(existing.as_deref(), client_val) {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(beta_key.as_bytes()),
+                HeaderValue::from_str(&merged),
+            ) {
+                hdrs.insert(hn, hv);
+            }
+        }
+    }
+
+    match target_protocol {
+        "anthropic-messages" => {
+            if !resolved_api_key.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(resolved_api_key) {
+                    hdrs.insert(HeaderName::from_static("x-api-key"), hv);
+                }
+            }
+            if !hdrs.contains_key("anthropic-version") {
+                hdrs.insert(
+                    HeaderName::from_static("anthropic-version"),
+                    HeaderValue::from_static("2023-06-01"),
+                );
+            }
+        }
+        "google-generative-ai" => {}
+        _ if raw_protocol == "azure-openai-responses" => {
+            if !resolved_api_key.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(resolved_api_key) {
+                    hdrs.insert(HeaderName::from_static("api-key"), hv);
+                }
+            }
+        }
+        _ => {
+            if !resolved_api_key.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {resolved_api_key}")) {
+                    hdrs.insert(reqwest::header::AUTHORIZATION, hv);
+                }
+            }
+        }
+    }
+
+    let body_obj = if target_protocol == "google-generative-ai" {
         let mut copy = payload.clone();
         if let Some(obj) = copy.as_object_mut() {
             obj.remove("model");
@@ -1137,15 +1675,24 @@ fn build_upstream_request(
     } else {
         payload.clone()
     };
-    (url, req.json(&body))
+    let bytes = serde_json::to_vec(&body_obj).map_err(|e| format!("序列化上游请求体失败: {e}"))?;
+    Ok((url.clone(), client.post(&url).headers(hdrs).body(bytes)))
 }
 
-fn json_response(status: StatusCode, body: Value, extra: &[(&'static str, String)]) -> Response {
+fn build_text_response(
+    status: StatusCode,
+    content_type: &str,
+    body: String,
+    extra: &[(&'static str, String)],
+) -> Response {
     let mut builder = Response::builder()
         .status(status)
-        .header("content-type", "application/json; charset=utf-8")
+        .header("content-type", content_type)
         .header("cache-control", "no-store");
     for (k, v) in extra {
+        if v.is_empty() {
+            continue;
+        }
         if let (Ok(hn), Ok(hv)) = (
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_str(v),
@@ -1153,9 +1700,37 @@ fn json_response(status: StatusCode, body: Value, extra: &[(&'static str, String
             builder = builder.header(hn, hv);
         }
     }
-    builder
-        .body(Body::from(serde_json::to_vec(&body).unwrap_or_default()))
-        .unwrap()
+    builder.body(Body::from(body)).unwrap_or_else(|_| {
+        Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::empty())
+            .unwrap_or_default()
+    })
+}
+
+fn json_response(status: StatusCode, body: Value, extra: &[(&'static str, String)]) -> Response {
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    let mut builder = Response::builder()
+        .status(status)
+        .header("content-type", "application/json; charset=utf-8")
+        .header("cache-control", "no-store");
+    for (k, v) in extra {
+        if v.is_empty() {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            builder = builder.header(hn, hv);
+        }
+    }
+    builder.body(Body::from(bytes)).unwrap_or_else(|_| {
+        Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::empty())
+            .unwrap_or_default()
+    })
 }
 
 fn stream_response(
@@ -1168,6 +1743,9 @@ fn stream_response(
         .header("content-type", content_type)
         .header("cache-control", "no-cache");
     for (k, v) in extra {
+        if v.is_empty() {
+            continue;
+        }
         if let (Ok(hn), Ok(hv)) = (
             HeaderName::from_bytes(k.as_bytes()),
             HeaderValue::from_str(v),
@@ -1177,7 +1755,12 @@ fn stream_response(
     }
     builder
         .body(Body::from_stream(ReceiverStream::new(rx)))
-        .unwrap()
+        .unwrap_or_else(|_| {
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::empty())
+                .unwrap_or_default()
+        })
 }
 
 // === axum 路由处理函数 ===
@@ -1338,16 +1921,16 @@ async fn handle_app_openai_responses(
         .await
 }
 
-fn parse_gemini_tail(tail: &str) -> (Option<String>, bool) {
+fn parse_gemini_tail(tail: &str) -> Option<(Option<String>, bool)> {
     let trimmed = tail.trim_start_matches('/');
-    if let Some((model, action)) = trimmed.split_once(':') {
-        let decoded = urlencoding::decode(model)
-            .map(|s| s.into_owned())
-            .unwrap_or_else(|_| model.to_string());
-        (Some(decoded), action == "streamGenerateContent")
-    } else {
-        (None, false)
+    let (model, action) = trimmed.split_once(':')?;
+    if action != "generateContent" && action != "streamGenerateContent" {
+        return None;
     }
+    let decoded = urlencoding::decode(model)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| model.to_string());
+    Some((Some(decoded), action == "streamGenerateContent"))
 }
 
 async fn handle_default_gemini(
@@ -1357,7 +1940,13 @@ async fn handle_default_gemini(
     Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let (model, stream) = parse_gemini_tail(&tail);
+    let Some((model, stream)) = parse_gemini_tail(&tail) else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            json!({"error":{"code":"not_found","message":"Unsupported Gemini endpoint"}}),
+            &[],
+        );
+    };
     router
         .handle_chat(ChatInbound {
             app_id: "default".into(),
@@ -1378,7 +1967,13 @@ async fn handle_app_gemini(
     Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
-    let (model, stream) = parse_gemini_tail(&tail);
+    let Some((model, stream)) = parse_gemini_tail(&tail) else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            json!({"error":{"code":"not_found","message":"Unsupported Gemini endpoint"}}),
+            &[],
+        );
+    };
     router
         .handle_chat(ChatInbound {
             app_id,
@@ -1396,7 +1991,8 @@ async fn handle_app_gemini(
 mod tests {
     use super::*;
     use crate::commands::switch::db::{
-        normalize_provider_input, query_traffic_conn, upsert_app_binding_conn, upsert_provider_conn,
+        normalize_provider_input, query_traffic_conn, upsert_app_binding_conn,
+        upsert_model_pricing_conn, upsert_provider_conn,
     };
 
     #[tokio::test]
@@ -1429,7 +2025,7 @@ mod tests {
                         let sse = format!(
                             "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
                             json!({"id":"c1","model":parsed["model"],"choices":[{"index":0,"delta":{"content":"Rust "},"finish_reason":null}]}),
-                            json!({"id":"c1","model":parsed["model"],"choices":[{"index":0,"delta":{"content":"Router!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":60,"completion_tokens":15}})
+                            json!({"id":"c1","model":parsed["model"],"choices":[{"index":0,"delta":{"content":"Router!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":60,"completion_tokens":15,"prompt_tokens_details":{"cached_tokens":20}}})
                         );
                         Response::builder()
                             .status(StatusCode::OK)
@@ -1481,6 +2077,7 @@ mod tests {
                 &json!({
                     "id":"p-good","name":"健康备站","protocol":"openai-completions",
                     "baseUrl":format!("http://127.0.0.1:{ok_port}/v1"),"apiKey":"sk-good",
+                    "costMultiplier": 0.5,
                     "models":[{"id":"deepseek-chat"}],"defaultModel":"deepseek-chat"
                 }),
                 None,
@@ -1489,6 +2086,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        upsert_model_pricing_conn(&conn, "deepseek-chat", 2.0, 4.0, 0.5, 2.0).unwrap();
         upsert_app_binding_conn(
             &conn,
             &AppBindingRecord {
@@ -1571,13 +2169,277 @@ mod tests {
             .unwrap();
         assert_eq!(resp3.status(), StatusCode::FORBIDDEN);
 
-        // 等待异步记账落盘
+        // 等待异步记账落盘并校验缓存 Token + 自定义定价 + cost_multiplier
         tokio::time::sleep(Duration::from_millis(80)).await;
         let conn2 = open_db_at(&dir).unwrap();
         let traffic = query_traffic_conn(&conn2, Some("claude-code"), None, None, 20, 0).unwrap();
-        assert_eq!(traffic["items"].as_array().unwrap().len(), 2);
+        let items = traffic["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
         assert_eq!(traffic["today"]["failoverCount"], 2);
+        // item[1] 是较早的流式请求 (40 uncached + 20 cached, 15 out)
+        assert_eq!(items[1]["cacheReadTokens"], 20);
+        assert_eq!(items[1]["inputTokens"], 40);
+        // (40*2 + 20*0.5 + 15*4) / 1e6 * 0.5 = 0.000075
+        assert!((items[1]["estimatedCostUsd"].as_f64().unwrap() - 0.000075).abs() < 1e-6);
         drop(conn2);
+
+        let _ = router.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn official_primary_fake200_502_gemini_passthrough_and_beta_headers() {
+        let seen_headers: Arc<StdMutex<Vec<(String, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let seen_clone = seen_headers.clone();
+
+        let mock_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_app = Router::new()
+            .route(
+                "/official/v1/chat/completions",
+                post(|body: Bytes| async move {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    json_response(
+                        StatusCode::OK,
+                        json!({
+                            "id":"off-1","object":"chat.completion","model":parsed["model"],
+                            "choices":[{"index":0,"message":{"role":"assistant","content":format!("model={}", parsed["model"].as_str().unwrap_or(""))},"finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":10,"completion_tokens":5}
+                        }),
+                        &[],
+                    )
+                }),
+            )
+            .route(
+                "/fake200/v1/chat/completions",
+                post(|| async {
+                    json_response(
+                        StatusCode::OK,
+                        json!({"error":{"message":"quota exhausted","type":"server_error"}}),
+                        &[],
+                    )
+                }),
+            )
+            .route(
+                "/gemini/models/*tail",
+                post(|AxumPath(tail): AxumPath<String>| async move {
+                    json_response(
+                        StatusCode::OK,
+                        json!({
+                            "candidates":[{"index":0,"content":{"role":"model","parts":[{"text":tail}]},"finishReason":"STOP"}],
+                            "usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3}
+                        }),
+                        &[],
+                    )
+                }),
+            )
+            .route(
+                "/anth/v1/messages",
+                post(move |hdrs: HeaderMap, body: Bytes| {
+                    let seen_inner = seen_clone.clone();
+                    async move {
+                        let beta = hdrs
+                            .get("anthropic-beta")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let ver_cnt = hdrs.get_all("anthropic-version").iter().count();
+                        seen_inner.lock().unwrap().push((beta, format!("{ver_cnt}")));
+                        let parsed: Value = serde_json::from_slice(&body).unwrap();
+                        json_response(
+                            StatusCode::OK,
+                            json!({"id":"m1","type":"message","role":"assistant","model":parsed["model"],"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}),
+                            &[],
+                        )
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("clawpanel-rust-p0-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("clawpanel.json"),
+            json!({
+                "officialChannel": {
+                    "baseUrl": format!("http://127.0.0.1:{mock_port}/official/v1"),
+                    "apiKey": "tok-official",
+                    "models": [{"id": "official/deepseek-v3"}],
+                    "defaultModel": "official/deepseek-v3"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let conn = open_db_at(&dir).unwrap();
+        let token = get_router_settings_conn(&conn).unwrap().token;
+
+        // App 1: 官方通道作为一等主线路，第三方模型名应自动改写为 official/deepseek-v3
+        upsert_app_binding_conn(
+            &conn,
+            &AppBindingRecord {
+                app_id: "claude-code".into(),
+                route_mode: "router".into(),
+                active_provider_id: "clawpanel-official".into(),
+                active_model_id: String::new(),
+                tier_models: json!({}),
+                failover_chain: vec![],
+                failover_enabled: false,
+                official_fallback: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // App 2: Fake-200 尾节点必须返回 502（绝不穿透 200）
+        upsert_provider_conn(
+            &conn,
+            &normalize_provider_input(
+                &json!({
+                    "id":"p-fake","name":"Fake200","protocol":"openai-completions",
+                    "baseUrl":format!("http://127.0.0.1:{mock_port}/fake200/v1"),"apiKey":"sk-f"
+                }),
+                None,
+                10,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        upsert_app_binding_conn(
+            &conn,
+            &AppBindingRecord {
+                app_id: "codex".into(),
+                route_mode: "router".into(),
+                active_provider_id: "p-fake".into(),
+                failover_enabled: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // App 3: Gemini 直通保留请求模型名
+        upsert_provider_conn(
+            &conn,
+            &normalize_provider_input(
+                &json!({
+                    "id":"p-gem","name":"Gem","protocol":"google-generative-ai",
+                    "baseUrl":format!("http://127.0.0.1:{mock_port}/gemini"),"apiKey":"sk-g",
+                    "defaultModel":"gemini-default-fallback"
+                }),
+                None,
+                20,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        upsert_app_binding_conn(
+            &conn,
+            &AppBindingRecord {
+                app_id: "gemini-cli".into(),
+                route_mode: "router".into(),
+                active_provider_id: "p-gem".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // App 4: Anthropic beta header 透传与去重
+        upsert_provider_conn(
+            &conn,
+            &normalize_provider_input(
+                &json!({
+                    "id":"p-anth","name":"Anth","protocol":"anthropic-messages",
+                    "baseUrl":format!("http://127.0.0.1:{mock_port}/anth"),"apiKey":"sk-a",
+                    "providerConfig":{"headers":{"anthropic-version":"2024-01-01"}}
+                }),
+                None,
+                30,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        upsert_app_binding_conn(
+            &conn,
+            &AppBindingRecord {
+                app_id: "opencode".into(),
+                route_mode: "router".into(),
+                active_provider_id: "p-anth".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(conn);
+
+        let router = Arc::new(LocalRouter::new(Some(dir.clone())));
+        let st = router.start(Some(0)).await.unwrap();
+        let base_url = st["baseUrl"].as_str().unwrap().to_string();
+        let client = reqwest::Client::new();
+
+        // 1. Official primary rewrites claude-sonnet-4-5 -> official/deepseek-v3
+        let r_off = client
+            .post(format!("{base_url}/app/claude-code/v1/messages"))
+            .header("x-api-key", &token)
+            .json(&json!({"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_off.status(), StatusCode::OK);
+        assert_eq!(
+            r_off
+                .headers()
+                .get("x-clawpanel-provider")
+                .and_then(|v| v.to_str().ok()),
+            Some("clawpanel-official")
+        );
+        let j_off: Value = r_off.json().await.unwrap();
+        assert_eq!(j_off["content"][0]["text"], "model=official/deepseek-v3");
+
+        // 2. Fake-200 last candidate returns 502 (NOT 200!)
+        let r_fake = client
+            .post(format!("{base_url}/app/codex/v1/chat/completions"))
+            .bearer_auth(&token)
+            .json(&json!({"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_fake.status(), StatusCode::BAD_GATEWAY);
+
+        // 3. Gemini passthrough preserves requested model in URL path
+        let r_gem = client
+            .post(format!(
+                "{base_url}/app/gemini-cli/v1beta/models/gemini-2.5-pro:generateContent"
+            ))
+            .header("x-goog-api-key", &token)
+            .json(&json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_gem.status(), StatusCode::OK);
+        let j_gem: Value = r_gem.json().await.unwrap();
+        assert_eq!(
+            j_gem["candidates"][0]["content"]["parts"][0]["text"],
+            "gemini-2.5-pro:generateContent"
+        );
+
+        // 4. Anthropic beta header preserved & version deduplicated
+        let r_anth = client
+            .post(format!("{base_url}/app/opencode/v1/messages"))
+            .header("x-api-key", &token)
+            .header("anthropic-beta", "prompt-caching-2024-07-31")
+            .json(&json!({"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_anth.status(), StatusCode::OK);
+        let captured = seen_headers.lock().unwrap().clone();
+        assert_eq!(captured[0].0, "prompt-caching-2024-07-31");
+        assert_eq!(captured[0].1, "1");
 
         let _ = router.stop().await;
         let _ = std::fs::remove_dir_all(&dir);

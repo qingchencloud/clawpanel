@@ -1,16 +1,29 @@
-//! Milestone 5：厂商预设目录、一键拉取上游模型、多端点并行测速、安全声明式余额查询与全局出站代理（Rust 桌面端）
+//! Milestone 5：厂商预设目录、一键拉取上游模型、多端点并行测速、安全声明式余额查询、SSRF 防护与共享出站代理客户端（Rust 桌面端）
 
 use super::db::{
-    build_http_client_with_proxy, get_outbound_proxy_conn, get_provider_private_conn,
-    set_meta_json_conn, upsert_provider_conn,
+    get_outbound_proxy_conn, get_provider_private_conn, set_meta_json_conn,
+    update_provider_balance_only_conn, ProviderRecord,
 };
 use futures_util::future::join_all;
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
-use std::time::Instant;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const PRESETS_JSON: &str = include_str!("../../../../scripts/switch/provider-presets.json");
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ClientCacheKey {
+    enabled: bool,
+    url: String,
+    no_proxy: String,
+    timeout_secs: Option<u64>,
+}
+
+static CLIENT_CACHE: OnceLock<Mutex<HashMap<ClientCacheKey, reqwest::Client>>> = OnceLock::new();
 
 pub fn provider_presets_doc() -> Value {
     serde_json::from_str(PRESETS_JSON)
@@ -55,10 +68,443 @@ pub fn save_outbound_proxy(conn: &Connection, cfg: &Value) -> Result<Value, Stri
     Ok(normalized)
 }
 
+/// 复用按代理配置与超时键缓存的共享 `reqwest::Client`（`timeout_secs=None` 用于长流式路由）
+pub(crate) fn get_cached_http_client_for_proxy(
+    proxy_cfg: &Value,
+    timeout_secs: Option<u64>,
+) -> Result<reqwest::Client, String> {
+    let enabled = proxy_cfg
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let url = proxy_cfg
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let no_proxy = proxy_cfg
+        .get("noProxy")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if enabled && !url.is_empty() && (url.starts_with("socks5://") || url.starts_with("socks5h://"))
+    {
+        return Err(
+            "桌面端 Rust 传输层当前原生支持 http:// 与 https:// 出站代理；若使用 Clash/V2Ray 请填写其 HTTP 代理端口（如 http://127.0.0.1:7890）"
+                .into(),
+        );
+    }
+
+    let key = ClientCacheKey {
+        enabled: enabled && !url.is_empty(),
+        url: if enabled { url.clone() } else { String::new() },
+        no_proxy: if enabled {
+            no_proxy.clone()
+        } else {
+            String::new()
+        },
+        timeout_secs,
+    };
+
+    let cache = CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(existing) = guard.get(&key) {
+            return Ok(existing.clone());
+        }
+    }
+
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(15));
+    if let Some(secs) = timeout_secs {
+        builder = builder.timeout(Duration::from_secs(secs.max(3)));
+    }
+    if key.enabled {
+        let mut proxy =
+            reqwest::Proxy::all(&key.url).map_err(|e| format!("出站代理地址无效: {e}"))?;
+        if !key.no_proxy.is_empty() {
+            proxy = proxy.no_proxy(reqwest::NoProxy::from_string(&key.no_proxy));
+        }
+        builder = builder.proxy(proxy);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))?;
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
+}
+
+pub(crate) fn get_cached_http_client(
+    conn: &Connection,
+    timeout_secs: Option<u64>,
+) -> Result<reqwest::Client, String> {
+    let cfg = get_outbound_proxy_conn(conn).unwrap_or_else(|_| {
+        json!({
+            "enabled": false,
+            "url": "",
+            "noProxy": "localhost,127.0.0.1,::1",
+        })
+    });
+    get_cached_http_client_for_proxy(&cfg, timeout_secs)
+}
+
+/// 校验外部 URL 防护 SSRF（拦截云元数据 IP 与链路本地元数据段，仍允许本地 Ollama/vLLM 回环）
+pub fn validate_outbound_url(raw_url: &str) -> Result<(), String> {
+    let trimmed = raw_url.trim();
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| format!("无效 URL: {trimmed}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("不支持的协议 {other}，仅允许 http/https")),
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("URL 缺少主机名: {trimmed}"))?
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+
+    if matches!(
+        host.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "instance-data"
+            | "metadata.azure.com"
+            | "169.254.169.254"
+            | "169.254.170.2"
+            | "100.100.100.200"
+    ) || host.ends_with(".metadata.google.internal")
+    {
+        return Err(format!("安全拦截：禁止访问云元数据地址 ({host})"));
+    }
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_blocked_metadata_ip(ip) {
+            return Err(format!("安全拦截：禁止访问元数据或链路本地保留地址 ({ip})"));
+        }
+    }
+    Ok(())
+}
+
+fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_metadata_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_metadata_v4(mapped);
+            }
+            let segs = v6.segments();
+            // 仅拦截链路本地 fe80::/10 与 ULA 元数据段 fd00::/8（保留 ::1 回环）
+            (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xff00) == 0xfd00
+        }
+    }
+}
+
+fn is_blocked_metadata_v4(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    // 169.254.0.0/16 链路本地元数据 + 100.100.100.200 阿里云元数据
+    (octets[0] == 169 && octets[1] == 254) || octets == [100, 100, 100, 200]
+}
+
+fn parse_dotenv_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let stripped = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+    let (k, v) = stripped.split_once('=')?;
+    let key = k.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let mut val = v.trim().to_string();
+    if val.len() >= 2
+        && ((val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\'')))
+    {
+        val = val[1..val.len() - 1].to_string();
+    }
+    Some((key.to_string(), val))
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// 运行时解析 `ProviderRecord` 的真实 API Key（支持 `secret_ref` env 引用回退）
+pub(crate) fn resolve_provider_api_key(
+    provider: &ProviderRecord,
+    openclaw_dir: &Path,
+) -> Result<String, String> {
+    if !provider.api_key.trim().is_empty() && provider.auth_mode != "secret_ref" {
+        return Ok(provider.api_key.clone());
+    }
+    let Some(ref_val) = provider.api_key_ref.as_ref() else {
+        return Ok(if provider.api_key.trim().is_empty() {
+            String::new()
+        } else {
+            provider.api_key.clone()
+        });
+    };
+    let source = ref_val
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let id = ref_val
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if source != "env" || !is_valid_env_key(id) {
+        return Err(format!(
+            "渠道「{}」使用了暂不支持直连解析的 SecretRef (source={source})",
+            provider.name
+        ));
+    }
+
+    // 1. openclaw.json -> env
+    let oc_json_path = openclaw_dir.join("openclaw.json");
+    if let Ok(raw) = std::fs::read_to_string(&oc_json_path) {
+        if let Some(cfg) = crate::commands::config::parse_json_relaxed(&raw) {
+            if let Some(val) = cfg.pointer(&format!("/env/{id}")) {
+                if let Some(s) = val.as_str().filter(|s| !s.trim().is_empty()) {
+                    return Ok(s.to_string());
+                }
+            }
+        }
+    }
+    // 2. ~/.openclaw/.env
+    let env_path = openclaw_dir.join(".env");
+    if let Ok(raw) = std::fs::read_to_string(&env_path) {
+        for line in raw.lines() {
+            if let Some((k, v)) = parse_dotenv_line(line) {
+                if k == id && !v.trim().is_empty() {
+                    return Ok(v);
+                }
+            }
+        }
+    }
+    // 3. 进程环境变量
+    if let Ok(val) = std::env::var(id) {
+        if !val.trim().is_empty() {
+            return Ok(val);
+        }
+    }
+    Err(format!(
+        "渠道「{}」引用的环境变量 {id} 未在 openclaw.json env、.env 或进程环境中配置",
+        provider.name
+    ))
+}
+
+/// 将官网通道连接信息构造为标准 `ProviderRecord`（支持桌面真实 vault 与隔离测试模式）
+pub(crate) async fn resolve_official_provider(
+    isolated_openclaw_dir: Option<&Path>,
+) -> Result<ProviderRecord, String> {
+    if let Some(dir) = isolated_openclaw_dir {
+        // 测试/便携隔离目录：读取目录下 clawpanel.json 或 openclaw.json 里的官方通道声明
+        let panel_path = dir.join("clawpanel.json");
+        if let Ok(raw) = std::fs::read_to_string(&panel_path) {
+            if let Some(doc) = crate::commands::config::parse_json_relaxed(&raw) {
+                if let Some(rec) = official_provider_from_panel_doc(&doc) {
+                    return Ok(rec);
+                }
+            }
+        }
+        let oc_path = dir.join("openclaw.json");
+        if let Ok(raw) = std::fs::read_to_string(&oc_path) {
+            if let Some(doc) = crate::commands::config::parse_json_relaxed(&raw) {
+                if let Some(p) = doc.pointer("/models/providers/clawpanel-official") {
+                    if let Some(rec) = official_provider_from_entry(p) {
+                        return Ok(rec);
+                    }
+                }
+            }
+        }
+        return Err("官网通道在当前测试目录中未配置".into());
+    }
+
+    let conn = crate::commands::platform::engine_connection("openclaw").await?;
+    let base_url = conn["baseUrl"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("platform_gateway_unavailable")?
+        .to_string();
+    let api_key = conn["apiKey"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("platform_gateway_unavailable")?
+        .to_string();
+    let models = conn["models"].as_array().cloned().unwrap_or_default();
+    let default_model = models
+        .first()
+        .and_then(|m| m.get("id").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    Ok(ProviderRecord {
+        id: "clawpanel-official".into(),
+        name: "ClawPanel 官方通道".into(),
+        preset_key: "clawpanel-official".into(),
+        protocol: "openai-completions".into(),
+        base_url,
+        auth_mode: "official_vault".into(),
+        api_key,
+        api_key_ref: None,
+        provider_config: json!({}),
+        models,
+        default_model,
+        priority: 0,
+        enabled: true,
+        credential_version: 0,
+        cost_multiplier: 1.0,
+        updated_at: String::new(),
+    })
+}
+
+fn official_provider_from_panel_doc(doc: &Value) -> Option<ProviderRecord> {
+    let sec = doc
+        .get("officialChannel")
+        .or_else(|| doc.get("official"))
+        .or_else(|| doc.get("officialGateway"))
+        .or_else(|| doc.get("platform"));
+    let api_key = sec
+        .and_then(|s| {
+            s.get("apiKey")
+                .or_else(|| s.get("token"))
+                .or_else(|| s.get("accessToken"))
+        })
+        .or_else(|| doc.get("officialToken"))
+        .or_else(|| doc.get("platformToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let base_url = sec
+        .and_then(|s| {
+            s.get("baseUrl")
+                .or_else(|| s.get("gatewayUrl"))
+                .or_else(|| s.get("endpoint"))
+        })
+        .or_else(|| doc.get("officialBaseUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://claw.qt.cool/v1")
+        .to_string();
+    let protocol = sec
+        .and_then(|s| s.get("protocol"))
+        .and_then(Value::as_str)
+        .map(super::db::normalize_protocol)
+        .unwrap_or_else(|| "openai-completions".into());
+    let models_raw = sec
+        .and_then(|s| s.get("models").or_else(|| s.get("eligible_model_ids")))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let models: Vec<Value> = models_raw
+        .into_iter()
+        .filter_map(|m| {
+            if let Some(id) = m.as_str() {
+                Some(json!({ "id": id }))
+            } else if m.get("id").and_then(Value::as_str).is_some() {
+                Some(m)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let default_model = sec
+        .and_then(|s| s.get("defaultModel"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            models
+                .first()
+                .and_then(|m| m.get("id").and_then(Value::as_str))
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    Some(ProviderRecord {
+        id: "clawpanel-official".into(),
+        name: "ClawPanel 官方通道".into(),
+        preset_key: "clawpanel-official".into(),
+        protocol,
+        base_url,
+        auth_mode: "official_vault".into(),
+        api_key: api_key.to_string(),
+        api_key_ref: None,
+        provider_config: json!({}),
+        models,
+        default_model,
+        priority: 0,
+        enabled: true,
+        credential_version: 0,
+        cost_multiplier: 1.0,
+        updated_at: String::new(),
+    })
+}
+
+fn official_provider_from_entry(entry: &Value) -> Option<ProviderRecord> {
+    let base_url = entry
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("http://127.0.0.1:1/"))?;
+    let api_key = entry
+        .get("apiKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let models = entry
+        .get("models")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let default_model = models
+        .first()
+        .and_then(|m| m.get("id").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    Some(ProviderRecord {
+        id: "clawpanel-official".into(),
+        name: "ClawPanel 官方通道".into(),
+        preset_key: "clawpanel-official".into(),
+        protocol: entry
+            .get("api")
+            .and_then(Value::as_str)
+            .map(super::db::normalize_protocol)
+            .unwrap_or_else(|| "openai-completions".into()),
+        base_url: base_url.to_string(),
+        auth_mode: "official_vault".into(),
+        api_key: api_key.to_string(),
+        api_key_ref: None,
+        provider_config: json!({}),
+        models,
+        default_model,
+        priority: 0,
+        enabled: true,
+        credential_version: 0,
+        cost_multiplier: 1.0,
+        updated_at: String::new(),
+    })
+}
+
 fn resolve_credentials(
     conn: &Connection,
     req: &Value,
-) -> Result<(String, String, String, Option<super::db::ProviderRecord>), String> {
+) -> Result<(String, String, String, Option<ProviderRecord>), String> {
     let provider_id = req
         .get("providerId")
         .and_then(Value::as_str)
@@ -83,10 +529,11 @@ fn resolve_credentials(
         .map(str::trim)
         .unwrap_or("");
     let api_key = if super::db::is_keep_sentinel(api_key_raw) {
-        saved
-            .as_ref()
-            .map(|p| p.api_key.clone())
-            .unwrap_or_default()
+        if let Some(ref p) = saved {
+            resolve_provider_api_key(p, &crate::commands::openclaw_dir())?
+        } else {
+            String::new()
+        }
     } else {
         api_key_raw.to_string()
     };
@@ -101,6 +548,7 @@ fn resolve_credentials(
     if base_url.is_empty() {
         return Err("请先填写或选择一个有效的 Base URL".into());
     }
+    validate_outbound_url(&base_url)?;
     Ok((
         base_url.trim_end_matches('/').to_string(),
         api_key,
@@ -109,49 +557,128 @@ fn resolve_credentials(
     ))
 }
 
-/// 一键从上游拉取可用模型列表（兼容 OpenAI / Anthropic / Gemini）
-pub async fn fetch_provider_models(req: &Value) -> Result<Value, String> {
-    let (base_url, api_key, protocol, client) = {
-        let conn = super::db::open_default_db()?;
-        let (b, k, p, _) = resolve_credentials(&conn, req)?;
-        let c = build_http_client_with_proxy(&conn, 20)?;
-        (b, k, p, c)
-    };
-
-    let (url, mut builder) = match protocol.as_str() {
+fn build_models_probe_request(
+    client: &reqwest::Client,
+    base: &str,
+    protocol: &str,
+    api_key: &str,
+) -> (String, reqwest::RequestBuilder) {
+    match protocol {
         "google-generative-ai" => {
             let u = if api_key.is_empty() {
-                format!("{base_url}/models")
+                format!("{base}/models")
             } else {
-                format!("{base_url}/models?key={}", urlencoding::encode(&api_key))
+                format!("{base}/models?key={}", urlencoding::encode(api_key))
             };
             (u.clone(), client.get(&u))
         }
         "anthropic-messages" => {
-            let u = if base_url.ends_with("/v1") {
-                format!("{base_url}/models")
+            let u = if base.ends_with("/v1") {
+                format!("{base}/models")
             } else {
-                format!("{base_url}/v1/models")
+                format!("{base}/v1/models")
             };
             let mut b = client.get(&u).header("anthropic-version", "2023-06-01");
             if !api_key.is_empty() {
-                b = b.header("x-api-key", &api_key);
+                b = b.header("x-api-key", api_key);
+            }
+            (u, b)
+        }
+        "azure-openai-responses" => {
+            let u = format!("{base}/models");
+            let mut b = client.get(&u);
+            if !api_key.is_empty() {
+                b = b.header("api-key", api_key);
             }
             (u, b)
         }
         _ => {
-            let u = format!("{base_url}/models");
+            let u = format!("{base}/models");
             let mut b = client.get(&u);
             if !api_key.is_empty() {
-                b = b.bearer_auth(&api_key);
+                b = b.bearer_auth(api_key);
             }
             (u, b)
         }
-    };
-    builder = builder.header("accept", "application/json");
+    }
+}
 
+fn extract_model_entry(item: &Value) -> Option<(String, Value)> {
+    let raw_id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("name").and_then(Value::as_str))
+        .or_else(|| item.as_str())
+        .unwrap_or("")
+        .trim();
+    if raw_id.is_empty() {
+        return None;
+    }
+    let cleaned = raw_id.strip_prefix("models/").unwrap_or(raw_id).to_string();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), Value::String(cleaned.clone()));
+
+    if let Some(name) = item
+        .get("displayName")
+        .or_else(|| item.get("display_name"))
+        .or_else(|| item.get("name"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().strip_prefix("models/").unwrap_or(s.trim()))
+        .filter(|s| !s.is_empty() && *s != cleaned)
+    {
+        obj.insert("name".into(), Value::String(name.to_string()));
+    }
+    if let Some(cw) = item
+        .get("contextWindow")
+        .or_else(|| item.get("context_window"))
+        .or_else(|| item.get("context_length"))
+        .or_else(|| item.get("inputTokenLimit"))
+        .or_else(|| item.get("input_token_limit"))
+        .or_else(|| item.pointer("/top_provider/context_length"))
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0)
+    {
+        obj.insert("contextWindow".into(), Value::Number(cw.into()));
+    }
+    if let Some(mt) = item
+        .get("maxTokens")
+        .or_else(|| item.get("max_tokens"))
+        .or_else(|| item.get("max_output_tokens"))
+        .or_else(|| item.get("outputTokenLimit"))
+        .or_else(|| item.get("output_token_limit"))
+        .or_else(|| item.pointer("/top_provider/max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .filter(|v| *v > 0)
+    {
+        obj.insert("maxTokens".into(), Value::Number(mt.into()));
+    }
+    if let Some(r) = item
+        .get("reasoning")
+        .or_else(|| item.get("thinking"))
+        .or_else(|| item.pointer("/capabilities/reasoning"))
+        .and_then(Value::as_bool)
+    {
+        obj.insert("reasoning".into(), Value::Bool(r));
+    }
+    Some((cleaned, Value::Object(obj)))
+}
+
+/// 一键从上游拉取可用模型列表（保留上下文窗口 / 最大输出 / 推理元数据）
+pub async fn fetch_provider_models(req: &Value) -> Result<Value, String> {
+    let (base_url, api_key, protocol, client) = {
+        let conn = super::db::open_default_db()?;
+        let (b, k, p, _) = resolve_credentials(&conn, req)?;
+        let c = get_cached_http_client(&conn, Some(20))?;
+        (b, k, p, c)
+    };
+
+    let (url, builder) = build_models_probe_request(&client, &base_url, &protocol, &api_key);
     let started = Instant::now();
     let resp = builder
+        .header("accept", "application/json")
         .send()
         .await
         .map_err(|e| format!("拉取上游模型失败 ({url}): {e}"))?;
@@ -165,31 +692,20 @@ pub async fn fetch_provider_models(req: &Value) -> Result<Value, String> {
 
     let doc: Value =
         serde_json::from_str(&body_text).map_err(|e| format!("解析模型列表 JSON 失败: {e}"))?;
-    let mut ids = BTreeSet::new();
+    let mut map: BTreeMap<String, Value> = BTreeMap::new();
     let arr = doc
         .get("data")
         .and_then(Value::as_array)
         .or_else(|| doc.get("models").and_then(Value::as_array));
     if let Some(items) = arr {
         for item in items {
-            let raw_id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .or_else(|| item.get("name").and_then(Value::as_str))
-                .or_else(|| item.as_str())
-                .unwrap_or("")
-                .trim();
-            if raw_id.is_empty() {
-                continue;
-            }
-            let cleaned = raw_id.strip_prefix("models/").unwrap_or(raw_id).to_string();
-            if !cleaned.is_empty() {
-                ids.insert(cleaned);
+            if let Some((id, entry)) = extract_model_entry(item) {
+                map.entry(id).or_insert(entry);
             }
         }
     }
 
-    let models: Vec<Value> = ids.into_iter().map(|id| json!({ "id": id })).collect();
+    let models: Vec<Value> = map.into_values().collect();
     Ok(json!({
         "ok": true,
         "endpoint": url,
@@ -200,19 +716,19 @@ pub async fn fetch_provider_models(req: &Value) -> Result<Value, String> {
     }))
 }
 
-/// 单渠道多端点并行延迟测速优选
+/// 单渠道多端点并行延迟测速优选（先去尾斜杠再去重，且仅 2xx/3xx 可成为 `fastestUrl`）
 pub async fn test_provider_endpoints(req: &Value) -> Result<Value, String> {
     let (primary_url, api_key, protocol, client) = {
         let conn = super::db::open_default_db()?;
         let (b, k, p, _) = resolve_credentials(&conn, req)?;
-        let c = build_http_client_with_proxy(&conn, 12)?;
+        let c = get_cached_http_client(&conn, Some(12))?;
         (b, k, p, c)
     };
 
     let mut urls: Vec<(String, String)> = Vec::new();
     if let Some(list) = req.get("endpoints").and_then(Value::as_array) {
         for (i, item) in list.iter().enumerate() {
-            let (u, label) = if let Some(s) = item.as_str() {
+            let (raw_u, label) = if let Some(s) = item.as_str() {
                 (s.trim().to_string(), format!("线路 {}", i + 1))
             } else {
                 (
@@ -228,9 +744,14 @@ pub async fn test_provider_endpoints(req: &Value) -> Result<Value, String> {
                         .to_string(),
                 )
             };
-            if !u.is_empty() && !urls.iter().any(|(ex, _)| ex == &u) {
+            let normalized = raw_u.trim_end_matches('/').to_string();
+            if normalized.is_empty() {
+                continue;
+            }
+            validate_outbound_url(&normalized)?;
+            if !urls.iter().any(|(ex, _)| ex == &normalized) {
                 urls.push((
-                    u.trim_end_matches('/').to_string(),
+                    normalized,
                     if label.is_empty() {
                         format!("线路 {}", i + 1)
                     } else {
@@ -249,47 +770,21 @@ pub async fn test_provider_endpoints(req: &Value) -> Result<Value, String> {
         let api_key = api_key.clone();
         let protocol = protocol.clone();
         async move {
-            let probe_url = match protocol.as_str() {
-                "google-generative-ai" => {
-                    if api_key.is_empty() {
-                        format!("{base}/models")
-                    } else {
-                        format!("{base}/models?key={}", urlencoding::encode(&api_key))
-                    }
-                }
-                "anthropic-messages" => {
-                    if base.ends_with("/v1") {
-                        format!("{base}/models")
-                    } else {
-                        format!("{base}/v1/models")
-                    }
-                }
-                _ => format!("{base}/models"),
-            };
-            let mut b = client.get(&probe_url);
-            if protocol == "anthropic-messages" {
-                b = b.header("anthropic-version", "2023-06-01");
-                if !api_key.is_empty() {
-                    b = b.header("x-api-key", &api_key);
-                }
-            } else if protocol != "google-generative-ai" && !api_key.is_empty() {
-                b = b.bearer_auth(&api_key);
-            }
+            let (_, b) = build_models_probe_request(&client, &base, &protocol, &api_key);
             let started = Instant::now();
-            match b.send().await {
+            match b.header("accept", "application/json").send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let latency = started.elapsed().as_millis() as u64;
-                    // 2xx / 401 / 403 / 404（部分中转无 /models）至少证明网络连通；2xx 为健康
                     let ok = (200..400).contains(&status);
                     json!({
                         "url": base,
                         "label": label,
                         "ok": ok,
-                        "reachable": status < 500,
+                        "reachable": status > 0 && status < 500,
                         "status": status,
                         "latencyMs": latency,
-                        "error": if ok { "" } else { "HTTP 非 2xx" },
+                        "error": if ok { "".to_string() } else { format!("HTTP {status}") },
                     })
                 }
                 Err(e) => json!({
@@ -316,9 +811,10 @@ pub async fn test_provider_endpoints(req: &Value) -> Result<Value, String> {
         };
         (ok_rank, r["latencyMs"].as_u64().unwrap_or(u64::MAX))
     });
+    // 严禁把 401/403/404/5xx 选为 fastestUrl
     let fastest_url = results
         .first()
-        .filter(|r| r["reachable"].as_bool().unwrap_or(false))
+        .filter(|r| r["ok"].as_bool().unwrap_or(false))
         .and_then(|r| r["url"].as_str())
         .unwrap_or("")
         .to_string();
@@ -367,12 +863,12 @@ fn extract_origin(base_url: &str) -> String {
     }
 }
 
-/// 安全声明式余额 / 额度查询（内置常见厂商/中转模板 + 自定义 JSON 路径）
+/// 安全声明式余额 / 额度查询（内置常见厂商/中转模板 + 自定义 JSON 路径 + 原子写回不覆盖并发编辑）
 pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
-    let (base_url, api_key, mut saved_opt, client) = {
+    let (base_url, api_key, saved_opt, client) = {
         let conn = super::db::open_default_db()?;
         let (b, k, _, s) = resolve_credentials(&conn, req)?;
-        let c = build_http_client_with_proxy(&conn, 15)?;
+        let c = get_cached_http_client(&conn, Some(15))?;
         (b, k, s, c)
     };
     if api_key.is_empty() {
@@ -424,17 +920,28 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
     let primary_url = url_tpl
         .replace("{{origin}}", &origin)
         .replace("{{baseUrl}}", &base_url);
+    validate_outbound_url(&primary_url)?;
+
     let auth_mode = cfg_override
         .get("authMode")
         .and_then(Value::as_str)
         .or_else(|| tpl.get("authMode").and_then(Value::as_str))
         .unwrap_or("bearer");
 
-    let apply_auth = |b: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
-        match auth_mode {
+    let extra_headers = cfg_override.get("headers").and_then(Value::as_object);
+    let apply_auth = |mut b: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
+        b = match auth_mode {
             "x-api-key" => b.header("x-api-key", &api_key),
             _ => b.bearer_auth(&api_key),
+        };
+        if let Some(hdrs) = extra_headers {
+            for (k, v) in hdrs {
+                if let Some(s) = v.as_str() {
+                    b = b.header(k.as_str(), s);
+                }
+            }
         }
+        b
     };
 
     let resp = apply_auth(
@@ -454,6 +961,13 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
     let doc: Value =
         serde_json::from_str(&text).map_err(|e| format!("余额接口返回非 JSON: {e}"))?;
 
+    let used_path = cfg_override
+        .get("usedPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| tpl.get("usedPath").and_then(Value::as_str))
+        .unwrap_or("");
+
     let mut secondary_doc: Option<Value> = None;
     if let Some(sec_tpl) = tpl
         .get("secondaryUrlTemplate")
@@ -463,13 +977,37 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
         let sec_url = sec_tpl
             .replace("{{origin}}", &origin)
             .replace("{{baseUrl}}", &base_url);
-        if let Ok(sr) = apply_auth(client.get(&sec_url).header("accept", "application/json"))
-            .send()
-            .await
-        {
-            if sr.status().is_success() {
-                if let Ok(st) = sr.text().await {
-                    secondary_doc = serde_json::from_str(&st).ok();
+        if validate_outbound_url(&sec_url).is_ok() {
+            if let Ok(sr) = apply_auth(client.get(&sec_url).header("accept", "application/json"))
+                .send()
+                .await
+            {
+                if sr.status().is_success() {
+                    if let Ok(st) = sr.text().await {
+                        secondary_doc = serde_json::from_str(&st).ok();
+                    }
+                }
+            }
+            // 部分网关要求 /dashboard/billing/usage 必须携带 start_date/end_date 查询参数
+            let has_used = secondary_doc
+                .as_ref()
+                .and_then(|sd| value_as_f64(extract_json_path(sd, used_path)))
+                .is_some();
+            if !has_used && sec_url.contains("/dashboard/billing/usage") && !sec_url.contains('?') {
+                let today = chrono::Utc::now().date_naive();
+                let start = today - chrono::Duration::days(90);
+                let end = today + chrono::Duration::days(1);
+                let dated_url = format!("{sec_url}?start_date={start}&end_date={end}");
+                if let Ok(sr) =
+                    apply_auth(client.get(&dated_url).header("accept", "application/json"))
+                        .send()
+                        .await
+                {
+                    if sr.status().is_success() {
+                        if let Ok(st) = sr.text().await {
+                            secondary_doc = serde_json::from_str(&st).ok();
+                        }
+                    }
                 }
             }
         }
@@ -487,13 +1025,11 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
         .filter(|s| !s.is_empty())
         .or_else(|| tpl.get("totalPath").and_then(Value::as_str))
         .unwrap_or("");
-    let used_path = cfg_override
-        .get("usedPath")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| tpl.get("usedPath").and_then(Value::as_str))
-        .unwrap_or("");
-    let used_scale = tpl.get("usedScale").and_then(Value::as_f64).unwrap_or(1.0);
+    let used_scale = cfg_override
+        .get("usedScale")
+        .and_then(Value::as_f64)
+        .or_else(|| tpl.get("usedScale").and_then(Value::as_f64))
+        .unwrap_or(1.0);
 
     let total = value_as_f64(extract_json_path(&doc, total_path));
     let used_raw = secondary_doc
@@ -508,11 +1044,18 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
             _ => None,
         });
 
-    let currency = tpl
+    let currency = cfg_override
         .get("currencyPath")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .and_then(|cp| extract_json_path(&doc, cp))
         .and_then(Value::as_str)
+        .or_else(|| {
+            tpl.get("currencyPath")
+                .and_then(Value::as_str)
+                .and_then(|cp| extract_json_path(&doc, cp))
+                .and_then(Value::as_str)
+        })
         .or_else(|| cfg_override.get("currency").and_then(Value::as_str))
         .or_else(|| tpl.get("currency").and_then(Value::as_str))
         .unwrap_or("USD")
@@ -537,13 +1080,9 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
         "checkedAt": checked_at,
     });
 
-    if let Some(ref mut prov) = saved_opt {
-        if !prov.provider_config.is_object() {
-            prov.provider_config = json!({});
-        }
-        prov.provider_config["balanceSnapshot"] = snapshot.clone();
+    if let Some(ref prov) = saved_opt {
         if let Ok(conn) = super::db::open_default_db() {
-            let _ = upsert_provider_conn(&conn, prov);
+            let _ = update_provider_balance_only_conn(&conn, &prov.id, &snapshot);
         }
     }
 
@@ -574,5 +1113,16 @@ mod tests {
             extract_json_path(&sample, "balance_infos.0.currency").and_then(Value::as_str),
             Some("CNY")
         );
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_cloud_metadata_but_allows_loopback() {
+        assert!(validate_outbound_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_outbound_url("http://metadata.google.internal/computeMetadata").is_err());
+        assert!(validate_outbound_url("http://[fd00:ec2::254]/latest").is_err());
+        assert!(validate_outbound_url("http://[fe80::1]/").is_err());
+        assert!(validate_outbound_url("http://127.0.0.1:11434/v1").is_ok());
+        assert!(validate_outbound_url("http://localhost:8000/v1").is_ok());
+        assert!(validate_outbound_url("https://api.openai.com/v1").is_ok());
     }
 }

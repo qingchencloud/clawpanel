@@ -6,7 +6,9 @@
  * - Open -> HalfOpen：冷却到期后仅放行 1 个并发探测请求（probeInFlight 互斥）
  * - HalfOpen -> Closed：探测首字节成功，重置退避计数
  * - HalfOpen -> Open：探测失败，冷却指数退避（1x -> 2x -> 4x -> 8x，上限 8x）
+ * - Open（全熔断强行试探）-> Open：保持当前 backoffStep，绝不重置回 1x
  */
+import { estimateCostWithCache } from './rectifier.js'
 
 export class CircuitBreakerRegistry {
   constructor({ threshold = 3, cooldownSecs = 30 } = {}) {
@@ -57,6 +59,14 @@ export class CircuitBreakerRegistry {
     return false
   }
 
+  /** 释放未结算（如连接中断/取消）的 HalfOpen 探针互斥锁，防止永久死锁 */
+  releaseProbe(providerId) {
+    const s = this.states.get(providerId)
+    if (s && s.state === 'half_open' && s.probeInFlight) {
+      s.probeInFlight = false
+    }
+  }
+
   recordSuccess(providerId, nowMs = Date.now()) {
     const s = this._get(providerId)
     s.state = 'closed'
@@ -78,6 +88,13 @@ export class CircuitBreakerRegistry {
       const wait = this.cooldownMs * (1 << s.backoffStep)
       s.state = 'open'
       s.openUntilMs = nowMs + wait
+      return
+    }
+    // 全员熔断强行试探主线路再次失败时，保留原退避阶梯
+    if (s.state === 'open') {
+      s.probeInFlight = false
+      const wait = this.cooldownMs * (1 << s.backoffStep)
+      s.openUntilMs = Math.max(s.openUntilMs, nowMs + wait)
       return
     }
     s.consecutiveFailures += 1
@@ -114,37 +131,7 @@ export function isFailoverStatus(status) {
   return status === 0 || [401, 403, 408, 429, 500, 502, 503, 504, 529].includes(Number(status))
 }
 
-/** 估算单次请求费用（USD / 1M tokens 常用基准表，本地模型返回 0） */
+/** 统一委托 rectifier.js 单一权威计价表，避免双表漂移 */
 export function estimateCostUsd(modelId, inputTokens = 0, outputTokens = 0) {
-  const inp = Math.max(0, Number(inputTokens) || 0)
-  const out = Math.max(0, Number(outputTokens) || 0)
-  if (!inp && !out) return 0
-  const m = String(modelId || '').toLowerCase()
-  if (m.includes('ollama') || m.includes('local') || m.includes(':')) return 0
-  // [inputUsdPer1M, outputUsdPer1M]
-  const table = [
-    ['claude-opus', [15.0, 75.0]],
-    ['claude-sonnet', [3.0, 15.0]],
-    ['claude-haiku', [0.8, 4.0]],
-    ['gpt-5', [2.5, 10.0]],
-    ['gpt-4o-mini', [0.15, 0.6]],
-    ['gpt-4o', [2.5, 10.0]],
-    ['o3-mini', [1.1, 4.4]],
-    ['o3', [2.0, 8.0]],
-    ['deepseek-reasoner', [0.55, 2.19]],
-    ['deepseek', [0.27, 1.1]],
-    ['gemini-2.5-pro', [1.25, 10.0]],
-    ['gemini-2.5-flash', [0.15, 0.6]],
-    ['minimax', [0.3, 1.2]],
-    ['kimi', [0.6, 2.5]],
-    ['glm', [0.5, 2.0]],
-    ['qwen', [0.4, 1.2]],
-  ]
-  for (const [needle, [inRate, outRate]] of table) {
-    if (m.includes(needle)) {
-      return Math.round(((inp * inRate + out * outRate) / 1_000_000) * 1e6) / 1e6
-    }
-  }
-  // 通用默认估算（$1 / $3 per 1M）
-  return Math.round(((inp * 1.0 + out * 3.0) / 1_000_000) * 1e6) / 1e6
+  return estimateCostWithCache(modelId, { inputTokens, outputTokens })
 }

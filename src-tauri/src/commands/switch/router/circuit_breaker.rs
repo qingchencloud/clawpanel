@@ -5,6 +5,7 @@
 //! - Open -> HalfOpen：冷却到期后仅放行 1 个并发探测请求（`probe_in_flight` 互斥）
 //! - HalfOpen -> Closed：探测首字节成功，重置退避计数
 //! - HalfOpen -> Open：探测失败，冷却指数退避（1x -> 2x -> 4x -> 8x）
+//! - Open（全熔断强行试探）-> Open：保持当前 `backoff_step` 与冷却，绝不退回 1x
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -102,6 +103,25 @@ impl CircuitBreakerRegistry {
         }
     }
 
+    /// 释放未提交结果（如客户端提前取消/断开）的 HalfOpen 试探互斥锁，防止线路永久卡死
+    pub fn release_probe_if_in_flight(&mut self, provider_id: &str) {
+        if let Some(entry) = self.entries.get_mut(provider_id) {
+            if entry.state == BreakerState::HalfOpen && entry.probe_in_flight {
+                entry.probe_in_flight = false;
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn reset(&mut self, provider_id: &str) {
+        let trimmed = provider_id.trim();
+        if trimmed.is_empty() {
+            self.entries.clear();
+        } else {
+            self.entries.remove(trimmed);
+        }
+    }
+
     pub fn record_success(&mut self, provider_id: &str) {
         let entry = self.entries.entry(provider_id.to_string()).or_default();
         entry.state = BreakerState::Closed;
@@ -127,6 +147,13 @@ impl CircuitBreakerRegistry {
             let wait = self.cooldown_ms.saturating_mul(1u64 << entry.backoff_step);
             entry.state = BreakerState::Open;
             entry.open_until_ms = now.saturating_add(wait);
+            return;
+        }
+        // 全员熔断时强行试探主线路若依然失败，必须保留已有退避阶梯，绝不归零回到 1x
+        if entry.state == BreakerState::Open {
+            entry.probe_in_flight = false;
+            let wait = self.cooldown_ms.saturating_mul(1u64 << entry.backoff_step);
+            entry.open_until_ms = entry.open_until_ms.max(now.saturating_add(wait));
             return;
         }
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
@@ -167,40 +194,10 @@ pub fn is_failover_status(status: u16) -> bool {
     )
 }
 
+/// 统一委托 `rectifier::estimate_cost_with_cache` 单一权威计价表，避免双表漂移
+#[allow(dead_code)]
 pub fn estimate_cost_usd(model_id: &str, input_tokens: i64, output_tokens: i64) -> f64 {
-    let inp = input_tokens.max(0) as f64;
-    let out = output_tokens.max(0) as f64;
-    if inp == 0.0 && out == 0.0 {
-        return 0.0;
-    }
-    let m = model_id.to_ascii_lowercase();
-    if m.contains("ollama") || m.contains("local") || m.contains(':') {
-        return 0.0;
-    }
-    let rates: &[(&str, f64, f64)] = &[
-        ("claude-opus", 15.0, 75.0),
-        ("claude-sonnet", 3.0, 15.0),
-        ("claude-haiku", 0.8, 4.0),
-        ("gpt-5", 2.5, 10.0),
-        ("gpt-4o-mini", 0.15, 0.6),
-        ("gpt-4o", 2.5, 10.0),
-        ("o3-mini", 1.1, 4.4),
-        ("o3", 2.0, 8.0),
-        ("deepseek-reasoner", 0.55, 2.19),
-        ("deepseek", 0.27, 1.1),
-        ("gemini-2.5-pro", 1.25, 10.0),
-        ("gemini-2.5-flash", 0.15, 0.6),
-        ("minimax", 0.3, 1.2),
-        ("kimi", 0.6, 2.5),
-        ("glm", 0.5, 2.0),
-        ("qwen", 0.4, 1.2),
-    ];
-    for (needle, in_rate, out_rate) in rates {
-        if m.contains(needle) {
-            return (((inp * in_rate + out * out_rate) / 1_000_000.0) * 1e6).round() / 1e6;
-        }
-    }
-    (((inp * 1.0 + out * 3.0) / 1_000_000.0) * 1e6).round() / 1e6
+    super::rectifier::estimate_cost_with_cache(model_id, input_tokens, output_tokens, 0, 0, None)
 }
 
 #[cfg(test)]
@@ -218,11 +215,17 @@ mod tests {
         // 冷却到期进入 HalfOpen，仅放行 1 个并发探测
         assert!(cb.can_attempt("p1", 12000));
         assert!(!cb.can_attempt("p1", 12001));
+        // 若探测请求中途取消，必须释放 probe_in_flight，避免永久死锁
+        cb.release_probe_if_in_flight("p1");
+        assert!(cb.can_attempt("p1", 12002));
         // 探测失败指数退避 20s
         cb.record_failure("p1", 12050, false, "503");
         assert!(!cb.can_attempt("p1", 25000));
-        assert!(cb.can_attempt("p1", 33000));
+        // Open 状态强行试探失败不得重置 backoff_step
+        cb.record_failure("p1", 25001, false, "503");
+        assert!(!cb.can_attempt("p1", 36000));
+        assert!(cb.can_attempt("p1", 46000));
         cb.record_success("p1");
-        assert_eq!(cb.snapshot(33050)["p1"]["state"], "closed");
+        assert_eq!(cb.snapshot(46050)["p1"]["state"], "closed");
     }
 }

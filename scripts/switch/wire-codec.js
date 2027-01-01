@@ -7,7 +7,10 @@
  * - `openai-responses`      (POST /v1/responses)
  * - `google-generative-ai`  (POST /v1beta/models/<model>:generateContent / :streamGenerateContent)
  *
- * 与 Rust 端 `wire_codec.rs` 遵循同一份 Canonical IR 规范并通过共享黄金用例验证。
+ * 与 Rust 端 `wire_codec.rs` 遵循同一份 Canonical IR 规范：
+ * - 完整支持 12 组跨协议实时 SSE 流转译（`CrossProtocolSseTranslator`）
+ * - 正确映射 `tool_use_id -> function_name`、Gemini 并行同名工具唯一 ID、Responses `reasoning` 跳过
+ * - 完整采集并透传 `cacheReadTokens` / `cacheWriteTokens` 与跨包行缓冲嗅探 `SseUsageSniffer`
  */
 import crypto from 'node:crypto'
 
@@ -32,8 +35,16 @@ function extractTextFromAnthropicContent(content) {
   return content.filter(b => b?.type === 'text').map(b => b.text || '').join('')
 }
 
+function jsonValueToString(val) {
+  if (val == null) return ''
+  if (typeof val === 'string') return val
+  return JSON.stringify(val)
+}
+
 export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFromPath = false } = {}) {
   const b = body && typeof body === 'object' ? body : {}
+  const idToName = new Map()
+
   if (protocol === 'anthropic-messages') {
     const system = extractTextFromAnthropicContent(b.system)
     const messages = []
@@ -48,24 +59,29 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
         if (block?.type === 'text') {
           parts.push({ type: 'text', text: String(block.text || '') })
         } else if (block?.type === 'tool_use') {
+          const id = String(block.id || `call_${crypto.randomBytes(4).toString('hex')}`)
+          const name = String(block.name || '')
+          if (id && name) idToName.set(id, name)
           parts.push({
             type: 'tool_use',
-            id: String(block.id || `call_${crypto.randomBytes(4).toString('hex')}`),
-            name: String(block.name || ''),
+            id,
+            name,
             input: block.input && typeof block.input === 'object' ? block.input : {},
           })
         } else if (block?.type === 'tool_result') {
+          const toolUseId = String(block.tool_use_id || '')
           const text = typeof block.content === 'string'
             ? block.content
             : extractTextFromAnthropicContent(block.content)
           parts.push({
             type: 'tool_result',
-            toolUseId: String(block.tool_use_id || ''),
+            toolUseId,
+            name: idToName.get(toolUseId) || '',
             content: text,
           })
         }
       }
-      messages.push({ role, parts })
+      if (parts.length) messages.push({ role, parts })
     }
     const tools = (Array.isArray(b.tools) ? b.tools : []).map(t => ({
       name: String(t.name || ''),
@@ -91,29 +107,41 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
       messages.push({ role: 'user', parts: [{ type: 'text', text: b.input }] })
     } else if (Array.isArray(b.input)) {
       for (const item of b.input) {
-        if (item?.type === 'function_call') {
+        if (!item || typeof item !== 'object') continue
+        // 跳过 Responses 内部推理/引用项，严禁生成空 user 消息
+        if (item.type === 'reasoning' || item.type === 'item_reference') continue
+        if (item.type === 'function_call') {
           let input = {}
           try { input = JSON.parse(item.arguments || '{}') } catch {}
+          const id = String(item.call_id || item.id || '')
+          const name = String(item.name || '')
+          if (id && name) idToName.set(id, name)
           messages.push({
             role: 'assistant',
-            parts: [{ type: 'tool_use', id: String(item.call_id || item.id || ''), name: String(item.name || ''), input }],
+            parts: [{ type: 'tool_use', id, name, input }],
           })
-        } else if (item?.type === 'function_call_output') {
+        } else if (item.type === 'function_call_output') {
+          const toolUseId = String(item.call_id || '')
           messages.push({
             role: 'user',
-            parts: [{ type: 'tool_result', toolUseId: String(item.call_id || ''), content: String(item.output || '') }],
+            parts: [{
+              type: 'tool_result',
+              toolUseId,
+              name: idToName.get(toolUseId) || '',
+              content: jsonValueToString(item.output),
+            }],
           })
-        } else if (item?.role === 'system' || item?.role === 'developer') {
+        } else if (item.role === 'system' || item.role === 'developer') {
           const txt = typeof item.content === 'string'
             ? item.content
             : (Array.isArray(item.content) ? item.content.map(c => c.text || '').join('') : '')
           if (txt) systemParts.push(txt)
-        } else {
-          const role = item?.role === 'assistant' ? 'assistant' : 'user'
-          const txt = typeof item?.content === 'string'
+        } else if (item.role) {
+          const role = item.role === 'assistant' ? 'assistant' : 'user'
+          const txt = typeof item.content === 'string'
             ? item.content
-            : (Array.isArray(item?.content) ? item.content.map(c => c.text || '').join('') : '')
-          messages.push({ role, parts: [{ type: 'text', text: txt }] })
+            : (Array.isArray(item.content) ? item.content.map(c => c.text || '').join('') : '')
+          if (txt) messages.push({ role, parts: [{ type: 'text', text: txt }] })
         }
       }
     }
@@ -137,30 +165,40 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
     const sysParts = b.systemInstruction?.parts || b.system_instruction?.parts || []
     const system = Array.isArray(sysParts) ? sysParts.map(p => p.text || '').join('') : ''
     const messages = []
+    let fcSeq = 0
+    const pendingByName = new Map()
     for (const c of Array.isArray(b.contents) ? b.contents : []) {
       const role = c.role === 'model' ? 'assistant' : 'user'
       const parts = []
       for (const p of Array.isArray(c.parts) ? c.parts : []) {
-        if (typeof p.text === 'string') parts.push({ type: 'text', text: p.text })
-        else if (p.functionCall) {
+        if (typeof p.text === 'string') {
+          parts.push({ type: 'text', text: p.text })
+        } else if (p.functionCall) {
+          const name = String(p.functionCall.name || 'fn')
+          const uid = `call_${name}_${fcSeq++}`
+          if (!pendingByName.has(name)) pendingByName.set(name, [])
+          pendingByName.get(name).push(uid)
           parts.push({
             type: 'tool_use',
-            id: `call_${p.functionCall.name || 'fn'}`,
-            name: String(p.functionCall.name || ''),
+            id: uid,
+            name,
             input: p.functionCall.args || {},
           })
         } else if (p.functionResponse) {
+          const name = String(p.functionResponse.name || 'fn')
+          const q = pendingByName.get(name)
+          const uid = q && q.length ? q.shift() : `call_${name}`
           parts.push({
             type: 'tool_result',
-            toolUseId: `call_${p.functionResponse.name || 'fn'}`,
-            name: String(p.functionResponse.name || ''),
+            toolUseId: uid,
+            name,
             content: typeof p.functionResponse.response === 'string'
               ? p.functionResponse.response
               : JSON.stringify(p.functionResponse.response || {}),
           })
         }
       }
-      messages.push({ role, parts })
+      if (parts.length) messages.push({ role, parts })
     }
     const tools = []
     for (const group of Array.isArray(b.tools) ? b.tools : []) {
@@ -190,19 +228,19 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
   const messages = []
   for (const msg of Array.isArray(b.messages) ? b.messages : []) {
     if (msg.role === 'system' || msg.role === 'developer') {
-      const txt = typeof msg.content === 'string'
-        ? msg.content
-        : (Array.isArray(msg.content) ? msg.content.filter(c => c.type === 'text').map(c => c.text || '').join('') : '')
+      const txt = extractTextFromAnthropicContent(msg.content)
       if (txt) systemParts.push(txt)
       continue
     }
     if (msg.role === 'tool') {
+      const toolUseId = String(msg.tool_call_id || '')
       messages.push({
         role: 'user',
         parts: [{
           type: 'tool_result',
-          toolUseId: String(msg.tool_call_id || ''),
-          content: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content ?? ''),
+          toolUseId,
+          name: idToName.get(toolUseId) || '',
+          content: jsonValueToString(msg.content),
         }],
       })
       continue
@@ -219,15 +257,13 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
       for (const tc of msg.tool_calls) {
         let input = {}
         try { input = JSON.parse(tc.function?.arguments || '{}') } catch {}
-        parts.push({
-          type: 'tool_use',
-          id: String(tc.id || ''),
-          name: String(tc.function?.name || ''),
-          input,
-        })
+        const id = String(tc.id || '')
+        const name = String(tc.function?.name || '')
+        if (id && name) idToName.set(id, name)
+        parts.push({ type: 'tool_use', id, name, input })
       }
     }
-    messages.push({ role: msg.role === 'assistant' ? 'assistant' : 'user', parts })
+    if (parts.length) messages.push({ role: msg.role === 'assistant' ? 'assistant' : 'user', parts })
   }
   const tools = (Array.isArray(b.tools) ? b.tools : []).map(t => ({
     name: String(t.function?.name || t.name || ''),
@@ -257,7 +293,13 @@ export function encodeIrToRequest(targetProtocol, ir) {
         else if (p.type === 'tool_use') blocks.push({ type: 'tool_use', id: p.id, name: p.name, input: p.input || {} })
         else if (p.type === 'tool_result') blocks.push({ type: 'tool_result', tool_use_id: p.toolUseId, content: p.content })
       }
-      if (blocks.length) messages.push({ role: msg.role, content: blocks })
+      if (!blocks.length) continue
+      // Anthropic 严格要求角色交替，合并连续同角色消息（如多路 tool_result）
+      if (messages.length && messages[messages.length - 1].role === msg.role) {
+        messages[messages.length - 1].content.push(...blocks)
+      } else {
+        messages.push({ role: msg.role, content: blocks })
+      }
     }
     const out = {
       model: ir.model,
@@ -315,6 +357,12 @@ export function encodeIrToRequest(targetProtocol, ir) {
   }
 
   if (targetProtocol === 'google-generative-ai') {
+    const idToName = new Map()
+    for (const msg of ir.messages) {
+      for (const p of msg.parts) {
+        if (p.type === 'tool_use' && p.id && p.name) idToName.set(p.id, p.name)
+      }
+    }
     const contents = []
     for (const msg of ir.messages) {
       const parts = []
@@ -322,7 +370,8 @@ export function encodeIrToRequest(targetProtocol, ir) {
         if (p.type === 'text') parts.push({ text: p.text })
         else if (p.type === 'tool_use') parts.push({ functionCall: { name: p.name, args: p.input || {} } })
         else if (p.type === 'tool_result') {
-          parts.push({ functionResponse: { name: p.name || p.toolUseId, response: { content: p.content } } })
+          const fname = p.name || idToName.get(p.toolUseId) || p.toolUseId
+          parts.push({ functionResponse: { name: fname, response: { content: p.content } } })
         }
       }
       if (parts.length) contents.push({ role: msg.role === 'assistant' ? 'model' : 'user', parts })
@@ -413,18 +462,25 @@ export function decodeResponseToIr(protocol, body) {
       usage: {
         inputTokens: Number(b.usage?.input_tokens || 0),
         outputTokens: Number(b.usage?.output_tokens || 0),
+        cacheReadTokens: Number(b.usage?.cache_read_input_tokens || 0),
+        cacheWriteTokens: Number(b.usage?.cache_creation_input_tokens || 0),
       },
     }
   }
 
   if (protocol === 'openai-responses') {
     const text = []
+    const reasoning = []
     const toolCalls = []
     if (typeof b.output_text === 'string' && b.output_text) text.push(b.output_text)
     for (const item of Array.isArray(b.output) ? b.output : []) {
       if (item?.type === 'message' && Array.isArray(item.content)) {
         for (const c of item.content) {
           if (c?.type === 'output_text' || c?.type === 'text') text.push(c.text || '')
+        }
+      } else if (item?.type === 'reasoning' && Array.isArray(item.summary)) {
+        for (const s of item.summary) {
+          if (typeof s?.text === 'string') reasoning.push(s.text)
         }
       } else if (item?.type === 'function_call') {
         toolCalls.push({
@@ -434,16 +490,20 @@ export function decodeResponseToIr(protocol, body) {
         })
       }
     }
+    const rawIn = Number(b.usage?.input_tokens || 0)
+    const cached = Math.max(0, Number(b.usage?.input_tokens_details?.cached_tokens ?? b.usage?.prompt_tokens_details?.cached_tokens ?? 0))
     return {
       id: String(b.id || `resp_${crypto.randomBytes(6).toString('hex')}`),
       model: String(b.model || ''),
       text: text.join(''),
-      reasoning: '',
+      reasoning: reasoning.join(''),
       toolCalls,
       stopReason: toolCalls.length ? 'tool_use' : 'end_turn',
       usage: {
-        inputTokens: Number(b.usage?.input_tokens || 0),
+        inputTokens: Math.max(0, rawIn - cached),
         outputTokens: Number(b.usage?.output_tokens || 0),
+        cacheReadTokens: cached,
+        cacheWriteTokens: 0,
       },
     }
   }
@@ -452,9 +512,11 @@ export function decodeResponseToIr(protocol, body) {
     const cand = b.candidates?.[0] || {}
     const parts = cand.content?.parts || []
     const text = []
+    const reasoning = []
     const toolCalls = []
     for (const p of parts) {
-      if (typeof p.text === 'string') text.push(p.text)
+      if (p.thought === true && typeof p.text === 'string') reasoning.push(p.text)
+      else if (typeof p.text === 'string') text.push(p.text)
       else if (p.functionCall) {
         toolCalls.push({
           id: `call_${crypto.randomBytes(4).toString('hex')}`,
@@ -463,16 +525,20 @@ export function decodeResponseToIr(protocol, body) {
         })
       }
     }
+    const rawIn = Number(b.usageMetadata?.promptTokenCount || 0)
+    const cached = Math.max(0, Number(b.usageMetadata?.cachedContentTokenCount || 0))
     return {
       id: `gem_${crypto.randomBytes(6).toString('hex')}`,
       model: String(b.modelVersion || ''),
       text: text.join(''),
-      reasoning: '',
+      reasoning: reasoning.join(''),
       toolCalls,
       stopReason: toolCalls.length ? 'tool_use' : (cand.finishReason === 'MAX_TOKENS' ? 'max_tokens' : 'end_turn'),
       usage: {
-        inputTokens: Number(b.usageMetadata?.promptTokenCount || 0),
+        inputTokens: Math.max(0, rawIn - cached),
         outputTokens: Number(b.usageMetadata?.candidatesTokenCount || 0),
+        cacheReadTokens: cached,
+        cacheWriteTokens: 0,
       },
     }
   }
@@ -488,16 +554,22 @@ export function decodeResponseToIr(protocol, body) {
   const reason = choice.finish_reason === 'tool_calls'
     ? 'tool_use'
     : (choice.finish_reason === 'length' ? 'max_tokens' : 'end_turn')
+  const rawIn = Number(b.usage?.prompt_tokens || 0)
+  const cached = Math.max(0, Number(b.usage?.prompt_tokens_details?.cached_tokens ?? b.usage?.input_tokens_details?.cached_tokens ?? 0))
   return {
     id: String(b.id || `chatcmpl_${crypto.randomBytes(6).toString('hex')}`),
     model: String(b.model || ''),
     text: typeof msg.content === 'string' ? msg.content : '',
-    reasoning: typeof msg.reasoning_content === 'string' ? msg.reasoning_content : '',
+    reasoning: typeof msg.reasoning_content === 'string'
+      ? msg.reasoning_content
+      : (typeof msg.reasoning === 'string' ? msg.reasoning : ''),
     toolCalls,
     stopReason: reason,
     usage: {
-      inputTokens: Number(b.usage?.prompt_tokens || 0),
+      inputTokens: Math.max(0, rawIn - cached),
       outputTokens: Number(b.usage?.completion_tokens || 0),
+      cacheReadTokens: cached,
+      cacheWriteTokens: 0,
     },
   }
 }
@@ -515,6 +587,12 @@ export function encodeIrToResponse(clientProtocol, ir) {
       content.push({ type: 'tool_use', id: tc.id, name: tc.name, input })
     }
     if (!content.length) content.push({ type: 'text', text: '' })
+    const usage = {
+      input_tokens: ir.usage.inputTokens,
+      output_tokens: ir.usage.outputTokens,
+    }
+    if (ir.usage.cacheReadTokens > 0) usage.cache_read_input_tokens = ir.usage.cacheReadTokens
+    if (ir.usage.cacheWriteTokens > 0) usage.cache_creation_input_tokens = ir.usage.cacheWriteTokens
     return {
       id: ir.id,
       type: 'message',
@@ -523,10 +601,7 @@ export function encodeIrToResponse(clientProtocol, ir) {
       content,
       stop_reason: ir.stopReason,
       stop_sequence: null,
-      usage: {
-        input_tokens: ir.usage.inputTokens,
-        output_tokens: ir.usage.outputTokens,
-      },
+      usage,
     }
   }
 
@@ -543,11 +618,20 @@ export function encodeIrToResponse(clientProtocol, ir) {
     for (const tc of ir.toolCalls) {
       output.push({
         type: 'function_call',
+        id: tc.id,
         call_id: tc.id,
         name: tc.name,
         arguments: tc.arguments,
       })
     }
+    const cacheRead = ir.usage.cacheReadTokens || 0
+    const totalIn = ir.usage.inputTokens + cacheRead
+    const usage = {
+      input_tokens: totalIn,
+      output_tokens: ir.usage.outputTokens,
+      total_tokens: totalIn + ir.usage.outputTokens,
+    }
+    if (cacheRead > 0) usage.input_tokens_details = { cached_tokens: cacheRead }
     return {
       id: ir.id,
       object: 'response',
@@ -555,11 +639,7 @@ export function encodeIrToResponse(clientProtocol, ir) {
       model: ir.model,
       output_text: ir.text,
       output,
-      usage: {
-        input_tokens: ir.usage.inputTokens,
-        output_tokens: ir.usage.outputTokens,
-        total_tokens: ir.usage.inputTokens + ir.usage.outputTokens,
-      },
+      usage,
     }
   }
 
@@ -571,17 +651,21 @@ export function encodeIrToResponse(clientProtocol, ir) {
       try { args = JSON.parse(tc.arguments || '{}') } catch {}
       parts.push({ functionCall: { name: tc.name, args } })
     }
+    const cacheRead = ir.usage.cacheReadTokens || 0
+    const totalIn = ir.usage.inputTokens + cacheRead
+    const usageMetadata = {
+      promptTokenCount: totalIn,
+      candidatesTokenCount: ir.usage.outputTokens,
+      totalTokenCount: totalIn + ir.usage.outputTokens,
+    }
+    if (cacheRead > 0) usageMetadata.cachedContentTokenCount = cacheRead
     return {
       candidates: [{
         index: 0,
         content: { role: 'model', parts },
         finishReason: ir.stopReason === 'max_tokens' ? 'MAX_TOKENS' : 'STOP',
       }],
-      usageMetadata: {
-        promptTokenCount: ir.usage.inputTokens,
-        candidatesTokenCount: ir.usage.outputTokens,
-        totalTokenCount: ir.usage.inputTokens + ir.usage.outputTokens,
-      },
+      usageMetadata,
     }
   }
 
@@ -595,6 +679,14 @@ export function encodeIrToResponse(clientProtocol, ir) {
       function: { name: tc.name, arguments: tc.arguments },
     }))
   }
+  const cacheRead = ir.usage.cacheReadTokens || 0
+  const totalIn = ir.usage.inputTokens + cacheRead
+  const usage = {
+    prompt_tokens: totalIn,
+    completion_tokens: ir.usage.outputTokens,
+    total_tokens: totalIn + ir.usage.outputTokens,
+  }
+  if (cacheRead > 0) usage.prompt_tokens_details = { cached_tokens: cacheRead }
   return {
     id: ir.id,
     object: 'chat.completion',
@@ -605,19 +697,18 @@ export function encodeIrToResponse(clientProtocol, ir) {
       message,
       finish_reason: ir.stopReason === 'tool_use' ? 'tool_calls' : (ir.stopReason === 'max_tokens' ? 'length' : 'stop'),
     }],
-    usage: {
-      prompt_tokens: ir.usage.inputTokens,
-      completion_tokens: ir.usage.outputTokens,
-      total_tokens: ir.usage.inputTokens + ir.usage.outputTokens,
-    },
+    usage,
   }
 }
 
-// === 5. 跨协议 SSE 流翻译器（将 Canonical Response 投影为下游标准 SSE 帧，或实时转译流事件） ===
+// === 5. 跨协议 SSE 流翻译器（静态投影 + 12 组全矩阵实时流转译） ===
 
 export function encodeIrToSseFrames(clientProtocol, ir) {
   if (clientProtocol === 'anthropic-messages') {
     const frames = []
+    const startUsage = { input_tokens: ir.usage.inputTokens, output_tokens: 0 }
+    if (ir.usage.cacheReadTokens > 0) startUsage.cache_read_input_tokens = ir.usage.cacheReadTokens
+    if (ir.usage.cacheWriteTokens > 0) startUsage.cache_creation_input_tokens = ir.usage.cacheWriteTokens
     frames.push(`event: message_start\ndata: ${JSON.stringify({
       type: 'message_start',
       message: {
@@ -628,7 +719,7 @@ export function encodeIrToSseFrames(clientProtocol, ir) {
         content: [],
         stop_reason: null,
         stop_sequence: null,
-        usage: { input_tokens: ir.usage.inputTokens, output_tokens: 0 },
+        usage: startUsage,
       },
     })}\n\n`)
     let blockIdx = 0
@@ -664,8 +755,52 @@ export function encodeIrToSseFrames(clientProtocol, ir) {
   if (clientProtocol === 'openai-responses') {
     const respObj = encodeIrToResponse('openai-responses', ir)
     const frames = []
+    frames.push(`event: response.created\ndata: ${JSON.stringify({
+      type: 'response.created',
+      response: { id: ir.id, object: 'response', status: 'in_progress', model: ir.model, output: [] },
+    })}\n\n`)
+    let outIdx = 0
     if (ir.text) {
-      frames.push(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: ir.text })}\n\n`)
+      const msgItemId = `msg_${crypto.randomBytes(6).toString('hex')}`
+      frames.push(`event: response.output_item.added\ndata: ${JSON.stringify({
+        type: 'response.output_item.added',
+        output_index: outIdx,
+        item: { id: msgItemId, type: 'message', status: 'in_progress', role: 'assistant', content: [] },
+      })}\n\n`)
+      frames.push(`event: response.output_text.delta\ndata: ${JSON.stringify({
+        type: 'response.output_text.delta', item_id: msgItemId, output_index: outIdx, content_index: 0, delta: ir.text,
+      })}\n\n`)
+      frames.push(`event: response.output_text.done\ndata: ${JSON.stringify({
+        type: 'response.output_text.done', item_id: msgItemId, output_index: outIdx, content_index: 0, text: ir.text,
+      })}\n\n`)
+      frames.push(`event: response.output_item.done\ndata: ${JSON.stringify({
+        type: 'response.output_item.done',
+        output_index: outIdx,
+        item: { id: msgItemId, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: ir.text }] },
+      })}\n\n`)
+      outIdx++
+    }
+    for (const tc of ir.toolCalls) {
+      const fcItemId = tc.id || `fc_${crypto.randomBytes(6).toString('hex')}`
+      frames.push(`event: response.output_item.added\ndata: ${JSON.stringify({
+        type: 'response.output_item.added',
+        output_index: outIdx,
+        item: { id: fcItemId, type: 'function_call', status: 'in_progress', call_id: tc.id, name: tc.name, arguments: '' },
+      })}\n\n`)
+      if (tc.arguments) {
+        frames.push(`event: response.function_call_arguments.delta\ndata: ${JSON.stringify({
+          type: 'response.function_call_arguments.delta', item_id: fcItemId, output_index: outIdx, delta: tc.arguments,
+        })}\n\n`)
+      }
+      frames.push(`event: response.function_call_arguments.done\ndata: ${JSON.stringify({
+        type: 'response.function_call_arguments.done', item_id: fcItemId, output_index: outIdx, arguments: tc.arguments,
+      })}\n\n`)
+      frames.push(`event: response.output_item.done\ndata: ${JSON.stringify({
+        type: 'response.output_item.done',
+        output_index: outIdx,
+        item: { id: fcItemId, type: 'function_call', status: 'completed', call_id: tc.id, name: tc.name, arguments: tc.arguments },
+      })}\n\n`)
+      outIdx++
     }
     frames.push(`event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: respObj })}\n\n`)
     return frames
@@ -689,16 +824,26 @@ export function encodeIrToSseFrames(clientProtocol, ir) {
     }))
   }
   const finishReason = ir.stopReason === 'tool_use' ? 'tool_calls' : (ir.stopReason === 'max_tokens' ? 'length' : 'stop')
+  const cacheRead = ir.usage.cacheReadTokens || 0
+  const totalIn = ir.usage.inputTokens + cacheRead
+  const usage = { prompt_tokens: totalIn, completion_tokens: ir.usage.outputTokens, total_tokens: totalIn + ir.usage.outputTokens }
+  if (cacheRead > 0) usage.prompt_tokens_details = { cached_tokens: cacheRead }
   return [
     `data: ${JSON.stringify({ id: ir.id, object: 'chat.completion.chunk', created, model: ir.model, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`,
-    `data: ${JSON.stringify({ id: ir.id, object: 'chat.completion.chunk', created, model: ir.model, choices: [{ index: 0, delta: {}, finish_reason: finishReason }], usage: { prompt_tokens: ir.usage.inputTokens, completion_tokens: ir.usage.outputTokens, total_tokens: ir.usage.inputTokens + ir.usage.outputTokens } })}\n\n`,
+    `data: ${JSON.stringify({ id: ir.id, object: 'chat.completion.chunk', created, model: ir.model, choices: [{ index: 0, delta: {}, finish_reason: finishReason }], usage })}\n\n`,
     'data: [DONE]\n\n',
   ]
 }
 
-/** 从 SSE 原始分片文本中被动嗅探 usage 字段（用于同协议直通零开销记账） */
-export function sniffUsageFromSseChunk(protocol, chunkText, acc = { inputTokens: 0, outputTokens: 0 }) {
-  for (const line of chunkText.split(/\r?\n/)) {
+/** 从 SSE 原始分片文本中被动嗅探 usage 字段（含 Prompt Cache Token） */
+export function sniffUsageFromSseChunk(
+  protocol,
+  chunkText,
+  acc = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+) {
+  if (acc.cacheReadTokens === undefined) acc.cacheReadTokens = 0
+  if (acc.cacheWriteTokens === undefined) acc.cacheWriteTokens = 0
+  for (const line of String(chunkText || '').split(/\r?\n/)) {
     const trimmed = line.trim()
     if (!trimmed.startsWith('data:')) continue
     const payload = trimmed.slice(5).trim()
@@ -706,16 +851,29 @@ export function sniffUsageFromSseChunk(protocol, chunkText, acc = { inputTokens:
     try {
       const obj = JSON.parse(payload)
       if (protocol === 'anthropic-messages') {
-        if (obj.message?.usage?.input_tokens) acc.inputTokens = Math.max(acc.inputTokens, obj.message.usage.input_tokens)
-        if (obj.usage?.output_tokens) acc.outputTokens = Math.max(acc.outputTokens, obj.usage.output_tokens)
+        const u = obj.message?.usage || obj.usage
+        if (u) {
+          if (u.input_tokens) acc.inputTokens = Math.max(acc.inputTokens, u.input_tokens)
+          if (u.output_tokens) acc.outputTokens = Math.max(acc.outputTokens, u.output_tokens)
+          if (u.cache_read_input_tokens) acc.cacheReadTokens = Math.max(acc.cacheReadTokens, u.cache_read_input_tokens)
+          if (u.cache_creation_input_tokens) acc.cacheWriteTokens = Math.max(acc.cacheWriteTokens, u.cache_creation_input_tokens)
+        }
       } else if (protocol === 'google-generative-ai') {
-        if (obj.usageMetadata?.promptTokenCount) acc.inputTokens = Math.max(acc.inputTokens, obj.usageMetadata.promptTokenCount)
-        if (obj.usageMetadata?.candidatesTokenCount) acc.outputTokens = Math.max(acc.outputTokens, obj.usageMetadata.candidatesTokenCount)
+        const um = obj.usageMetadata
+        if (um) {
+          if (um.cachedContentTokenCount) acc.cacheReadTokens = Math.max(acc.cacheReadTokens, um.cachedContentTokenCount)
+          if (um.promptTokenCount != null) acc.inputTokens = Math.max(0, Number(um.promptTokenCount) - acc.cacheReadTokens)
+          if (um.candidatesTokenCount) acc.outputTokens = Math.max(acc.outputTokens, um.candidatesTokenCount)
+        }
       } else {
         const u = obj.usage || obj.response?.usage
         if (u) {
-          if (u.prompt_tokens || u.input_tokens) acc.inputTokens = Math.max(acc.inputTokens, u.prompt_tokens || u.input_tokens)
-          if (u.completion_tokens || u.output_tokens) acc.outputTokens = Math.max(acc.outputTokens, u.completion_tokens || u.output_tokens)
+          const cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens ?? 0)
+          if (cached > 0) acc.cacheReadTokens = Math.max(acc.cacheReadTokens, cached)
+          const rawIn = u.prompt_tokens ?? u.input_tokens
+          if (rawIn != null) acc.inputTokens = Math.max(0, Number(rawIn) - acc.cacheReadTokens)
+          const rawOut = u.completion_tokens ?? u.output_tokens
+          if (rawOut) acc.outputTokens = Math.max(acc.outputTokens, rawOut)
         }
       }
     } catch {}
@@ -723,117 +881,487 @@ export function sniffUsageFromSseChunk(protocol, chunkText, acc = { inputTokens:
   return acc
 }
 
-/** 将实时上游 OpenAI Chat SSE 帧逐帧翻译为 Anthropic SSE 帧（用于 Claude Code 跨协议低延迟流式输出） */
-export class OpenAiToAnthropicSseTranslator {
-  constructor(model) {
+/** 跨 TCP 分片的行缓冲 SSE Usage 嗅探器 */
+export class SseUsageSniffer {
+  constructor(protocol) {
+    this.protocol = protocol
+    this.decoder = new TextDecoder()
+    this.lineBuf = ''
+    this.usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+  }
+
+  pushBytes(uint8Chunk) {
+    const text = this.decoder.decode(uint8Chunk, { stream: true })
+    if (text) this.pushText(text)
+  }
+
+  pushText(text) {
+    this.lineBuf += text
+    const lines = this.lineBuf.split(/\r?\n/)
+    this.lineBuf = lines.pop() || ''
+    for (const line of lines) {
+      sniffUsageFromSseChunk(this.protocol, line, this.usage)
+    }
+  }
+
+  finish() {
+    const tail = this.decoder.decode()
+    if (tail) this.lineBuf += tail
+    if (this.lineBuf.trim()) {
+      sniffUsageFromSseChunk(this.protocol, this.lineBuf, this.usage)
+      this.lineBuf = ''
+    }
+    return this.usage
+  }
+}
+
+/** 统一 12 组跨协议实时 SSE 流翻译器 */
+export class CrossProtocolSseTranslator {
+  constructor(upstreamProto, inboundProto, model = '') {
+    this.upstreamProto = upstreamProto
+    this.inboundProto = inboundProto
     this.model = model
-    this.started = false
-    this.textBlockOpen = false
-    this.textBlockIndex = -1
-    this.nextBlockIndex = 0
-    this.toolBlocks = new Map() // openai tool index -> { blockIndex, id, name }
-    this.stopReason = 'end_turn'
-    this.usage = { inputTokens: 0, outputTokens: 0 }
-    this.buffer = ''
     this.msgId = `msg_${crypto.randomBytes(6).toString('hex')}`
+    this.created = Math.floor(Date.now() / 1000)
+    this.decoder = new TextDecoder()
+    this.lineBuf = ''
+    this.currentEvent = ''
+    this.started = false
+    this.finished = false
+    this.stopReason = 'end_turn'
+    this.usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+
+    this.upToolMap = new Map()
+    this.nextUpSlot = 0
+    this.sawToolCall = false
+
+    this.nextBlockIndex = 0
+    this.activeBlock = null
+    this.downToolBlocks = new Map()
+    this.accumulatedText = ''
+    this.oaiRoleSent = false
+    this.respTextItemId = `msg_${crypto.randomBytes(6).toString('hex')}`
+    this.respTextIdx = null
+    this.respToolItems = new Map()
+  }
+
+  pushBytes(uint8Chunk) {
+    const text = this.decoder.decode(uint8Chunk, { stream: true })
+    return text ? this.push(text) : []
   }
 
   push(chunkText) {
-    this.buffer += chunkText
-    const lines = this.buffer.split(/\r?\n/)
-    this.buffer = lines.pop() || ''
+    this.lineBuf += chunkText
+    const lines = this.lineBuf.split(/\r?\n/)
+    this.lineBuf = lines.pop() || ''
     const out = []
     for (const raw of lines) {
-      const line = raw.trim()
-      if (!line.startsWith('data:')) continue
-      const data = line.slice(5).trim()
-      if (!data || data === '[DONE]') continue
-      let obj
-      try { obj = JSON.parse(data) } catch { continue }
-      if (obj.usage) {
-        if (obj.usage.prompt_tokens) this.usage.inputTokens = obj.usage.prompt_tokens
-        if (obj.usage.completion_tokens) this.usage.outputTokens = obj.usage.completion_tokens
-      }
-      if (!this.started) {
-        this.started = true
-        out.push(`event: message_start\ndata: ${JSON.stringify({
-          type: 'message_start',
-          message: {
-            id: this.msgId,
-            type: 'message',
-            role: 'assistant',
-            model: this.model || obj.model || '',
-            content: [],
-            stop_reason: null,
-            stop_sequence: null,
-            usage: { input_tokens: this.usage.inputTokens, output_tokens: 0 },
-          },
-        })}\n\n`)
-      }
-      const choice = obj.choices?.[0]
-      if (!choice) continue
-      const delta = choice.delta || {}
-      if (typeof delta.content === 'string' && delta.content) {
-        if (!this.textBlockOpen) {
-          this.textBlockOpen = true
-          this.textBlockIndex = this.nextBlockIndex++
-          out.push(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: this.textBlockIndex, content_block: { type: 'text', text: '' } })}\n\n`)
-        }
-        out.push(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: this.textBlockIndex, delta: { type: 'text_delta', text: delta.content } })}\n\n`)
-      }
-      if (Array.isArray(delta.tool_calls)) {
-        if (this.textBlockOpen) {
-          out.push(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: this.textBlockIndex })}\n\n`)
-          this.textBlockOpen = false
-        }
-        for (const tc of delta.tool_calls) {
-          const idx = Number.isInteger(tc.index) ? tc.index : 0
-          let slot = this.toolBlocks.get(idx)
-          if (!slot) {
-            slot = {
-              blockIndex: this.nextBlockIndex++,
-              id: tc.id || `toolu_${crypto.randomBytes(4).toString('hex')}`,
-              name: tc.function?.name || '',
-            }
-            this.toolBlocks.set(idx, slot)
-            out.push(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: slot.blockIndex, content_block: { type: 'tool_use', id: slot.id, name: slot.name, input: {} } })}\n\n`)
-          }
-          if (tc.function?.arguments) {
-            out.push(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: slot.blockIndex, delta: { type: 'input_json_delta', partial_json: tc.function.arguments } })}\n\n`)
-          }
-        }
-      }
-      if (choice.finish_reason) {
-        this.stopReason = choice.finish_reason === 'tool_calls'
-          ? 'tool_use'
-          : (choice.finish_reason === 'length' ? 'max_tokens' : 'end_turn')
-      }
+      this._processLine(raw, out)
     }
     return out
   }
 
   finish() {
     const out = []
-    if (!this.started) {
-      this.started = true
+    const tail = this.decoder.decode()
+    if (tail) this.lineBuf += tail
+    if (this.lineBuf.trim()) {
+      const rem = this.lineBuf
+      this.lineBuf = ''
+      this._processLine(rem, out)
+    }
+    if (this.finished) return out
+    this.finished = true
+    this._emitFinish(out)
+    return out
+  }
+
+  _processLine(rawLine, out) {
+    const line = rawLine.trim()
+    if (!line) {
+      this.currentEvent = ''
+      return
+    }
+    if (line.startsWith('event:')) {
+      this.currentEvent = line.slice(6).trim()
+      return
+    }
+    if (!line.startsWith('data:')) return
+    const data = line.slice(5).trim()
+    if (!data || data === '[DONE]') return
+    sniffUsageFromSseChunk(this.upstreamProto, line, this.usage)
+    let obj
+    try { obj = JSON.parse(data) } catch { return }
+    const events = this._decodeUpstreamEvent(obj)
+    for (const ev of events) this._encodeDownstreamEvent(ev, out)
+  }
+
+  _allocUpSlot(key) {
+    if (this.upToolMap.has(key)) return this.upToolMap.get(key)
+    const slot = this.nextUpSlot++
+    this.upToolMap.set(key, slot)
+    return slot
+  }
+
+  _decodeUpstreamEvent(obj) {
+    const events = []
+    if (this.upstreamProto === 'anthropic-messages') {
+      const etype = obj.type || this.currentEvent
+      if (etype === 'message_start') {
+        events.push({ type: 'start', model: obj.message?.model || '' })
+      } else if (etype === 'content_block_start') {
+        const idx = obj.index ?? 0
+        if (obj.content_block?.type === 'tool_use') {
+          this.sawToolCall = true
+          const slot = this._allocUpSlot(`anth_${idx}`)
+          events.push({
+            type: 'tool_start',
+            slot,
+            id: obj.content_block.id || `call_${crypto.randomBytes(4).toString('hex')}`,
+            name: obj.content_block.name || '',
+          })
+        }
+      } else if (etype === 'content_block_delta') {
+        const idx = obj.index ?? 0
+        const d = obj.delta || {}
+        if (d.type === 'thinking_delta' && d.thinking) events.push({ type: 'thinking', text: d.thinking })
+        else if (d.type === 'text_delta' && d.text) events.push({ type: 'text', text: d.text })
+        else if (d.type === 'input_json_delta' && d.partial_json) {
+          events.push({ type: 'tool_args', slot: this._allocUpSlot(`anth_${idx}`), delta: d.partial_json })
+        }
+      } else if (etype === 'message_delta' && obj.delta?.stop_reason) {
+        const sr = obj.delta.stop_reason
+        events.push({ type: 'finish', stopReason: sr === 'tool_use' ? 'tool_use' : (sr === 'max_tokens' ? 'max_tokens' : 'end_turn') })
+      }
+      return events
+    }
+
+    if (this.upstreamProto === 'openai-responses') {
+      const etype = obj.type || this.currentEvent
+      if (etype === 'response.created' || etype === 'response.in_progress') {
+        events.push({ type: 'start', model: obj.response?.model || '' })
+      } else if ((etype === 'response.reasoning_summary_text.delta' || etype === 'response.reasoning_text.delta') && obj.delta) {
+        events.push({ type: 'thinking', text: obj.delta })
+      } else if (etype === 'response.output_text.delta' && obj.delta) {
+        events.push({ type: 'text', text: obj.delta })
+      } else if (etype === 'response.output_item.added' && obj.item?.type === 'function_call') {
+        this.sawToolCall = true
+        const key = obj.item.id ? `resp_${obj.item.id}` : `resp_idx_${obj.output_index ?? 0}`
+        const slot = this._allocUpSlot(key)
+        events.push({
+          type: 'tool_start',
+          slot,
+          id: obj.item.call_id || obj.item.id || `call_${crypto.randomBytes(4).toString('hex')}`,
+          name: obj.item.name || '',
+        })
+      } else if (etype === 'response.function_call_arguments.delta' && obj.delta) {
+        const key = obj.item_id ? `resp_${obj.item_id}` : `resp_idx_${obj.output_index ?? 0}`
+        events.push({ type: 'tool_args', slot: this._allocUpSlot(key), delta: obj.delta })
+      } else if (etype === 'response.completed') {
+        const reason = this.sawToolCall
+          ? 'tool_use'
+          : (obj.response?.incomplete_details?.reason === 'max_output_tokens' ? 'max_tokens' : 'end_turn')
+        events.push({ type: 'finish', stopReason: reason })
+      }
+      return events
+    }
+
+    if (this.upstreamProto === 'google-generative-ai') {
+      if (!this.started) events.push({ type: 'start', model: obj.modelVersion || '' })
+      const parts = obj.candidates?.[0]?.content?.parts || []
+      for (const p of parts) {
+        if (p.thought === true && p.text) events.push({ type: 'thinking', text: p.text })
+        else if (p.text) events.push({ type: 'text', text: p.text })
+        else if (p.functionCall) {
+          this.sawToolCall = true
+          const slot = this._allocUpSlot(`gem_fc_${this.nextUpSlot}`)
+          events.push({
+            type: 'tool_start',
+            slot,
+            id: `call_${crypto.randomBytes(4).toString('hex')}`,
+            name: p.functionCall.name || '',
+          })
+          events.push({ type: 'tool_args', slot, delta: JSON.stringify(p.functionCall.args || {}) })
+        }
+      }
+      const fr = obj.candidates?.[0]?.finishReason
+      if (fr) {
+        events.push({ type: 'finish', stopReason: this.sawToolCall ? 'tool_use' : (fr === 'MAX_TOKENS' ? 'max_tokens' : 'end_turn') })
+      }
+      return events
+    }
+
+    // openai-completions
+    if (!this.started) events.push({ type: 'start', model: obj.model || '' })
+    const choice = obj.choices?.[0]
+    if (!choice) return events
+    const delta = choice.delta || {}
+    const rc = delta.reasoning_content || delta.reasoning
+    if (typeof rc === 'string' && rc) events.push({ type: 'thinking', text: rc })
+    if (typeof delta.content === 'string' && delta.content) events.push({ type: 'text', text: delta.content })
+    if (Array.isArray(delta.tool_calls)) {
+      this.sawToolCall = true
+      for (const tc of delta.tool_calls) {
+        const tcIdx = Number.isInteger(tc.index) ? tc.index : 0
+        const key = `oai_${tcIdx}`
+        const isNew = !this.upToolMap.has(key)
+        const slot = this._allocUpSlot(key)
+        if (isNew) {
+          events.push({
+            type: 'tool_start',
+            slot,
+            id: tc.id || `toolu_${crypto.randomBytes(4).toString('hex')}`,
+            name: tc.function?.name || '',
+          })
+        }
+        if (tc.function?.arguments) {
+          events.push({ type: 'tool_args', slot, delta: tc.function.arguments })
+        }
+      }
+    }
+    if (choice.finish_reason) {
+      events.push({
+        type: 'finish',
+        stopReason: choice.finish_reason === 'tool_calls' ? 'tool_use' : (choice.finish_reason === 'length' ? 'max_tokens' : 'end_turn'),
+      })
+    }
+    return events
+  }
+
+  _ensureStarted(hintModel, out) {
+    if (this.started) return
+    this.started = true
+    if (!this.model && hintModel) this.model = hintModel
+    if (this.inboundProto === 'anthropic-messages') {
+      const u = { input_tokens: this.usage.inputTokens, output_tokens: 0 }
+      if (this.usage.cacheReadTokens > 0) u.cache_read_input_tokens = this.usage.cacheReadTokens
+      if (this.usage.cacheWriteTokens > 0) u.cache_creation_input_tokens = this.usage.cacheWriteTokens
       out.push(`event: message_start\ndata: ${JSON.stringify({
         type: 'message_start',
-        message: { id: this.msgId, type: 'message', role: 'assistant', model: this.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: this.usage.inputTokens, output_tokens: 0 } },
+        message: {
+          id: this.msgId, type: 'message', role: 'assistant', model: this.model,
+          content: [], stop_reason: null, stop_sequence: null, usage: u,
+        },
+      })}\n\n`)
+    } else if (this.inboundProto === 'openai-responses') {
+      out.push(`event: response.created\ndata: ${JSON.stringify({
+        type: 'response.created',
+        response: { id: this.msgId, object: 'response', status: 'in_progress', model: this.model, output: [] },
       })}\n\n`)
     }
-    if (this.textBlockOpen) {
-      out.push(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: this.textBlockIndex })}\n\n`)
-      this.textBlockOpen = false
+  }
+
+  _closeActiveAnthropicBlock(out) {
+    if (this.activeBlock) {
+      out.push(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: this.activeBlock.index })}\n\n`)
+      this.activeBlock = null
     }
-    for (const slot of this.toolBlocks.values()) {
-      out.push(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: slot.blockIndex })}\n\n`)
+  }
+
+  _encodeDownstreamEvent(ev, out) {
+    if (ev.type === 'start') {
+      this._ensureStarted(ev.model, out)
+      return
     }
-    out.push(`event: message_delta\ndata: ${JSON.stringify({
-      type: 'message_delta',
-      delta: { stop_reason: this.stopReason, stop_sequence: null },
-      usage: { output_tokens: this.usage.outputTokens },
+    if (ev.type === 'thinking') {
+      this._ensureStarted('', out)
+      if (this.inboundProto === 'anthropic-messages') {
+        if (!this.activeBlock || this.activeBlock.kind !== 'thinking') {
+          this._closeActiveAnthropicBlock(out)
+          this.activeBlock = { kind: 'thinking', index: this.nextBlockIndex++ }
+          out.push(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: this.activeBlock.index, content_block: { type: 'thinking', thinking: '' } })}\n\n`)
+        }
+        out.push(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: this.activeBlock.index, delta: { type: 'thinking_delta', thinking: ev.text } })}\n\n`)
+      } else if (this.inboundProto === 'openai-completions') {
+        const delta = { reasoning_content: ev.text }
+        if (!this.oaiRoleSent) { delta.role = 'assistant'; this.oaiRoleSent = true }
+        out.push(`data: ${JSON.stringify({ id: this.msgId, object: 'chat.completion.chunk', created: this.created, model: this.model, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`)
+      } else if (this.inboundProto === 'openai-responses') {
+        out.push(`event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({ type: 'response.reasoning_summary_text.delta', delta: ev.text })}\n\n`)
+      } else if (this.inboundProto === 'google-generative-ai') {
+        out.push(`data: ${JSON.stringify({ candidates: [{ index: 0, content: { role: 'model', parts: [{ thought: true, text: ev.text }] } }] })}\n\n`)
+      }
+      return
+    }
+    if (ev.type === 'text') {
+      this._ensureStarted('', out)
+      this.accumulatedText += ev.text
+      if (this.inboundProto === 'anthropic-messages') {
+        if (!this.activeBlock || this.activeBlock.kind !== 'text') {
+          this._closeActiveAnthropicBlock(out)
+          this.activeBlock = { kind: 'text', index: this.nextBlockIndex++ }
+          out.push(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: this.activeBlock.index, content_block: { type: 'text', text: '' } })}\n\n`)
+        }
+        out.push(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: this.activeBlock.index, delta: { type: 'text_delta', text: ev.text } })}\n\n`)
+      } else if (this.inboundProto === 'openai-completions') {
+        const delta = { content: ev.text }
+        if (!this.oaiRoleSent) { delta.role = 'assistant'; this.oaiRoleSent = true }
+        out.push(`data: ${JSON.stringify({ id: this.msgId, object: 'chat.completion.chunk', created: this.created, model: this.model, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`)
+      } else if (this.inboundProto === 'openai-responses') {
+        if (this.respTextIdx === null) {
+          this.respTextIdx = this.nextBlockIndex++
+          out.push(`event: response.output_item.added\ndata: ${JSON.stringify({
+            type: 'response.output_item.added',
+            output_index: this.respTextIdx,
+            item: { id: this.respTextItemId, type: 'message', status: 'in_progress', role: 'assistant', content: [] },
+          })}\n\n`)
+        }
+        out.push(`event: response.output_text.delta\ndata: ${JSON.stringify({
+          type: 'response.output_text.delta', item_id: this.respTextItemId, output_index: this.respTextIdx, content_index: 0, delta: ev.text,
+        })}\n\n`)
+      } else if (this.inboundProto === 'google-generative-ai') {
+        out.push(`data: ${JSON.stringify({ candidates: [{ index: 0, content: { role: 'model', parts: [{ text: ev.text }] } }] })}\n\n`)
+      }
+      return
+    }
+    if (ev.type === 'tool_start') {
+      this._ensureStarted('', out)
+      if (this.inboundProto === 'anthropic-messages') {
+        this._closeActiveAnthropicBlock(out)
+        if (!this.downToolBlocks.has(ev.slot)) {
+          const idx = this.nextBlockIndex++
+          this.downToolBlocks.set(ev.slot, { index: idx, id: ev.id, name: ev.name, args: '' })
+          out.push(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: ev.id, name: ev.name, input: {} } })}\n\n`)
+        }
+      } else if (this.inboundProto === 'openai-completions') {
+        const delta = { tool_calls: [{ index: ev.slot, id: ev.id, type: 'function', function: { name: ev.name, arguments: '' } }] }
+        if (!this.oaiRoleSent) { delta.role = 'assistant'; this.oaiRoleSent = true }
+        out.push(`data: ${JSON.stringify({ id: this.msgId, object: 'chat.completion.chunk', created: this.created, model: this.model, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`)
+      } else if (this.inboundProto === 'openai-responses') {
+        const outIdx = this.nextBlockIndex++
+        const itemId = ev.id || `fc_${crypto.randomBytes(6).toString('hex')}`
+        this.respToolItems.set(ev.slot, { outIdx, itemId, name: ev.name, args: '' })
+        out.push(`event: response.output_item.added\ndata: ${JSON.stringify({
+          type: 'response.output_item.added',
+          output_index: outIdx,
+          item: { id: itemId, type: 'function_call', status: 'in_progress', call_id: ev.id, name: ev.name, arguments: '' },
+        })}\n\n`)
+      } else if (this.inboundProto === 'google-generative-ai') {
+        this.downToolBlocks.set(ev.slot, { index: ev.slot, id: ev.id, name: ev.name, args: '' })
+      }
+      return
+    }
+    if (ev.type === 'tool_args') {
+      this._ensureStarted('', out)
+      if (this.inboundProto === 'anthropic-messages') {
+        const blk = this.downToolBlocks.get(ev.slot)
+        if (blk) {
+          out.push(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: blk.index, delta: { type: 'input_json_delta', partial_json: ev.delta } })}\n\n`)
+        }
+      } else if (this.inboundProto === 'openai-completions') {
+        out.push(`data: ${JSON.stringify({ id: this.msgId, object: 'chat.completion.chunk', created: this.created, model: this.model, choices: [{ index: 0, delta: { tool_calls: [{ index: ev.slot, function: { arguments: ev.delta } }] }, finish_reason: null }] })}\n\n`)
+      } else if (this.inboundProto === 'openai-responses') {
+        const slot = this.respToolItems.get(ev.slot)
+        if (slot) {
+          slot.args += ev.delta
+          out.push(`event: response.function_call_arguments.delta\ndata: ${JSON.stringify({
+            type: 'response.function_call_arguments.delta', item_id: slot.itemId, output_index: slot.outIdx, delta: ev.delta,
+          })}\n\n`)
+        }
+      } else if (this.inboundProto === 'google-generative-ai') {
+        const blk = this.downToolBlocks.get(ev.slot)
+        if (blk) blk.args += ev.delta
+      }
+      return
+    }
+    if (ev.type === 'finish') {
+      this.stopReason = ev.stopReason
+    }
+  }
+
+  _emitFinish(out) {
+    this._ensureStarted('', out)
+    if (this.inboundProto === 'anthropic-messages') {
+      this._closeActiveAnthropicBlock(out)
+      for (const blk of this.downToolBlocks.values()) {
+        out.push(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: blk.index })}\n\n`)
+      }
+      const mdUsage = { input_tokens: this.usage.inputTokens, output_tokens: this.usage.outputTokens }
+      if (this.usage.cacheReadTokens > 0) mdUsage.cache_read_input_tokens = this.usage.cacheReadTokens
+      if (this.usage.cacheWriteTokens > 0) mdUsage.cache_creation_input_tokens = this.usage.cacheWriteTokens
+      out.push(`event: message_delta\ndata: ${JSON.stringify({
+        type: 'message_delta',
+        delta: { stop_reason: this.stopReason, stop_sequence: null },
+        usage: mdUsage,
+      })}\n\n`)
+      out.push(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`)
+      return
+    }
+    if (this.inboundProto === 'openai-responses') {
+      const output = []
+      if (this.respTextIdx !== null) {
+        out.push(`event: response.output_text.done\ndata: ${JSON.stringify({
+          type: 'response.output_text.done', item_id: this.respTextItemId, output_index: this.respTextIdx, content_index: 0, text: this.accumulatedText,
+        })}\n\n`)
+        const msgItem = { id: this.respTextItemId, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text: this.accumulatedText }] }
+        out.push(`event: response.output_item.done\ndata: ${JSON.stringify({
+          type: 'response.output_item.done', output_index: this.respTextIdx, item: msgItem,
+        })}\n\n`)
+        output.push(msgItem)
+      }
+      for (const slot of this.respToolItems.values()) {
+        const finalArgs = slot.args || '{}'
+        out.push(`event: response.function_call_arguments.done\ndata: ${JSON.stringify({
+          type: 'response.function_call_arguments.done', item_id: slot.itemId, output_index: slot.outIdx, arguments: finalArgs,
+        })}\n\n`)
+        const fcItem = { id: slot.itemId, type: 'function_call', status: 'completed', call_id: slot.itemId, name: slot.name, arguments: finalArgs }
+        out.push(`event: response.output_item.done\ndata: ${JSON.stringify({
+          type: 'response.output_item.done', output_index: slot.outIdx, item: fcItem,
+        })}\n\n`)
+        output.push(fcItem)
+      }
+      const cacheRead = this.usage.cacheReadTokens || 0
+      const totalIn = this.usage.inputTokens + cacheRead
+      const usage = { input_tokens: totalIn, output_tokens: this.usage.outputTokens, total_tokens: totalIn + this.usage.outputTokens }
+      if (cacheRead > 0) usage.input_tokens_details = { cached_tokens: cacheRead }
+      out.push(`event: response.completed\ndata: ${JSON.stringify({
+        type: 'response.completed',
+        response: { id: this.msgId, object: 'response', status: 'completed', model: this.model, output_text: this.accumulatedText, output, usage },
+      })}\n\n`)
+      return
+    }
+    if (this.inboundProto === 'google-generative-ai') {
+      const parts = []
+      for (const blk of this.downToolBlocks.values()) {
+        let args = {}
+        try { args = JSON.parse(blk.args || '{}') } catch {}
+        parts.push({ functionCall: { name: blk.name, args } })
+      }
+      const cacheRead = this.usage.cacheReadTokens || 0
+      const totalIn = this.usage.inputTokens + cacheRead
+      const usageMetadata = { promptTokenCount: totalIn, candidatesTokenCount: this.usage.outputTokens, totalTokenCount: totalIn + this.usage.outputTokens }
+      if (cacheRead > 0) usageMetadata.cachedContentTokenCount = cacheRead
+      out.push(`data: ${JSON.stringify({
+        candidates: [{ index: 0, content: { role: 'model', parts }, finishReason: this.stopReason === 'max_tokens' ? 'MAX_TOKENS' : 'STOP' }],
+        usageMetadata,
+      })}\n\n`)
+      return
+    }
+    const finishReason = this.stopReason === 'tool_use' ? 'tool_calls' : (this.stopReason === 'max_tokens' ? 'length' : 'stop')
+    const cacheRead = this.usage.cacheReadTokens || 0
+    const totalIn = this.usage.inputTokens + cacheRead
+    const usage = { prompt_tokens: totalIn, completion_tokens: this.usage.outputTokens, total_tokens: totalIn + this.usage.outputTokens }
+    if (cacheRead > 0) usage.prompt_tokens_details = { cached_tokens: cacheRead }
+    out.push(`data: ${JSON.stringify({
+      id: this.msgId, object: 'chat.completion.chunk', created: this.created, model: this.model,
+      choices: [{ index: 0, delta: {}, finish_reason: finishReason }], usage,
     })}\n\n`)
-    out.push(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`)
-    return out
+    out.push('data: [DONE]\n\n')
+  }
+}
+
+/** 向后兼容别名：OpenAI Chat SSE -> Anthropic Messages SSE 实时流翻译器 */
+export class OpenAiToAnthropicSseTranslator {
+  constructor(model) {
+    this._inner = new CrossProtocolSseTranslator('openai-completions', 'anthropic-messages', model)
+    this.usage = this._inner.usage
+  }
+
+  push(chunkText) {
+    return this._inner.push(chunkText)
+  }
+
+  finish() {
+    return this._inner.finish()
   }
 }
