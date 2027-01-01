@@ -26,6 +26,13 @@
       "csp": null
     }
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["clawpanel", "ccswitch"]
+      }
+    }
+  },
   "bundle": {
     "active": true,
     "targets": "all",

@@ -9,6 +9,118 @@ use commands::{
     official_provider, openclaw_gateway_official, opencode, pairing, pi, platform, portable,
     service, site_api, skills, switch, update,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{Emitter, Manager};
+
+static MAIN_PAGE_LOADED: AtomicBool = AtomicBool::new(false);
+static PENDING_DEEPLINKS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static LAST_DISPATCHED_DEEPLINK: OnceLock<Mutex<(String, u64)>> = OnceLock::new();
+
+fn pending_deeplinks_lock() -> &'static Mutex<Vec<String>> {
+    PENDING_DEEPLINKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn last_dispatched_lock() -> &'static Mutex<(String, u64)> {
+    LAST_DISPATCHED_DEEPLINK.get_or_init(|| Mutex::new((String::new(), 0)))
+}
+
+pub(crate) fn mark_main_window_not_ready() {
+    MAIN_PAGE_LOADED.store(false, Ordering::SeqCst);
+}
+
+fn now_ms_monotonic_approx() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn is_supported_deeplink_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("clawpanel://") || lower.starts_with("ccswitch://")
+}
+
+pub(crate) fn extract_deeplink_urls<'a, I>(args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut out = Vec::new();
+    for raw in args {
+        let trimmed = raw.trim();
+        if is_supported_deeplink_url(trimmed) && !out.iter().any(|u| u == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn push_pending_deeplink_urls(urls: Vec<String>) {
+    let Ok(mut guard) = pending_deeplinks_lock().lock() else {
+        return;
+    };
+    for url in urls {
+        if guard.len() >= 16 {
+            break;
+        }
+        if !guard.iter().any(|u| u == &url) {
+            guard.push(url);
+        }
+    }
+}
+
+fn drain_pending_deeplink_urls() -> Vec<String> {
+    let Ok(mut guard) = pending_deeplinks_lock().lock() else {
+        return Vec::new();
+    };
+    std::mem::take(&mut *guard)
+}
+
+fn should_skip_recent_duplicate(url: &str) -> bool {
+    let now = now_ms_monotonic_approx();
+    let Ok(mut guard) = last_dispatched_lock().lock() else {
+        return false;
+    };
+    if guard.0 == url && now.saturating_sub(guard.1) < 1000 {
+        return true;
+    }
+    *guard = (url.to_string(), now);
+    false
+}
+
+fn dispatch_deeplink_urls(app: &tauri::AppHandle, urls: Vec<String>) {
+    let filtered: Vec<String> = urls
+        .into_iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| is_supported_deeplink_url(u) && !should_skip_recent_duplicate(u))
+        .collect();
+    if filtered.is_empty() {
+        return;
+    }
+    let can_emit_now =
+        app.get_webview_window("main").is_some() && MAIN_PAGE_LOADED.load(Ordering::SeqCst);
+    if can_emit_now {
+        tray::ensure_main_window_shown(app);
+        for url in filtered {
+            let _ = app.emit("switch://deeplink", url);
+        }
+    } else {
+        push_pending_deeplink_urls(filtered);
+        tray::ensure_main_window_shown(app);
+    }
+}
+
+mod desktop_commands {
+    use super::*;
+
+    /// 供前端启动就绪后主动拉取冷启动或轻量模式重建窗口期间暂存的深链接
+    #[tauri::command]
+    pub fn take_pending_deeplinks() -> Vec<String> {
+        MAIN_PAGE_LOADED.store(true, Ordering::SeqCst);
+        drain_pending_deeplink_urls()
+    }
+}
 
 pub fn run() {
     // 便携模式检测必须最先执行：下一行 openclaw_dir() 已经依赖它，
@@ -28,7 +140,17 @@ pub fn run() {
     }
     cleanup_stale_hot_update(&hot_update_dir);
 
+    // 单个实例锁必须第一个注册（Tauri v2 规范），并在二次拉起时聚焦主窗口与转发深链接参数
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let urls = extract_deeplink_urls(argv.iter().skip(1).map(String::as_str));
+            if urls.is_empty() {
+                tray::ensure_main_window_shown(app);
+            } else {
+                dispatch_deeplink_urls(app, urls);
+            }
+        }))
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -85,12 +207,44 @@ pub fn run() {
             tauri::async_runtime::spawn(async {
                 commands::platform::ensure_official_proxy().await;
             });
-            // 初始化 Switch SQLite 存储并按配置恢复本地智能路由代理
+            // 初始化 Switch SQLite 存储并按配置恢复本地智能路由代理与轻量模式缓存
             switch::db::init();
+            switch::init_lightweight_mode_cache();
+
+            // 桌面端注册 clawpanel:// 与 ccswitch:// 协议并监听系统唤起深链接
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
+                if !platform::isolated_debug_enabled() {
+                    if let Err(err) = app.deep_link().register_all() {
+                        eprintln!("[clawpanel] 注册系统深链接协议失败（非致命）: {err}");
+                    }
+                }
+                let app_for_dl = app.handle().clone();
+                app.deep_link().on_open_url(move |event| {
+                    let urls: Vec<String> = event
+                        .urls()
+                        .into_iter()
+                        .map(|u| u.to_string())
+                        .filter(|s| is_supported_deeplink_url(s))
+                        .collect();
+                    if !urls.is_empty() {
+                        dispatch_deeplink_urls(&app_for_dl, urls);
+                    }
+                });
+            }
+
+            // 捕获冷启动命令行中的深链接参数（如系统点击 ccswitch:// 或多参数拉起）
+            let cold_args: Vec<String> = std::env::args().skip(1).collect();
+            let cold_urls = extract_deeplink_urls(cold_args.iter().map(String::as_str));
+            if !cold_urls.is_empty() {
+                dispatch_deeplink_urls(app.handle(), cold_urls);
+            }
+
             let app_for_router = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 switch::router::global_router().ensure_auto_started().await;
-                tray::refresh_tray_menu(&app_for_router);
+                tray::refresh_tray_menu_async(&app_for_router).await;
             });
             Ok(())
         })
@@ -149,6 +303,7 @@ pub fn run() {
             config::doctor_fix,
             config::doctor_check,
             config::relaunch_app,
+            desktop_commands::take_pending_deeplinks,
             site_api::check_site_announcements,
             // 设备密钥 + Gateway 握手
             device::create_connect_frame,
@@ -298,6 +453,8 @@ pub fn run() {
             switch::switch_accounts_save,
             switch::switch_accounts_activate,
             switch::switch_accounts_delete,
+            switch::switch_get_lightweight_mode,
+            switch::switch_set_lightweight_mode,
             // Pi：私有 Node 桥，共用 Web 运行时适配
             pi::pi_call,
             engine_official::official_engine_connect,
@@ -544,17 +701,63 @@ pub fn run() {
             hermes::hermes_toolsets_list,
             hermes::hermes_cron_jobs_list,
         ])
+        .on_page_load(|webview, payload| {
+            if webview.label() != "main" {
+                return;
+            }
+            match payload.event() {
+                tauri::webview::PageLoadEvent::Started => {
+                    MAIN_PAGE_LOADED.store(false, Ordering::SeqCst);
+                }
+                tauri::webview::PageLoadEvent::Finished => {
+                    MAIN_PAGE_LOADED.store(true, Ordering::SeqCst);
+                    // 兜底投递：若前端仅监听事件未调用 take_pending_deeplinks，延迟冲刷暂存深链接
+                    let has_pending = pending_deeplinks_lock()
+                        .lock()
+                        .map(|g| !g.is_empty())
+                        .unwrap_or(false);
+                    if has_pending {
+                        let app_handle = webview.app_handle().clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                            for url in drain_pending_deeplink_urls() {
+                                let _ = app_handle.emit("switch://deeplink", url);
+                            }
+                        });
+                    }
+                }
+            }
+        })
         .on_window_event(|window, event| {
-            // 关闭窗口时最小化到托盘，不退出应用
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if window.label() == "main" && switch::is_lightweight_mode_enabled() {
+                        // 轻量模式：允许销毁主 WebView 释放内存，保持 Rust 路由与系统托盘常驻
+                        MAIN_PAGE_LOADED.store(false, Ordering::SeqCst);
+                    } else {
+                        // 标准模式：关闭窗口时最小化到托盘，不退出应用
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+                tauri::WindowEvent::Destroyed if window.label() == "main" => {
+                    MAIN_PAGE_LOADED.store(false, Ordering::SeqCst);
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!())
         .expect("启动 ClawPanel 失败")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+                let explicit_exit = code.is_some() || tray::is_explicit_exit_requested();
+                if !explicit_exit
+                    && switch::is_lightweight_mode_enabled()
+                    && app.webview_windows().is_empty()
+                {
+                    api.prevent_exit();
+                    return;
+                }
                 static STOPPING: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
                 if !STOPPING.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -622,4 +825,43 @@ fn cleanup_stale_hot_update(dir: &std::path::Path) {
         }
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+
+    #[test]
+    fn deeplink_url_extraction_and_pending_queue_dedup() {
+        assert!(is_supported_deeplink_url(
+            "ccswitch://v1/import?resource=provider"
+        ));
+        assert!(is_supported_deeplink_url(
+            "CLAWPANEL://v1/import?resource=mcp"
+        ));
+        assert!(!is_supported_deeplink_url("https://example.com"));
+        assert!(!is_supported_deeplink_url("javascript:alert(1)"));
+
+        let extracted = extract_deeplink_urls([
+            "--minimized",
+            "https://claw.qt.cool",
+            "ccswitch://v1/import?name=A",
+            "ccswitch://v1/import?name=A",
+            "clawpanel://v1/import?name=B",
+        ]);
+        assert_eq!(
+            extracted,
+            vec![
+                "ccswitch://v1/import?name=A".to_string(),
+                "clawpanel://v1/import?name=B".to_string()
+            ]
+        );
+
+        let _ = drain_pending_deeplink_urls();
+        push_pending_deeplink_urls(extracted.clone());
+        push_pending_deeplink_urls(vec!["ccswitch://v1/import?name=A".to_string()]);
+        let drained = drain_pending_deeplink_urls();
+        assert_eq!(drained, extracted);
+        assert!(drain_pending_deeplink_urls().is_empty());
+    }
 }

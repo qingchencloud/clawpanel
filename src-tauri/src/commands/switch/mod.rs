@@ -26,10 +26,72 @@ pub mod terminal;
 
 use self::adapters::ApplyIntent;
 use serde_json::{json, Value};
-use tauri::AppHandle;
+use std::sync::atomic::{AtomicU8, Ordering};
+use tauri::{AppHandle, Emitter};
+
+/// 轻量模式状态缓存（0=未初始化，1=关闭，2=开启），避免窗口关闭事件在 UI 线程重复打开 SQLite
+static LIGHTWEIGHT_MODE_CACHE: AtomicU8 = AtomicU8::new(0);
+const LIGHTWEIGHT_MODE_META_KEY: &str = "lightweight_mode";
 
 pub async fn shutdown() {
     let _ = router::global_router().stop().await;
+}
+
+fn read_lightweight_mode_conn(conn: &rusqlite::Connection) -> Result<bool, String> {
+    let raw = db::get_meta_json_conn(conn, LIGHTWEIGHT_MODE_META_KEY)?;
+    Ok(raw
+        .as_ref()
+        .and_then(|v| {
+            v.as_bool()
+                .or_else(|| v.get("enabled").and_then(Value::as_bool))
+        })
+        .unwrap_or(false))
+}
+
+fn sync_lightweight_mode_cache(enabled: bool) {
+    LIGHTWEIGHT_MODE_CACHE.store(if enabled { 2 } else { 1 }, Ordering::SeqCst);
+}
+
+/// 启动阶段从 switch.db 预热轻量模式状态缓存
+pub fn init_lightweight_mode_cache() {
+    if let Ok(conn) = db::open_default_db() {
+        if let Ok(enabled) = read_lightweight_mode_conn(&conn) {
+            sync_lightweight_mode_cache(enabled);
+            return;
+        }
+    }
+    sync_lightweight_mode_cache(false);
+}
+
+/// 同步读取轻量模式开关（供窗口关闭与进程退出事件使用）
+pub fn is_lightweight_mode_enabled() -> bool {
+    match LIGHTWEIGHT_MODE_CACHE.load(Ordering::SeqCst) {
+        2 => true,
+        1 => false,
+        _ => {
+            init_lightweight_mode_cache();
+            LIGHTWEIGHT_MODE_CACHE.load(Ordering::SeqCst) == 2
+        }
+    }
+}
+
+/// 持久化并应用轻量模式状态（供命令与系统托盘菜单共用）
+pub fn set_lightweight_mode_state(app: Option<&AppHandle>, enabled: bool) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    db::set_meta_json_conn(
+        &conn,
+        LIGHTWEIGHT_MODE_META_KEY,
+        &json!({ "enabled": enabled }),
+    )?;
+    sync_lightweight_mode_cache(enabled);
+    if let Some(app_handle) = app {
+        refresh_tray_best_effort(app_handle);
+        let _ = app_handle.emit(
+            "switch://tray-updated",
+            json!({ "kind": "lightweight_mode", "enabled": enabled }),
+        );
+    }
+    Ok(json!({ "enabled": enabled, "supported": true }))
 }
 
 fn refresh_tray_best_effort(app: &AppHandle) {
@@ -67,6 +129,7 @@ pub async fn switch_provider_save(app: AppHandle, provider: Value) -> Result<Val
     let next_priority = (db::list_providers_private_conn(&conn)?.len() as i64 + 1) * 10;
     let normalized = db::normalize_provider_input(&provider, existing.as_ref(), next_priority)?;
     db::upsert_provider_conn(&conn, &normalized)?;
+    // TODO(stage2-integrator): router::global_router().reset_breaker(&normalized.id).await;
     refresh_tray_best_effort(&app);
     Ok(json!({ "provider": db::sanitize_provider_for_read(&normalized) }))
 }
@@ -75,6 +138,7 @@ pub async fn switch_provider_save(app: AppHandle, provider: Value) -> Result<Val
 pub async fn switch_provider_delete(app: AppHandle, id: String) -> Result<Value, String> {
     let conn = db::open_default_db()?;
     let deleted = db::delete_provider_conn(&conn, &id)?;
+    // TODO(stage2-integrator): router::global_router().reset_breaker(&id).await;
     refresh_tray_best_effort(&app);
     Ok(json!({ "deleted": deleted }))
 }
@@ -607,7 +671,7 @@ pub async fn switch_deeplink_parse(url: String) -> Result<Value, String> {
     deeplink::parse_deeplink(&url)
 }
 
-fn default_home_dir() -> std::path::PathBuf {
+pub(crate) fn default_home_dir() -> std::path::PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Ok(up) = std::env::var("USERPROFILE") {
@@ -855,4 +919,59 @@ pub async fn switch_accounts_activate(app: AppHandle, id: String) -> Result<Valu
 pub async fn switch_accounts_delete(id: String) -> Result<Value, String> {
     let conn = db::open_default_db()?;
     accounts::delete_account_in(&conn, &id)
+}
+
+#[tauri::command]
+pub async fn switch_get_lightweight_mode() -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let enabled = read_lightweight_mode_conn(&conn)?;
+    sync_lightweight_mode_cache(enabled);
+    Ok(json!({ "enabled": enabled, "supported": true }))
+}
+
+#[tauri::command]
+pub async fn switch_set_lightweight_mode(app: AppHandle, enabled: bool) -> Result<Value, String> {
+    set_lightweight_mode_state(Some(&app), enabled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lightweight_mode_meta_supports_bool_and_object_formats() {
+        let dir = std::env::temp_dir().join(format!(
+            "clawpanel-switch-lw-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = db::open_db_at(&dir).unwrap();
+
+        // 默认关闭
+        assert!(!read_lightweight_mode_conn(&conn).unwrap());
+
+        // 支持布尔值与对象两种持久化格式
+        db::set_meta_json_conn(&conn, LIGHTWEIGHT_MODE_META_KEY, &json!(true)).unwrap();
+        assert!(read_lightweight_mode_conn(&conn).unwrap());
+
+        db::set_meta_json_conn(
+            &conn,
+            LIGHTWEIGHT_MODE_META_KEY,
+            &json!({ "enabled": false }),
+        )
+        .unwrap();
+        assert!(!read_lightweight_mode_conn(&conn).unwrap());
+
+        db::set_meta_json_conn(
+            &conn,
+            LIGHTWEIGHT_MODE_META_KEY,
+            &json!({ "enabled": true }),
+        )
+        .unwrap();
+        assert!(read_lightweight_mode_conn(&conn).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
