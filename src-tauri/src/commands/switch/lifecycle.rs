@@ -10,18 +10,402 @@ use super::adapters::{
     clear_version_cache, extract_semver, find_binary_in, probe_succeeds,
     read_version_fast_with_timeout,
 };
-use super::catalog::{find_catalog_app, CatalogApp, InstallMethod};
+use super::catalog::{app_catalog, find_catalog_app, CatalogApp, InstallMethod};
 use regex::Regex;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const RUNNER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const POST_LIFECYCLE_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PIP_RUNNERS: [&str; 4] = ["uv", "python3", "python", "py"];
+const PROGRESS_TTL_MS: i64 = 60_000;
+const PROGRESS_MAX_ENTRIES: usize = 16;
+const PROGRESS_MAX_LOGS: usize = 30;
+const PROGRESS_MAX_LINE_CHARS: usize = 500;
+
+#[derive(Debug, Clone)]
+pub struct LifecycleTaskProgress {
+    pub id: String,
+    pub app_id: String,
+    pub app_name: String,
+    pub action: String,
+    pub status: String,
+    pub phase: String,
+    pub percent: u8,
+    pub base_percent: u8,
+    pub step_label: String,
+    pub recent_logs: VecDeque<String>,
+    pub started_at: String,
+    pub updated_at: String,
+    pub finished_at: String,
+    pub started_at_ms: i64,
+    pub phase_started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub error: String,
+}
+
+static PROGRESS_STORE: OnceLock<Mutex<VecDeque<LifecycleTaskProgress>>> = OnceLock::new();
+static PROGRESS_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn progress_store() -> &'static Mutex<VecDeque<LifecycleTaskProgress>> {
+    PROGRESS_STORE.get_or_init(|| Mutex::new(VecDeque::with_capacity(PROGRESS_MAX_ENTRIES)))
+}
+
+fn now_epoch_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn epoch_ms_to_iso(ms: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .unwrap_or_else(chrono::Utc::now)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// 剥离 ANSI CSI/OSC 转义序列（与 Node 端 `stripAnsi` 对等）
+pub fn strip_ansi(raw: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+            .expect("ANSI 清理正则无效")
+    });
+    re.replace_all(raw, "").into_owned()
+}
+
+fn prune_progress_locked(queue: &mut VecDeque<LifecycleTaskProgress>, now_ms: i64) {
+    queue.retain(|t| match t.finished_at_ms {
+        Some(fin) => now_ms.saturating_sub(fin) <= PROGRESS_TTL_MS,
+        None => true,
+    });
+}
+
+fn create_progress_task_at(
+    app_id: &str,
+    app_name: &str,
+    action: LifecycleAction,
+    now_ms: i64,
+) -> String {
+    let seq = PROGRESS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let id = format!("lc-{now_ms}-{seq}");
+    let iso = epoch_ms_to_iso(now_ms);
+    let task = LifecycleTaskProgress {
+        id: id.clone(),
+        app_id: app_id.to_string(),
+        app_name: if app_name.is_empty() {
+            app_id.to_string()
+        } else {
+            app_name.to_string()
+        },
+        action: action.as_str().to_string(),
+        status: "queued".to_string(),
+        phase: "queued".to_string(),
+        percent: 3,
+        base_percent: 3,
+        step_label: "正在排队等待前序操作完成…".to_string(),
+        recent_logs: VecDeque::with_capacity(PROGRESS_MAX_LOGS),
+        started_at: iso.clone(),
+        updated_at: iso,
+        finished_at: String::new(),
+        started_at_ms: now_ms,
+        phase_started_at_ms: now_ms,
+        finished_at_ms: None,
+        error: String::new(),
+    };
+    if let Ok(mut guard) = progress_store().lock() {
+        prune_progress_locked(&mut guard, now_ms);
+        while guard.len() >= PROGRESS_MAX_ENTRIES {
+            if let Some(pos) = guard.iter().position(|t| t.finished_at_ms.is_some()) {
+                guard.remove(pos);
+            } else {
+                guard.pop_front();
+            }
+        }
+        guard.push_back(task);
+    }
+    id
+}
+
+fn set_progress_phase_at(
+    task_id: &str,
+    status: &str,
+    phase: &str,
+    percent: u8,
+    base_percent: u8,
+    step_label: &str,
+    now_ms: i64,
+) {
+    if let Ok(mut guard) = progress_store().lock() {
+        if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
+            if !status.is_empty() {
+                task.status = status.to_string();
+            }
+            if !phase.is_empty() && task.phase != phase {
+                task.phase = phase.to_string();
+                task.phase_started_at_ms = now_ms;
+            }
+            task.base_percent = task.base_percent.max(base_percent);
+            task.percent = task.percent.max(percent.min(100));
+            if !step_label.is_empty() {
+                task.step_label = step_label.to_string();
+            }
+            task.updated_at = epoch_ms_to_iso(now_ms);
+        }
+    }
+}
+
+fn apply_output_milestone(task: &mut LifecycleTaskProgress, clean_line: &str, now_ms: i64) {
+    if task.status != "running" {
+        return;
+    }
+    if !matches!(
+        task.phase.as_str(),
+        "downloading" | "installing" | "uninstalling"
+    ) {
+        return;
+    }
+    let lower = clean_line.to_ascii_lowercase();
+    let mut next_phase: Option<&str> = None;
+    let mut target_pct: Option<u8> = None;
+    let mut label: Option<&str> = None;
+
+    if task.phase == "uninstalling" {
+        if lower.contains("removed ")
+            || lower.contains("uninstalled ")
+            || lower.contains("successfully uninstalled")
+        {
+            target_pct = Some(if task.action == "uninstall" { 78 } else { 28 });
+            label = Some("正在清理旧版本文件…");
+        }
+    } else if lower.contains("idealtree") {
+        next_phase = Some("downloading");
+        target_pct = Some(36);
+        label = Some("正在解析 npm 依赖树…");
+    } else if lower.contains("reify") || lower.contains("http fetch") {
+        next_phase = Some("downloading");
+        target_pct = Some(52);
+        label = Some("正在下载并解压 npm 依赖包…");
+    } else if lower.contains("added ") || lower.contains("changed ") || lower.contains("up to date")
+    {
+        next_phase = Some("installing");
+        target_pct = Some(82);
+        label = Some("正在完成 npm 包安装与链接…");
+    } else if lower.contains("resolved ") {
+        next_phase = Some("downloading");
+        target_pct = Some(38);
+        label = Some("正在解析 Python 依赖…");
+    } else if lower.contains("downloading ") {
+        next_phase = Some("downloading");
+        target_pct = Some(55);
+        label = Some("正在下载依赖包…");
+    } else if lower.contains("prepared ") {
+        next_phase = Some("installing");
+        target_pct = Some(68);
+        label = Some("正在准备构建环境…");
+    } else if lower.contains("installed ") {
+        next_phase = Some("installing");
+        target_pct = Some(84);
+        label = Some("正在完成工具安装与环境配置…");
+    } else if lower.contains("collecting ") {
+        next_phase = Some("downloading");
+        target_pct = Some(38);
+        label = Some("正在收集依赖包…");
+    } else if lower.contains("building wheel") || lower.contains("preparing metadata") {
+        next_phase = Some("installing");
+        target_pct = Some(66);
+        label = Some("正在编译构建依赖包…");
+    } else if lower.contains("installing collected") {
+        next_phase = Some("installing");
+        target_pct = Some(76);
+        label = Some("正在安装已下载的依赖包…");
+    } else if lower.contains("successfully installed") {
+        next_phase = Some("installing");
+        target_pct = Some(84);
+        label = Some("正在完成工具安装…");
+    }
+
+    if let Some(p) = next_phase {
+        if task.phase != p {
+            task.phase = p.to_string();
+        }
+    }
+    if let Some(pct) = target_pct {
+        task.percent = task.percent.max(pct.min(84));
+    }
+    if let Some(lbl) = label {
+        task.step_label = lbl.to_string();
+    }
+    task.updated_at = epoch_ms_to_iso(now_ms);
+}
+
+pub fn append_progress_log_lines(task_id: &str, raw: &str) {
+    append_progress_log_lines_at(task_id, raw, now_epoch_ms());
+}
+
+fn append_progress_log_lines_at(task_id: &str, raw: &str, now_ms: i64) {
+    if task_id.is_empty() || raw.is_empty() {
+        return;
+    }
+    let cleaned = strip_ansi(raw);
+    let mut lines: Vec<String> = Vec::new();
+    for part in cleaned.split(['\n', '\r']) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let clipped: String = trimmed.chars().take(PROGRESS_MAX_LINE_CHARS).collect();
+        lines.push(clipped);
+    }
+    if lines.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = progress_store().lock() {
+        if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
+            for line in lines {
+                if task.recent_logs.len() >= PROGRESS_MAX_LOGS {
+                    task.recent_logs.pop_front();
+                }
+                apply_output_milestone(task, &line, now_ms);
+                task.recent_logs.push_back(line);
+            }
+            task.updated_at = epoch_ms_to_iso(now_ms);
+        }
+    }
+}
+
+fn finish_progress_task_at(task_id: &str, ok: bool, version: &str, error: &str, now_ms: i64) {
+    if let Ok(mut guard) = progress_store().lock() {
+        if let Some(task) = guard.iter_mut().find(|t| t.id == task_id) {
+            let iso = epoch_ms_to_iso(now_ms);
+            let action_lbl = match task.action.as_str() {
+                "install" => "安装",
+                "upgrade" => "升级",
+                "reinstall" => "重新安装",
+                "uninstall" => "卸载",
+                other => other,
+            };
+            task.finished_at = iso.clone();
+            task.finished_at_ms = Some(now_ms);
+            task.updated_at = iso;
+            if ok {
+                task.status = "done".to_string();
+                task.phase = "done".to_string();
+                task.percent = 100;
+                let clean_ver = version.trim().trim_start_matches(['v', 'V']);
+                task.step_label = if clean_ver.is_empty() {
+                    format!("{action_lbl}完成")
+                } else {
+                    format!("{action_lbl}完成（v{clean_ver}）")
+                };
+                task.error.clear();
+            } else {
+                task.status = "error".to_string();
+                task.phase = "error".to_string();
+                task.percent = task.percent.clamp(5, 99);
+                task.step_label = format!("{action_lbl}失败");
+                task.error = if error.is_empty() {
+                    "未知错误".to_string()
+                } else {
+                    error.to_string()
+                };
+            }
+        }
+    }
+}
+
+/// 获取当前进行中与最近 60s 内已结束的生命周期任务快照（含单调平滑时间推进保底）
+pub fn get_lifecycle_progress() -> Value {
+    get_lifecycle_progress_at(now_epoch_ms())
+}
+
+pub fn get_lifecycle_progress_at(now_ms: i64) -> Value {
+    let mut tasks_json = Vec::new();
+    let mut active_count: usize = 0;
+    if let Ok(mut guard) = progress_store().lock() {
+        prune_progress_locked(&mut guard, now_ms);
+        for t in guard.iter_mut() {
+            let is_active = t.status == "queued" || t.status == "running";
+            if is_active {
+                active_count += 1;
+            }
+            if t.status == "running"
+                && (t.phase == "downloading"
+                    || t.phase == "installing"
+                    || (t.phase == "uninstalling" && t.action == "uninstall"))
+            {
+                let elapsed_sec = ((now_ms - t.phase_started_at_ms).max(0) as f64) / 1000.0;
+                let floor_pct = (i64::from(t.base_percent) + (elapsed_sec * 1.8).floor() as i64)
+                    .clamp(0, 82) as u8;
+                if floor_pct > t.percent {
+                    t.percent = floor_pct;
+                }
+            }
+            let elapsed_ms = match t.finished_at_ms {
+                Some(fin) => (fin - t.started_at_ms).max(0),
+                None => (now_ms - t.started_at_ms).max(0),
+            };
+            let logs: Vec<&String> = t.recent_logs.iter().collect();
+            tasks_json.push(json!({
+                "id": t.id,
+                "appId": t.app_id,
+                "appName": t.app_name,
+                "action": t.action,
+                "status": t.status,
+                "phase": t.phase,
+                "percent": t.percent,
+                "stepLabel": t.step_label,
+                "recentLogs": logs,
+                "startedAt": t.started_at,
+                "updatedAt": t.updated_at,
+                "finishedAt": t.finished_at,
+                "elapsedMs": elapsed_ms,
+                "error": t.error,
+            }));
+        }
+    }
+    json!({
+        "tasks": tasks_json,
+        "activeCount": active_count,
+    })
+}
+
+/// 生命周期操作成功后同步更新 `app_preferences.installed_at`
+pub fn record_lifecycle_installed_at(
+    conn: &rusqlite::Connection,
+    app_id: &str,
+    action: LifecycleAction,
+    binary_path: &str,
+) -> Result<(), String> {
+    let id = app_id.trim();
+    if id.is_empty() {
+        return Ok(());
+    }
+    let default_visible = find_catalog_app(id)
+        .map(|m| m.default_visible)
+        .unwrap_or(true);
+    let default_sort = app_catalog()
+        .iter()
+        .position(|m| m.id == id)
+        .map(|i| (i as i64 + 1) * 10)
+        .unwrap_or(100);
+    match action {
+        LifecycleAction::Install | LifecycleAction::Upgrade | LifecycleAction::Reinstall => {
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            super::db::set_app_installed_at_conn(conn, id, &now, default_visible, default_sort)?;
+        }
+        LifecycleAction::Uninstall => {
+            if binary_path.trim().is_empty() {
+                super::db::set_app_installed_at_conn(conn, id, "", default_visible, default_sort)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleAction {
@@ -278,8 +662,45 @@ fn tail_chars(s: &str, n: usize) -> String {
     s.chars().skip(count.saturating_sub(n)).collect()
 }
 
-/// 真实执行单个步骤；Windows 上 npm 是 npm.cmd，需经 cmd /C 启动（参数均来自静态目录与已校验镜像）
-fn run_step(s: &LifecycleStep) -> StepOutcome {
+fn stream_pipe_lines<R: Read>(mut reader: R, task_id: Option<String>) -> String {
+    let mut raw_tail = String::new();
+    let mut pending: Vec<u8> = Vec::with_capacity(512);
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &buf[..n];
+                let chunk_str = String::from_utf8_lossy(slice);
+                keep_tail(&mut raw_tail, &chunk_str);
+                for &b in slice {
+                    if b == b'\n' || b == b'\r' {
+                        if !pending.is_empty() {
+                            if let Some(tid) = task_id.as_deref() {
+                                let line = String::from_utf8_lossy(&pending);
+                                append_progress_log_lines(tid, &line);
+                            }
+                            pending.clear();
+                        }
+                    } else if pending.len() < 4096 {
+                        pending.push(b);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !pending.is_empty() {
+        if let Some(tid) = task_id.as_deref() {
+            let line = String::from_utf8_lossy(&pending);
+            append_progress_log_lines(tid, &line);
+        }
+    }
+    raw_tail
+}
+
+/// 真实执行单个步骤（并发流式读取 stdout/stderr，绝不等待进程退出再更新进度）
+fn run_step_streaming(s: &LifecycleStep, task_id: Option<&str>) -> StepOutcome {
     let mut cmd = if cfg!(windows) && s.program == "npm" {
         let mut c = crate::utils::background_command("cmd");
         c.args(["/C", "npm"]);
@@ -289,18 +710,57 @@ fn run_step(s: &LifecycleStep) -> StepOutcome {
     };
     cmd.args(&s.args)
         .env("PATH", crate::commands::enhanced_path())
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     crate::commands::apply_proxy_env(&mut cmd);
-    match cmd.output() {
-        Ok(out) => StepOutcome {
-            ok: out.status.success(),
-            code: out.status.code(),
-            stdout: tail_chars(&String::from_utf8_lossy(&out.stdout), OUTPUT_LIMIT),
-            stderr: tail_chars(&String::from_utf8_lossy(&out.stderr), OUTPUT_LIMIT),
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return StepOutcome {
+                stderr: format!("启动 {} 失败: {e}", s.program),
+                ..Default::default()
+            };
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let tid_out = task_id.map(str::to_string);
+    let tid_err = task_id.map(str::to_string);
+
+    let out_thread = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|r| stream_pipe_lines(r, tid_out))
+            .unwrap_or_default()
+    });
+    let err_thread = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|r| stream_pipe_lines(r, tid_err))
+            .unwrap_or_default()
+    });
+
+    let status = child.wait();
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+
+    match status {
+        Ok(st) => StepOutcome {
+            ok: st.success(),
+            code: st.code(),
+            stdout,
+            stderr,
         },
         Err(e) => StepOutcome {
-            stderr: format!("启动 {} 失败: {e}", s.program),
-            ..Default::default()
+            ok: false,
+            code: None,
+            stdout,
+            stderr: if stderr.is_empty() {
+                format!("等待 {} 退出失败: {e}", s.program)
+            } else {
+                stderr
+            },
         },
     }
 }
@@ -387,7 +847,12 @@ fn describe_failure(action: LifecycleAction, plan: &LifecyclePlan, r: &StepOutco
     msg
 }
 
+fn is_uninstall_step(s: &LifecycleStep) -> bool {
+    s.args.iter().any(|a| a == "uninstall")
+}
+
 /// 可注入执行器的核心流程（测试用假执行器验证，绝不真装）
+#[cfg(test)]
 pub(crate) fn execute_lifecycle(
     app_id: &str,
     action: LifecycleAction,
@@ -396,15 +861,82 @@ pub(crate) fn execute_lifecycle(
     detect_runner: impl FnOnce() -> String,
     probe: impl FnOnce(&CatalogApp) -> (String, String),
 ) -> Result<Value, String> {
+    execute_lifecycle_tracked(
+        app_id,
+        action,
+        registry,
+        None,
+        |s, tid| {
+            let r = run(s);
+            if let Some(id) = tid {
+                if !r.stdout.is_empty() {
+                    append_progress_log_lines(id, &r.stdout);
+                }
+                if !r.stderr.is_empty() {
+                    append_progress_log_lines(id, &r.stderr);
+                }
+            }
+            r
+        },
+        detect_runner,
+        probe,
+    )
+}
+
+fn execute_lifecycle_tracked(
+    app_id: &str,
+    action: LifecycleAction,
+    registry: &str,
+    existing_task_id: Option<String>,
+    mut run: impl FnMut(&LifecycleStep, Option<&str>) -> StepOutcome,
+    detect_runner: impl FnOnce() -> String,
+    probe: impl FnOnce(&CatalogApp) -> (String, String),
+) -> Result<Value, String> {
     let id = app_id.trim();
     let meta = find_catalog_app(id).ok_or_else(|| format!("未知工具: {id}"))?;
-    let needs_pip = meta.can_auto_manage() && meta.install_method() == InstallMethod::Pip;
+    if !meta.can_auto_manage() {
+        return Err(lifecycle_unsupported_message(meta, action));
+    }
+
+    let task_id = existing_task_id
+        .unwrap_or_else(|| create_progress_task_at(id, &meta.name, action, now_epoch_ms()));
+    let needs_pip = meta.install_method() == InstallMethod::Pip;
+    set_progress_phase_at(
+        &task_id,
+        "running",
+        "preparing",
+        8,
+        8,
+        if needs_pip {
+            "正在准备 Python / uv 运行环境…"
+        } else {
+            "正在准备 npm 运行环境…"
+        },
+        now_epoch_ms(),
+    );
+
     let runner = if needs_pip {
         detect_runner()
     } else {
         String::new()
     };
-    let plan = build_lifecycle_plan(meta, action, registry, &runner)?;
+    let plan = match build_lifecycle_plan(meta, action, registry, &runner) {
+        Ok(p) => p,
+        Err(err) => {
+            finish_progress_task_at(&task_id, false, "", &err, now_epoch_ms());
+            return Err(err);
+        }
+    };
+
+    set_progress_phase_at(
+        &task_id,
+        "running",
+        "preparing",
+        12,
+        12,
+        &format!("正在准备 {} 运行环境…", plan.runner),
+        now_epoch_ms(),
+    );
 
     let mut output = String::new();
     let mut prev_ok = true;
@@ -413,7 +945,45 @@ pub(crate) fn execute_lifecycle(
         if s.only_if_prev_failed && prev_ok {
             continue;
         }
-        let r = run(s);
+        if is_uninstall_step(s) {
+            let base = if action == LifecycleAction::Reinstall {
+                18
+            } else {
+                35
+            };
+            let lbl = if action == LifecycleAction::Reinstall {
+                format!("正在卸载旧版本 {}…", plan.package)
+            } else {
+                format!("正在通过 {} 卸载 {}…", plan.runner, plan.package)
+            };
+            set_progress_phase_at(
+                &task_id,
+                "running",
+                "uninstalling",
+                base,
+                base,
+                &lbl,
+                now_epoch_ms(),
+            );
+        } else {
+            let base = if action == LifecycleAction::Reinstall {
+                30
+            } else {
+                25
+            };
+            let lbl = format!("正在通过 {} {} {}…", plan.runner, action.label(), plan.spec);
+            set_progress_phase_at(
+                &task_id,
+                "running",
+                "installing",
+                base,
+                base,
+                &lbl,
+                now_epoch_ms(),
+            );
+        }
+
+        let r = run(s, Some(task_id.as_str()));
         keep_tail(
             &mut output,
             &format!(
@@ -433,9 +1003,22 @@ pub(crate) fn execute_lifecycle(
     // 无论成败都清空版本缓存：失败的安装也可能已改动全局目录
     clear_version_cache();
     if let Some(err) = failure {
+        finish_progress_task_at(&task_id, false, "", &err, now_epoch_ms());
         return Err(err);
     }
+
+    set_progress_phase_at(
+        &task_id,
+        "running",
+        "verifying",
+        92,
+        92,
+        "正在校验可执行文件与版本号…",
+        now_epoch_ms(),
+    );
     let (binary_path, version) = probe(meta);
+    finish_progress_task_at(&task_id, true, &version, "", now_epoch_ms());
+
     Ok(json!({
         "ok": true,
         "appId": id,
@@ -458,22 +1041,39 @@ fn lifecycle_lock() -> &'static tokio::sync::Mutex<()> {
 
 /// 对外入口：所有生命周期操作串行排队执行；镜像源每次实时读取 ~/.openclaw/npm-registry.txt
 pub async fn run_app_lifecycle(app_id: String, action: LifecycleAction) -> Result<Value, String> {
+    let clean_id = app_id.trim().to_string();
+    let queued_task_id = find_catalog_app(&clean_id)
+        .filter(|m| m.can_auto_manage())
+        .map(|m| create_progress_task_at(&clean_id, &m.name, action, now_epoch_ms()));
+
     let _guard = lifecycle_lock().lock().await;
     let registry =
         std::fs::read_to_string(crate::commands::openclaw_dir().join("npm-registry.txt"))
             .unwrap_or_default();
-    tokio::task::spawn_blocking(move || {
-        execute_lifecycle(
-            &app_id,
+    let task_id_for_err = queued_task_id.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        execute_lifecycle_tracked(
+            &clean_id,
             action,
             &registry,
-            run_step,
+            queued_task_id,
+            run_step_streaming,
             detect_pip_runner,
             probe_installed_version,
         )
     })
-    .await
-    .map_err(|e| format!("{}任务异常中断: {e}", action.label()))?
+    .await;
+
+    match joined {
+        Ok(res) => res,
+        Err(e) => {
+            let err = format!("{}任务异常中断: {e}", action.label());
+            if let Some(tid) = task_id_for_err.as_deref() {
+                finish_progress_task_at(tid, false, "", &err, now_epoch_ms());
+            }
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -863,6 +1463,164 @@ mod tests {
         assert_eq!(upd["installMethod"], "pip");
         assert_eq!(upd["canAutoUpgrade"], true);
         assert_eq!(upd["packageName"], "aider-chat");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn progress_ansi_stripping_log_cap_monotonic_floor_and_ttl() {
+        // 1. ANSI CSI & OSC 剥离
+        assert_eq!(
+            strip_ansi("\x1b[32madded 142 packages\x1b[0m in 18s"),
+            "added 142 packages in 18s"
+        );
+        assert_eq!(
+            strip_ansi("\x1b]0;title\x07\x1b[1;34mreify:pkg\x1b[39m"),
+            "reify:pkg"
+        );
+
+        // 2. 创建独立任务验证阶段流转、30 行日志上限、里程碑与单调时间保底（<= 82%）
+        let t0 = now_epoch_ms();
+        let tid = create_progress_task_at("gemini-cli", "Gemini CLI", Install, t0);
+        let snap_q = get_lifecycle_progress_at(t0);
+        let task_q = snap_q["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == tid)
+            .unwrap();
+        assert_eq!(task_q["status"], "queued");
+        assert_eq!(task_q["phase"], "queued");
+        assert_eq!(task_q["percent"], 3);
+
+        set_progress_phase_at(
+            &tid,
+            "running",
+            "installing",
+            25,
+            25,
+            "正在通过 npm 安装 @google/gemini-cli@latest…",
+            t0 + 1_000,
+        );
+        for i in 1..=45 {
+            append_progress_log_lines_at(&tid, &format!("\x1b[36mline {i}\x1b[0m"), t0 + 1_500);
+        }
+        append_progress_log_lines_at(&tid, "\x1b[32mnpm http fetch GET 200\x1b[0m", t0 + 2_000);
+
+        let snap_run = get_lifecycle_progress_at(t0 + 2_500);
+        let task_run = snap_run["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == tid)
+            .unwrap();
+        let logs = task_run["recentLogs"].as_array().unwrap();
+        assert_eq!(logs.len(), 30);
+        assert_eq!(logs[0], "line 17");
+        assert_eq!(logs[29], "npm http fetch GET 200");
+        assert!(task_run["percent"].as_u64().unwrap() >= 52);
+
+        // 时间保底推进但不超过 82%
+        let snap_floor = get_lifecycle_progress_at(t0 + 120_000);
+        let task_floor = snap_floor["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == tid)
+            .unwrap();
+        assert_eq!(task_floor["percent"], 82);
+
+        // 完成后达到 100%，并在 60s 后自动清理
+        finish_progress_task_at(&tid, true, "0.74.1", "", t0 + 3_000);
+        let snap_done = get_lifecycle_progress_at(t0 + 4_000);
+        let task_done = snap_done["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == tid)
+            .unwrap();
+        assert_eq!(task_done["status"], "done");
+        assert_eq!(task_done["percent"], 100);
+        assert!(task_done["stepLabel"].as_str().unwrap().contains("0.74.1"));
+
+        let snap_expired = get_lifecycle_progress_at(t0 + 65_000);
+        assert!(
+            snap_expired["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["id"] != tid),
+            "完成超过 60s 的任务应被清理"
+        );
+    }
+
+    #[test]
+    fn stream_pipe_lines_splits_cr_lf_and_preserves_utf8() {
+        let t0 = now_epoch_ms();
+        let tid = create_progress_task_at("codex", "Codex CLI", Install, t0);
+        set_progress_phase_at(&tid, "running", "installing", 25, 25, "安装中", t0);
+        let payload = b"\x1b[32midealTree:\xe4\xb8\xad\xe6\x96\x87\x1b[0m\radded 5 packages\n";
+        let raw = stream_pipe_lines(&payload[..], Some(tid.clone()));
+        assert!(raw.contains("added 5 packages"));
+        let snap = get_lifecycle_progress_at(t0 + 100);
+        let task = snap["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == tid)
+            .unwrap();
+        let logs = task["recentLogs"].as_array().unwrap();
+        assert_eq!(logs[0], "idealTree:中文");
+        assert_eq!(logs[1], "added 5 packages");
+        assert!(task["percent"].as_u64().unwrap() >= 82);
+        finish_progress_task_at(&tid, true, "", "", t0 + 200);
+    }
+
+    #[test]
+    fn record_lifecycle_installed_at_and_status_exposure() {
+        use super::super::adapters::detect_all_apps_in;
+        use super::super::db::{get_app_preference_conn, open_db_at};
+
+        let home = std::env::temp_dir().join(format!(
+            "clawpanel-rs-installed-at-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let openclaw_dir = home.join(".openclaw");
+        std::fs::create_dir_all(&openclaw_dir).unwrap();
+        let conn = open_db_at(&openclaw_dir).unwrap();
+
+        // 安装成功记录 installed_at
+        record_lifecycle_installed_at(&conn, "codex", Install, "/fake/codex").unwrap();
+        let ts = get_app_preference_conn(&conn, "codex")
+            .unwrap()
+            .unwrap()
+            .installed_at;
+        assert!(!ts.is_empty());
+
+        // detect_all_apps_in 暴露 installedAt
+        let apps = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
+        let codex = apps.iter().find(|a| a["id"] == "codex").unwrap();
+        assert_eq!(codex["installedAt"], ts);
+
+        // 卸载后仍有残留 binaryPath 时不清空
+        record_lifecycle_installed_at(&conn, "codex", Uninstall, "/still/here").unwrap();
+        assert_eq!(
+            get_app_preference_conn(&conn, "codex")
+                .unwrap()
+                .unwrap()
+                .installed_at,
+            ts
+        );
+
+        // 卸载且 binaryPath 为空时清空 installed_at
+        record_lifecycle_installed_at(&conn, "codex", Uninstall, "").unwrap();
+        assert_eq!(
+            get_app_preference_conn(&conn, "codex")
+                .unwrap()
+                .unwrap()
+                .installed_at,
+            ""
+        );
+
         let _ = std::fs::remove_dir_all(&home);
     }
 }

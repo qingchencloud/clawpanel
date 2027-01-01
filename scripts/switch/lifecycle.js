@@ -10,7 +10,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
-import { canAutoManage, findCatalogApp, resolveInstallMethod } from './catalog.js'
+import { APP_CATALOG, canAutoManage, findCatalogApp, resolveInstallMethod } from './catalog.js'
 import { clearVersionCache, extractSemver, findBinaryInPath, readVersionFast } from './adapters.js'
 
 export const LIFECYCLE_ACTIONS = Object.freeze(['install', 'upgrade', 'reinstall', 'uninstall'])
@@ -19,6 +19,267 @@ const PIP_RUNNERS = ['uv', 'python3', 'python', 'py']
 const OUTPUT_LIMIT = 64 * 1024
 const RUNNER_PROBE_TIMEOUT_MS = 5000
 const POST_LIFECYCLE_VERSION_PROBE_TIMEOUT_MS = 10_000
+const PROGRESS_TTL_MS = 60_000
+const PROGRESS_MAX_ENTRIES = 16
+const PROGRESS_MAX_LOGS = 30
+const PROGRESS_MAX_LINE_LEN = 500
+
+// 剥离 ANSI CSI/OSC 转义序列
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[a-zA-Z]/g
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
+
+export function stripAnsi(raw) {
+  return String(raw || '').replace(ANSI_OSC_RE, '').replace(ANSI_CSI_RE, '')
+}
+
+let _progressSeq = 0
+const _progressTasks = []
+
+function pruneProgressTasks(nowMs = Date.now()) {
+  for (let i = _progressTasks.length - 1; i >= 0; i--) {
+    const t = _progressTasks[i]
+    if (t.finishedAtMs !== null && nowMs - t.finishedAtMs > PROGRESS_TTL_MS) {
+      _progressTasks.splice(i, 1)
+    }
+  }
+}
+
+function findProgressTask(taskId) {
+  if (!taskId) return null
+  return _progressTasks.find(t => t.id === taskId) || null
+}
+
+function createProgressTask(appId, appName, action, nowMs = Date.now()) {
+  pruneProgressTasks(nowMs)
+  while (_progressTasks.length >= PROGRESS_MAX_ENTRIES) {
+    const finishedIdx = _progressTasks.findIndex(t => t.finishedAtMs !== null)
+    _progressTasks.splice(finishedIdx >= 0 ? finishedIdx : 0, 1)
+  }
+  const iso = new Date(nowMs).toISOString()
+  _progressSeq += 1
+  const task = {
+    id: `lc-${nowMs}-${_progressSeq}`,
+    appId,
+    appName: appName || appId,
+    action,
+    status: 'queued',
+    phase: 'queued',
+    percent: 3,
+    basePercent: 3,
+    stepLabel: '正在排队等待前序操作完成…',
+    recentLogs: [],
+    startedAt: iso,
+    updatedAt: iso,
+    finishedAt: '',
+    startedAtMs: nowMs,
+    phaseStartedAtMs: nowMs,
+    finishedAtMs: null,
+    error: '',
+  }
+  _progressTasks.push(task)
+  return task.id
+}
+
+function setProgressPhase(taskId, { status, phase, percent, basePercent, stepLabel }, nowMs = Date.now()) {
+  const task = findProgressTask(taskId)
+  if (!task) return
+  if (status) task.status = status
+  if (phase && phase !== task.phase) {
+    task.phase = phase
+    task.phaseStartedAtMs = nowMs
+  }
+  if (Number.isFinite(basePercent)) {
+    task.basePercent = Math.max(task.basePercent, basePercent)
+  }
+  if (Number.isFinite(percent)) {
+    task.percent = Math.max(task.percent, Math.min(100, Math.round(percent)))
+  }
+  if (stepLabel) task.stepLabel = stepLabel
+  task.updatedAt = new Date(nowMs).toISOString()
+}
+
+function applyOutputMilestone(task, cleanLine, nowMs) {
+  if (task.status !== 'running') return
+  if (!['downloading', 'installing', 'uninstalling'].includes(task.phase)) return
+  const lower = cleanLine.toLowerCase()
+  let nextPhase = null
+  let targetPct = null
+  let label = ''
+
+  if (task.phase === 'uninstalling') {
+    if (lower.includes('removed ') || lower.includes('uninstalled ') || lower.includes('successfully uninstalled')) {
+      targetPct = task.action === 'uninstall' ? 78 : 28
+      label = '正在清理旧版本文件…'
+    }
+  } else {
+    // npm milestones
+    if (lower.includes('idealtree')) {
+      nextPhase = 'downloading'
+      targetPct = 36
+      label = '正在解析 npm 依赖树…'
+    } else if (lower.includes('reify') || lower.includes('http fetch')) {
+      nextPhase = 'downloading'
+      targetPct = 52
+      label = '正在下载并解压 npm 依赖包…'
+    } else if (lower.includes('added ') || lower.includes('changed ') || lower.includes('up to date')) {
+      nextPhase = 'installing'
+      targetPct = 82
+      label = '正在完成 npm 包安装与链接…'
+    } else if (lower.includes('resolved ')) {
+      // uv milestones
+      nextPhase = 'downloading'
+      targetPct = 38
+      label = '正在解析 Python 依赖…'
+    } else if (lower.includes('downloading ')) {
+      // uv & pip downloading
+      nextPhase = 'downloading'
+      targetPct = 55
+      label = '正在下载依赖包…'
+    } else if (lower.includes('prepared ')) {
+      nextPhase = 'installing'
+      targetPct = 68
+      label = '正在准备构建环境…'
+    } else if (lower.includes('installed ')) {
+      nextPhase = 'installing'
+      targetPct = 84
+      label = '正在完成工具安装与环境配置…'
+    } else if (lower.includes('collecting ')) {
+      // pip milestones
+      nextPhase = 'downloading'
+      targetPct = 38
+      label = '正在收集依赖包…'
+    } else if (lower.includes('building wheel') || lower.includes('preparing metadata')) {
+      nextPhase = 'installing'
+      targetPct = 66
+      label = '正在编译构建依赖包…'
+    } else if (lower.includes('installing collected')) {
+      nextPhase = 'installing'
+      targetPct = 76
+      label = '正在安装已下载的依赖包…'
+    } else if (lower.includes('successfully installed')) {
+      nextPhase = 'installing'
+      targetPct = 84
+      label = '正在完成工具安装…'
+    }
+  }
+
+  if (nextPhase && nextPhase !== task.phase) {
+    task.phase = nextPhase
+  }
+  if (targetPct !== null) {
+    task.percent = Math.max(task.percent, Math.min(84, targetPct))
+  }
+  if (label) {
+    task.stepLabel = label
+  }
+  task.updatedAt = new Date(nowMs).toISOString()
+}
+
+export function appendProgressLogLines(taskId, rawText, nowMs = Date.now()) {
+  const task = findProgressTask(taskId)
+  if (!task || !rawText) return
+  const parts = stripAnsi(rawText).split(/\r?\n|\r/)
+  for (const part of parts) {
+    const trimmed = part.trim()
+    if (!trimmed) continue
+    const clipped = trimmed.length > PROGRESS_MAX_LINE_LEN
+      ? trimmed.slice(0, PROGRESS_MAX_LINE_LEN)
+      : trimmed
+    task.recentLogs.push(clipped)
+    if (task.recentLogs.length > PROGRESS_MAX_LOGS) {
+      task.recentLogs.splice(0, task.recentLogs.length - PROGRESS_MAX_LOGS)
+    }
+    applyOutputMilestone(task, clipped, nowMs)
+  }
+  task.updatedAt = new Date(nowMs).toISOString()
+}
+
+function finishProgressTask(taskId, { ok, version = '', error = '' }, nowMs = Date.now()) {
+  const task = findProgressTask(taskId)
+  if (!task) return
+  const iso = new Date(nowMs).toISOString()
+  const label = ACTION_LABEL[task.action] || task.action
+  task.finishedAt = iso
+  task.finishedAtMs = nowMs
+  task.updatedAt = iso
+  if (ok) {
+    task.status = 'done'
+    task.phase = 'done'
+    task.percent = 100
+    const cleanVer = String(version || '').trim().replace(/^v/i, '')
+    task.stepLabel = cleanVer ? `${label}完成（v${cleanVer}）` : `${label}完成`
+    task.error = ''
+  } else {
+    task.status = 'error'
+    task.phase = 'error'
+    task.percent = Math.min(99, Math.max(task.percent, 5))
+    task.stepLabel = `${label}失败`
+    task.error = String(error || '未知错误')
+  }
+}
+
+/** 获取当前进行中与最近 60s 内已结束的生命周期任务快照（含单调平滑时间推进保底） */
+export function getLifecycleProgress(nowMs = Date.now()) {
+  pruneProgressTasks(nowMs)
+  let activeCount = 0
+  const tasks = _progressTasks.map(t => {
+    const isActive = t.status === 'queued' || t.status === 'running'
+    if (isActive) activeCount += 1
+    if (
+      t.status === 'running'
+      && (t.phase === 'downloading' || t.phase === 'installing' || (t.phase === 'uninstalling' && t.action === 'uninstall'))
+    ) {
+      const elapsedSec = Math.max(0, (nowMs - t.phaseStartedAtMs) / 1000)
+      const floorPct = Math.min(82, t.basePercent + Math.floor(elapsedSec * 1.8))
+      if (floorPct > t.percent) {
+        t.percent = floorPct
+      }
+    }
+    const elapsedMs = t.finishedAtMs !== null
+      ? Math.max(0, t.finishedAtMs - t.startedAtMs)
+      : Math.max(0, nowMs - t.startedAtMs)
+    return {
+      id: t.id,
+      appId: t.appId,
+      appName: t.appName,
+      action: t.action,
+      status: t.status,
+      phase: t.phase,
+      percent: t.percent,
+      stepLabel: t.stepLabel,
+      recentLogs: t.recentLogs.slice(),
+      startedAt: t.startedAt,
+      updatedAt: t.updatedAt,
+      finishedAt: t.finishedAt,
+      elapsedMs,
+      error: t.error,
+    }
+  })
+  return { tasks, activeCount }
+}
+
+/** 仅用于测试重置进度缓冲区 */
+export function resetLifecycleProgressForTest() {
+  _progressTasks.length = 0
+}
+
+/** 生命周期操作成功后同步更新 app_preferences.installed_at */
+export function recordLifecycleInstalledAt(store, appId, action, binaryPath = '') {
+  if (!store || typeof store.setAppInstalledAt !== 'function') return
+  const id = String(appId || '').trim()
+  if (!id) return
+  const meta = findCatalogApp(id)
+  const catalogIdx = APP_CATALOG.findIndex(m => m.id === id)
+  const defaults = {
+    defaultVisible: meta ? meta.defaultVisible !== false : true,
+    defaultSortOrder: catalogIdx >= 0 ? (catalogIdx + 1) * 10 : 100,
+  }
+  if (action === 'install' || action === 'upgrade' || action === 'reinstall') {
+    store.setAppInstalledAt(id, new Date().toISOString(), defaults)
+  } else if (action === 'uninstall' && !String(binaryPath || '').trim()) {
+    store.setAppInstalledAt(id, '', defaults)
+  }
+}
 
 /** 自定义 npm 镜像仅接受 http(s)://主机[:端口][/路径]，拒绝空白、查询串与一切 shell 元字符 */
 export function sanitizeNpmRegistry(raw) {
@@ -117,13 +378,33 @@ function keepTail(buf, chunk) {
 }
 
 /** 真实执行单个步骤；Windows 上 npm 是 npm.cmd，经 cmd.exe /d /c 启动（参数均来自静态目录与已校验镜像，不含空格与元字符） */
-export function runLifecycleStep(s, { env = process.env } = {}) {
+export function runLifecycleStep(s, { env = process.env, onLine = null } = {}) {
   return new Promise(resolve => {
     const viaCmd = process.platform === 'win32' && s.program === 'npm'
     const file = viaCmd ? (process.env.ComSpec || 'cmd.exe') : s.program
     const args = viaCmd ? ['/d', '/c', 'npm', ...s.args] : s.args
     let stdout = ''
     let stderr = ''
+    let outPending = ''
+    let errPending = ''
+    const emitChunk = (chunk, isErr) => {
+      if (typeof onLine !== 'function') return
+      const pending = (isErr ? errPending : outPending) + chunk
+      const parts = pending.split(/\r?\n|\r/)
+      const rest = parts.pop() || ''
+      if (isErr) errPending = rest
+      else outPending = rest
+      for (const line of parts) {
+        if (line) onLine(line)
+      }
+    }
+    const flushPending = () => {
+      if (typeof onLine !== 'function') return
+      if (outPending.trim()) onLine(outPending)
+      if (errPending.trim()) onLine(errPending)
+      outPending = ''
+      errPending = ''
+    }
     let child
     try {
       child = spawn(file, args, {
@@ -135,10 +416,24 @@ export function runLifecycleStep(s, { env = process.env } = {}) {
       resolve({ ok: false, code: null, stdout: '', stderr: `启动 ${s.program} 失败: ${err.message}` })
       return
     }
-    child.stdout.on('data', d => { stdout = keepTail(stdout, d.toString()) })
-    child.stderr.on('data', d => { stderr = keepTail(stderr, d.toString()) })
-    child.on('error', err => resolve({ ok: false, code: null, stdout, stderr: `启动 ${s.program} 失败: ${err.message}` }))
-    child.on('close', code => resolve({ ok: code === 0, code, stdout, stderr }))
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', d => {
+      stdout = keepTail(stdout, d)
+      emitChunk(d, false)
+    })
+    child.stderr.on('data', d => {
+      stderr = keepTail(stderr, d)
+      emitChunk(d, true)
+    })
+    child.on('error', err => {
+      flushPending()
+      resolve({ ok: false, code: null, stdout, stderr: `启动 ${s.program} 失败: ${err.message}` })
+    })
+    child.on('close', code => {
+      flushPending()
+      resolve({ ok: code === 0, code, stdout, stderr })
+    })
   })
 }
 
@@ -188,21 +483,53 @@ function describeFailure(action, plan, r) {
   return msg
 }
 
-async function executeLifecycle(appId, action, opts) {
+function isUninstallStep(s) {
+  return Array.isArray(s?.args) && s.args.includes('uninstall')
+}
+
+async function executeLifecycle(appId, action, opts, existingTaskId = null) {
   const {
     npmRegistry = '',
     env = process.env,
     runStep = runLifecycleStep,
     detectRunner = detectPipRunner,
     probeVersion = probeInstalledVersion,
+    store = null,
   } = opts
   const id = String(appId || '').trim()
   const meta = findCatalogApp(id)
   if (!meta) throw new Error(`未知工具: ${id}`)
-  const needsPip = canAutoManage(meta) && resolveInstallMethod(meta) === 'pip'
-  const plan = buildLifecyclePlan(meta, action, {
-    registry: npmRegistry,
-    pipRunner: needsPip ? detectRunner(env) : '',
+  if (!LIFECYCLE_ACTIONS.includes(action)) throw new Error(`未知生命周期操作: ${action}`)
+  if (!canAutoManage(meta)) throw new Error(lifecycleUnsupportedMessage(meta, action))
+
+  const taskId = existingTaskId || createProgressTask(id, meta.name, action)
+  const method = resolveInstallMethod(meta)
+  const needsPip = method === 'pip'
+  setProgressPhase(taskId, {
+    status: 'running',
+    phase: 'preparing',
+    percent: 8,
+    basePercent: 8,
+    stepLabel: `正在准备 ${needsPip ? 'Python / uv' : 'npm'} 运行环境…`,
+  })
+
+  let plan
+  try {
+    plan = buildLifecyclePlan(meta, action, {
+      registry: npmRegistry,
+      pipRunner: needsPip ? detectRunner(env) : '',
+    })
+  } catch (err) {
+    finishProgressTask(taskId, { ok: false, error: err?.message || String(err) })
+    throw err
+  }
+
+  setProgressPhase(taskId, {
+    status: 'running',
+    phase: 'preparing',
+    percent: 12,
+    basePercent: 12,
+    stepLabel: `正在准备 ${plan.runner} 运行环境…`,
   })
 
   let output = ''
@@ -210,16 +537,62 @@ async function executeLifecycle(appId, action, opts) {
   try {
     for (const s of plan.steps) {
       if (s.onlyIfPrevFailed && prevOk) continue
-      const r = await runStep(s, { env })
+      if (isUninstallStep(s)) {
+        const base = action === 'reinstall' ? 18 : 35
+        setProgressPhase(taskId, {
+          status: 'running',
+          phase: 'uninstalling',
+          percent: base,
+          basePercent: base,
+          stepLabel: action === 'reinstall'
+            ? `正在卸载旧版本 ${plan.package}…`
+            : `正在通过 ${plan.runner} 卸载 ${plan.package}…`,
+        })
+      } else {
+        const base = action === 'reinstall' ? 30 : 25
+        setProgressPhase(taskId, {
+          status: 'running',
+          phase: 'installing',
+          percent: base,
+          basePercent: base,
+          stepLabel: `正在通过 ${plan.runner} ${ACTION_LABEL[action]} ${plan.spec}…`,
+        })
+      }
+
+      let streamed = false
+      const onLine = line => {
+        streamed = true
+        appendProgressLogLines(taskId, line)
+      }
+      const r = await runStep(s, { env, onLine })
+      if (!streamed) {
+        if (r.stdout) appendProgressLogLines(taskId, r.stdout)
+        if (r.stderr) appendProgressLogLines(taskId, r.stderr)
+      }
       output = keepTail(output, `$ ${s.program} ${s.args.join(' ')}\n${r.stdout}${r.stderr}\n`)
       prevOk = r.ok
-      if (!r.ok && !s.tolerateFailure) throw new Error(describeFailure(action, plan, r))
+      if (!r.ok && !s.tolerateFailure) {
+        const errMsg = describeFailure(action, plan, r)
+        finishProgressTask(taskId, { ok: false, error: errMsg })
+        throw new Error(errMsg)
+      }
     }
   } finally {
     // 无论成败都清空版本缓存：失败的安装也可能已改动全局目录
     clearVersionCache()
   }
+
+  setProgressPhase(taskId, {
+    status: 'running',
+    phase: 'verifying',
+    percent: 92,
+    basePercent: 92,
+    stepLabel: '正在校验可执行文件与版本号…',
+  })
   const probed = probeVersion(meta, env)
+  recordLifecycleInstalledAt(store, id, action, probed.binaryPath)
+  finishProgressTask(taskId, { ok: true, version: probed.version })
+
   return {
     ok: true,
     appId: id,
@@ -239,7 +612,12 @@ let lifecycleQueue = Promise.resolve()
 
 /** 对外入口：所有生命周期操作串行排队执行 */
 export function runAppLifecycle(appId, action, opts = {}) {
-  const run = lifecycleQueue.then(() => executeLifecycle(appId, action, opts))
+  const id = String(appId || '').trim()
+  const meta = findCatalogApp(id)
+  const taskId = meta && LIFECYCLE_ACTIONS.includes(action) && canAutoManage(meta)
+    ? createProgressTask(id, meta.name, action)
+    : null
+  const run = lifecycleQueue.then(() => executeLifecycle(appId, action, opts, taskId))
   lifecycleQueue = run.catch(() => {})
   return run
 }

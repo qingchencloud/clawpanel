@@ -396,6 +396,8 @@ pub fn run() {
             switch::switch_app_upgrade,
             switch::switch_app_reinstall,
             switch::switch_app_uninstall,
+            switch::switch_app_lifecycle_progress,
+            switch::switch_apps_reorder,
             switch::switch_app_check_update,
             switch::switch_app_launch,
             switch::switch_app_compat_check,

@@ -10,10 +10,15 @@ import { openSwitchStore } from '../scripts/switch/db.js'
 import { APP_CATALOG, appLifecycleFlags, findCatalogApp, resolveInstallMethod } from '../scripts/switch/catalog.js'
 import { checkAppUpdate, clearVersionCache, detectAllApps, readVersionFast } from '../scripts/switch/adapters.js'
 import {
+  appendProgressLogLines,
   buildLifecyclePlan,
+  getLifecycleProgress,
   isolatedBinDirs,
+  resetLifecycleProgressForTest,
   runAppLifecycle,
+  runLifecycleStep,
   sanitizeNpmRegistry,
+  stripAnsi,
 } from '../scripts/switch/lifecycle.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -291,7 +296,7 @@ test('switch_apps_status 每项携带生命周期能力位；PyPI 版本检查',
   }
 })
 
-test('前端 API 与远程转发：四个生命周期命令封装完整、缓存前后失效、远程放宽超时', () => {
+test('前端 API 与远程转发：四个生命周期命令 + 进度与重排命令封装完整', () => {
   const tauriApi = fs.readFileSync(path.join(repoRoot, 'src/lib/tauri-api.js'), 'utf8')
   for (const [fn, cmd] of [
     ['switchAppInstall', 'switch_app_install'],
@@ -301,6 +306,233 @@ test('前端 API 与远程转发：四个生命周期命令封装完整、缓存
   ]) {
     assert.ok(tauriApi.includes(`${fn}: (arg) => switchLifecycleInvoke('${cmd}', arg)`), fn)
   }
+  assert.ok(tauriApi.includes("switchAppLifecycleProgress: () => invoke('switch_app_lifecycle_progress')"))
+  assert.ok(tauriApi.includes("return invoke('switch_apps_reorder', { orderedAppIds })"))
   assert.match(tauriApi, /invoke\(cmd, \{ appId \}\)\.finally\(\(\) => invalidate\('switch_apps_status'\)\)/)
   assert.match(tauriApi, /LONG_RUNNING_SWITCH_CMDS\.has\(cmd\) \? 15 \* 60 \* 1000 : 15000/)
+})
+
+test('DB 迁移与批量重排：幂等补齐 installed_at、upsert 保留已有 installedAt、事务重排不丢其他字段', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-prefs-migrate-'))
+  const cpDir = path.join(tmpDir, 'clawpanel')
+  fs.mkdirSync(cpDir, { recursive: true })
+  const dbPath = path.join(cpDir, 'switch.db')
+
+  // 1. 模拟旧版 switch.db（app_preferences 无 installed_at 列）
+  const sqlite = await import('node:sqlite')
+  const legacyDb = new sqlite.DatabaseSync(dbPath)
+  legacyDb.exec(`
+    CREATE TABLE app_preferences (
+      app_id TEXT PRIMARY KEY,
+      visible INTEGER NOT NULL DEFAULT 1,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      custom_config_dir TEXT NOT NULL DEFAULT '',
+      edition TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 100,
+      updated_at TEXT NOT NULL DEFAULT ''
+    );
+    INSERT INTO app_preferences (app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at)
+    VALUES ('codex', 1, 1, '/custom/codex', 'pro', 50, '2026-01-01T00:00:00.000Z');
+  `)
+  legacyDb.close()
+
+  // 2. 打开 SwitchStore 自动执行幂等迁移
+  const store = await openSwitchStore(tmpDir)
+  try {
+    const initial = store.getAppPreference('codex')
+    assert.equal(initial.installedAt, '')
+    assert.equal(initial.pinned, true)
+    assert.equal(initial.customConfigDir, '/custom/codex')
+
+    // 3. 写入 installedAt 后，不传 installedAt 的 upsertAppPreference 必须保留原值
+    const ts = '2027-01-02T03:04:05.000Z'
+    store.setAppInstalledAt('codex', ts)
+    assert.equal(store.getAppPreference('codex').installedAt, ts)
+
+    store.upsertAppPreference({
+      appId: 'codex',
+      visible: false,
+      pinned: true,
+      customConfigDir: '/custom/codex',
+      edition: 'pro',
+      sortOrder: 80,
+    })
+    const afterUpsert = store.getAppPreference('codex')
+    assert.equal(afterUpsert.visible, false)
+    assert.equal(afterUpsert.installedAt, ts, '未传 installedAt 时应保留原安装时间')
+
+    // 4. reorderAppPreferences 在单事务内按 (idx + 1) * 10 更新 sortOrder，完整保留其余字段
+    const count = store.reorderAppPreferences(['gemini-cli', 'codex', 'claude-code', 'codex'])
+    assert.equal(count, 3, '重复 appId 应自动去重')
+    const codexReordered = store.getAppPreference('codex')
+    assert.equal(codexReordered.sortOrder, 20)
+    assert.equal(codexReordered.visible, false)
+    assert.equal(codexReordered.pinned, true)
+    assert.equal(codexReordered.customConfigDir, '/custom/codex')
+    assert.equal(codexReordered.edition, 'pro')
+    assert.equal(codexReordered.installedAt, ts)
+    assert.equal(store.getAppPreference('gemini-cli').sortOrder, 10)
+    assert.equal(store.getAppPreference('claude-code').sortOrder, 30)
+
+    // 5. 非法参数校验
+    assert.throws(() => store.reorderAppPreferences('not-an-array'), /字符串数组/)
+    assert.throws(() => store.reorderAppPreferences(['codex', 123]), /字符串数组/)
+  } finally {
+    store.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('生命周期自动记录/清除 installedAt，且 switch_apps_status 优先 pref 并回退文件 mtime', async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-installed-at-'))
+  const openclawDir = path.join(homeDir, '.openclaw')
+  fs.mkdirSync(openclawDir, { recursive: true })
+  const store = await openSwitchStore(openclawDir)
+  try {
+    // 1. 安装成功自动记录 installedAt
+    await runAppLifecycle('codex', 'install', {
+      ...fakeDeps(async () => ok()),
+      store,
+    })
+    const installedTs = store.getAppPreference('codex')?.installedAt
+    assert.ok(installedTs && !Number.isNaN(Date.parse(installedTs)), `安装后应写入有效 ISO installedAt: ${installedTs}`)
+
+    // 2. detectAllApps 优先返回 pref.installedAt
+    const apps1 = detectAllApps(store, { homeDir, openclawDir, detectBinaries: false })
+    assert.equal(apps1.find(a => a.id === 'codex').installedAt, installedTs)
+
+    // 3. 卸载成功但仍残留 binaryPath 时不清空 installedAt
+    await runAppLifecycle('codex', 'uninstall', {
+      ...fakeDeps(async () => ok()),
+      probeVersion: () => ({ binaryPath: '/still/exists/codex', version: '1.0.0' }),
+      store,
+    })
+    assert.equal(store.getAppPreference('codex').installedAt, installedTs)
+
+    // 4. 卸载成功且 binaryPath 为空时清空 installedAt
+    await runAppLifecycle('codex', 'uninstall', {
+      ...fakeDeps(async () => ok()),
+      probeVersion: () => ({ binaryPath: '', version: '' }),
+      store,
+    })
+    assert.equal(store.getAppPreference('codex').installedAt, '')
+
+    // 5. 当 pref.installedAt 为空但已安装且存在 launchPath/binaryPath 时回退至文件 mtime
+    const xtDir = path.join(homeDir, 'AppData', 'Local', '心甜Claw')
+    fs.mkdirSync(xtDir, { recursive: true })
+    const fakeLaunch = path.join(xtDir, '心甜Claw.exe')
+    fs.writeFileSync(fakeLaunch, 'dummy')
+    const expectedMtime = fs.statSync(fakeLaunch).mtime.toISOString()
+    if (process.platform === 'win32') {
+      const apps2 = detectAllApps(store, { homeDir, openclawDir, detectBinaries: false })
+      const xt = apps2.find(a => a.id === 'xintian-claw')
+      if (xt && xt.launchPath === fakeLaunch) {
+        assert.equal(xt.installedAt, expectedMtime)
+      }
+    }
+  } finally {
+    store.close()
+    fs.rmSync(homeDir, { recursive: true, force: true })
+  }
+})
+
+test('实时流式进度：ANSI 清理、30 行环形日志上限、阶段流转、单调时间保底与 60s 过期', async () => {
+  resetLifecycleProgressForTest()
+
+  // 1. ANSI CSI & OSC 转义清理
+  assert.equal(stripAnsi('\x1b[32madded 42 packages\x1b[0m in 3s'), 'added 42 packages in 3s')
+  assert.equal(stripAnsi('\x1b]0;npm install\x07\x1b[1;34mreify:foo\x1b[39m'), 'reify:foo')
+
+  // 2. 真实流式子进程输出（逐行实时回调 + ANSI 剥离 + \r 分隔）
+  const streamed = []
+  const stepRes = await runLifecycleStep(
+    {
+      program: process.execPath,
+      args: ['-e', 'process.stdout.write("\\x1b[36midealTree:build\\x1b[0m\\r\\x1b[32mreify:done\\x1b[0m\\n"); process.stderr.write("added 12 packages in 2s\\n")'],
+    },
+    { onLine: line => streamed.push(stripAnsi(line).trim()) },
+  )
+  assert.equal(stepRes.ok, true)
+  assert.deepEqual(streamed, ['idealTree:build', 'reify:done', 'added 12 packages in 2s'])
+
+  // 3. 运行中实时进度观测：阶段、里程碑推进、单调时间保底（不超 82%）、30 行日志上限、完成 100%
+  resetLifecycleProgressForTest()
+  let snapshotDuringRun = null
+  let floorSnapshot = null
+  let taskIdSeen = ''
+  await runAppLifecycle('gemini-cli', 'install', {
+    detectRunner: () => '',
+    probeVersion: () => ({ binaryPath: '/fake/gemini', version: '0.74.1' }),
+    runStep: async (_s, { onLine }) => {
+      const snapStart = getLifecycleProgress()
+      assert.equal(snapStart.activeCount, 1)
+      assert.equal(snapStart.tasks.length, 1)
+      const t0 = snapStart.tasks[0]
+      taskIdSeen = t0.id
+      assert.equal(t0.appId, 'gemini-cli')
+      assert.equal(t0.status, 'running')
+      assert.equal(t0.phase, 'installing')
+      assert.equal(t0.percent, 25)
+
+      // 注入 45 行带 ANSI 的日志，验证 30 行环形上限
+      for (let i = 1; i <= 45; i++) {
+        onLine(`\x1b[33mstep line ${i}\x1b[0m`)
+      }
+      onLine('\x1b[32mnpm http fetch GET 200\x1b[0m')
+      snapshotDuringRun = getLifecycleProgress()
+
+      // 模拟长时间无输出：时间保底应单调推进且绝不触碰 100%（上限 82%）
+      floorSnapshot = getLifecycleProgress(Date.now() + 120_000)
+      return ok()
+    },
+  })
+
+  assert.equal(snapshotDuringRun.tasks[0].recentLogs.length, 30)
+  assert.equal(snapshotDuringRun.tasks[0].recentLogs[0], 'step line 17')
+  assert.equal(snapshotDuringRun.tasks[0].recentLogs[29], 'npm http fetch GET 200')
+  assert.ok(snapshotDuringRun.tasks[0].percent >= 52 && snapshotDuringRun.tasks[0].percent <= 84)
+  assert.equal(floorSnapshot.tasks[0].percent, 82, '时间保底上限为 82%，完成前绝不虚报 100%')
+
+  // 完成后达到 100% 且 activeCount 归 0
+  const afterDone = getLifecycleProgress()
+  assert.equal(afterDone.activeCount, 0)
+  const doneTask = afterDone.tasks.find(t => t.id === taskIdSeen)
+  assert.equal(doneTask.status, 'done')
+  assert.equal(doneTask.phase, 'done')
+  assert.equal(doneTask.percent, 100)
+  assert.ok(doneTask.stepLabel.includes('0.74.1'))
+  assert.ok(doneTask.finishedAt)
+
+  // 超过 60s 后自动从缓冲区清理
+  const afterTtl = getLifecycleProgress(Date.now() + 65_000)
+  assert.equal(afterTtl.tasks.length, 0)
+
+  // 4. 错误状态保留日志与错误信息
+  resetLifecycleProgressForTest()
+  await assert.rejects(
+    runAppLifecycle('codex', 'install', {
+      detectRunner: () => '',
+      probeVersion: () => ({ binaryPath: '', version: '' }),
+      runStep: async (_s, { onLine }) => {
+        onLine('\x1b[31mERR! EACCES permission denied\x1b[0m')
+        return fail('EACCES permission denied')
+      },
+    }),
+    /EACCES/,
+  )
+  const errSnap = getLifecycleProgress()
+  assert.equal(errSnap.activeCount, 0)
+  assert.equal(errSnap.tasks[0].status, 'error')
+  assert.ok(errSnap.tasks[0].error.includes('EACCES'))
+  assert.ok(errSnap.tasks[0].recentLogs.includes('ERR! EACCES permission denied'))
+
+  // 5. 16 条环形缓冲区上限验证
+  resetLifecycleProgressForTest()
+  for (let i = 0; i < 20; i++) {
+    await runAppLifecycle('codex', 'install', fakeDeps(async () => ok()))
+  }
+  const capped = getLifecycleProgress()
+  assert.equal(capped.tasks.length, 16)
+  appendProgressLogLines(capped.tasks[0].id, '\x1b[35mextra\x1b[0m')
+  resetLifecycleProgressForTest()
 })

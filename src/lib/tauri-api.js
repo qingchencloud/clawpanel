@@ -234,6 +234,11 @@ const LONG_RUNNING_SWITCH_CMDS = new Set([
   'switch_app_uninstall',
 ])
 
+// 实时进度轮询命令采用短超时（5 秒），避免网络抖动阻塞轮询
+const SHORT_TIMEOUT_SWITCH_CMDS = new Set([
+  'switch_app_lifecycle_progress',
+])
+
 // 生命周期操作前后各清一次状态缓存：避免安装期间轮询回填的旧状态在完成后残留
 function switchLifecycleInvoke(cmd, arg) {
   const appId = typeof arg === 'string' ? arg : (arg?.appId || '')
@@ -251,7 +256,8 @@ async function remoteSwitchInvoke(node, cmd, args) {
     body: JSON.stringify(args || {}),
   }
   if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    fetchOpts.signal = AbortSignal.timeout(LONG_RUNNING_SWITCH_CMDS.has(cmd) ? 15 * 60 * 1000 : 15000)
+    const baseTimeout = LONG_RUNNING_SWITCH_CMDS.has(cmd) ? 15 * 60 * 1000 : 15000
+    fetchOpts.signal = AbortSignal.timeout(SHORT_TIMEOUT_SWITCH_CMDS.has(cmd) ? 5000 : baseTimeout)
   }
   let resp
   try {
@@ -292,11 +298,15 @@ async function invoke(cmd, args = {}) {
 
 // Web 模式：通过 Vite 开发服务器的 API 端点调用真实后端
 async function webInvoke(cmd, args) {
-  const resp = await fetch(`/__api/${cmd}`, {
+  const fetchOpts = {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(args),
-  })
+  }
+  if (SHORT_TIMEOUT_SWITCH_CMDS.has(cmd) && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    fetchOpts.signal = AbortSignal.timeout(5000)
+  }
+  const resp = await fetch(`/__api/${cmd}`, fetchOpts)
   if (resp.status === 401) {
     // Tauri 模式下不触发登录浮层（Tauri 有自己的认证流程）
     if (!isTauriRuntime() && window.__clawpanel_show_login) window.__clawpanel_show_login()
@@ -530,6 +540,14 @@ export const api = {
   switchAppUpgrade: (arg) => switchLifecycleInvoke('switch_app_upgrade', arg),
   switchAppReinstall: (arg) => switchLifecycleInvoke('switch_app_reinstall', arg),
   switchAppUninstall: (arg) => switchLifecycleInvoke('switch_app_uninstall', arg),
+  switchAppLifecycleProgress: () => invoke('switch_app_lifecycle_progress'),
+  switchAppsReorder: (arg) => {
+    const orderedAppIds = Array.isArray(arg)
+      ? arg
+      : (Array.isArray(arg?.orderedAppIds) ? arg.orderedAppIds : [])
+    invalidate('switch_apps_status')
+    return invoke('switch_apps_reorder', { orderedAppIds })
+  },
   switchAppCheckUpdate: (arg) => {
     const appId = typeof arg === 'string' ? arg : (arg?.appId || '')
     return invoke('switch_app_check_update', { appId })

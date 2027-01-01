@@ -1587,6 +1587,20 @@ pub(crate) fn collect_native_skill_slugs(
     slugs
 }
 
+fn file_mtime_iso(path: &str) -> String {
+    if path.trim().is_empty() {
+        return String::new();
+    }
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .map(|t| {
+            let dt: chrono::DateTime<chrono::Utc> = t.into();
+            dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        })
+        .unwrap_or_default()
+}
+
 pub fn detect_all_apps_in(
     conn: &Connection,
     home_dir: &Path,
@@ -1623,6 +1637,7 @@ pub fn detect_all_apps_in(
                 custom_config_dir: String::new(),
                 edition: String::new(),
                 sort_order: (idx as i64 + 1) * 10,
+                installed_at: String::new(),
                 updated_at: String::new(),
             });
         let paths = resolve_app_paths(&meta.id, home_dir, openclaw_dir, Some(&pref))?;
@@ -2180,6 +2195,20 @@ pub fn detect_all_apps_in(
                         &paths.config_dir.join("config").join("AGENTS.md"),
                     ))));
 
+        let binary_path_str = bin_path.unwrap_or_default();
+        let installed_at = if !pref.installed_at.trim().is_empty() {
+            pref.installed_at.trim().to_string()
+        } else if installed {
+            let from_bin = file_mtime_iso(&binary_path_str);
+            if !from_bin.is_empty() {
+                from_bin
+            } else {
+                file_mtime_iso(&launch_path)
+            }
+        } else {
+            String::new()
+        };
+
         let mut item = json!({
             "id": meta.id,
             "name": meta.name,
@@ -2197,7 +2226,8 @@ pub fn detect_all_apps_in(
             "mcpFormat": meta.mcp_format,
             "editions": meta.editions,
             "installed": installed,
-            "binaryPath": bin_path.unwrap_or_default(),
+            "installedAt": installed_at,
+            "binaryPath": binary_path_str,
             "version": version,
             "running": running,
             "launchPath": launch_path,

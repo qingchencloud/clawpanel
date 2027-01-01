@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS app_preferences (
   custom_config_dir TEXT NOT NULL DEFAULT '',
   edition TEXT NOT NULL DEFAULT '',
   sort_order INTEGER NOT NULL DEFAULT 100,
+  installed_at TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT ''
 );
 
@@ -367,6 +368,7 @@ pub struct AppPreferenceRecord {
     pub custom_config_dir: String,
     pub edition: String,
     pub sort_order: i64,
+    pub installed_at: String,
     pub updated_at: String,
 }
 
@@ -379,6 +381,7 @@ impl Default for AppPreferenceRecord {
             custom_config_dir: String::new(),
             edition: String::new(),
             sort_order: 100,
+            installed_at: String::new(),
             updated_at: String::new(),
         }
     }
@@ -601,6 +604,13 @@ fn ensure_schema_migrations(conn: &Connection) -> Result<(), String> {
             [],
         )
         .map_err(|e| format!("迁移 request_logs.cache_write_tokens 失败: {e}"))?;
+    }
+    if !table_has_column(conn, "app_preferences", "installed_at")? {
+        conn.execute(
+            "ALTER TABLE app_preferences ADD COLUMN installed_at TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(|e| format!("迁移 app_preferences.installed_at 失败: {e}"))?;
     }
     Ok(())
 }
@@ -1657,7 +1667,7 @@ pub fn query_today_summary_conn(conn: &Connection, day_prefix: &str) -> Result<V
 pub fn list_app_preferences_conn(conn: &Connection) -> Result<Vec<AppPreferenceRecord>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at
+            "SELECT app_id, visible, pinned, custom_config_dir, edition, sort_order, installed_at, updated_at
              FROM app_preferences ORDER BY sort_order ASC, app_id ASC",
         )
         .map_err(|e| format!("查询应用偏好失败: {e}"))?;
@@ -1670,7 +1680,8 @@ pub fn list_app_preferences_conn(conn: &Connection) -> Result<Vec<AppPreferenceR
                 custom_config_dir: r.get(3)?,
                 edition: r.get(4)?,
                 sort_order: r.get(5)?,
-                updated_at: r.get(6)?,
+                installed_at: r.get(6)?,
+                updated_at: r.get(7)?,
             })
         })
         .map_err(|e| format!("读取应用偏好失败: {e}"))?;
@@ -1686,7 +1697,7 @@ pub fn get_app_preference_conn(
     app_id: &str,
 ) -> Result<Option<AppPreferenceRecord>, String> {
     conn.query_row(
-        "SELECT app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at
+        "SELECT app_id, visible, pinned, custom_config_dir, edition, sort_order, installed_at, updated_at
          FROM app_preferences WHERE app_id = ?1",
         params![app_id.trim()],
         |r| {
@@ -1697,7 +1708,8 @@ pub fn get_app_preference_conn(
                 custom_config_dir: r.get(3)?,
                 edition: r.get(4)?,
                 sort_order: r.get(5)?,
-                updated_at: r.get(6)?,
+                installed_at: r.get(6)?,
+                updated_at: r.get(7)?,
             })
         },
     )
@@ -1714,17 +1726,33 @@ pub fn upsert_app_preference_conn(
     } else {
         pref.updated_at.clone()
     };
-    conn.execute(
+    let installed_at = pref.installed_at.trim();
+    let sql = if installed_at.is_empty() {
         "INSERT INTO app_preferences (
-            app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            app_id, visible, pinned, custom_config_dir, edition, sort_order, installed_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(app_id) DO UPDATE SET
             visible = excluded.visible,
             pinned = excluded.pinned,
             custom_config_dir = excluded.custom_config_dir,
             edition = excluded.edition,
             sort_order = excluded.sort_order,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at"
+    } else {
+        "INSERT INTO app_preferences (
+            app_id, visible, pinned, custom_config_dir, edition, sort_order, installed_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(app_id) DO UPDATE SET
+            visible = excluded.visible,
+            pinned = excluded.pinned,
+            custom_config_dir = excluded.custom_config_dir,
+            edition = excluded.edition,
+            sort_order = excluded.sort_order,
+            installed_at = excluded.installed_at,
+            updated_at = excluded.updated_at"
+    };
+    conn.execute(
+        sql,
         params![
             pref.app_id.trim(),
             if pref.visible { 1 } else { 0 },
@@ -1732,11 +1760,85 @@ pub fn upsert_app_preference_conn(
             pref.custom_config_dir.trim(),
             pref.edition.trim(),
             pref.sort_order,
+            installed_at,
             updated,
         ],
     )
     .map_err(|e| format!("保存应用偏好失败: {e}"))?;
     Ok(())
+}
+
+/// 精准更新单个应用的 `installed_at`（支持写入 ISO 时间或清空为空串），不覆盖其他偏好字段
+pub fn set_app_installed_at_conn(
+    conn: &Connection,
+    app_id: &str,
+    installed_at: &str,
+    default_visible: bool,
+    default_sort_order: i64,
+) -> Result<(), String> {
+    let id = app_id.trim();
+    if id.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO app_preferences (
+            app_id, visible, pinned, custom_config_dir, edition, sort_order, installed_at, updated_at
+         ) VALUES (?1, ?2, 0, '', '', ?3, ?4, ?5)
+         ON CONFLICT(app_id) DO UPDATE SET
+            installed_at = excluded.installed_at,
+            updated_at = excluded.updated_at",
+        params![
+            id,
+            if default_visible { 1 } else { 0 },
+            default_sort_order,
+            installed_at.trim(),
+            now_iso(),
+        ],
+    )
+    .map_err(|e| format!("更新应用安装时间失败: {e}"))?;
+    Ok(())
+}
+
+/// 单个事务批量重排应用顺序（仅更新 `sort_order` 与 `updated_at`，保留 `visible`/`pinned`/`custom_config_dir`/`edition`/`installed_at`）
+pub fn reorder_app_preferences_conn(
+    conn: &Connection,
+    ordered_app_ids: &[String],
+) -> Result<usize, String> {
+    let mut seen = HashSet::new();
+    let mut clean_ids: Vec<&str> = Vec::with_capacity(ordered_app_ids.len());
+    for raw in ordered_app_ids {
+        let id = raw.trim();
+        if !id.is_empty() && seen.insert(id) {
+            clean_ids.push(id);
+        }
+    }
+    if clean_ids.is_empty() {
+        return Ok(0);
+    }
+    let ts = now_iso();
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启批量排序事务失败: {e}"))?;
+    {
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO app_preferences (
+                    app_id, visible, pinned, custom_config_dir, edition, sort_order, installed_at, updated_at
+                 ) VALUES (?1, 1, 0, '', '', ?2, '', ?3)
+                 ON CONFLICT(app_id) DO UPDATE SET
+                    sort_order = excluded.sort_order,
+                    updated_at = excluded.updated_at",
+            )
+            .map_err(|e| format!("准备批量排序语句失败: {e}"))?;
+        for (idx, id) in clean_ids.iter().enumerate() {
+            let sort_order = (idx as i64 + 1) * 10;
+            stmt.execute(params![*id, sort_order, &ts])
+                .map_err(|e| format!("更新应用 {id} 排序失败: {e}"))?;
+        }
+    }
+    tx.commit()
+        .map_err(|e| format!("提交批量排序事务失败: {e}"))?;
+    Ok(clean_ids.len())
 }
 
 fn parse_str_vec_json(raw: &str) -> Vec<String> {
@@ -2663,6 +2765,120 @@ mod tests {
         assert_eq!(pruned.len(), 6);
         assert!(get_snapshot_conn(&conn, "snap-base").unwrap().is_some());
         assert!(get_snapshot_conn(&conn, "snap-mcp-1").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_installed_at_column_and_reorders_preferences_atomically() {
+        let dir = temp_openclaw_dir("prefs-reorder");
+        let cp_dir = dir.join("clawpanel");
+        std::fs::create_dir_all(&cp_dir).unwrap();
+        let db_path = cp_dir.join(DB_FILE);
+
+        // 模拟无 installed_at 列的旧版 switch.db
+        {
+            let legacy = Connection::open(&db_path).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE app_preferences (
+                        app_id TEXT PRIMARY KEY,
+                        visible INTEGER NOT NULL DEFAULT 1,
+                        pinned INTEGER NOT NULL DEFAULT 0,
+                        custom_config_dir TEXT NOT NULL DEFAULT '',
+                        edition TEXT NOT NULL DEFAULT '',
+                        sort_order INTEGER NOT NULL DEFAULT 100,
+                        updated_at TEXT NOT NULL DEFAULT ''
+                    );
+                    INSERT INTO app_preferences (app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at)
+                    VALUES ('codex', 0, 1, '/custom/codex', 'pro', 50, '2026-01-01T00:00:00.000Z');",
+                )
+                .unwrap();
+        }
+
+        let conn = open_db_at(&dir).unwrap();
+        let initial = get_app_preference_conn(&conn, "codex").unwrap().unwrap();
+        assert_eq!(initial.installed_at, "");
+        assert!(initial.pinned);
+        assert!(!initial.visible);
+        assert_eq!(initial.custom_config_dir, "/custom/codex");
+
+        // 写入 installed_at 后，传入空 installed_at 的 upsert 应保留原值
+        let ts = "2027-01-02T03:04:05.000Z";
+        set_app_installed_at_conn(&conn, "codex", ts, true, 10).unwrap();
+        assert_eq!(
+            get_app_preference_conn(&conn, "codex")
+                .unwrap()
+                .unwrap()
+                .installed_at,
+            ts
+        );
+
+        upsert_app_preference_conn(
+            &conn,
+            &AppPreferenceRecord {
+                app_id: "codex".into(),
+                visible: false,
+                pinned: true,
+                custom_config_dir: "/custom/codex".into(),
+                edition: "pro".into(),
+                sort_order: 80,
+                installed_at: String::new(),
+                updated_at: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            get_app_preference_conn(&conn, "codex")
+                .unwrap()
+                .unwrap()
+                .installed_at,
+            ts
+        );
+
+        // 批量重排：仅更新 sort_order，保留其余字段，并去重
+        let count = reorder_app_preferences_conn(
+            &conn,
+            &[
+                "gemini-cli".into(),
+                "codex".into(),
+                "claude-code".into(),
+                "codex".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(count, 3);
+        let codex = get_app_preference_conn(&conn, "codex").unwrap().unwrap();
+        assert_eq!(codex.sort_order, 20);
+        assert!(!codex.visible);
+        assert!(codex.pinned);
+        assert_eq!(codex.custom_config_dir, "/custom/codex");
+        assert_eq!(codex.edition, "pro");
+        assert_eq!(codex.installed_at, ts);
+        assert_eq!(
+            get_app_preference_conn(&conn, "gemini-cli")
+                .unwrap()
+                .unwrap()
+                .sort_order,
+            10
+        );
+        assert_eq!(
+            get_app_preference_conn(&conn, "claude-code")
+                .unwrap()
+                .unwrap()
+                .sort_order,
+            30
+        );
+
+        // 显式清空 installed_at
+        set_app_installed_at_conn(&conn, "codex", "", true, 20).unwrap();
+        assert_eq!(
+            get_app_preference_conn(&conn, "codex")
+                .unwrap()
+                .unwrap()
+                .installed_at,
+            ""
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

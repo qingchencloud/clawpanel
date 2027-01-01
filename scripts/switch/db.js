@@ -118,6 +118,7 @@ CREATE TABLE IF NOT EXISTS app_preferences (
   custom_config_dir TEXT NOT NULL DEFAULT '',
   edition TEXT NOT NULL DEFAULT '',
   sort_order INTEGER NOT NULL DEFAULT 100,
+  installed_at TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT ''
 );
 
@@ -402,6 +403,9 @@ export class SwitchStore {
     }
     if (!this._tableHasColumn('request_logs', 'cache_write_tokens')) {
       this.db.exec('ALTER TABLE request_logs ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0')
+    }
+    if (!this._tableHasColumn('app_preferences', 'installed_at')) {
+      this.db.exec("ALTER TABLE app_preferences ADD COLUMN installed_at TEXT NOT NULL DEFAULT ''")
     }
   }
 
@@ -906,7 +910,7 @@ export class SwitchStore {
 
   listAppPreferences() {
     const rows = this.db.prepare(
-      `SELECT app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at
+      `SELECT app_id, visible, pinned, custom_config_dir, edition, sort_order, installed_at, updated_at
        FROM app_preferences ORDER BY sort_order ASC, app_id ASC`
     ).all()
     return rows.map(r => ({
@@ -916,13 +920,14 @@ export class SwitchStore {
       customConfigDir: r.custom_config_dir || '',
       edition: r.edition || '',
       sortOrder: Number(r.sort_order ?? 100),
+      installedAt: r.installed_at || '',
       updatedAt: r.updated_at || '',
     }))
   }
 
   getAppPreference(appId) {
     const r = this.db.prepare(
-      `SELECT app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at
+      `SELECT app_id, visible, pinned, custom_config_dir, edition, sort_order, installed_at, updated_at
        FROM app_preferences WHERE app_id = ?`
     ).get(String(appId || '').trim())
     if (!r) return null
@@ -933,31 +938,101 @@ export class SwitchStore {
       customConfigDir: r.custom_config_dir || '',
       edition: r.edition || '',
       sortOrder: Number(r.sort_order ?? 100),
+      installedAt: r.installed_at || '',
       updatedAt: r.updated_at || '',
     }
   }
 
   upsertAppPreference(pref) {
-    this.db.prepare(
-      `INSERT INTO app_preferences (
-        app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at
-       ) VALUES (?,?,?,?,?,?,?)
-       ON CONFLICT(app_id) DO UPDATE SET
-        visible = excluded.visible,
-        pinned = excluded.pinned,
-        custom_config_dir = excluded.custom_config_dir,
-        edition = excluded.edition,
-        sort_order = excluded.sort_order,
-        updated_at = excluded.updated_at`
-    ).run(
+    const hasInstalledAt = Object.prototype.hasOwnProperty.call(pref || {}, 'installedAt') && pref.installedAt !== undefined
+    const installedAtVal = hasInstalledAt ? String(pref.installedAt || '').trim() : ''
+    const sql = hasInstalledAt
+      ? `INSERT INTO app_preferences (
+          app_id, visible, pinned, custom_config_dir, edition, sort_order, installed_at, updated_at
+         ) VALUES (?,?,?,?,?,?,?,?)
+         ON CONFLICT(app_id) DO UPDATE SET
+          visible = excluded.visible,
+          pinned = excluded.pinned,
+          custom_config_dir = excluded.custom_config_dir,
+          edition = excluded.edition,
+          sort_order = excluded.sort_order,
+          installed_at = excluded.installed_at,
+          updated_at = excluded.updated_at`
+      : `INSERT INTO app_preferences (
+          app_id, visible, pinned, custom_config_dir, edition, sort_order, installed_at, updated_at
+         ) VALUES (?,?,?,?,?,?,?,?)
+         ON CONFLICT(app_id) DO UPDATE SET
+          visible = excluded.visible,
+          pinned = excluded.pinned,
+          custom_config_dir = excluded.custom_config_dir,
+          edition = excluded.edition,
+          sort_order = excluded.sort_order,
+          updated_at = excluded.updated_at`
+    this.db.prepare(sql).run(
       String(pref.appId || '').trim(),
       pref.visible !== false ? 1 : 0,
       pref.pinned ? 1 : 0,
       String(pref.customConfigDir || '').trim(),
       String(pref.edition || '').trim(),
       Number.isFinite(Number(pref.sortOrder)) ? Number(pref.sortOrder) : 100,
+      installedAtVal,
       pref.updatedAt || new Date().toISOString()
     )
+  }
+
+  setAppInstalledAt(appId, installedAt, { defaultVisible = true, defaultSortOrder = 100 } = {}) {
+    const id = String(appId || '').trim()
+    if (!id) return
+    const ts = new Date().toISOString()
+    this.db.prepare(
+      `INSERT INTO app_preferences (
+        app_id, visible, pinned, custom_config_dir, edition, sort_order, installed_at, updated_at
+       ) VALUES (?, ?, 0, '', '', ?, ?, ?)
+       ON CONFLICT(app_id) DO UPDATE SET
+        installed_at = excluded.installed_at,
+        updated_at = excluded.updated_at`
+    ).run(
+      id,
+      defaultVisible !== false ? 1 : 0,
+      Number.isFinite(Number(defaultSortOrder)) ? Number(defaultSortOrder) : 100,
+      String(installedAt || '').trim(),
+      ts
+    )
+  }
+
+  reorderAppPreferences(orderedAppIds = []) {
+    if (!Array.isArray(orderedAppIds) || orderedAppIds.some(id => typeof id !== 'string')) {
+      throw new Error('orderedAppIds 必须是字符串数组')
+    }
+    const seen = new Set()
+    const cleanIds = []
+    for (const raw of orderedAppIds) {
+      const id = raw.trim()
+      if (!id || seen.has(id)) continue
+      seen.add(id)
+      cleanIds.push(id)
+    }
+    if (!cleanIds.length) return 0
+    const ts = new Date().toISOString()
+    const stmt = this.db.prepare(
+      `INSERT INTO app_preferences (
+        app_id, visible, pinned, custom_config_dir, edition, sort_order, installed_at, updated_at
+       ) VALUES (?, 1, 0, '', '', ?, '', ?)
+       ON CONFLICT(app_id) DO UPDATE SET
+        sort_order = excluded.sort_order,
+        updated_at = excluded.updated_at`
+    )
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      for (let idx = 0; idx < cleanIds.length; idx++) {
+        stmt.run(cleanIds[idx], (idx + 1) * 10, ts)
+      }
+      this.db.exec('COMMIT')
+    } catch (err) {
+      try { this.db.exec('ROLLBACK') } catch {}
+      throw err
+    }
+    return cleanIds.length
   }
 
   listMcpServers() {

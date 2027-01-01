@@ -349,13 +349,19 @@ pub async fn switch_app_update_routing(
     Ok(json!({ "ok": true, "binding": next }))
 }
 
-/// 应用生命周期四件套共用入口：执行后无论成败都刷新托盘状态
+/// 应用生命周期四件套共用入口：成功后自动更新安装时间戳，无论成败都刷新托盘状态
 async fn run_lifecycle_command(
     app: &AppHandle,
     app_id: String,
     action: lifecycle::LifecycleAction,
 ) -> Result<Value, String> {
-    let res = lifecycle::run_app_lifecycle(app_id, action).await;
+    let res = lifecycle::run_app_lifecycle(app_id.clone(), action).await;
+    if let Ok(ref val) = res {
+        if let Ok(conn) = db::open_default_db() {
+            let binary_path = val.get("binaryPath").and_then(Value::as_str).unwrap_or("");
+            let _ = lifecycle::record_lifecycle_installed_at(&conn, &app_id, action, binary_path);
+        }
+    }
     refresh_tray_best_effort(app);
     res
 }
@@ -378,6 +384,22 @@ pub async fn switch_app_reinstall(app: AppHandle, app_id: String) -> Result<Valu
 #[tauri::command]
 pub async fn switch_app_uninstall(app: AppHandle, app_id: String) -> Result<Value, String> {
     run_lifecycle_command(&app, app_id, lifecycle::LifecycleAction::Uninstall).await
+}
+
+#[tauri::command]
+pub async fn switch_app_lifecycle_progress() -> Result<Value, String> {
+    Ok(lifecycle::get_lifecycle_progress())
+}
+
+#[tauri::command]
+pub async fn switch_apps_reorder(
+    app: AppHandle,
+    ordered_app_ids: Vec<String>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let count = db::reorder_app_preferences_conn(&conn, &ordered_app_ids)?;
+    refresh_tray_best_effort(&app);
+    Ok(json!({ "ok": true, "count": count }))
 }
 
 #[tauri::command]
@@ -486,6 +508,7 @@ pub async fn switch_app_prefs_save(
         custom_config_dir: custom_config_dir.unwrap_or(prev.custom_config_dir),
         edition: edition.unwrap_or(prev.edition),
         sort_order: sort_order.unwrap_or(prev.sort_order),
+        installed_at: prev.installed_at,
         updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     };
     db::upsert_app_preference_conn(&conn, &next)?;

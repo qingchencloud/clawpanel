@@ -945,6 +945,18 @@ function hasNonEmptyFile(filePath) {
   }
 }
 
+function fileMtimeIso(filePath) {
+  if (!filePath) return ''
+  try {
+    const st = fs.statSync(filePath)
+    return st.mtime instanceof Date && !Number.isNaN(st.mtime.getTime())
+      ? st.mtime.toISOString()
+      : ''
+  } catch {
+    return ''
+  }
+}
+
 export function detectAllApps(store, opts = {}) {
   const homeDir = opts.homeDir || os.homedir()
   const openclawDir = opts.openclawDir || store.openclawDir
@@ -965,6 +977,7 @@ export function detectAllApps(store, opts = {}) {
       customConfigDir: '',
       edition: '',
       sortOrder: (idx + 1) * 10,
+      installedAt: '',
       updatedAt: '',
     }
     const paths = resolveAppPaths(meta.id, { homeDir, openclawDir, pref })
@@ -1226,10 +1239,14 @@ export function detectAllApps(store, opts = {}) {
       || (meta.id === 'antigravity' && hasNonEmptyFile(path.join(paths.configDir, 'config', 'AGENTS.md')))
     ))
 
+    const installedAt = String(pref.installedAt || '').trim()
+      || (installed ? (fileMtimeIso(binPath) || fileMtimeIso(launchPath)) : '')
+
     return {
       ...meta,
       ...appLifecycleFlags(meta),
       installed,
+      installedAt,
       binaryPath: binPath || '',
       version,
       running,

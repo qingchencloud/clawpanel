@@ -32,7 +32,7 @@ test('Switch-First 导航契约：默认首屏进入 /apps，5 大核心入口�
   assert.match(settings, /href="#\/media"/)
 })
 
-test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等 (82/82)', () => {
+test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等 (84/84)', () => {
   const libRs = read('src-tauri/src/lib.rs')
   const switchModRs = read('src-tauri/src/commands/switch/mod.rs')
   const switchIndexJs = read('scripts/switch/index.js')
@@ -54,6 +54,8 @@ test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等 (82
     'switch_app_upgrade',
     'switch_app_reinstall',
     'switch_app_uninstall',
+    'switch_app_lifecycle_progress',
+    'switch_apps_reorder',
     'switch_app_check_update',
     'switch_app_launch',
     'switch_app_compat_check',
@@ -123,9 +125,9 @@ test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等 (82
     'switch_set_lightweight_mode',
   ]
 
-  assert.equal(expectedCmds.length, 82)
+  assert.equal(expectedCmds.length, 84)
   const expectedSet = new Set(expectedCmds)
-  assert.equal(expectedSet.size, 82)
+  assert.equal(expectedSet.size, 84)
 
   for (const cmd of expectedCmds) {
     assert.ok(libRs.includes(`switch::${cmd}`), `src-tauri/src/lib.rs 未注册命令: ${cmd}`)
@@ -139,8 +141,8 @@ test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等 (82
   const idxCmds = new Set([...switchIndexJs.matchAll(/async\s+(switch_[a-z0-9_]+)\s*\(/g)].map(m => m[1]))
   const apiCmds = new Set([...tauriApi.matchAll(/'(switch_[a-z0-9_]+)'/g)].map(m => m[1]))
 
-  assert.deepEqual([...libCmds].sort(), [...expectedSet].sort(), 'lib.rs 命令集合与 82 契约不一致')
-  assert.deepEqual([...modCmds].sort(), [...expectedSet].sort(), 'switch/mod.rs 命令集合与 82 契约不一致')
-  assert.deepEqual([...idxCmds].sort(), [...expectedSet].sort(), 'scripts/switch/index.js 命令集合与 82 契约不一致')
-  assert.deepEqual([...apiCmds].sort(), [...expectedSet].sort(), 'src/lib/tauri-api.js 命令集合与 82 契约不一致')
+  assert.deepEqual([...libCmds].sort(), [...expectedSet].sort(), 'lib.rs 命令集合与 84 契约不一致')
+  assert.deepEqual([...modCmds].sort(), [...expectedSet].sort(), 'switch/mod.rs 命令集合与 84 契约不一致')
+  assert.deepEqual([...idxCmds].sort(), [...expectedSet].sort(), 'scripts/switch/index.js 命令集合与 84 契约不一致')
+  assert.deepEqual([...apiCmds].sort(), [...expectedSet].sort(), 'src/lib/tauri-api.js 命令集合与 84 契约不一致')
 })

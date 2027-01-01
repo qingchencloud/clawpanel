@@ -15,7 +15,7 @@ import {
   saveCommonConfig,
 } from './adapters.js'
 import { findCatalogApp } from './catalog.js'
-import { runAppLifecycle } from './lifecycle.js'
+import { getLifecycleProgress, runAppLifecycle } from './lifecycle.js'
 import {
   listMcpOverview,
   saveMcpServer,
@@ -130,10 +130,11 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
   }
 
   // 生命周期命令共用入口：镜像源每次实时读取（由 lifecycle.js 校验），包名只来自静态目录
-  function runLifecycleCommand(args, action) {
+  async function runLifecycleCommand(args, action) {
     const appId = typeof args === 'string' ? args : args?.appId
     const registry = typeof getNpmRegistry === 'function' ? getNpmRegistry() : ''
-    return runAppLifecycle(appId, action, { npmRegistry: registry })
+    const { store } = await ensureReady()
+    return runAppLifecycle(appId, action, { npmRegistry: registry, store })
   }
 
   const handlers = {
@@ -307,6 +308,16 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
       return runLifecycleCommand(args, 'uninstall')
     },
 
+    async switch_app_lifecycle_progress() {
+      return getLifecycleProgress()
+    },
+
+    async switch_apps_reorder({ orderedAppIds } = {}) {
+      const { store } = await ensureReady()
+      const count = store.reorderAppPreferences(orderedAppIds)
+      return { ok: true, count }
+    },
+
     async switch_app_check_update({ appId } = {}) {
       const { store } = await ensureReady()
       const registry = typeof getNpmRegistry === 'function' ? getNpmRegistry() : ''
@@ -360,6 +371,7 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
         customConfigDir: '',
         edition: '',
         sortOrder: 100,
+        installedAt: '',
       }
       const next = {
         appId: id,
@@ -368,6 +380,7 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
         customConfigDir: customConfigDir !== undefined ? String(customConfigDir || '').trim() : prev.customConfigDir,
         edition: edition !== undefined ? String(edition || '').trim() : prev.edition,
         sortOrder: Number.isFinite(Number(sortOrder)) ? Number(sortOrder) : prev.sortOrder,
+        installedAt: prev.installedAt || '',
         updatedAt: new Date().toISOString(),
       }
       store.upsertAppPreference(next)
