@@ -1,7 +1,7 @@
 /* 官网账户沿用面板字体、色彩与组件；留出清楚的操作层级。 */
 .platform-account-page { width:100%; max-width:1050px; margin:0 auto; }
 .platform-account-page .page-header { margin-bottom:24px; }
-.platform-account-page .card { background:var(--bg-secondary); }
+.platform-account-page .card { background:var(--bg-secondary); border-radius:var(--radius-card); border:1px solid var(--border-primary); }
 .platform-account-page .card:hover { background:var(--bg-secondary); border-color:var(--border-primary); }
 .platform-account-page h2 { margin:0; font-size:22px; font-weight:600; line-height:1.35; letter-spacing:-.35px; overflow-wrap:anywhere; }
 .platform-account-page h3 { font-size:14px; font-weight:600; margin:0 0 14px; }
@@ -50,33 +50,38 @@
 .platform-tag { display:inline-block; background:var(--bg-tertiary); color:var(--text-secondary); padding:4px 8px; border-radius:var(--radius-sm); font-size:12px; overflow-wrap:anywhere; }
 .platform-balance .platform-tag { margin-top:10px; }
 .platform-models { display:flex; flex-wrap:wrap; gap:8px; }
-.platform-benefit-guide { margin-top:16px; padding:24px; }
-.platform-benefit-heading h2 { font-size:18px; margin-bottom:6px; }
-.platform-benefit-heading>p { max-width:70ch; }
-.platform-howto { display:flex; flex-wrap:wrap; gap:12px 22px; list-style:none; padding:0; margin:18px 0 24px; }
-.platform-howto li { display:flex; align-items:center; gap:8px; color:var(--text-primary); font-size:12px; }
-.platform-howto li>span { display:grid; place-items:center; width:21px; height:21px; flex-shrink:0; border:1px solid var(--border-primary); border-radius:50%; color:var(--text-secondary); font-size:11px; }
-.platform-invitation-benefit { border-top:1px solid var(--border-primary); padding-top:20px; }
-.platform-invitation-heading { display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:16px; }
-.platform-invitation-heading>div { flex:1; min-width:180px; }
-.platform-invitation-heading h3 { margin-bottom:5px; overflow-wrap:anywhere; }
+.platform-benefit-guide { margin-top:16px; padding:20px 22px; }
+.platform-benefit-heading { display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; gap:6px 16px; }
+.platform-benefit-heading h2 { font-size:16px; margin:0; }
+.platform-benefit-heading>p { max-width:64ch; font-size:12px; }
+.platform-howto { display:flex; flex-wrap:wrap; gap:10px 20px; list-style:none; padding:0; margin:14px 0 18px; }
+.platform-howto li { display:flex; align-items:center; gap:7px; color:var(--text-primary); font-size:12px; }
+.platform-howto li>span { display:grid; place-items:center; width:20px; height:20px; flex-shrink:0; border:1px solid var(--border-primary); border-radius:50%; background:var(--bg-tertiary); color:var(--text-secondary); font-size:11px; font-weight:600; }
+.platform-benefits-grid { display:grid; grid-template-columns:minmax(0,1.25fr) minmax(0,.85fr); gap:18px; border-top:1px solid var(--border-primary); padding-top:16px; align-items:start; }
+.platform-invitation-benefit { min-width:0; }
+.platform-benefit-side { min-width:0; border-left:1px solid var(--border-primary); padding-left:18px; display:flex; flex-direction:column; gap:14px; }
+.platform-invitation-heading { display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px; }
+.platform-invitation-heading>div { flex:1; min-width:160px; }
+.platform-invitation-heading h3 { margin-bottom:4px; overflow-wrap:anywhere; }
 .platform-invitation-heading>div>p { font-size:12px; }
-.platform-reward-offers { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; margin:18px 0; }
-.platform-reward-offers>div { padding:14px 16px; border:1px solid var(--border-primary); border-radius:var(--radius-md); min-width:0; }
-.platform-reward-offers>div>span { display:block; color:var(--text-secondary); font-size:12px; margin-bottom:5px; }
-.platform-reward-offers strong { display:block; color:var(--text-primary); font-size:23px; font-weight:600; overflow-wrap:anywhere; }
+.platform-reward-offers { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin:14px 0; }
+.platform-reward-offers>div { padding:12px 14px; border:1px solid var(--border-primary); border-radius:var(--radius-md); background:var(--bg-primary); min-width:0; }
+.platform-reward-offers>div>span { display:block; color:var(--text-secondary); font-size:12px; margin-bottom:4px; }
+.platform-reward-offers strong { display:block; color:var(--text-primary); font-size:21px; font-weight:600; overflow-wrap:anywhere; }
 .platform-reward-offers small { color:var(--text-secondary); font-size:12px; font-weight:400; }
-.platform-account-page .platform-benefit-notice { margin-top:14px; color:var(--warning); font-size:12px; }
-.platform-account-page .platform-benefit-empty { margin:14px 0; }
-.platform-account-page .platform-invitation-steps { margin-top:14px; }
+.platform-account-page .platform-benefit-notice { margin-top:12px; color:var(--warning); font-size:12px; }
+.platform-account-page .platform-benefit-empty { margin:12px 0; }
+.platform-account-page .platform-invitation-steps { margin-top:10px; font-size:12px; }
 .platform-account-page .platform-reward-conditions { font-size:12px; margin-top:6px; }
-.platform-reward-rule-details { margin-top:12px; font-size:12px; color:var(--text-secondary); }
+.platform-reward-rule-details { margin-top:10px; font-size:12px; color:var(--text-secondary); }
 .platform-reward-rule-details>summary { cursor:pointer; color:var(--text-secondary); line-height:1.6; }
 .platform-reward-rule-details>summary:focus-visible { outline:2px solid var(--accent); outline-offset:4px; }
 .platform-account-page .platform-benefit-progress { color:var(--text-primary); font-size:12px; margin:10px 0; }
 .platform-invitation-benefit>.form-hint { margin-top:10px; font-size:12px; }
-.platform-binding-benefit,.platform-registration-intro { margin-top:20px; padding-top:18px; border-top:1px solid var(--border-primary); }
-.platform-binding-benefit h3,.platform-registration-intro h3 { margin-bottom:7px; }
+.platform-binding-benefit,.platform-registration-intro { margin-top:0; padding-top:0; border-top:0; }
+.platform-benefit-side .platform-registration-intro { padding-top:14px; border-top:1px solid var(--border-primary); }
+.platform-invitation-benefit .platform-binding-benefit { margin-top:14px; padding-top:14px; border-top:1px solid var(--border-primary); }
+.platform-binding-benefit h3,.platform-registration-intro h3 { margin-bottom:6px; }
 .platform-binding-benefit>p+p { margin-top:5px; font-size:12px; }
 .platform-technical-details { align-self:start; }
 .platform-technical-details>summary { color:var(--text-primary); cursor:pointer; font-size:13px; font-weight:500; line-height:1.6; }
@@ -155,7 +160,7 @@
 .platform-member-meta h2 { margin:0; font-size:17px; font-weight:600; line-height:1.35; overflow-wrap:anywhere; }
 .platform-pills { display:flex; flex-wrap:wrap; gap:6px; }
 .platform-pill { display:inline-flex; align-items:center; gap:6px; padding:2px 9px; border:1px solid var(--border-primary); border-radius:999px; color:var(--text-secondary); font-size:11px; line-height:1.75; }
-.platform-pill-ok { color:var(--success,#16a34a); border-color:color-mix(in srgb,var(--success,#16a34a) 32%,var(--border-primary)); background:color-mix(in srgb,var(--success,#16a34a) 8%,transparent); }
+.platform-pill-ok { color:var(--success); border-color:color-mix(in srgb,var(--success) 32%,var(--border-primary)); background:var(--success-muted); }
 .platform-pill-dot { width:6px; height:6px; flex-shrink:0; border-radius:50%; background:currentColor; }
 .platform-member-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .platform-member-actions .btn { min-height:32px; }
@@ -180,4 +185,93 @@
   .platform-member-actions { width:100%; }
   .platform-metrics { grid-template-columns:1fr; gap:14px; }
   .platform-metric { padding:0; border-left:0; }
+  .platform-benefits-grid { grid-template-columns:1fr; gap:16px; }
+  .platform-benefit-side { border-left:0; padding-left:0; border-top:1px solid var(--border-primary); padding-top:16px; }
+}
+
+/* Switch-First 全工具一键批量接入官方通道卡片（8 主题全语义变量适配） */
+.platform-batch-card { padding:20px 22px; border-color:color-mix(in srgb,var(--accent) 26%,var(--border-primary)); }
+.platform-batch-head { display:flex; align-items:flex-start; justify-content:space-between; gap:14px; flex-wrap:wrap; }
+.platform-batch-head-id { display:flex; align-items:flex-start; gap:12px; min-width:0; flex:1 1 320px; }
+.platform-batch-head-copy { min-width:0; flex:1; display:grid; gap:4px; }
+.platform-batch-head-title-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.platform-batch-head-title-row h2 { margin:0; font-size:17px; font-weight:600; letter-spacing:-.2px; color:var(--text-primary); }
+.platform-batch-head-copy p { font-size:12px; line-height:1.55; color:var(--text-secondary); }
+.platform-batch-count-badge { display:inline-flex; align-items:center; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:500; color:var(--accent); background:var(--accent-muted); border:1px solid color-mix(in srgb,var(--accent) 26%,transparent); }
+.platform-batch-head-meta { display:flex; align-items:center; gap:8px; flex-wrap:wrap; flex-shrink:0; }
+
+.platform-batch-toolbar { display:flex; flex-direction:column; gap:12px; margin-top:16px; padding:14px 16px; border-radius:var(--radius-md); background:var(--bg-primary); border:1px solid var(--border-primary); }
+.platform-batch-model-box { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.platform-batch-model-label { font-size:12px; font-weight:500; color:var(--text-secondary); flex-shrink:0; }
+.platform-batch-model-box .sw-cselect,
+.platform-batch-model-box .sw-select { flex:1 1 260px; max-width:440px; }
+.platform-batch-pills { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.platform-batch-pill-btn { display:inline-flex; align-items:center; justify-content:center; padding:5px 11px; border-radius:999px; border:1px solid var(--border-primary); background:var(--bg-secondary); color:var(--text-secondary); font:inherit; font-size:12px; line-height:1.3; cursor:pointer; transition:border-color var(--transition-fast),background var(--transition-fast),color var(--transition-fast); }
+.platform-batch-pill-btn:hover:not(:disabled) { border-color:var(--border-focus); color:var(--text-primary); background:var(--bg-card-hover); }
+.platform-batch-pill-btn.is-active { color:var(--accent); border-color:color-mix(in srgb,var(--accent) 45%,var(--border-primary)); background:var(--accent-muted); font-weight:500; }
+.platform-batch-pill-btn:disabled { opacity:.5; cursor:not-allowed; }
+.platform-batch-cta-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.platform-batch-apply-btn,.platform-batch-sync-btn { display:inline-flex; align-items:center; gap:6px; }
+.platform-batch-sync-btn.is-highlighted { border-color:var(--accent); color:var(--accent); background:var(--accent-muted); }
+
+.platform-batch-progress { margin-top:14px; padding:12px 14px; border-radius:var(--radius-md); background:var(--accent-muted); border:1px solid color-mix(in srgb,var(--accent) 30%,transparent); }
+.platform-batch-progress-head { display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:12px; color:var(--text-primary); margin-bottom:8px; }
+.platform-batch-progress-text { display:inline-flex; align-items:center; gap:7px; min-width:0; }
+.platform-batch-progress-pct { font-size:11px; color:var(--text-secondary); flex-shrink:0; }
+.platform-batch-progress-track { height:5px; border-radius:999px; background:var(--bg-tertiary); overflow:hidden; }
+.platform-batch-progress-fill { height:100%; border-radius:999px; background:var(--accent); transition:width .22s ease; }
+
+.platform-batch-result { margin-top:14px; padding:12px 14px; border-radius:var(--radius-md); border:1px solid var(--border-primary); background:var(--bg-tertiary); font-size:12px; }
+.platform-batch-result.is-success { background:var(--success-muted); border-color:color-mix(in srgb,var(--success) 32%,transparent); color:var(--success); }
+.platform-batch-result.is-warning { background:var(--warning-muted); border-color:color-mix(in srgb,var(--warning) 35%,transparent); color:var(--warning); }
+.platform-batch-result.is-error { background:var(--error-muted); border-color:color-mix(in srgb,var(--error) 35%,transparent); color:var(--error); }
+.platform-batch-result-head { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.platform-batch-result-head strong { font-size:12.5px; font-weight:600; color:inherit; }
+.platform-batch-result-close { border:0; background:transparent; color:inherit; font-size:16px; line-height:1; padding:2px 6px; border-radius:var(--radius-sm); cursor:pointer; opacity:.8; }
+.platform-batch-result-close:hover { opacity:1; background:var(--bg-hover); }
+.platform-batch-failure-list { margin:8px 0 0; padding-left:18px; color:var(--text-primary); line-height:1.6; }
+.platform-batch-result .form-hint { margin-top:6px; color:var(--text-secondary); }
+
+.platform-batch-loading,.platform-batch-empty { display:flex; align-items:center; justify-content:center; gap:10px; flex-wrap:wrap; margin-top:14px; padding:22px 16px; border-radius:var(--radius-md); background:var(--bg-primary); border:1px dashed var(--border-primary); font-size:12.5px; color:var(--text-secondary); }
+
+.platform-batch-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin-top:14px; }
+.platform-batch-grid-muted { margin-top:10px; opacity:.85; }
+.platform-batch-row { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:11px 12px; border-radius:var(--radius-md); border:1px solid var(--border-primary); background:var(--bg-primary); transition:border-color var(--transition-fast),background var(--transition-fast); cursor:pointer; min-width:0; }
+.platform-batch-row:hover { border-color:var(--border-focus); background:var(--bg-card-hover); }
+.platform-batch-row.is-selected { border-color:color-mix(in srgb,var(--accent) 55%,var(--border-primary)); background:color-mix(in srgb,var(--accent-muted) 45%,var(--bg-primary)); }
+.platform-batch-row.is-official:not(.is-selected) { border-color:color-mix(in srgb,var(--success) 30%,var(--border-primary)); }
+.platform-batch-row.is-uninstalled { cursor:default; border-style:dashed; }
+.platform-batch-row.is-uninstalled:hover { border-color:var(--border-primary); background:var(--bg-primary); }
+
+.platform-batch-row-main { display:flex; align-items:center; gap:9px; min-width:0; flex:1; }
+.platform-batch-check-wrap { display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; cursor:pointer; }
+.platform-batch-check { width:15px; height:15px; accent-color:var(--accent); cursor:pointer; margin:0; }
+.platform-batch-check-placeholder { width:15px; height:15px; flex-shrink:0; }
+.platform-batch-icon { display:inline-flex; align-items:center; flex-shrink:0; }
+.platform-batch-info { display:grid; gap:4px; min-width:0; flex:1; }
+.platform-batch-title-line { display:flex; align-items:center; gap:6px; min-width:0; flex-wrap:wrap; }
+.platform-batch-app-name { font-size:13px; font-weight:600; color:var(--text-primary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.platform-batch-ver { font-size:10.5px; color:var(--text-tertiary); padding:1px 6px; border-radius:999px; background:var(--bg-tertiary); border:1px solid var(--border-primary); flex-shrink:0; }
+.platform-batch-status-line { display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0; }
+.platform-batch-model-chip,.platform-batch-endpoint { font-size:11px; color:var(--text-secondary); background:var(--bg-tertiary); padding:1px 6px; border-radius:var(--radius-sm); max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.platform-batch-sync-hint { font-size:10.5px; color:var(--warning); }
+.platform-batch-row-actions { display:flex; align-items:center; gap:6px; flex-shrink:0; }
+.platform-batch-row-actions .btn { min-height:28px; padding:4px 9px; font-size:11.5px; white-space:nowrap; }
+
+.platform-batch-uninstalled-wrap { margin-top:12px; padding-top:10px; border-top:1px solid var(--border-primary); }
+.platform-batch-uninstalled-toggle { padding-left:0; }
+.platform-batch-foot-hint { margin-top:12px; font-size:11.5px; color:var(--text-tertiary); }
+
+/* 折叠式受管引擎原生配置接入区（兼容旧工作流，默认收起保持首屏聚焦） */
+.platform-legacy-engines { padding:14px 20px; }
+.platform-legacy-engines .config-section-title { display:flex; align-items:center; gap:8px; font-size:13.5px; font-weight:600; color:var(--text-primary); }
+.platform-legacy-badge { display:inline-flex; align-items:center; padding:1px 7px; border-radius:999px; font-size:10.5px; font-weight:500; color:var(--text-secondary); background:var(--bg-tertiary); border:1px solid var(--border-primary); }
+.platform-legacy-engines > .sw-advanced-summary .form-hint { margin-top:2px; font-size:12px; color:var(--text-secondary); }
+.platform-legacy-engines-body { margin-top:14px; padding-top:14px; border-top:1px solid var(--border-primary); display:flex; flex-direction:column; gap:14px; }
+.platform-legacy-engines-body > .platform-section { margin-top:0; }
+
+@media(max-width:850px) {
+  .platform-batch-grid { grid-template-columns:1fr; }
+  .platform-batch-row { flex-wrap:wrap; }
+  .platform-batch-row-actions { width:100%; justify-content:flex-end; }
 }

@@ -7,6 +7,7 @@ import { showInvitationDialog } from '../components/engagement.js'
 import { renderPlatformOnboarding, renderPlatformOnboardingCompact } from '../lib/platform-onboarding.js'
 import { createPlatformEngineAccessCard } from '../components/platform-engine-access.js'
 import { createOfficialProviderCard } from '../components/official-provider-card.js'
+import { createPlatformSwitchBatchCard } from '../components/platform-switch-batch-card.js'
 import { getPlatformAccount, isPlatformSupported, initPlatformAccount, restorePlatformAccount, refreshPlatformAccount, onPlatformAccountChange, platformAccountAction, openPlatformMember, formatCredits, displayPlanName, trialPresentation, platformErrorText, recoverPlatformRequest, getPlatformPublicOffer, loadPlatformPublicOffer, onPlatformPublicOfferChange } from '../lib/platform-account.js'
 import '../style/platform-onboarding.css'
 
@@ -103,17 +104,21 @@ function benefitsView(state) {
   return `<section class="card platform-benefit-guide" data-platform-benefits>
     <div class="platform-benefit-heading"><h2>${t('platform.benefits.title')}</h2><p data-platform-benefits-howto>${t('platform.benefits.howto')}</p></div>
     <ol class="platform-howto"><li><span>1</span>${t('platform.benefits.stepSignIn')}</li><li><span>2</span>${t('platform.benefits.stepConnect')}</li><li><span>3</span>${t('platform.benefits.stepAssistant')}</li></ol>
-    <div class="platform-invitation-benefit"><div class="platform-invitation-heading"><div><h3 data-platform-invitation-title>${escape(copyField('title', 'invitationTitle'))}</h3><p data-platform-invitation-subtitle>${escape(copyField('subtitle', 'invitationSubtitle'))}</p></div>${state.member ? button('invite', 'benefits.inviteAction') : ''}</div>
-      ${restricted ? `<p class="platform-benefit-notice" data-platform-rewards-restricted>${escape(t(simulated ? 'platform.benefits.simulated' : 'platform.benefits.closed'))}</p>` : ''}
-      ${rules && (inviter !== null || invitee !== null) ? `<div class="platform-reward-offers" data-platform-reward-rules="${participation?.qualification_status !== 'not_enrolled' ? 'enrolled' : 'current'}"><div><span>${t('platform.benefits.forYou')}</span><strong>${inviter === null ? t('platform.benefits.toConfirm') : `<span data-platform-reward-value="inviter">${inviter}</span> <small>${t('platform.credits')}</small>`}</strong>${inviter === '0' ? `<p>${t('platform.benefits.noReward')}</p>` : ''}</div><div><span>${t('platform.benefits.forFriend')}</span><strong>${invitee === null ? t('platform.benefits.toConfirm') : `<span data-platform-reward-value="invitee">${invitee}</span> <small>${t('platform.credits')}</small>`}</strong>${invitee === '0' ? `<p>${t('platform.benefits.noReward')}</p>` : ''}</div></div>` : `<p class="platform-benefit-empty" data-platform-reward-rules="unavailable">${t(benefits?.status === 'scope_required' ? 'platform.benefits.scopeRequired' : 'platform.benefits.rulesUnavailable')}</p>`}
-      <p class="platform-invitation-steps" data-platform-invitation-steps>${t('platform.benefits.invitationSteps')}</p>
-      ${qualificationDays && requests && dates && observation || expiryText || referralLimit ? `<details class="platform-reward-rule-details" data-platform-reward-conditions><summary>${t('platform.benefits.ruleDetails')}</summary>${qualificationDays && requests && dates && observation ? `<p class="platform-reward-conditions">${escape(t('platform.benefits.conditions', { days: qualificationDays, requests, dates, duration: observationDuration(observation) }))}</p>` : ''}${expiryText ? `<p class="platform-reward-conditions" data-platform-reward-expiry>${escape(expiryText)}</p>` : ''}${referralLimit ? `<p class="platform-reward-conditions" data-platform-referral-daily-limit>${escape(t('platform.benefits.referralDailyLimit', { count: referralLimit }))}</p>` : ''}</details>` : ''}
-      ${rewardProgressView(participation, rules, progressKey)}
-      ${inviteeRewardView(state, participation)}
-      <p class="form-hint">${t('platform.benefits.rewardTruth')}</p>
+    <div class="platform-benefits-grid">
+      <div class="platform-invitation-benefit"><div class="platform-invitation-heading"><div><h3 data-platform-invitation-title>${escape(copyField('title', 'invitationTitle'))}</h3><p data-platform-invitation-subtitle>${escape(copyField('subtitle', 'invitationSubtitle'))}</p></div>${state.member ? button('invite', 'benefits.inviteAction') : ''}</div>
+        ${restricted ? `<p class="platform-benefit-notice" data-platform-rewards-restricted>${escape(t(simulated ? 'platform.benefits.simulated' : 'platform.benefits.closed'))}</p>` : ''}
+        ${rules && (inviter !== null || invitee !== null) ? `<div class="platform-reward-offers" data-platform-reward-rules="${participation?.qualification_status !== 'not_enrolled' ? 'enrolled' : 'current'}"><div><span>${t('platform.benefits.forYou')}</span><strong>${inviter === null ? t('platform.benefits.toConfirm') : `<span data-platform-reward-value="inviter">${inviter}</span> <small>${t('platform.credits')}</small>`}</strong>${inviter === '0' ? `<p>${t('platform.benefits.noReward')}</p>` : ''}</div><div><span>${t('platform.benefits.forFriend')}</span><strong>${invitee === null ? t('platform.benefits.toConfirm') : `<span data-platform-reward-value="invitee">${invitee}</span> <small>${t('platform.credits')}</small>`}</strong>${invitee === '0' ? `<p>${t('platform.benefits.noReward')}</p>` : ''}</div></div>` : `<p class="platform-benefit-empty" data-platform-reward-rules="unavailable">${t(benefits?.status === 'scope_required' ? 'platform.benefits.scopeRequired' : 'platform.benefits.rulesUnavailable')}</p>`}
+        <p class="platform-invitation-steps" data-platform-invitation-steps>${t('platform.benefits.invitationSteps')}</p>
+        ${qualificationDays && requests && dates && observation || expiryText || referralLimit ? `<details class="platform-reward-rule-details" data-platform-reward-conditions><summary>${t('platform.benefits.ruleDetails')}</summary>${qualificationDays && requests && dates && observation ? `<p class="platform-reward-conditions">${escape(t('platform.benefits.conditions', { days: qualificationDays, requests, dates, duration: observationDuration(observation) }))}</p>` : ''}${expiryText ? `<p class="platform-reward-conditions" data-platform-reward-expiry>${escape(expiryText)}</p>` : ''}${referralLimit ? `<p class="platform-reward-conditions" data-platform-referral-daily-limit>${escape(t('platform.benefits.referralDailyLimit', { count: referralLimit }))}</p>` : ''}</details>` : ''}
+        ${rewardProgressView(participation, rules, progressKey)}
+        ${inviteeRewardView(state, participation)}
+        <p class="form-hint">${t('platform.benefits.rewardTruth')}</p>
+      </div>
+      <div class="platform-benefit-side">
+        <div class="platform-binding-benefit" data-platform-binding-benefit><h3>${t('platform.benefits.bindingTitle')}</h3><p>${t('platform.benefits.bindingBase')}</p><p>${escape(binding)}</p>${newcomer && newcomer !== '0' && participation?.qualification_status === 'not_enrolled' ? `<p data-platform-binding-ineligible>${t('platform.benefits.bindingNotEnrolled')}</p>` : ''}${newcomer && newcomer !== '0' && reward && !['issued', 'expired'].includes(reward.status) ? `<p data-platform-binding-reward-status>${t('platform.benefits.bindingPending')}</p>` : ''}</div>
+        ${!state.member ? `<div class="platform-registration-intro" data-platform-registration-benefit><h3>${t('platform.trialTitle')}</h3><p>${t('platform.benefits.registrationGuest')}</p></div>` : ''}
+      </div>
     </div>
-    <div class="platform-binding-benefit" data-platform-binding-benefit><h3>${t('platform.benefits.bindingTitle')}</h3><p>${t('platform.benefits.bindingBase')}</p><p>${escape(binding)}</p>${newcomer && newcomer !== '0' && participation?.qualification_status === 'not_enrolled' ? `<p data-platform-binding-ineligible>${t('platform.benefits.bindingNotEnrolled')}</p>` : ''}${newcomer && newcomer !== '0' && reward && !['issued', 'expired'].includes(reward.status) ? `<p data-platform-binding-reward-status>${t('platform.benefits.bindingPending')}</p>` : ''}</div>
-    ${!state.member ? `<div class="platform-registration-intro" data-platform-registration-benefit><h3>${t('platform.trialTitle')}</h3><p>${t('platform.benefits.registrationGuest')}</p></div>` : ''}
   </section>`
 }
 
@@ -172,9 +177,18 @@ function memberView(state, phase) {
     </div>
   </section>
   ${bindingView(state)}
+  ${state.phase === 'bound' ? '<div data-platform-switch-batch-slot></div>' : ''}
+  <details class="card platform-section sw-advanced-details platform-legacy-engines" data-platform-legacy-engines>
+    <summary class="sw-advanced-summary">
+      <div class="config-section-title"><span>${escape(t('platform.legacyEnginesTitle'))}</span><span class="platform-legacy-badge">${escape(t('platform.legacyEnginesBadge'))}</span></div>
+      <p class="form-hint">${escape(t('platform.legacyEnginesDesc'))}</p>
+    </summary>
+    <div class="platform-legacy-engines-body">
+      <div data-platform-official-provider-slot></div>
+      <div data-platform-engine-access-slot></div>
+    </div>
+  </details>
   ${renderPlatformOnboardingCompact(state)}
-  <div data-platform-official-provider-slot></div>
-  <div data-platform-engine-access-slot></div>
   ${benefitsView(state)}
   <div class="platform-detail-grid"><section class="card" data-platform-registration-benefit><h3>${t('platform.trialTitle')}</h3><h2 data-platform-trial>${escape(trial.label)}</h2>${trial.issued ? `<dl><dt>${t('platform.originalAmount')}</dt><dd><span data-platform-trial-amount>${trial.amount}</span> ${t('platform.credits')}</dd><dt>${t('platform.expires')}</dt><dd>${escape(date(state.trial.expires_at))}</dd></dl>${trial.simulated ? `<span class="platform-tag platform-section">${t('platform.simulated')}</span>` : ''}<p class="form-hint">${t('platform.trialHint')}</p>` : trialPending ? `<p class="form-hint" data-platform-trial-pending>${t('platform.trialNotReceived')}</p>` : ''}<p class="form-hint">${t('platform.benefits.registrationOnce')}</p></section>
     <section class="card"><h3>${t('platform.models')}</h3><div class="platform-models">${(member.eligible_model_ids || []).map(id => `<span class="platform-tag">${escape(id)}</span>`).join('') || `<p>${t('platform.noModels')}</p>`}</div><p class="form-hint">${t('platform.modelsHint')}</p></section></div>
@@ -190,6 +204,7 @@ export function render() {
   let busy = false, loading = true, actionVersion = 0, activeAction = ''
   let error = '', notice = ''
   let focusSelector = '', viewIdentity = ''
+  const switchBatch = createPlatformSwitchBatchCard()
   const engineAccess = createPlatformEngineAccessCard()
   const officialProvider = createOfficialProviderCard()
   function draw() {
@@ -200,7 +215,7 @@ export function render() {
     if (!sameIdentity) focusSelector = ''
     const focused = sameIdentity && page.contains(document.activeElement) ? document.activeElement : null
     // 刷新重绘保留用户展开的内容，以及暂时禁用按钮前的键盘位置。
-    const details = ['data-platform-reward-conditions', 'data-platform-technical-details', 'data-platform-guest-rewards']
+    const details = ['data-platform-legacy-engines', 'data-platform-reward-conditions', 'data-platform-technical-details', 'data-platform-guest-rewards']
     const expanded = sameIdentity ? details.map(attribute => [attribute, page.querySelector(`[${attribute}]`)?.open]) : []
     if (focused) {
       const action = focused.dataset.platformAction, request = focused.dataset.platformRecover
@@ -221,11 +236,12 @@ export function render() {
       ${state.revocationPending ? `<div class="platform-feedback platform-feedback-warning" role="status">${icon('info', 16)}<p>${t('platform.revocationPending')}</p></div>` : ''}
       ${notice ? `<div class="platform-feedback" role="status">${icon('info', 16)}<p>${escape(notice)}</p></div>` : ''}
       <footer class="platform-account-footer"><p class="platform-scope">${t('platform.scopeHint')}</p>${loading || busy ? `<p class="platform-loading" role="status" data-platform-account-loading>${icon('refresh-cw', 13)}${t(busy ? 'platform.refreshing' : 'platform.checkingAccount')}</p>` : state.member && state.updatedAt ? `<span class="platform-updated">${t('platform.updated')}: ${escape(date(state.updatedAt))}</span>` : ''}</footer>`
+    page.querySelector('[data-platform-switch-batch-slot]')?.replaceWith(switchBatch.element)
     page.querySelector('[data-platform-official-provider-slot]')?.replaceWith(officialProvider.element)
     page.querySelector('[data-platform-engine-access-slot]')?.replaceWith(engineAccess.element)
     // 取消授权不被后台刷新占用；等待中不并发切号、解绑或刷新账号。
     const waiting = ['authorizing', 'binding', 'reauthorizing'].includes(state.phase)
-    page.querySelectorAll('button').forEach(element => { if (!engineAccess.element.contains(element) && !officialProvider.element.contains(element)) element.disabled = (busy || waiting) && (element.dataset.platformAction !== 'login-cancel' || activeAction === 'login-cancel') })
+    page.querySelectorAll('button').forEach(element => { if (!switchBatch.element.contains(element) && !engineAccess.element.contains(element) && !officialProvider.element.contains(element)) element.disabled = (busy || waiting) && (element.dataset.platformAction !== 'login-cancel' || activeAction === 'login-cancel') })
     expanded.forEach(([attribute, open]) => { const element = page.querySelector(`[${attribute}]`); if (element && open !== undefined) element.open = open })
     const restoreFocus = (focusSelector ? page.querySelector(focusSelector) : null) || (focusSelector === '[data-platform-action="login-cancel"]' ? page.querySelector('[data-platform-action="login"], [data-platform-action="bind"], [data-platform-open-assistant]') : null)
     if (restoreFocus && !restoreFocus.disabled) restoreFocus.focus({ preventScroll: true })
@@ -291,7 +307,7 @@ export function render() {
   })
   const offLang = onLangChange(draw)
   const offPublicOffer = onPlatformPublicOfferChange(() => { if (page.isConnected) draw() })
-  dispose = () => { offState(); offLang(); offPublicOffer(); engineAccess.destroy(); officialProvider.destroy() }
+  dispose = () => { offState(); offLang(); offPublicOffer(); switchBatch.destroy(); engineAccess.destroy(); officialProvider.destroy() }
   draw()
   initPlatformAccount().then(async () => {
     if (isPlatformSupported() && !getPlatformAccount().member) void loadPlatformPublicOffer()
