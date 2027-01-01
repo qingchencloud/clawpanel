@@ -50,48 +50,95 @@ function claudeDesktopBaseDir(homeDir) {
   return path.join(homeDir, '.config', 'Claude')
 }
 
-export function detectDesktopAppInstalled(appId, homeDir = os.homedir()) {
-  if (appId === 'claude-desktop') {
-    if (fs.existsSync(claudeDesktopBaseDir(homeDir))) return true
-    if (process.platform === 'darwin') return fs.existsSync('/Applications/Claude.app')
-    if (process.platform === 'win32') {
-      const local = envPath('LOCALAPPDATA') || ''
-      return Boolean(local && (fs.existsSync(path.join(local, 'AnthropicClaude')) || fs.existsSync(path.join(local, 'Programs', 'claude-desktop'))))
-    }
-    return false
+function hasMacApp(applicationsDir, ...names) {
+  return names.some(name => fs.existsSync(path.join(applicationsDir, name)))
+}
+
+function hasWinSubpath(baseDir, subpaths) {
+  if (!baseDir) return false
+  return subpaths.some(rel => fs.existsSync(path.join(baseDir, rel)))
+}
+
+export function detectDesktopAppInstalled(appId, homeDir = os.homedir(), opts = {}) {
+  const platform = opts.platform || process.platform
+  const isMac = platform === 'darwin'
+  const isWin = platform === 'win32'
+  const applicationsDir = opts.applicationsDir || '/Applications'
+  const localAppData = opts.localAppData !== undefined ? opts.localAppData : (envPath('LOCALAPPDATA') || '')
+  const programFiles = opts.programFiles !== undefined ? opts.programFiles : (envPath('ProgramFiles') || '')
+  const programFilesX86 = opts.programFilesX86 !== undefined ? opts.programFilesX86 : (envPath('ProgramFiles(x86)') || '')
+
+  switch (appId) {
+    case 'claude-desktop':
+      if (fs.existsSync(claudeDesktopBaseDir(homeDir))) return true
+      if (isMac) return hasMacApp(applicationsDir, 'Claude.app')
+      if (isWin) return hasWinSubpath(localAppData, ['AnthropicClaude', 'Programs/claude-desktop', 'Programs/Claude'])
+      return false
+    case 'chatgpt':
+      // 仅检查 ChatGPT / Codex 桌面端本体目录，禁止仅因 ~/.codex/config.toml 存在就误判已安装
+      if (isMac) return hasMacApp(applicationsDir, 'ChatGPT.app')
+      if (isWin) {
+        return hasWinSubpath(localAppData, ['Programs/ChatGPT', 'Programs/Codex++', 'OpenAI/ChatGPT'])
+      }
+      return false
+    case 'antigravity':
+      if (
+        fs.existsSync(path.join(homeDir, '.gemini', 'antigravity'))
+        || fs.existsSync(path.join(homeDir, '.gemini', 'config', 'mcp_config.json'))
+      ) {
+        return true
+      }
+      if (isMac) return hasMacApp(applicationsDir, 'Antigravity.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/Antigravity'])
+      return false
+    case 'cursor':
+      if (fs.existsSync(path.join(homeDir, '.cursor'))) return true
+      if (isMac) return hasMacApp(applicationsDir, 'Cursor.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/cursor'])
+      return false
+    case 'windsurf':
+      if (isMac) return hasMacApp(applicationsDir, 'Windsurf.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/Windsurf'])
+      return false
+    case 'kimi-code':
+      if (isMac) return hasMacApp(applicationsDir, 'Kimi Code.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/Kimi Code'])
+      return false
+    case 'zcode':
+      if (isMac) return hasMacApp(applicationsDir, 'ZCode.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/ZCode'])
+      return false
+    case 'qoder-cli':
+      if (isMac) return hasMacApp(applicationsDir, 'Qoder.app')
+      if (isWin) {
+        return hasWinSubpath(localAppData, ['Programs/Qoder'])
+          || hasWinSubpath(programFiles, ['Qoder IDE'])
+          || hasWinSubpath(programFilesX86, ['Qoder IDE'])
+      }
+      return false
+    case 'opencode':
+      if (isMac) return hasMacApp(applicationsDir, 'OpenCode.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/@opencode-aidesktop', 'Programs/OpenCode'])
+      return false
+    case 'deepseek-harness':
+      if (isMac) return hasMacApp(applicationsDir, 'DeepSeek Harness.app', 'DSH Desktop.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/DeepSeek Harness', 'Programs/DSH Desktop'])
+      return false
+    case 'grok-build':
+      if (isMac) return hasMacApp(applicationsDir, 'Grok Desktop.app', 'Grok.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/Grok Desktop'])
+      return false
+    case 'kiro':
+      if (isMac) return hasMacApp(applicationsDir, 'Kiro.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/Kiro'])
+      return false
+    case 'codebuddy':
+      if (isMac) return hasMacApp(applicationsDir, 'CodeBuddy.app', 'WorkBuddy.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/CodeBuddy', 'Programs/WorkBuddy'])
+      return false
+    default:
+      return false
   }
-  if (appId === 'chatgpt') {
-    if (process.platform === 'darwin') return fs.existsSync('/Applications/ChatGPT.app')
-    if (process.platform === 'win32') {
-      const local = envPath('LOCALAPPDATA') || ''
-      return Boolean(local && (fs.existsSync(path.join(local, 'Programs', 'ChatGPT')) || fs.existsSync(path.join(local, 'OpenAI', 'ChatGPT'))))
-    }
-    return false
-  }
-  if (appId === 'antigravity') {
-    if (
-      fs.existsSync(path.join(homeDir, '.gemini', 'antigravity'))
-      || fs.existsSync(path.join(homeDir, '.gemini', 'config', 'mcp_config.json'))
-    ) {
-      return true
-    }
-    if (process.platform === 'darwin') return fs.existsSync('/Applications/Antigravity.app')
-    if (process.platform === 'win32') {
-      const local = envPath('LOCALAPPDATA') || ''
-      return Boolean(local && fs.existsSync(path.join(local, 'Programs', 'Antigravity')))
-    }
-    return false
-  }
-  if (appId === 'cursor') {
-    if (fs.existsSync(path.join(homeDir, '.cursor'))) return true
-    if (process.platform === 'darwin') return fs.existsSync('/Applications/Cursor.app')
-    if (process.platform === 'win32') {
-      const local = envPath('LOCALAPPDATA') || ''
-      return Boolean(local && fs.existsSync(path.join(local, 'Programs', 'cursor')))
-    }
-    return false
-  }
-  return false
 }
 
 export function resolveAppPaths(

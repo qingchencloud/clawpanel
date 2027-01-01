@@ -7,7 +7,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { captureSnapshot, restoreSnapshot, unifiedDiff, writeTextAtomic } from './snapshot.js'
 import { patchTomlDocument, readSimpleToml } from './toml-patch.js'
@@ -32,37 +32,180 @@ import {
 
 export { APP_CATALOG, resolveAppPaths }
 
-function findBinaryInPath(binName) {
-  if (!binName) return null
-  const cmd = process.platform === 'win32' ? 'where' : 'which'
+const WIN_EXE_EXT_PRIORITY = ['.exe', '.com', '.cmd', '.bat']
+const VERSION_CACHE_TTL_MS = 20_000
+const VERSION_PROBE_TIMEOUT_MS = 2500
+const VERSION_CACHE = new Map()
+
+const WIN_PROGRAM_SUBDIRS = {
+  qoder: ['Qoder\\bin', 'Qoder\\resources\\app\\bin'],
+  kimi: ['Kimi Code\\bin', 'Kimi Code\\resources\\app\\bin'],
+  zcode: ['ZCode\\bin', 'ZCode\\resources\\app\\bin'],
+  opencode: ['@opencode-aidesktop\\resources\\app\\bin', 'OpenCode\\bin'],
+  openclaw: ['OpenClaw'],
+  windsurf: ['Windsurf\\bin'],
+  cursor: ['cursor\\resources\\app\\bin'],
+  kiro: ['Kiro\\bin', 'Kiro\\resources\\app\\bin'],
+  codebuddy: ['CodeBuddy\\bin', 'WorkBuddy\\bin'],
+}
+
+/** Windows `where` 候选列表按 `.exe > .com > .cmd > .bat` 严格排序选择，彻底忽略无扩展名 POSIX sh 脚本 */
+export function selectWindowsBinary(candidates = []) {
+  const cleaned = (Array.isArray(candidates) ? candidates : [])
+    .map(s => String(s || '').trim())
+    .filter(Boolean)
+  for (const ext of WIN_EXE_EXT_PRIORITY) {
+    const match = cleaned.find(p => p.toLowerCase().endsWith(ext))
+    if (match) return match
+  }
+  return null
+}
+
+function isRegularFile(filePath) {
   try {
-    const out = execFileSync(cmd, [binName], {
+    return fs.statSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+function isDirEntry(parentDir, entry) {
+  if (entry.isDirectory()) return true
+  if (entry.isSymbolicLink()) {
+    try {
+      return fs.statSync(path.join(parentDir, entry.name)).isDirectory()
+    } catch {
+      return false
+    }
+  }
+  return false
+}
+
+function collectWindowsFallbackDirs(binName, homeDir = os.homedir()) {
+  const dirs = []
+  const pushDir = d => {
+    const clean = String(d || '').trim()
+    if (clean && !dirs.includes(clean)) dirs.push(clean)
+  }
+  pushDir(path.join(homeDir, '.local', 'bin'))
+  const appData = String(process.env.APPDATA || '').trim()
+  if (appData) pushDir(path.join(appData, 'npm'))
+  const npmPrefix = String(process.env.NPM_CONFIG_PREFIX || '').trim()
+  if (npmPrefix) pushDir(npmPrefix)
+  pushDir(path.join(homeDir, '.npm-global'))
+  pushDir(path.join(homeDir, '.npm-global', 'bin'))
+  pushDir(path.join(homeDir, '.volta', 'bin'))
+
+  const localAppData = String(process.env.LOCALAPPDATA || '').trim()
+  if (localAppData) {
+    pushDir(path.join(localAppData, 'Microsoft', 'WinGet', 'Links'))
+    const programs = path.join(localAppData, 'Programs')
+    // 仅探测 CLI bin 子目录，避免将 Electron 桌面端 GUI 主程序（如 Kimi.exe / ZCode.exe）误识别为 CLI
+    pushDir(path.join(programs, binName, 'bin'))
+    pushDir(path.join(programs, binName, 'resources', 'app', 'bin'))
+    for (const rel of WIN_PROGRAM_SUBDIRS[binName.toLowerCase()] || []) {
+      pushDir(path.join(programs, rel))
+    }
+  }
+  if (binName.toLowerCase() === 'qoder') {
+    for (const envKey of ['ProgramFiles', 'ProgramFiles(x86)']) {
+      const pf = String(process.env[envKey] || '').trim()
+      if (pf) pushDir(path.join(pf, 'Qoder IDE', 'bin'))
+    }
+  }
+  return dirs
+}
+
+function findWindowsFallbackBinary(binName, homeDir = os.homedir()) {
+  const dirs = collectWindowsFallbackDirs(binName, homeDir)
+  const lower = binName.toLowerCase()
+  const hasExplicitExt = WIN_EXE_EXT_PRIORITY.some(ext => lower.endsWith(ext))
+  if (hasExplicitExt) {
+    for (const dir of dirs) {
+      const candidate = path.join(dir, binName)
+      if (isRegularFile(candidate)) return candidate
+    }
+    return null
+  }
+  for (const ext of WIN_EXE_EXT_PRIORITY) {
+    for (const dir of dirs) {
+      const candidate = path.join(dir, `${binName}${ext}`)
+      if (isRegularFile(candidate)) return candidate
+    }
+  }
+  return null
+}
+
+export function findBinaryInPath(binName, opts = {}) {
+  const cleanName = String(binName || '').trim()
+  if (!cleanName) return null
+  const homeDir = opts.homeDir || os.homedir()
+  if (process.platform === 'win32') {
+    try {
+      const r = spawnSync('where', [cleanName], {
+        encoding: 'utf8',
+        timeout: VERSION_PROBE_TIMEOUT_MS,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+      })
+      if (r.stdout) {
+        const picked = selectWindowsBinary(String(r.stdout).split(/\r?\n/))
+        if (picked) return picked
+      }
+    } catch {}
+    return findWindowsFallbackBinary(cleanName, homeDir)
+  }
+  try {
+    const out = execFileSync('which', [cleanName], {
       encoding: 'utf8',
-      timeout: 2500,
+      timeout: VERSION_PROBE_TIMEOUT_MS,
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
     })
     const first = out.split(/\r?\n/).map(s => s.trim()).find(Boolean)
-    return first || null
-  } catch {
-    return null
-  }
+    if (first) return first
+  } catch {}
+  const localBin = path.join(homeDir, '.local', 'bin', cleanName)
+  return isRegularFile(localBin) ? localBin : null
 }
 
-function readVersionFast(binPath, args = ['--version']) {
+export function readVersionFast(binPath, args = ['--version']) {
   if (!binPath) return ''
+  let cacheKey = binPath
   try {
-    const out = execFileSync(binPath, args, {
+    const st = fs.statSync(binPath)
+    cacheKey = `${binPath}|${st.mtimeMs}|${st.size}`
+  } catch {}
+  const argsKey = `${cacheKey}|${args.join('\0')}`
+  const now = Date.now()
+  const cached = VERSION_CACHE.get(argsKey)
+  if (cached && now < cached.expiresAt) {
+    return cached.version
+  }
+
+  let version = ''
+  try {
+    const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)
+    const cmd = isWinCmd ? (process.env.ComSpec || 'cmd.exe') : binPath
+    const cmdArgs = isWinCmd ? ['/d', '/c', binPath, ...args] : args
+    const r = spawnSync(cmd, cmdArgs, {
       encoding: 'utf8',
-      timeout: 2500,
+      timeout: VERSION_PROBE_TIMEOUT_MS,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     })
-    const first = String(out || '').trim().split(/\r?\n/)[0] || ''
-    return first.slice(0, 64)
+    // 严格仅接受退出码为 0 的输出，拒绝诸如 qoder.cmd exit 127 或损坏 Python shim exit 103 的报错文本
+    if (!r.error && r.status === 0) {
+      const first = String(r.stdout || '').trim().split(/\r?\n/).map(s => s.trim()).find(Boolean) || ''
+      version = first.slice(0, 64)
+    }
   } catch {
-    return ''
+    version = ''
   }
+
+  if (VERSION_CACHE.size > 256) VERSION_CACHE.clear()
+  VERSION_CACHE.set(argsKey, { version, expiresAt: now + VERSION_CACHE_TTL_MS })
+  return version
 }
 
 function readTextOrEmpty(filePath) {
@@ -541,6 +684,193 @@ function readYamlSimpleValue(source, sectionName, key) {
   return ''
 }
 
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+}
+
+function normalizeAssetId(raw) {
+  return String(raw || '').trim().toLowerCase()
+}
+
+function sanitizeMcpSlug(raw) {
+  const cleaned = normalizeAssetId(raw).replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')
+  return cleaned || normalizeAssetId(raw)
+}
+
+function normalizeSkillSlug(raw) {
+  const cleaned = normalizeAssetId(raw).replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')
+  return cleaned || normalizeAssetId(raw)
+}
+
+function extractHermesMcpKeysFallback(raw) {
+  const keys = []
+  const lines = String(raw || '').replace(/^\uFEFF/, '').split(/\r?\n/)
+  let inMcp = false
+  let srvIndent = -1
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed || trimmed.startsWith('#') || trimmed === '---' || trimmed === '...') continue
+    const indent = rawLine.match(/^(\s*)/)[1].length
+    if (indent === 0) {
+      if (inMcp) break
+      const m = rawLine.match(/^([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*:/)
+      if (m) {
+        const k = m[1].replace(/^['"]|['"]$/g, '').trim()
+        if (k === 'mcp_servers') inMcp = true
+      }
+      continue
+    }
+    if (!inMcp) continue
+    if (srvIndent < 0 || indent <= srvIndent) {
+      const m = rawLine.match(/^\s+([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*:/)
+      if (m) {
+        srvIndent = indent
+        const k = m[1].replace(/^['"]|['"]$/g, '').trim()
+        if (k) keys.push(k)
+      }
+    }
+  }
+  return keys
+}
+
+/** 只读扫描应用磁盘原生 MCP 服务器 ID 集合（小写去重） */
+export function collectNativeMcpIds(meta, paths, homeDir) {
+  const ids = new Set()
+  if (!meta?.capabilities?.mcp || meta.mcpFormat === 'none') return ids
+  const mcpFile = paths?.mcpFile
+
+  if (meta.mcpFormat === 'json-mcp-servers' || meta.mcpFormat === 'gemini-json') {
+    if (mcpFile && isRegularFile(mcpFile)) {
+      const doc = readJsonObjectBestEffort(mcpFile)
+      if (isPlainObject(doc.mcpServers)) {
+        for (const [k, v] of Object.entries(doc.mcpServers)) {
+          if (isPlainObject(v)) {
+            const norm = normalizeAssetId(k)
+            if (norm) ids.add(norm)
+          }
+        }
+      }
+      if (meta.mcpFormat === 'json-mcp-servers' && isPlainObject(doc.mcp?.servers)) {
+        for (const [k, v] of Object.entries(doc.mcp.servers)) {
+          if (isPlainObject(v)) {
+            const norm = normalizeAssetId(k)
+            if (norm) ids.add(norm)
+          }
+        }
+      }
+    }
+    if (meta.id === 'antigravity') {
+      const pluginMcpDir = path.join(homeDir, '.gemini', 'antigravity', 'mcp')
+      try {
+        for (const entry of fs.readdirSync(pluginMcpDir, { withFileTypes: true })) {
+          if (entry.name.startsWith('.')) continue
+          if (!isDirEntry(pluginMcpDir, entry)) continue
+          const norm = normalizeAssetId(entry.name)
+          if (norm) ids.add(norm)
+        }
+      } catch {}
+    }
+  } else if (meta.mcpFormat === 'codex-toml') {
+    if (mcpFile && isRegularFile(mcpFile)) {
+      const parsed = readSimpleToml(readTextOrEmpty(mcpFile))
+      for (const entry of parsed.sectionEntries || []) {
+        if (entry.segments[0] !== 'mcp_servers') continue
+        if (entry.segments.length >= 2) {
+          const norm = normalizeAssetId(entry.segments[1])
+          if (norm) ids.add(norm)
+        } else if (entry.segments.length === 1) {
+          for (const [k, v] of Object.entries(entry.values || {})) {
+            if (isPlainObject(v)) {
+              const norm = normalizeAssetId(k)
+              if (norm) ids.add(norm)
+            }
+          }
+        }
+      }
+    }
+  } else if (meta.mcpFormat === 'opencode-json') {
+    if (mcpFile && isRegularFile(mcpFile)) {
+      const doc = readJsonObjectBestEffort(mcpFile)
+      if (isPlainObject(doc.mcp)) {
+        for (const [k, v] of Object.entries(doc.mcp)) {
+          if (isPlainObject(v)) {
+            const norm = normalizeAssetId(k)
+            if (norm) ids.add(norm)
+          }
+        }
+      }
+    }
+  } else if (meta.mcpFormat === 'hermes-yaml') {
+    if (mcpFile && isRegularFile(mcpFile)) {
+      const raw = readTextOrEmpty(mcpFile)
+      if (raw.trim()) {
+        const yamlLib = getYamlLib()
+        if (yamlLib) {
+          try {
+            const doc = yamlLib.parse(raw)
+            if (isPlainObject(doc?.mcp_servers)) {
+              for (const [k, v] of Object.entries(doc.mcp_servers)) {
+                if (isPlainObject(v)) {
+                  const norm = normalizeAssetId(k)
+                  if (norm) ids.add(norm)
+                }
+              }
+            }
+          } catch {}
+        } else {
+          for (const k of extractHermesMcpKeysFallback(raw)) {
+            const norm = normalizeAssetId(k)
+            if (norm) ids.add(norm)
+          }
+        }
+      }
+    }
+  }
+  return ids
+}
+
+/** 只读扫描应用磁盘原生 Skills 目录（含 Hermes 一级分类子目录） */
+export function collectNativeSkillSlugs(meta, paths) {
+  const slugs = new Set()
+  if (!meta?.capabilities?.skills) return slugs
+  const dirs = [paths?.skillsDir, ...(paths?.extraSkillsDirs || [])].filter(Boolean)
+
+  const scanDir = (dir, allowCategoryNesting) => {
+    let entries = []
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue
+      if (!isDirEntry(dir, entry)) continue
+      const full = path.join(dir, entry.name)
+      if (isRegularFile(path.join(full, 'SKILL.md'))) {
+        const slug = normalizeSkillSlug(entry.name)
+        if (slug) slugs.add(slug)
+      } else if (allowCategoryNesting && meta.id === 'hermes' && !entry.isSymbolicLink()) {
+        scanDir(full, false)
+      }
+    }
+  }
+
+  for (const dir of dirs) {
+    scanDir(dir, true)
+  }
+  return slugs
+}
+
+function hasNonEmptyFile(filePath) {
+  if (!filePath) return false
+  try {
+    const st = fs.statSync(filePath)
+    return st.isFile() && st.size > 0
+  } catch {
+    return false
+  }
+}
+
 export function detectAllApps(store, opts = {}) {
   const homeDir = opts.homeDir || os.homedir()
   const openclawDir = opts.openclawDir || store.openclawDir
@@ -550,6 +880,7 @@ export function detectAllApps(store, opts = {}) {
   const providers = new Map(store.listProvidersPrivate().map(p => [p.id, p]))
   const mcpList = store.listMcpServers()
   const skillList = store.listSkillRegistry()
+  const promptPresets = typeof store.listPromptPresets === 'function' ? store.listPromptPresets() : []
   const detectBins = opts.detectBinaries !== false
 
   return APP_CATALOG.map((meta, idx) => {
@@ -563,7 +894,7 @@ export function detectAllApps(store, opts = {}) {
       updatedAt: '',
     }
     const paths = resolveAppPaths(meta.id, { homeDir, openclawDir, pref })
-    const binPath = detectBins && meta.binary ? findBinaryInPath(meta.binary) : null
+    const binPath = detectBins && meta.binary ? findBinaryInPath(meta.binary, { homeDir }) : null
     let installed = Boolean(binPath) || (detectBins && detectDesktopAppInstalled(meta.id, homeDir))
     let configExists = false
     let detectedBaseUrl = ''
@@ -574,11 +905,26 @@ export function detectAllApps(store, opts = {}) {
       configExists = fs.existsSync(paths.settings) || (paths.mcpFile && fs.existsSync(paths.mcpFile))
       const cfg = readJsonObjectBestEffort(paths.settings)
       detectedBaseUrl = String(cfg?.env?.ANTHROPIC_BASE_URL || '')
-      detectedModel = String(cfg?.env?.ANTHROPIC_MODEL || '')
+      detectedModel = String(
+        cfg?.model
+        || cfg?.env?.ANTHROPIC_MODEL
+        || cfg?.env?.ANTHROPIC_DEFAULT_SONNET_MODEL
+        || cfg?.env?.ANTHROPIC_SMALL_FAST_MODEL
+        || ''
+      ).trim()
     } else if (meta.id === 'codex' || meta.id === 'chatgpt') {
-      configExists = fs.existsSync(paths.configToml)
-      if (meta.id === 'chatgpt' && configExists) installed = true
+      const tomlExists = fs.existsSync(paths.configToml)
       const toml = readSimpleToml(readTextOrEmpty(paths.configToml))
+      const hasDesktopSection = Boolean(
+        toml.sections?.desktop || (toml.sectionEntries || []).some(e => e.segments[0] === 'desktop')
+      )
+      if (meta.id === 'chatgpt') {
+        // ChatGPT Desktop 仅当检测到桌面端本体或 config.toml 实际含有 [desktop] 节时才判为已安装
+        if (hasDesktopSection) installed = true
+        configExists = installed && tomlExists
+      } else {
+        configExists = tomlExists
+      }
       const mp = String(toml.root.model_provider || '')
       detectedModel = String(toml.root.model || '')
       detectedBaseUrl = String(toml.sections[`model_providers.${mp}`]?.base_url || '')
@@ -613,7 +959,6 @@ export function detectAllApps(store, opts = {}) {
         (paths.mcpFile && fs.existsSync(paths.mcpFile))
         || fs.existsSync(path.join(homeDir, '.gemini', 'antigravity'))
       )
-      if (!installed && detectBins && findBinaryInPath('agy')) installed = true
       if (configExists) installed = true
     } else if ([
       'cursor', 'claude-desktop', 'copilot-cli',
@@ -721,8 +1066,38 @@ export function detectAllApps(store, opts = {}) {
       updatedAt: '',
     }
     const activeProvider = binding.activeProviderId ? providers.get(binding.activeProviderId) : null
-    const mcpEnabledCount = mcpList.filter(m => Array.isArray(m.enabledApps) && m.enabledApps.includes(meta.id)).length
-    const skillsEnabledCount = skillList.filter(s => Array.isArray(s.enabledApps) && s.enabledApps.includes(meta.id)).length
+
+    const managedMcpIds = mcpList
+      .filter(m => Array.isArray(m.enabledApps) && m.enabledApps.includes(meta.id))
+      .map(m => normalizeAssetId(m.id))
+      .filter(Boolean)
+    const mcpEnabledCount = managedMcpIds.length
+    const nativeMcpSet = collectNativeMcpIds(meta, paths, homeDir)
+    const nativeMcpCount = nativeMcpSet.size
+    const mcpUnion = new Set(managedMcpIds)
+    for (const nativeId of nativeMcpSet) {
+      const sanitized = sanitizeMcpSlug(nativeId)
+      if (!mcpUnion.has(sanitized)) mcpUnion.add(nativeId)
+    }
+    const mcpTotalCount = mcpUnion.size
+
+    const managedSkillSlugs = skillList
+      .filter(s => Array.isArray(s.enabledApps) && s.enabledApps.includes(meta.id))
+      .map(s => normalizeSkillSlug(s.slug))
+      .filter(Boolean)
+    const skillsEnabledCount = managedSkillSlugs.length
+    const nativeSkillSet = collectNativeSkillSlugs(meta, paths)
+    const nativeSkillsCount = nativeSkillSet.size
+    const skillsTotalCount = new Set([...managedSkillSlugs, ...nativeSkillSet]).size
+
+    const activePrompt = meta.capabilities?.prompt
+      ? promptPresets.find(p => Array.isArray(p.activeApps) && p.activeApps.includes(meta.id))
+      : null
+    const activePromptName = activePrompt?.name || ''
+    const promptExists = Boolean(meta.capabilities?.prompt && (
+      hasNonEmptyFile(paths.promptFile)
+      || (meta.id === 'antigravity' && hasNonEmptyFile(path.join(paths.configDir, 'config', 'AGENTS.md')))
+    ))
 
     return {
       ...meta,
@@ -741,7 +1116,13 @@ export function detectAllApps(store, opts = {}) {
       preference: pref,
       activeProviderName: activeProvider?.name || '',
       mcpEnabledCount,
+      nativeMcpCount,
+      mcpTotalCount,
       skillsEnabledCount,
+      nativeSkillsCount,
+      skillsTotalCount,
+      promptExists,
+      activePromptName,
     }
   })
 }

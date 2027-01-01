@@ -153,25 +153,43 @@ fn claude_desktop_base_dir(home_dir: &Path) -> PathBuf {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn has_mac_app(names: &[&str]) -> bool {
+    names
+        .iter()
+        .any(|name| Path::new("/Applications").join(name).exists())
+}
+
+#[cfg(target_os = "windows")]
+fn has_win_local_app(subpaths: &[&str]) -> bool {
+    env_path("LOCALAPPDATA").is_some_and(|base| subpaths.iter().any(|rel| base.join(rel).exists()))
+}
+
+#[cfg(target_os = "windows")]
+fn has_win_program_files_app(subpaths: &[&str]) -> bool {
+    ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(env_path)
+        .any(|base| subpaths.iter().any(|rel| base.join(rel).exists()))
+}
+
 pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
     match app_id {
         "claude-desktop" => {
-            let cfg_dir = claude_desktop_base_dir(home_dir);
-            if cfg_dir.exists() {
+            if claude_desktop_base_dir(home_dir).exists() {
                 return true;
             }
             #[cfg(target_os = "macos")]
             {
-                Path::new("/Applications/Claude.app").exists()
+                has_mac_app(&["Claude.app"])
             }
             #[cfg(target_os = "windows")]
             {
-                env_path("LOCALAPPDATA")
-                    .map(|p| {
-                        p.join("AnthropicClaude").exists()
-                            || p.join("Programs").join("claude-desktop").exists()
-                    })
-                    .unwrap_or(false)
+                has_win_local_app(&[
+                    "AnthropicClaude",
+                    r"Programs\claude-desktop",
+                    r"Programs\Claude",
+                ])
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
@@ -179,18 +197,14 @@ pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
             }
         }
         "chatgpt" => {
+            // 仅检查 ChatGPT / Codex 桌面端本体目录，禁止仅因 ~/.codex/config.toml 存在就误判已安装
             #[cfg(target_os = "macos")]
             {
-                Path::new("/Applications/ChatGPT.app").exists()
+                has_mac_app(&["ChatGPT.app"])
             }
             #[cfg(target_os = "windows")]
             {
-                env_path("LOCALAPPDATA")
-                    .map(|p| {
-                        p.join("Programs").join("ChatGPT").exists()
-                            || p.join("OpenAI").join("ChatGPT").exists()
-                    })
-                    .unwrap_or(false)
+                has_win_local_app(&[r"Programs\ChatGPT", r"Programs\Codex++", r"OpenAI\ChatGPT"])
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
@@ -209,13 +223,11 @@ pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
             }
             #[cfg(target_os = "macos")]
             {
-                Path::new("/Applications/Antigravity.app").exists()
+                has_mac_app(&["Antigravity.app"])
             }
             #[cfg(target_os = "windows")]
             {
-                env_path("LOCALAPPDATA")
-                    .map(|local| local.join("Programs").join("Antigravity").exists())
-                    .unwrap_or(false)
+                has_win_local_app(&[r"Programs\Antigravity"])
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
@@ -228,13 +240,137 @@ pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
             }
             #[cfg(target_os = "macos")]
             {
-                Path::new("/Applications/Cursor.app").exists()
+                has_mac_app(&["Cursor.app"])
             }
             #[cfg(target_os = "windows")]
             {
-                env_path("LOCALAPPDATA")
-                    .map(|p| p.join("Programs").join("cursor").exists())
-                    .unwrap_or(false)
+                has_win_local_app(&[r"Programs\cursor"])
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                false
+            }
+        }
+        "windsurf" => {
+            #[cfg(target_os = "macos")]
+            {
+                has_mac_app(&["Windsurf.app"])
+            }
+            #[cfg(target_os = "windows")]
+            {
+                has_win_local_app(&[r"Programs\Windsurf"])
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                false
+            }
+        }
+        "kimi-code" => {
+            #[cfg(target_os = "macos")]
+            {
+                has_mac_app(&["Kimi Code.app"])
+            }
+            #[cfg(target_os = "windows")]
+            {
+                has_win_local_app(&[r"Programs\Kimi Code"])
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                false
+            }
+        }
+        "zcode" => {
+            #[cfg(target_os = "macos")]
+            {
+                has_mac_app(&["ZCode.app"])
+            }
+            #[cfg(target_os = "windows")]
+            {
+                has_win_local_app(&[r"Programs\ZCode"])
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                false
+            }
+        }
+        "qoder-cli" => {
+            #[cfg(target_os = "macos")]
+            {
+                has_mac_app(&["Qoder.app"])
+            }
+            #[cfg(target_os = "windows")]
+            {
+                has_win_local_app(&[r"Programs\Qoder"]) || has_win_program_files_app(&["Qoder IDE"])
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                false
+            }
+        }
+        "opencode" => {
+            #[cfg(target_os = "macos")]
+            {
+                has_mac_app(&["OpenCode.app"])
+            }
+            #[cfg(target_os = "windows")]
+            {
+                has_win_local_app(&[r"Programs\@opencode-aidesktop", r"Programs\OpenCode"])
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                false
+            }
+        }
+        "deepseek-harness" => {
+            #[cfg(target_os = "macos")]
+            {
+                has_mac_app(&["DeepSeek Harness.app", "DSH Desktop.app"])
+            }
+            #[cfg(target_os = "windows")]
+            {
+                has_win_local_app(&[r"Programs\DeepSeek Harness", r"Programs\DSH Desktop"])
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                false
+            }
+        }
+        "grok-build" => {
+            #[cfg(target_os = "macos")]
+            {
+                has_mac_app(&["Grok Desktop.app", "Grok.app"])
+            }
+            #[cfg(target_os = "windows")]
+            {
+                has_win_local_app(&[r"Programs\Grok Desktop"])
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                false
+            }
+        }
+        "kiro" => {
+            #[cfg(target_os = "macos")]
+            {
+                has_mac_app(&["Kiro.app"])
+            }
+            #[cfg(target_os = "windows")]
+            {
+                has_win_local_app(&[r"Programs\Kiro"])
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                false
+            }
+        }
+        "codebuddy" => {
+            #[cfg(target_os = "macos")]
+            {
+                has_mac_app(&["CodeBuddy.app", "WorkBuddy.app"])
+            }
+            #[cfg(target_os = "windows")]
+            {
+                has_win_local_app(&[r"Programs\CodeBuddy", r"Programs\WorkBuddy"])
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {

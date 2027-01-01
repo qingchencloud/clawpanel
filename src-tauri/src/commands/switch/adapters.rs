@@ -4,22 +4,26 @@
 //! 严格遵循「Dry-run Diff 预览 -> 原子快照备份 -> 精准 Patch -> 回读校验 -> 失败自动回滚」。
 
 use super::catalog::{
-    app_catalog, detect_desktop_app_installed, find_catalog_app, resolve_app_paths,
+    app_catalog, detect_desktop_app_installed, find_catalog_app, resolve_app_paths, CatalogApp,
+    ResolvedAppPaths,
 };
 use super::db::{
     get_app_binding_conn, get_app_preference_conn, get_meta_json_conn, get_provider_private_conn,
     get_router_settings_conn, list_app_bindings_conn, list_app_preferences_conn,
-    list_mcp_servers_conn, list_providers_private_conn, list_skill_registry_conn,
-    set_meta_json_conn, upsert_app_binding_conn, AppBindingRecord, AppPreferenceRecord,
-    ProviderRecord,
+    list_mcp_servers_conn, list_prompt_presets_conn, list_providers_private_conn,
+    list_skill_registry_conn, set_meta_json_conn, upsert_app_binding_conn, AppBindingRecord,
+    AppPreferenceRecord, ProviderRecord,
 };
 use super::snapshot::{capture_snapshot, restore_snapshot, unified_diff, write_text_atomic};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,47 +85,288 @@ fn default_home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_default()
 }
 
-fn find_binary(bin: &str) -> Option<String> {
-    if bin.is_empty() {
+#[cfg(any(windows, test))]
+const WIN_EXE_EXT_PRIORITY: &[&str] = &[".exe", ".com", ".cmd", ".bat"];
+const VERSION_CACHE_TTL: Duration = Duration::from_secs(20);
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+
+static VERSION_CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+
+/// Windows `where` 候选列表按 `.exe > .com > .cmd > .bat` 严格优先级筛选，彻底忽略无扩展名 POSIX sh 脚本
+#[cfg(any(windows, test))]
+pub(crate) fn select_windows_binary<S: AsRef<str>>(candidates: &[S]) -> Option<String> {
+    let cleaned: Vec<&str> = candidates
+        .iter()
+        .map(|s| s.as_ref().trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for ext in WIN_EXE_EXT_PRIORITY {
+        if let Some(found) = cleaned
+            .iter()
+            .find(|p| p.to_ascii_lowercase().ends_with(ext))
+        {
+            return Some((*found).to_string());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn collect_windows_fallback_dirs(bin: &str, home_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_dir = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    push_dir(home_dir.join(".local").join("bin"));
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let trimmed = appdata.trim();
+        if !trimmed.is_empty() {
+            push_dir(PathBuf::from(trimmed).join("npm"));
+        }
+    }
+    if let Ok(prefix) = std::env::var("NPM_CONFIG_PREFIX") {
+        let trimmed = prefix.trim();
+        if !trimmed.is_empty() {
+            push_dir(PathBuf::from(trimmed));
+        }
+    }
+    push_dir(home_dir.join(".npm-global"));
+    push_dir(home_dir.join(".npm-global").join("bin"));
+    push_dir(home_dir.join(".volta").join("bin"));
+
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local.trim();
+        if !trimmed.is_empty() {
+            let local_p = PathBuf::from(trimmed);
+            push_dir(local_p.join("Microsoft").join("WinGet").join("Links"));
+            let programs = local_p.join("Programs");
+            // 仅探测 CLI bin 子目录，避免将 Electron 桌面端 GUI 主程序（如 Kimi.exe / ZCode.exe）误识别为 CLI
+            push_dir(programs.join(bin).join("bin"));
+            push_dir(programs.join(bin).join("resources").join("app").join("bin"));
+            let subdirs: &[&str] = match bin.to_ascii_lowercase().as_str() {
+                "qoder" => &[r"Qoder\bin", r"Qoder\resources\app\bin"],
+                "kimi" => &[r"Kimi Code\bin", r"Kimi Code\resources\app\bin"],
+                "zcode" => &[r"ZCode\bin", r"ZCode\resources\app\bin"],
+                "opencode" => &[r"@opencode-aidesktop\resources\app\bin", r"OpenCode\bin"],
+                "openclaw" => &["OpenClaw"],
+                "windsurf" => &[r"Windsurf\bin"],
+                "cursor" => &[r"cursor\resources\app\bin"],
+                "kiro" => &[r"Kiro\bin", r"Kiro\resources\app\bin"],
+                "codebuddy" => &[r"CodeBuddy\bin", r"WorkBuddy\bin"],
+                _ => &[],
+            };
+            for rel in subdirs {
+                push_dir(programs.join(rel));
+            }
+        }
+    }
+    if bin.eq_ignore_ascii_case("qoder") {
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Ok(pf) = std::env::var(env_key) {
+                let trimmed = pf.trim();
+                if !trimmed.is_empty() {
+                    push_dir(PathBuf::from(trimmed).join("Qoder IDE").join("bin"));
+                }
+            }
+        }
+    }
+    dirs
+}
+
+#[cfg(windows)]
+fn find_windows_fallback_binary(bin: &str, home_dir: &Path) -> Option<String> {
+    let dirs = collect_windows_fallback_dirs(bin, home_dir);
+    let lower = bin.to_ascii_lowercase();
+    let has_explicit_ext = WIN_EXE_EXT_PRIORITY.iter().any(|ext| lower.ends_with(ext));
+    if has_explicit_ext {
+        for dir in &dirs {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+        return None;
+    }
+    for ext in WIN_EXE_EXT_PRIORITY {
+        for dir in &dirs {
+            let candidate = dir.join(format!("{bin}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn find_binary_in(bin: &str, home_dir: &Path) -> Option<String> {
+    let clean = bin.trim();
+    if clean.is_empty() {
         return None;
     }
     let path_env = crate::commands::enhanced_path();
-    let finder = if cfg!(windows) { "where" } else { "which" };
-    let mut cmd = Command::new(finder);
-    cmd.arg(bin).env("PATH", path_env);
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
+        let mut cmd = Command::new("where");
+        cmd.arg(clean)
+            .env("PATH", path_env)
+            .creation_flags(0x08000000);
+        if let Ok(out) = cmd.output() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<&str> = stdout.lines().collect();
+            if let Some(picked) = select_windows_binary(&lines) {
+                return Some(picked);
+            }
+        }
+        find_windows_fallback_binary(clean, home_dir)
     }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("which");
+        cmd.arg(clean).env("PATH", path_env);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                if let Some(first) = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+                {
+                    return Some(first.to_string());
+                }
+            }
+        }
+        let local_bin = home_dir.join(".local").join("bin").join(clean);
+        if local_bin.is_file() {
+            return Some(local_bin.to_string_lossy().into_owned());
+        }
+        None
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .find(|s| !s.is_empty())
-        .map(str::to_string)
+}
+
+fn build_version_cache_key(bin_path: &str) -> String {
+    match std::fs::metadata(bin_path) {
+        Ok(meta) => {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{bin_path}|{mtime_ns}|{}", meta.len())
+        }
+        Err(_) => bin_path.to_string(),
+    }
 }
 
 fn read_version_fast(bin_path: &str) -> String {
-    let mut cmd = Command::new(bin_path);
-    cmd.arg("--version")
-        .env("PATH", crate::commands::enhanced_path());
-    #[cfg(target_os = "windows")]
+    if bin_path.trim().is_empty() {
+        return String::new();
+    }
+    let cache_key = build_version_cache_key(bin_path);
+    let now = Instant::now();
+    let cache_lock = VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache_lock.lock() {
+        if let Some((expires_at, cached_ver)) = guard.get(&cache_key) {
+            if now < *expires_at {
+                return cached_ver.clone();
+            }
+        }
+    }
+
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let lower = bin_path.to_ascii_lowercase();
+            if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/d", "/c", bin_path, "--version"]);
+                c
+            } else {
+                let mut c = Command::new(bin_path);
+                c.arg("--version");
+                c
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = Command::new(bin_path);
+            c.arg("--version");
+            c
+        }
+    };
+    cmd.env("PATH", crate::commands::enhanced_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    match cmd.output() {
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let first = text.trim().lines().next().unwrap_or("").trim();
-            first.chars().take(64).collect()
+
+    let version = (|| -> String {
+        let Ok(mut child) = cmd.spawn() else {
+            return String::new();
+        };
+        let stdout_handle = child.stdout.take();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(out) = stdout_handle {
+                let _ = out.take(8192).read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // 严格仅接受退出码为 0 的输出，拒绝诸如 qoder.cmd exit 127 或损坏 shim exit 103 的错误信息
+                    if !status.success() {
+                        return String::new();
+                    }
+                    let buf = rx
+                        .recv_timeout(Duration::from_millis(200))
+                        .unwrap_or_default();
+                    let text = String::from_utf8_lossy(&buf);
+                    let first = text
+                        .trim()
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("");
+                    return first.chars().take(64).collect();
+                }
+                Ok(None) => {
+                    if start.elapsed() >= VERSION_PROBE_TIMEOUT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return String::new();
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return String::new();
+                }
+            }
         }
-        Err(_) => String::new(),
+    })();
+
+    if let Ok(mut guard) = cache_lock.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(
+            cache_key,
+            (Instant::now() + VERSION_CACHE_TTL, version.clone()),
+        );
     }
+    version
 }
 
 fn read_text_or_empty(path: &Path) -> String {
@@ -960,6 +1205,220 @@ fn patch_hermes_model_yaml(source: &str, provider: &str, model: &str) -> String 
     )
 }
 
+fn normalize_asset_id(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn sanitize_slug_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_dash = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+            in_dash = false;
+        } else if !out.is_empty() && !in_dash {
+            out.push('-');
+            in_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        normalize_asset_id(raw)
+    } else {
+        trimmed
+    }
+}
+
+fn is_link_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_non_empty_file(path: Option<&PathBuf>) -> bool {
+    path.is_some_and(|p| {
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+    })
+}
+
+/// 只读扫描应用磁盘原生 MCP 服务器 ID 集合（小写去重）
+pub(crate) fn collect_native_mcp_ids(
+    meta: &CatalogApp,
+    paths: &ResolvedAppPaths,
+    home_dir: &Path,
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    if !meta.capabilities.mcp || meta.mcp_format == "none" {
+        return ids;
+    }
+    let mcp_file = paths.mcp_file.as_deref();
+
+    match meta.mcp_format.as_str() {
+        "json-mcp-servers" | "gemini-json" => {
+            if let Some(p) = mcp_file.filter(|f| f.is_file()) {
+                let doc = read_json_object_best_effort(p);
+                if let Some(map) = doc.get("mcpServers").and_then(Value::as_object) {
+                    for (k, v) in map {
+                        if v.is_object() {
+                            let norm = normalize_asset_id(k);
+                            if !norm.is_empty() {
+                                ids.insert(norm);
+                            }
+                        }
+                    }
+                }
+                if meta.mcp_format == "json-mcp-servers" {
+                    if let Some(map) = doc.pointer("/mcp/servers").and_then(Value::as_object) {
+                        for (k, v) in map {
+                            if v.is_object() {
+                                let norm = normalize_asset_id(k);
+                                if !norm.is_empty() {
+                                    ids.insert(norm);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if meta.id == "antigravity" {
+                let plugin_dir = home_dir.join(".gemini").join("antigravity").join("mcp");
+                if let Ok(rd) = std::fs::read_dir(&plugin_dir) {
+                    for entry in rd.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                        if entry.path().is_dir() {
+                            let norm = normalize_asset_id(&name);
+                            if !norm.is_empty() {
+                                ids.insert(norm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "codex-toml" => {
+            if let Some(p) = mcp_file.filter(|f| f.is_file()) {
+                if let Ok(doc) = read_text_or_empty(p).parse::<toml_edit::DocumentMut>() {
+                    if let Some(mcp_tbl) = doc.get("mcp_servers").and_then(|v| v.as_table_like()) {
+                        for (k, v) in mcp_tbl.iter() {
+                            if v.as_table_like().is_some() {
+                                let norm = normalize_asset_id(k);
+                                if !norm.is_empty() {
+                                    ids.insert(norm);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "opencode-json" => {
+            if let Some(p) = mcp_file.filter(|f| f.is_file()) {
+                let doc = read_json_object_best_effort(p);
+                if let Some(map) = doc.get("mcp").and_then(Value::as_object) {
+                    for (k, v) in map {
+                        if v.is_object() {
+                            let norm = normalize_asset_id(k);
+                            if !norm.is_empty() {
+                                ids.insert(norm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "hermes-yaml" => {
+            if let Some(p) = mcp_file.filter(|f| f.is_file()) {
+                let raw = read_text_or_empty(p);
+                if !raw.trim().is_empty() {
+                    if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&raw) {
+                        if let Some(map) = doc
+                            .get(serde_yaml::Value::String("mcp_servers".into()))
+                            .and_then(serde_yaml::Value::as_mapping)
+                        {
+                            for (k, v) in map {
+                                if v.is_mapping() {
+                                    if let Some(ks) = k.as_str() {
+                                        let norm = normalize_asset_id(ks);
+                                        if !norm.is_empty() {
+                                            ids.insert(norm);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    ids
+}
+
+fn scan_native_skills_dir(
+    dir: &Path,
+    app_id: &str,
+    allow_category_nesting: bool,
+    slugs: &mut HashSet<String>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "node_modules" {
+            continue;
+        }
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if p.join("SKILL.md").is_file() {
+            let slug = sanitize_slug_id(&name);
+            if !slug.is_empty() {
+                slugs.insert(slug);
+            }
+        } else if allow_category_nesting && app_id == "hermes" && !is_link_or_reparse(&p) {
+            scan_native_skills_dir(&p, app_id, false, slugs);
+        }
+    }
+}
+
+/// 只读扫描应用磁盘原生 Skills（含 Hermes 一级分类子目录）
+pub(crate) fn collect_native_skill_slugs(
+    meta: &CatalogApp,
+    paths: &ResolvedAppPaths,
+) -> HashSet<String> {
+    let mut slugs = HashSet::new();
+    if !meta.capabilities.skills {
+        return slugs;
+    }
+    if let Some(dir) = paths.skills_dir.as_deref() {
+        scan_native_skills_dir(dir, &meta.id, true, &mut slugs);
+    }
+    for extra in &paths.extra_skills_dirs {
+        scan_native_skills_dir(extra, &meta.id, true, &mut slugs);
+    }
+    slugs
+}
+
 pub fn detect_all_apps_in(
     conn: &Connection,
     home_dir: &Path,
@@ -981,6 +1440,7 @@ pub fn detect_all_apps_in(
         .collect();
     let mcp_list = list_mcp_servers_conn(conn).unwrap_or_default();
     let skill_list = list_skill_registry_conn(conn).unwrap_or_default();
+    let prompt_presets = list_prompt_presets_conn(conn).unwrap_or_default();
 
     let catalog = app_catalog();
     let mut out = Vec::with_capacity(catalog.len());
@@ -999,7 +1459,7 @@ pub fn detect_all_apps_in(
             });
         let paths = resolve_app_paths(&meta.id, home_dir, openclaw_dir, Some(&pref))?;
         let bin_path = if detect_binaries && !meta.binary.is_empty() {
-            find_binary(&meta.binary)
+            find_binary_in(&meta.binary, home_dir)
         } else {
             None
         };
@@ -1022,18 +1482,48 @@ pub fn detect_all_apps_in(
                     .unwrap_or("")
                     .into();
                 detected_model = cfg
-                    .pointer("/env/ANTHROPIC_MODEL")
+                    .get("model")
                     .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        cfg.pointer("/env/ANTHROPIC_MODEL")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        cfg.pointer("/env/ANTHROPIC_DEFAULT_SONNET_MODEL")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        cfg.pointer("/env/ANTHROPIC_SMALL_FAST_MODEL")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
                     .unwrap_or("")
                     .into();
             }
             "codex" | "chatgpt" => {
                 let p = paths.primary_config.as_ref().unwrap();
-                config_exists = p.is_file();
-                if meta.id == "chatgpt" && config_exists {
-                    installed = true;
+                let toml_exists = p.is_file();
+                let parsed_toml = read_text_or_empty(p).parse::<toml_edit::DocumentMut>().ok();
+                if meta.id == "chatgpt" {
+                    // ChatGPT Desktop 仅当检测到桌面端本体或 config.toml 实际含有 [desktop] 节时才判为已安装
+                    let has_desktop_section = parsed_toml.as_ref().is_some_and(|doc| {
+                        doc.get("desktop").and_then(|v| v.as_table_like()).is_some()
+                    });
+                    if has_desktop_section {
+                        installed = true;
+                    }
+                    config_exists = installed && toml_exists;
+                } else {
+                    config_exists = toml_exists;
                 }
-                if let Ok(doc) = read_text_or_empty(p).parse::<toml_edit::DocumentMut>() {
+                if let Some(doc) = parsed_toml {
                     let mp = doc
                         .get("model_provider")
                         .and_then(|v| v.as_str())
@@ -1140,9 +1630,6 @@ pub fn detect_all_apps_in(
             "antigravity" => {
                 config_exists = paths.mcp_file.as_ref().is_some_and(|m| m.is_file())
                     || home_dir.join(".gemini").join("antigravity").exists();
-                if !installed && detect_binaries && find_binary("agy").is_some() {
-                    installed = true;
-                }
                 if config_exists {
                     installed = true;
                 }
@@ -1380,14 +1867,54 @@ pub fn detect_all_apps_in(
             .get(&binding.active_provider_id)
             .map(|p| p.name.clone())
             .unwrap_or_default();
-        let mcp_enabled_count = mcp_list
+        let managed_mcp_ids: Vec<String> = mcp_list
             .iter()
             .filter(|m| m.enabled_apps.iter().any(|a| a == &meta.id))
-            .count();
-        let skills_enabled_count = skill_list
+            .map(|m| normalize_asset_id(&m.id))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mcp_enabled_count = managed_mcp_ids.len();
+        let native_mcp_set = collect_native_mcp_ids(meta, &paths, home_dir);
+        let native_mcp_count = native_mcp_set.len();
+        let mut mcp_union: HashSet<String> = managed_mcp_ids.into_iter().collect();
+        for native_id in native_mcp_set {
+            let sanitized = sanitize_slug_id(&native_id);
+            if !mcp_union.contains(&sanitized) {
+                mcp_union.insert(native_id);
+            }
+        }
+        let mcp_total_count = mcp_union.len();
+
+        let managed_skill_slugs: Vec<String> = skill_list
             .iter()
             .filter(|s| s.enabled_apps.iter().any(|a| a == &meta.id))
-            .count();
+            .map(|s| sanitize_slug_id(&s.slug))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let skills_enabled_count = managed_skill_slugs.len();
+        let native_skill_set = collect_native_skill_slugs(meta, &paths);
+        let native_skills_count = native_skill_set.len();
+        let mut skills_union: HashSet<String> = managed_skill_slugs.into_iter().collect();
+        for slug in native_skill_set {
+            skills_union.insert(slug);
+        }
+        let skills_total_count = skills_union.len();
+
+        let active_prompt_name = if meta.capabilities.prompt {
+            prompt_presets
+                .iter()
+                .find(|p| p.active_apps.iter().any(|a| a == &meta.id))
+                .map(|p| p.name.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let prompt_exists = meta.capabilities.prompt
+            && (has_non_empty_file(paths.prompt_file.as_ref())
+                || (meta.id == "antigravity"
+                    && has_non_empty_file(Some(
+                        &paths.config_dir.join("config").join("AGENTS.md"),
+                    ))));
 
         out.push(json!({
             "id": meta.id,
@@ -1419,7 +1946,13 @@ pub fn detect_all_apps_in(
             "preference": pref,
             "activeProviderName": active_provider_name,
             "mcpEnabledCount": mcp_enabled_count,
+            "nativeMcpCount": native_mcp_count,
+            "mcpTotalCount": mcp_total_count,
             "skillsEnabledCount": skills_enabled_count,
+            "nativeSkillsCount": native_skills_count,
+            "skillsTotalCount": skills_total_count,
+            "promptExists": prompt_exists,
+            "activePromptName": active_prompt_name,
         }));
     }
     Ok(out)
@@ -2855,6 +3388,225 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("本地路由模式")));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn windows_binary_priority_native_assets_prompts_and_chatgpt_guard() {
+        use crate::commands::switch::db::{
+            upsert_mcp_server_conn, upsert_prompt_preset_conn, upsert_skill_registry_conn,
+            McpServerRecord, PromptPresetRecord, SkillRegistryRecord,
+        };
+
+        assert_eq!(
+            select_windows_binary(&[
+                r"D:\AIData\Dev\npm-global\claude",
+                r"D:\AIData\Dev\npm-global\claude.cmd",
+                r"C:\Users\keh5\AppData\Local\Microsoft\WinGet\Links\claude.exe",
+            ])
+            .as_deref(),
+            Some(r"C:\Users\keh5\AppData\Local\Microsoft\WinGet\Links\claude.exe")
+        );
+        assert_eq!(
+            select_windows_binary(&[
+                r"D:\AIData\Dev\npm-global\codex",
+                r"D:\AIData\Dev\npm-global\codex.cmd",
+            ])
+            .as_deref(),
+            Some(r"D:\AIData\Dev\npm-global\codex.cmd")
+        );
+        assert_eq!(
+            select_windows_binary(&[r"D:\AIData\Dev\npm-global\only-sh"]),
+            None
+        );
+
+        let home = std::env::temp_dir().join(format!(
+            "clawpanel-rs-status-det-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let openclaw_dir = home.join(".openclaw");
+        std::fs::create_dir_all(&openclaw_dir).unwrap();
+        let conn = open_db_at(&openclaw_dir).unwrap();
+
+        // 1. Codex config.toml 含子表（http_headers/env）但不含 [desktop]
+        let codex_dir = home.join(".codex");
+        std::fs::create_dir_all(codex_dir.join("skills").join("skill-a")).unwrap();
+        std::fs::create_dir_all(codex_dir.join("skills").join(".hidden")).unwrap();
+        std::fs::write(
+            codex_dir.join("skills").join("skill-a").join("SKILL.md"),
+            "# A\n",
+        )
+        .unwrap();
+        std::fs::write(
+            codex_dir.join("skills").join(".hidden").join("SKILL.md"),
+            "# Hidden\n",
+        )
+        .unwrap();
+        std::fs::write(
+            codex_dir.join("config.toml"),
+            r#"
+model = "gpt-5-codex"
+
+[mcp_servers.stitch]
+url = "https://stitch.googleapis.com/mcp"
+
+[mcp_servers.stitch.http_headers]
+X-Key = "secret"
+
+[mcp_servers.node_repl]
+command = "node_repl.exe"
+
+[mcp_servers.node_repl.env]
+NODE_ENV = "prod"
+"#,
+        )
+        .unwrap();
+
+        // 2. Claude Code model 字段回退与管理态 Prompt 名称
+        let claude_dir = home.join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"model":"claude-opus-4-1","env":{"ANTHROPIC_SMALL_FAST_MODEL":"claude-haiku"}}"#,
+        )
+        .unwrap();
+        upsert_prompt_preset_conn(
+            &conn,
+            &PromptPresetRecord {
+                id: "p-active".into(),
+                name: "工程准则".into(),
+                description: String::new(),
+                content: "# Rules\n".into(),
+                target_apps: vec!["claude-code".into()],
+                active_apps: vec!["claude-code".into()],
+                updated_at: String::new(),
+            },
+        )
+        .unwrap();
+
+        // 3. Antigravity 插件 MCP 目录 + extraSkillsDirs + config/AGENTS.md
+        let ag_mcp = home.join(".gemini").join("antigravity").join("mcp");
+        std::fs::create_dir_all(ag_mcp.join("context7_context7")).unwrap();
+        std::fs::create_dir_all(ag_mcp.join("Stitch")).unwrap();
+        std::fs::write(ag_mcp.join("instructions.md"), "not a dir").unwrap();
+        std::fs::create_dir_all(
+            home.join(".gemini")
+                .join("config")
+                .join("skills")
+                .join("s2"),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".gemini")
+                .join("config")
+                .join("skills")
+                .join("s2")
+                .join("SKILL.md"),
+            "# S2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".gemini").join("config").join("AGENTS.md"),
+            "# Antigravity Global Agents\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".gemini").join("config").join("mcp_config.json"),
+            r#"{"mcpServers":{"stitch":{"url":"https://stitch.example"}}}"#,
+        )
+        .unwrap();
+
+        // 4. Hermes 分类子目录 Skill + DB 托管并集去重
+        std::fs::create_dir_all(
+            home.join(".hermes")
+                .join("skills")
+                .join("testing")
+                .join("playwright"),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".hermes")
+                .join("skills")
+                .join("testing")
+                .join("playwright")
+                .join("SKILL.md"),
+            "# PW\n",
+        )
+        .unwrap();
+        upsert_mcp_server_conn(
+            &conn,
+            &McpServerRecord {
+                id: "stitch".into(),
+                name: "stitch".into(),
+                enabled_apps: vec!["codex".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_mcp_server_conn(
+            &conn,
+            &McpServerRecord {
+                id: "extra-db-mcp".into(),
+                name: "extra".into(),
+                enabled_apps: vec!["codex".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_skill_registry_conn(
+            &conn,
+            &SkillRegistryRecord {
+                id: "sk-skill-a".into(),
+                slug: "skill-a".into(),
+                name: "Skill A".into(),
+                enabled_apps: vec!["codex".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let apps = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
+        let codex = apps.iter().find(|a| a["id"] == "codex").unwrap();
+        assert_eq!(codex["nativeMcpCount"], 2);
+        assert_eq!(codex["mcpEnabledCount"], 2);
+        assert_eq!(codex["mcpTotalCount"], 3);
+        assert_eq!(codex["nativeSkillsCount"], 1);
+        assert_eq!(codex["skillsEnabledCount"], 1);
+        assert_eq!(codex["skillsTotalCount"], 1);
+        assert_eq!(codex["promptExists"], false);
+
+        let chatgpt = apps.iter().find(|a| a["id"] == "chatgpt").unwrap();
+        assert_eq!(chatgpt["installed"], false);
+        assert_eq!(chatgpt["configExists"], false);
+
+        let claude = apps.iter().find(|a| a["id"] == "claude-code").unwrap();
+        assert_eq!(claude["detectedModel"], "claude-opus-4-1");
+        assert_eq!(claude["activePromptName"], "工程准则");
+        assert_eq!(claude["promptExists"], false);
+
+        let ag = apps.iter().find(|a| a["id"] == "antigravity").unwrap();
+        assert_eq!(ag["nativeMcpCount"], 2);
+        assert_eq!(ag["nativeSkillsCount"], 1);
+        assert_eq!(ag["promptExists"], true);
+
+        let hermes = apps.iter().find(|a| a["id"] == "hermes").unwrap();
+        assert_eq!(hermes["nativeSkillsCount"], 1);
+
+        // 写入 [desktop] 节后，ChatGPT Desktop 应识别为已安装
+        std::fs::write(
+            codex_dir.join("config.toml"),
+            "[desktop]\nappearanceTheme = \"dark\"\n",
+        )
+        .unwrap();
+        let apps_with_desktop = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
+        let chatgpt_on = apps_with_desktop
+            .iter()
+            .find(|a| a["id"] == "chatgpt")
+            .unwrap();
+        assert_eq!(chatgpt_on["installed"], true);
+        assert_eq!(chatgpt_on["configExists"], true);
 
         let _ = std::fs::remove_dir_all(&home);
     }

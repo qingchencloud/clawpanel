@@ -5,7 +5,49 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { spawn, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+
+const DEFAULT_WINDOWS_POWERSHELL = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+
+function defaultWindowsPowerShellPath() {
+  const sysRoot = String(process.env.SystemRoot || '').trim()
+  if (!sysRoot) return DEFAULT_WINDOWS_POWERSHELL
+  return path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+}
+
+/** 从 `where` 输出候选路径中筛选优先的 `.exe` 可执行文件（优先真实安装路径而非 WindowsApps 别名） */
+export function selectPreferredWindowsExe(lines = []) {
+  const exeMatches = (Array.isArray(lines) ? lines : [])
+    .map(s => String(s || '').trim())
+    .filter(s => s && /\.exe$/i.test(s))
+  if (!exeMatches.length) return null
+  const nonWindowsApps = exeMatches.find(p => !p.toLowerCase().includes('\\windowsapps\\'))
+  return nonWindowsApps || exeMatches[0]
+}
+
+function resolveWindowsExe(binName) {
+  if (process.platform !== 'win32' || !binName) return null
+  try {
+    const out = execFileSync('where', [binName], {
+      encoding: 'utf8',
+      timeout: 2500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    })
+    return selectPreferredWindowsExe(String(out || '').split(/\r?\n/))
+  } catch {
+    return null
+  }
+}
+
+/** 解析 Windows PowerShell 真实可执行路径（优先 pwsh.exe 真实安装目录，回退 powershell.exe） */
+export function resolveWindowsPowerShell() {
+  return (
+    resolveWindowsExe('pwsh.exe')
+    || resolveWindowsExe('powershell.exe')
+    || defaultWindowsPowerShellPath()
+  )
+}
 
 function hasCommand(bin) {
   const finder = process.platform === 'win32' ? 'where' : 'which'
@@ -81,8 +123,27 @@ function encodePwshCommand(script) {
   return Buffer.from(String(script || ''), 'utf16le').toString('base64')
 }
 
-function escapeWtArg(s) {
-  return String(s || '').replace(/;/g, '\\;')
+/** 转义 Windows Terminal 参数：剔除非根目录末尾反斜杠并转义 `;` 分号分隔符 */
+export function escapeWtArg(s) {
+  let str = String(s || '').trim()
+  if (/^[A-Za-z]:[\\/]+$/.test(str)) {
+    return `${str.slice(0, 2)}\\`
+  }
+  if (str.length > 1) {
+    str = str.replace(/[\\/]+$/, '')
+  }
+  return str.replace(/;/g, '\\;')
+}
+
+/** 构造 `wt.exe` 参数列表（显式传入 `new-tab` 与 `--` 分隔符，避免 `0x80070002` 解析失败） */
+export function buildWindowsTerminalArgs({ workDir = '', runCmd = '', shellExe = '' } = {}) {
+  const args = ['new-tab', '-d', escapeWtArg(workDir)]
+  const cmd = String(runCmd || '').trim()
+  if (cmd) {
+    const sh = String(shellExe || '').trim() || defaultWindowsPowerShellPath()
+    args.push('--', sh, '-NoExit', '-EncodedCommand', encodePwshCommand(cmd))
+  }
+  return args
 }
 
 function escapeCmdArg(s) {
@@ -104,14 +165,13 @@ export function openTerminal(store, { terminalId = '', command = '', cwd = '' } 
   if (process.platform === 'win32') {
     let child
     if (chosen === 'wt') {
-      const args = ['-d', escapeWtArg(workDir)]
-      if (runCmd) {
-        const sh = hasCommand('pwsh.exe') ? 'pwsh.exe' : 'powershell.exe'
-        args.push(sh, '-NoExit', '-EncodedCommand', encodePwshCommand(runCmd))
-      }
+      const shellExe = runCmd ? resolveWindowsPowerShell() : ''
+      const args = buildWindowsTerminalArgs({ workDir, runCmd, shellExe })
       child = spawn('wt.exe', args, opts)
     } else if (chosen === 'pwsh' || chosen === 'powershell') {
-      const exe = chosen === 'pwsh' ? 'pwsh.exe' : 'powershell.exe'
+      const exe = chosen === 'pwsh'
+        ? (resolveWindowsExe('pwsh.exe') || resolveWindowsPowerShell())
+        : (resolveWindowsExe('powershell.exe') || defaultWindowsPowerShellPath())
       const args = ['/C', 'start', '', '/D', workDir, exe, '-NoExit']
       if (runCmd) args.push('-EncodedCommand', encodePwshCommand(runCmd))
       child = spawn('cmd.exe', args, opts)

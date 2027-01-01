@@ -6,6 +6,124 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(any(target_os = "windows", test))]
+const DEFAULT_WINDOWS_POWERSHELL: &str =
+    r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+
+#[cfg(target_os = "windows")]
+fn default_windows_powershell_path() -> String {
+    if let Ok(root) = std::env::var("SystemRoot") {
+        let trimmed = root.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    DEFAULT_WINDOWS_POWERSHELL.to_string()
+}
+
+/// 从 `where` 返回的多行候选中选择优先的 `.exe` 路径（优先真实安装目录而非 `\WindowsApps\`）
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn select_preferred_windows_exe<S: AsRef<str>>(lines: &[S]) -> Option<String> {
+    let exe_matches: Vec<String> = lines
+        .iter()
+        .map(|s| s.as_ref().trim())
+        .filter(|s| !s.is_empty() && s.to_ascii_lowercase().ends_with(".exe"))
+        .map(str::to_string)
+        .collect();
+    if exe_matches.is_empty() {
+        return None;
+    }
+    exe_matches
+        .iter()
+        .find(|p| !p.to_ascii_lowercase().contains(r"\windowsapps\"))
+        .cloned()
+        .or_else(|| exe_matches.into_iter().next())
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_exe(bin: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new("where");
+    cmd.arg(bin)
+        .env("PATH", crate::commands::enhanced_path())
+        .creation_flags(0x08000000);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    select_preferred_windows_exe(&lines)
+}
+
+/// 解析 Windows PowerShell 真实可执行路径（优先 pwsh.exe 真实安装目录，回退 powershell.exe）
+#[cfg(target_os = "windows")]
+pub fn resolve_windows_powershell() -> String {
+    resolve_windows_exe("pwsh.exe")
+        .or_else(|| resolve_windows_exe("powershell.exe"))
+        .unwrap_or_else(default_windows_powershell_path)
+}
+
+/// 转义 Windows Terminal 参数：剔除非根目录末尾反斜杠并转义 `;` 分号分隔符
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn escape_wt_arg(s: &str) -> String {
+    let mut trimmed = s.trim();
+    let is_drive_root = trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && trimmed[2..].chars().all(|c| c == '\\' || c == '/');
+    if is_drive_root {
+        let drive = &trimmed[..2];
+        return format!("{drive}\\");
+    }
+    if trimmed.len() > 1 {
+        trimmed = trimmed.trim_end_matches(['\\', '/']);
+    }
+    trimmed.replace(';', r"\;")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn encode_pwsh_command(script: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    STANDARD.encode(bytes)
+}
+
+/// 构造 `wt.exe` 启动参数列表（显式使用 `new-tab` 与 `--` 分隔符，避免 `0x80070002` 解析错误）
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn build_windows_terminal_args(
+    work_dir: &str,
+    run_cmd: &str,
+    shell_exe: &str,
+) -> Vec<String> {
+    let mut args = vec!["new-tab".into(), "-d".into(), escape_wt_arg(work_dir)];
+    let trimmed_cmd = run_cmd.trim();
+    if !trimmed_cmd.is_empty() {
+        let sh = if shell_exe.trim().is_empty() {
+            DEFAULT_WINDOWS_POWERSHELL
+        } else {
+            shell_exe.trim()
+        };
+        args.push("--".into());
+        args.push(sh.to_string());
+        args.push("-NoExit".into());
+        args.push("-EncodedCommand".into());
+        args.push(encode_pwsh_command(trimmed_cmd));
+    }
+    args
+}
+
 fn default_home_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -157,15 +275,6 @@ pub fn open_terminal(
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        let encode_pwsh_command = |script: &str| -> String {
-            use base64::{engine::general_purpose::STANDARD, Engine as _};
-            let mut bytes = Vec::with_capacity(script.len() * 2);
-            for unit in script.encode_utf16() {
-                bytes.extend_from_slice(&unit.to_le_bytes());
-            }
-            STANDARD.encode(bytes)
-        };
-        let escape_wt_arg = |s: &str| -> String { s.replace(';', r"\;") };
         let escape_cmd_arg = |s: &str| -> String {
             let mut out = String::with_capacity(s.len());
             for ch in s.chars() {
@@ -179,25 +288,22 @@ pub fn open_terminal(
 
         let mut proc = match chosen.as_str() {
             "wt" => {
+                let shell_exe = if run_cmd.is_empty() {
+                    String::new()
+                } else {
+                    resolve_windows_powershell()
+                };
+                let args = build_windows_terminal_args(&work_dir, run_cmd, &shell_exe);
                 let mut c = Command::new("wt.exe");
-                c.arg("-d").arg(escape_wt_arg(&work_dir));
-                if !run_cmd.is_empty() {
-                    let shell = if has_command("pwsh.exe") {
-                        "pwsh.exe"
-                    } else {
-                        "powershell.exe"
-                    };
-                    c.arg(shell)
-                        .arg("-NoExit")
-                        .arg("-EncodedCommand")
-                        .arg(encode_pwsh_command(run_cmd));
-                }
+                c.args(&args);
                 c.creation_flags(CREATE_NO_WINDOW);
                 c
             }
             "pwsh" => {
+                let exe =
+                    resolve_windows_exe("pwsh.exe").unwrap_or_else(resolve_windows_powershell);
                 let mut c = Command::new("cmd.exe");
-                c.args(["/C", "start", "", "/D", &work_dir, "pwsh.exe", "-NoExit"]);
+                c.args(["/C", "start", "", "/D", &work_dir, &exe, "-NoExit"]);
                 if !run_cmd.is_empty() {
                     c.arg("-EncodedCommand").arg(encode_pwsh_command(run_cmd));
                 }
@@ -206,16 +312,10 @@ pub fn open_terminal(
                 c
             }
             "powershell" => {
+                let exe = resolve_windows_exe("powershell.exe")
+                    .unwrap_or_else(default_windows_powershell_path);
                 let mut c = Command::new("cmd.exe");
-                c.args([
-                    "/C",
-                    "start",
-                    "",
-                    "/D",
-                    &work_dir,
-                    "powershell.exe",
-                    "-NoExit",
-                ]);
+                c.args(["/C", "start", "", "/D", &work_dir, &exe, "-NoExit"]);
                 if !run_cmd.is_empty() {
                     c.arg("-EncodedCommand").arg(encode_pwsh_command(run_cmd));
                 }
@@ -447,5 +547,51 @@ mod tests {
         assert!(save_preferred_terminal(&conn, "nonexistent-terminal-999").is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builds_wt_args_escapes_trailing_slash_and_prefers_real_pwsh() {
+        assert_eq!(escape_wt_arg(r"C:\Users\keh5\"), r"C:\Users\keh5");
+        assert_eq!(escape_wt_arg(r"C:\"), r"C:\");
+        assert_eq!(escape_wt_arg(r"C:\a;b\"), r"C:\a\;b");
+
+        let picked = select_preferred_windows_exe(&[
+            r"C:\Users\keh5\AppData\Local\Microsoft\WindowsApps\pwsh.exe",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+        ]);
+        assert_eq!(
+            picked.as_deref(),
+            Some(r"C:\Program Files\PowerShell\7\pwsh.exe")
+        );
+
+        let fallback = select_preferred_windows_exe(&[
+            r"C:\Users\keh5\AppData\Local\Microsoft\WindowsApps\pwsh.exe",
+        ]);
+        assert_eq!(
+            fallback.as_deref(),
+            Some(r"C:\Users\keh5\AppData\Local\Microsoft\WindowsApps\pwsh.exe")
+        );
+
+        let dir_only = build_windows_terminal_args(r"C:\Users\keh5\", "", "");
+        assert_eq!(dir_only, vec!["new-tab", "-d", r"C:\Users\keh5"]);
+
+        let with_cmd = build_windows_terminal_args(
+            r"C:\Users\keh5\.claude\",
+            "claude",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+        );
+        assert_eq!(
+            with_cmd[..6],
+            [
+                "new-tab",
+                "-d",
+                r"C:\Users\keh5\.claude",
+                "--",
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                "-NoExit"
+            ]
+        );
+        assert_eq!(with_cmd[6], "-EncodedCommand");
+        assert_eq!(with_cmd[7], encode_pwsh_command("claude"));
     }
 }
