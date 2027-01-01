@@ -541,12 +541,18 @@ pub struct LifecyclePlanOpts<'a> {
 
 /// 检测当前机器已安装的 OpenClaw 是否为中文版（@qingchencloud/openclaw-zh）
 pub fn is_openclaw_zh_installed(version: &str, binary_path: &str) -> bool {
-    if version.to_ascii_lowercase().contains("-zh") {
+    let raw_ver = version.trim();
+    if raw_ver.to_ascii_lowercase().contains("-zh") {
         return true;
     }
-    let bin_norm = binary_path.trim().replace('\\', "/").to_ascii_lowercase();
+    let raw_bin = binary_path.trim();
+    let bin_norm = raw_bin.replace('\\', "/").to_ascii_lowercase();
     if bin_norm.contains("@qingchencloud/openclaw-zh") {
         return true;
+    }
+    // 若既无版本号也无有效可执行路径（例如 preinstall 失败留下的空目录/残留），绝不误判为已安装中文版
+    if raw_bin.is_empty() && raw_ver.is_empty() {
+        return false;
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -568,8 +574,8 @@ pub fn is_openclaw_zh_installed(version: &str, binary_path: &str) -> bool {
     {
         push_prefix(&mut candidates, PathBuf::from(prefix));
     }
-    if !binary_path.trim().is_empty() {
-        if let Some(bin_dir) = Path::new(binary_path).parent() {
+    if !raw_bin.is_empty() {
+        if let Some(bin_dir) = Path::new(raw_bin).parent() {
             candidates.push(
                 bin_dir
                     .join("node_modules")
@@ -605,7 +611,7 @@ pub fn is_openclaw_zh_installed(version: &str, binary_path: &str) -> bool {
             "/opt/homebrew/lib/node_modules/@qingchencloud/openclaw-zh",
         ));
     }
-    candidates.iter().any(|p| p.exists())
+    candidates.iter().any(|p| p.join("package.json").is_file())
 }
 
 /// 纯函数：把「应用 + 操作 + 环境事实」翻译为待执行的步骤清单（简写入口）
@@ -1134,7 +1140,25 @@ fn describe_failure(action: LifecycleAction, plan: &LifecyclePlan, r: &StepOutco
     } else {
         r.stderr.trim()
     };
-    let detail = tail_chars(src, 600);
+    // 去掉 npm 尾部冗余的日志文件提示行，避免关键报错（如 Node 版本要求）被 600 字符截断
+    let cleaned_lines: Vec<&str> = src
+        .lines()
+        .filter(|line| {
+            !line
+                .to_ascii_lowercase()
+                .contains("a complete log of this run can be found in:")
+        })
+        .collect();
+    let cleaned = cleaned_lines.join("\n");
+    let cleaned_trimmed = cleaned.trim();
+    let detail = tail_chars(
+        if cleaned_trimmed.is_empty() {
+            src
+        } else {
+            cleaned_trimmed
+        },
+        600,
+    );
     let code = r.code.map(|c| c.to_string()).unwrap_or_else(|| "?".into());
     let target = if action == LifecycleAction::Uninstall {
         &plan.package
@@ -1143,9 +1167,26 @@ fn describe_failure(action: LifecycleAction, plan: &LifecyclePlan, r: &StepOutco
     };
     let mut msg = format!("{} {target} 失败 (exit {code}): {detail}", action.label());
     // 必须对截断前的完整 stderr/stdout 匹配 PEP 668（Ubuntu/Debian 的完整提示超过 1000 字符，头部标记会被末尾 600 字符切掉）
-    let raw_lower = format!("{}\n{}", r.stderr, r.stdout).to_ascii_lowercase();
+    let combined = format!("{}\n{}", r.stderr, r.stdout);
+    let raw_lower = combined.to_ascii_lowercase();
     if raw_lower.contains("externally-managed-environment") || raw_lower.contains("pep 668") {
         msg.push_str("\n当前系统 Python 禁止全局 pip 安装，建议先安装 uv（https://docs.astral.sh/uv/）后重试");
+    }
+    if raw_lower.contains("requires node")
+        || raw_lower.contains("ebadengine")
+        || raw_lower.contains("unsupported engine")
+    {
+        static NODE_REQ_RE: OnceLock<Regex> = OnceLock::new();
+        let req_re =
+            NODE_REQ_RE.get_or_init(|| Regex::new(r"(?i)requires\s+node\s+([^\r\n.]+)").unwrap());
+        let req_text = req_re
+            .captures(&combined)
+            .and_then(|c| c.get(1))
+            .map(|m| format!("（要求 Node {}）", m.as_str().trim()))
+            .unwrap_or_default();
+        msg.push_str(&format!(
+            "\n当前本机 Node.js 版本不满足该工具运行要求{req_text}，请升级 Node.js（https://nodejs.org/）后重试"
+        ));
     }
     msg
 }
@@ -2331,5 +2372,71 @@ mod tests {
             assert_eq!(src, expected, "{p} -> got {src}, want {expected}");
             assert!(!label.is_empty(), "{p} 缺少中文来源标签");
         }
+    }
+
+    #[test]
+    fn openclaw_zh_empty_bin_guard_node_engine_hint_and_npm_pkg_version_fallback() {
+        use crate::commands::switch::adapters::read_npm_package_version_fallback;
+        let tmp = std::env::temp_dir().join(format!(
+            "clawpanel-rs-e2e-reg-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let zh_dir = tmp
+            .join("node_modules")
+            .join("@qingchencloud")
+            .join("openclaw-zh");
+        std::fs::create_dir_all(&zh_dir).unwrap();
+        // 空 binary_path 时绝不误判
+        assert!(!is_openclaw_zh_installed("", ""));
+        let fake_bin = tmp.join("openclaw.cmd");
+        std::fs::write(&fake_bin, "@echo off\r\n").unwrap();
+        let fake_bin_str = fake_bin.to_string_lossy().into_owned();
+        // 仅有空目录无 package.json 时仍返回 false
+        assert!(!is_openclaw_zh_installed("", &fake_bin_str));
+        std::fs::write(
+            zh_dir.join("package.json"),
+            r#"{"name":"@qingchencloud/openclaw-zh","version":"2026.7.5-zh.1"}"#,
+        )
+        .unwrap();
+        assert!(is_openclaw_zh_installed("", &fake_bin_str));
+
+        // npm package.json 兜底版本读取
+        let gemini_dir = tmp.join("node_modules").join("@google").join("gemini-cli");
+        std::fs::create_dir_all(&gemini_dir).unwrap();
+        std::fs::write(
+            gemini_dir.join("package.json"),
+            r#"{"name":"@google/gemini-cli","version":"0.74.1"}"#,
+        )
+        .unwrap();
+        let gemini_bin = tmp.join("gemini.cmd");
+        std::fs::write(&gemini_bin, "@echo off\r\n").unwrap();
+        let gemini_meta = find_catalog_app("gemini-cli").unwrap();
+        assert_eq!(
+            read_npm_package_version_fallback(&gemini_bin.to_string_lossy(), gemini_meta),
+            "0.74.1"
+        );
+
+        // Node 版本门槛报错剥离尾部日志路径并给出中文升级提示
+        let oc_meta = find_catalog_app("openclaw").unwrap();
+        let plan = build_lifecycle_plan(oc_meta, Install, "", "").unwrap();
+        let err = describe_failure(
+            Install,
+            &plan,
+            &StepOutcome {
+                ok: false,
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "npm error [openclaw] error: this OpenClaw release requires Node >=24.16.0 <25 || >=26.1.0.\nnpm error A complete log of this run can be found in: /tmp/debug.log".into(),
+            },
+        );
+        assert!(err.contains("requires Node >=24.16.0"), "{err}");
+        assert!(
+            err.contains("当前本机 Node.js 版本不满足该工具运行要求"),
+            "{err}"
+        );
+        assert!(!err.contains("A complete log of this run"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

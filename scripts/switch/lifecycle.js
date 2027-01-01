@@ -316,9 +316,13 @@ function step(program, args, { tolerateFailure = false, onlyIfPrevFailed = false
 
 /** 检测当前机器已安装的 OpenClaw 是否为中文版（@qingchencloud/openclaw-zh） */
 export function isOpenClawZhInstalled({ version = '', binaryPath = '', env = process.env } = {}) {
-  if (String(version || '').toLowerCase().includes('-zh')) return true
-  const binNorm = String(binaryPath || '').trim().replace(/\\/g, '/').toLowerCase()
+  const rawVer = String(version || '').trim()
+  if (rawVer.toLowerCase().includes('-zh')) return true
+  const rawBin = String(binaryPath || '').trim()
+  const binNorm = rawBin.replace(/\\/g, '/').toLowerCase()
   if (binNorm.includes('@qingchencloud/openclaw-zh')) return true
+  // 若既无版本号也无有效可执行路径（例如 preinstall 失败留下的空目录/残留），绝不误判为已安装中文版
+  if (!rawBin && !rawVer) return false
 
   const candidates = []
   const pushPrefix = p => {
@@ -328,8 +332,8 @@ export function isOpenClawZhInstalled({ version = '', binaryPath = '', env = pro
     candidates.push(path.join(clean, 'lib', 'node_modules', '@qingchencloud', 'openclaw-zh'))
   }
   pushPrefix(env.NPM_CONFIG_PREFIX || env.npm_config_prefix)
-  if (binaryPath) {
-    const binDir = path.dirname(binaryPath)
+  if (rawBin) {
+    const binDir = path.dirname(rawBin)
     candidates.push(path.join(binDir, 'node_modules', '@qingchencloud', 'openclaw-zh'))
     candidates.push(path.join(binDir, '..', 'lib', 'node_modules', '@qingchencloud', 'openclaw-zh'))
   }
@@ -346,7 +350,8 @@ export function isOpenClawZhInstalled({ version = '', binaryPath = '', env = pro
   }
   for (const dir of candidates) {
     try {
-      if (fs.existsSync(dir)) return true
+      const pkgFile = path.join(dir, 'package.json')
+      if (fs.statSync(pkgFile).isFile()) return true
     } catch {}
   }
   return false
@@ -648,13 +653,26 @@ export function probeInstalledVersion(meta, env = process.env) {
 function describeFailure(action, plan, r) {
   const rawStderr = String(r.stderr || '')
   const rawStdout = String(r.stdout || '')
+  const combinedRaw = `${rawStderr}\n${rawStdout}`
   const raw = (rawStderr.trim() ? rawStderr : rawStdout).trim()
-  const detail = raw.slice(-600)
+  // 去掉 npm 尾部冗余的日志文件提示行，避免关键报错（如 Node 版本要求）被 600 字符截断
+  const cleaned = raw
+    .split(/\r?\n/)
+    .filter(line => !/A complete log of this run can be found in:/i.test(line))
+    .join('\n')
+    .trim() || raw
+  const detail = cleaned.slice(-600)
   const target = action === 'uninstall' ? plan.package : plan.spec
   let msg = `${ACTION_LABEL[action]} ${target} 失败 (exit ${r.code ?? '?'}): ${detail}`
   // 必须对截断前的完整 stderr/stdout 匹配 PEP 668（Ubuntu/Debian 的完整提示超过 1000 字符，头部标记会被末尾 600 字符切掉）
-  if (/externally-managed-environment|pep 668/i.test(`${rawStderr}\n${rawStdout}`)) {
+  if (/externally-managed-environment|pep 668/i.test(combinedRaw)) {
     msg += '\n当前系统 Python 禁止全局 pip 安装，建议先安装 uv（https://docs.astral.sh/uv/）后重试'
+  }
+  // 匹配 Node.js 版本不兼容报错（如 OpenClaw preinstall 的 requires Node >=24.16.0 <25 || >=26.1.0 或 npm EBADENGINE）
+  if (/requires\s+node\b|ebadengine|unsupported engine/i.test(combinedRaw)) {
+    const reqMatch = combinedRaw.match(/requires\s+node\s+([^\r\n.]+)/i)
+    const reqText = reqMatch ? `（要求 Node ${reqMatch[1].trim()}）` : ''
+    msg += `\n当前本机 Node.js 版本不满足该工具运行要求${reqText}，请升级 Node.js（https://nodejs.org/）后重试`
   }
   return msg
 }

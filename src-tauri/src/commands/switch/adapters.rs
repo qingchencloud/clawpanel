@@ -95,7 +95,7 @@ fn default_home_dir() -> PathBuf {
 #[cfg(any(windows, test))]
 const WIN_EXE_EXT_PRIORITY: &[&str] = &[".exe", ".com", ".cmd", ".bat"];
 const VERSION_CACHE_TTL: Duration = Duration::from_secs(20);
-const VERSION_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_millis(5000);
 
 static VERSION_CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
 
@@ -492,6 +492,61 @@ fn read_windows_exe_version_fast(exe_path: &Path) -> String {
         }
         version
     }
+}
+
+/// 当慢启动 npm CLI（如低配 Linux 上的 gemini-cli）执行 `--version` 超时时，从邻近 package.json 毫秒级兜底读取版本号
+pub(super) fn read_npm_package_version_fallback(bin_path: &str, meta: &CatalogApp) -> String {
+    if bin_path.trim().is_empty() || meta.install_method() != InstallMethod::Npm {
+        return String::new();
+    }
+    let pkgs = meta.all_install_pkgs();
+    if pkgs.is_empty() {
+        return String::new();
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(bin_dir) = Path::new(bin_path).parent() {
+        for pkg in &pkgs {
+            let mut p1 = bin_dir.join("node_modules");
+            let mut p2 = bin_dir.join("..").join("lib").join("node_modules");
+            for seg in pkg.split('/') {
+                p1.push(seg);
+                p2.push(seg);
+            }
+            candidates.push(p1.join("package.json"));
+            candidates.push(p2.join("package.json"));
+        }
+    }
+    if let Ok(real) = std::fs::canonicalize(bin_path) {
+        let mut cur = real.parent().map(Path::to_path_buf);
+        for _ in 0..4 {
+            let Some(dir) = cur else { break };
+            candidates.push(dir.join("package.json"));
+            cur = dir.parent().map(Path::to_path_buf);
+        }
+    }
+    for pkg_json in candidates {
+        if !pkg_json.is_file() {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&pkg_json) {
+            if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+                let name = doc
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let ver = doc
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !ver.is_empty() && (name.is_empty() || pkgs.iter().any(|p| p == name)) {
+                    return ver.to_string();
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 pub(super) fn read_version_fast(bin_path: &str) -> String {
@@ -2137,7 +2192,14 @@ pub fn detect_all_apps_in(
         } else {
             bin_path
                 .as_deref()
-                .map(read_version_fast)
+                .map(|bp| {
+                    let v = read_version_fast(bp);
+                    if v.is_empty() {
+                        read_npm_package_version_fallback(bp, meta)
+                    } else {
+                        v
+                    }
+                })
                 .unwrap_or_default()
         };
         let binding = bindings
@@ -3571,7 +3633,14 @@ pub async fn check_app_update_in(
             } else {
                 let raw = bin_path
                     .as_deref()
-                    .map(read_version_fast)
+                    .map(|bp| {
+                        let v = read_version_fast(bp);
+                        if v.is_empty() {
+                            read_npm_package_version_fallback(bp, meta)
+                        } else {
+                            v
+                        }
+                    })
                     .unwrap_or_default();
                 extract_semver(&raw, false)
             }

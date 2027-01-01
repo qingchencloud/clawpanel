@@ -8,7 +8,13 @@ import { fileURLToPath } from 'node:url'
 
 import { openSwitchStore } from '../scripts/switch/db.js'
 import { APP_CATALOG, appLifecycleFlags, findCatalogApp, resolveInstallMethod } from '../scripts/switch/catalog.js'
-import { checkAppUpdate, clearVersionCache, detectAllApps, readVersionFast } from '../scripts/switch/adapters.js'
+import {
+  checkAppUpdate,
+  clearVersionCache,
+  detectAllApps,
+  readNpmPackageVersionFallback,
+  readVersionFast,
+} from '../scripts/switch/adapters.js'
 import {
   appendProgressLogLines,
   buildLifecyclePlan,
@@ -587,10 +593,12 @@ test('OpenClaw 中文版（@qingchencloud/openclaw-zh）：升级/重装保留�
   assert.equal(unRes.remainingBinaryPath, '')
   assert.equal(unRes.remainingHint, '')
 
-  // 4. 通过 node_modules/@qingchencloud/openclaw-zh 目录也能识别中文版
+  // 4. 通过 node_modules/@qingchencloud/openclaw-zh/package.json 也能识别中文版
   const fakePrefix = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-oc-zh-'))
   try {
-    fs.mkdirSync(path.join(fakePrefix, 'node_modules', '@qingchencloud', 'openclaw-zh'), { recursive: true })
+    const zhPkgDir = path.join(fakePrefix, 'node_modules', '@qingchencloud', 'openclaw-zh')
+    fs.mkdirSync(zhPkgDir, { recursive: true })
+    fs.writeFileSync(path.join(zhPkgDir, 'package.json'), JSON.stringify({ name: '@qingchencloud/openclaw-zh', version: '2026.7.1-zh.2' }), 'utf8')
     assert.equal(isOpenClawZhInstalled({ version: '2026.7.1', binaryPath: '', env: { NPM_CONFIG_PREFIX: fakePrefix } }), true)
   } finally {
     fs.rmSync(fakePrefix, { recursive: true, force: true })
@@ -726,4 +734,54 @@ test('detectInstallSource 精确分类全部安装来源，且 Windows 孤立 np
   } finally {
     fs.rmSync(tmpPrefix, { recursive: true, force: true })
   }
+})
+
+test('三端实测回归：isOpenClawZhInstalled 拒绝空二进制误判、Node 版本报错友好提示与 npm package.json 版本兜底', async () => {
+  // 1. 仅存在残留目录且无有效 binaryPath 时，绝不误判为已安装中文版；具备 binaryPath + package.json 时准确识别
+  const tmpPrefix = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-zh-guard-'))
+  try {
+    const zhDir = path.join(tmpPrefix, 'node_modules', '@qingchencloud', 'openclaw-zh')
+    fs.mkdirSync(zhDir, { recursive: true })
+    assert.equal(isOpenClawZhInstalled({ version: '', binaryPath: '', env: { NPM_CONFIG_PREFIX: tmpPrefix } }), false)
+
+    const fakeBin = path.join(tmpPrefix, 'openclaw.cmd')
+    fs.writeFileSync(fakeBin, '@echo off\r\n', 'utf8')
+    // 仅有空目录无 package.json 时仍返回 false
+    assert.equal(isOpenClawZhInstalled({ version: '', binaryPath: fakeBin, env: { NPM_CONFIG_PREFIX: tmpPrefix } }), false)
+    fs.writeFileSync(path.join(zhDir, 'package.json'), JSON.stringify({ name: '@qingchencloud/openclaw-zh', version: '2026.7.5-zh.1' }), 'utf8')
+    assert.equal(isOpenClawZhInstalled({ version: '', binaryPath: fakeBin, env: { NPM_CONFIG_PREFIX: tmpPrefix } }), true)
+
+    // 2. npm package.json 版本毫秒级兜底（解决低配 Linux 上 gemini-cli --version 超时）
+    const geminiPkgDir = path.join(tmpPrefix, 'node_modules', '@google', 'gemini-cli')
+    fs.mkdirSync(geminiPkgDir, { recursive: true })
+    fs.writeFileSync(path.join(geminiPkgDir, 'package.json'), JSON.stringify({ name: '@google/gemini-cli', version: '0.74.1' }), 'utf8')
+    const geminiBin = path.join(tmpPrefix, 'gemini.cmd')
+    fs.writeFileSync(geminiBin, '@echo off\r\n', 'utf8')
+    assert.equal(readNpmPackageVersionFallback(geminiBin, findCatalogApp('gemini-cli')), '0.74.1')
+  } finally {
+    fs.rmSync(tmpPrefix, { recursive: true, force: true })
+  }
+
+  // 3. OpenClaw preinstall Node 版本门槛报错：剥离尾部日志噪音并追加清晰中文升级指引
+  await assert.rejects(
+    () => runAppLifecycle('openclaw', 'install', {
+      runStep: async () => ({
+        ok: false,
+        code: 1,
+        stdout: '',
+        stderr: [
+          'npm error command sh -c node scripts/preinstall-package-manager-warning.mjs',
+          'npm error [openclaw] error: this OpenClaw release requires Node >=24.16.0 <25 || >=26.1.0.',
+          'npm error [openclaw] detected Node 22.22.2.',
+          'npm error A complete log of this run can be found in: /tmp/very-long-path-to-npm-debug-0.log',
+        ].join('\n'),
+      }),
+    }),
+    err => {
+      assert.match(err.message, /requires Node >=24\.16\.0/)
+      assert.match(err.message, /当前本机 Node\.js 版本不满足该工具运行要求/)
+      assert.doesNotMatch(err.message, /A complete log of this run/)
+      return true
+    },
+  )
 })

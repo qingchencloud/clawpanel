@@ -29,6 +29,7 @@ function getYamlLib() {
 }
 import {
   APP_CATALOG,
+  allInstallPkgs,
   appLifecycleFlags,
   canonicalAppId,
   detectDesktopAppInstalled,
@@ -43,7 +44,7 @@ export { APP_CATALOG, resolveAppPaths }
 
 const WIN_EXE_EXT_PRIORITY = ['.exe', '.com', '.cmd', '.bat']
 const VERSION_CACHE_TTL_MS = 20_000
-const VERSION_PROBE_TIMEOUT_MS = 2500
+const VERSION_PROBE_TIMEOUT_MS = 5000
 const VERSION_CACHE = new Map()
 
 /** 安装 / 升级 / 重装 / 卸载后清空版本与占位脚本探测缓存，保证下一次状态检测读到真实结果 */
@@ -261,6 +262,42 @@ function readWindowsExeVersionFast(exePath) {
   if (VERSION_CACHE.size > 256) VERSION_CACHE.clear()
   VERSION_CACHE.set(cacheKey, { version, expiresAt: now + VERSION_CACHE_TTL_MS })
   return version
+}
+
+/** 当慢启动 npm CLI（如低配 Linux 上的 gemini-cli）执行 `--version` 超时时，从邻近 package.json 毫秒级兜底读取版本号 */
+export function readNpmPackageVersionFallback(binPath, meta) {
+  if (!binPath || !meta || resolveInstallMethod(meta) !== 'npm') return ''
+  const pkgs = allInstallPkgs(meta)
+  if (!pkgs.length) return ''
+  const binDir = path.dirname(binPath)
+  const candidates = []
+  for (const pkg of pkgs) {
+    const segs = pkg.split('/')
+    candidates.push(path.join(binDir, 'node_modules', ...segs, 'package.json'))
+    candidates.push(path.join(binDir, '..', 'lib', 'node_modules', ...segs, 'package.json'))
+  }
+  try {
+    const real = fs.realpathSync(binPath)
+    let cur = path.dirname(real)
+    for (let depth = 0; depth < 4; depth++) {
+      candidates.push(path.join(cur, 'package.json'))
+      const parent = path.dirname(cur)
+      if (!parent || parent === cur) break
+      cur = parent
+    }
+  } catch {}
+  for (const pkgJson of candidates) {
+    if (!isRegularFile(pkgJson)) continue
+    try {
+      const doc = JSON.parse(fs.readFileSync(pkgJson, 'utf8'))
+      const name = String(doc?.name || '').trim()
+      const ver = String(doc?.version || '').trim()
+      if (ver && (!name || pkgs.includes(name))) {
+        return ver
+      }
+    } catch {}
+  }
+  return ''
 }
 
 export function readVersionFast(binPath, args = ['--version'], timeoutMs = VERSION_PROBE_TIMEOUT_MS) {
@@ -1205,7 +1242,7 @@ export function detectAllApps(store, opts = {}) {
 
     const version = meta.id === 'xintian-claw'
       ? resolvedVersion
-      : (binPath ? readVersionFast(binPath) : '')
+      : (binPath ? (readVersionFast(binPath) || readNpmPackageVersionFallback(binPath, meta)) : '')
     const binding = bindings.get(meta.id)
       || legacyAliases.map(a => bindings.get(a)).find(Boolean)
       || {
@@ -1951,7 +1988,7 @@ export async function checkAppUpdate(store, { appId } = {}, opts = {}) {
     ? extractSemver(String(opts.currentVersion || ''))
     : (id === 'xintian-claw'
       ? resolveXintianClientState(paths, binPath, true).version
-      : extractSemver(binPath ? readVersionFast(binPath) : ''))
+      : extractSemver(binPath ? (readVersionFast(binPath) || readNpmPackageVersionFallback(binPath, meta)) : ''))
 
   if (id === 'xintian-claw') {
     const downloadUrl = String(opts.downloadPageUrl || meta.downloadUrl || 'https://xtclaw.xtnet.cc/download').trim()
