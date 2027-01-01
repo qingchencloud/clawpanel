@@ -3,7 +3,7 @@
  *
  * 4 大核心标签页：
  * 1. MCP 矩阵（quote-aware args 分词、Diff + 快照写入、同步删除确认文案对齐）
- * 2. 全局 Prompts（未保存草稿预览 Diff 绝不提前写 DB，确认后才落盘）
+ * 2. 全局 Prompts（以工具为核心的 App-First 工作台：选工具 -> 实时状态 -> 一键切换启用 -> 宽敞弹窗编辑）
  * 3. Skills 中心仓（FileReader 异步 base64 导入 ZIP、symlink/copy 模式选择、仓库描述预览与更新提示、IME 安全搜索）
  * 4. 配置快照与回滚（按应用过滤只增量拉取快照列表，字节级一键回滚）
  */
@@ -141,51 +141,101 @@ function formatKvLines(obj) {
   return Object.entries(obj).map(([k, v]) => `${k}=${v}`).join('\n')
 }
 
-function isPromptDraftClean(state) {
-  const d = state.promptDraft
-  if (!d?.id) return false
-  const saved = state.prompts.find(p => p.id === d.id)
-  if (!saved) return false
-  return saved.name === d.name
-    && (saved.description || '') === (d.description || '')
-    && (saved.content || '') === (d.content || '')
+function canonicalPromptPath(filePath) {
+  const s = String(filePath || '').trim().replace(/\\/g, '/')
+  if (!s) return ''
+  // Windows 盘符与 UNC 路径大小写不敏感
+  return /^[a-zA-Z]:\/|^\/\//.test(s) ? s.toLowerCase() : s
 }
 
-function buildUnsavedPromptDiffPlan(state, targets) {
-  const byPath = new Map()
-  for (const appId of targets) {
-    const live = state.promptLiveApps.find(a => a.appId === appId)
-    if (!live?.promptFile) continue
-    if (!byPath.has(live.promptFile)) {
-      byPath.set(live.promptFile, live)
+function promptFileBasename(filePath) {
+  const s = String(filePath || '').trim().replace(/\\/g, '/')
+  const parts = s.split('/').filter(Boolean)
+  return parts[parts.length - 1] || s
+}
+
+/** 提取纯文本 2 行摘要，便于用户在预设卡片上一眼识别规则内容 */
+function extractPromptSnippet(md) {
+  const cleaned = String(md || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/^---[\s\S]*?---\n?/, '')
+    .split('\n')
+    .map(l => l.trim().replace(/^#{1,6}\s+/, '').replace(/^[-*]\s+/, '• '))
+    .filter(Boolean)
+    .join('\n')
+  if (!cleaned) return '—'
+  return cleaned.length > 220 ? `${cleaned.slice(0, 220)}…` : cleaned
+}
+
+async function copyTextToClipboard(text) {
+  const value = String(text || '')
+  if (!value) return false
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value)
+      return true
     }
+  } catch {
+    // 降级到临时 textarea 复制
   }
-  const content = String(state.promptDraft?.content || '')
-  const lines = content.replace(/\r\n/g, '\n').split('\n')
-  const files = []
-  for (const live of byPath.values()) {
-    const isMdc = live.promptFile.toLowerCase().endsWith('.mdc')
-    const rendered = isMdc && !content.trimStart().startsWith('---')
-      ? ['---', 'alwaysApply: true', '---', '', ...lines]
-      : lines
-    const diffText = [
-      `--- ${live.promptFile}`,
-      `+++ ${live.promptFile}`,
-      `@@ -0,0 +1,${rendered.length} @@`,
-      ...rendered.map(l => `+${l}`),
-    ].join('\n')
-    files.push({
-      path: live.promptFile,
-      exists: live.exists,
-      changed: true,
-      summary: t('sw.diffWillChange'),
-      diff: diffText,
-    })
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = value
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    ta.remove()
+    return ok
+  } catch {
+    return false
   }
-  return {
-    files,
-    warnings: [t('sw.promptsDraftDiffWarning')],
+}
+
+/** 按「已安装优先 -> 磁盘已有规则/已匹配预设 -> 未安装」排序支持全局 Prompt 的工具 */
+function getOrderedPromptApps(state) {
+  const hasAppsInfo = Array.isArray(state.apps) && state.apps.length > 0
+  const installedSet = new Set(state.apps.filter(a => a.installed).map(a => a.id))
+  const isInstalled = live => (hasAppsInfo ? installedSet.has(live.appId) : Boolean(live.exists))
+  const isPrimary = live => isInstalled(live) || Boolean(live.exists) || Boolean(live.matchedPresetId)
+
+  const tier = live => {
+    if (isInstalled(live)) return 0
+    if (live.exists || live.matchedPresetId) return 1
+    return 2
   }
+
+  const ordered = [...state.promptLiveApps].sort((a, b) => tier(a) - tier(b))
+  const primary = ordered.filter(isPrimary)
+  const uninstalled = ordered.filter(a => !isPrimary(a))
+  return { ordered, primary, uninstalled, isInstalled }
+}
+
+/** 确保当前选中的 Prompt 工具始终有效：默认选中首个已安装且已有规则/预设的工具，否则首个已安装工具 */
+function ensureSelectedPromptApp(state) {
+  if (!state.promptLiveApps.length) {
+    state.selectedPromptAppId = ''
+    return null
+  }
+  const existing = state.promptLiveApps.find(a => a.appId === state.selectedPromptAppId)
+  if (existing) return existing
+
+  const { ordered, isInstalled } = getOrderedPromptApps(state)
+  const picked =
+    ordered.find(a => isInstalled(a) && (a.matchedPresetId || a.exists))
+    || ordered.find(a => isInstalled(a))
+    || ordered.find(a => a.matchedPresetId || a.exists)
+    || ordered[0]
+  state.selectedPromptAppId = picked?.appId || ''
+  return picked || null
+}
+
+/** 找出与当前工具共用同一物理 Prompt 文件的兄弟工具（如 Codex CLI 与 ChatGPT Desktop） */
+function getSiblingPromptApps(state, app) {
+  const key = canonicalPromptPath(app?.promptFile)
+  if (!key) return []
+  return state.promptLiveApps.filter(a => a.appId !== app.appId && canonicalPromptPath(a.promptFile) === key)
 }
 
 export async function render() {
@@ -193,7 +243,9 @@ export async function render() {
   page.className = 'page sw-page'
 
   const initialTab = sessionStorage.getItem('clawpanel_assets_tab') || 'mcp'
+  const initialPromptApp = sessionStorage.getItem('clawpanel_assets_prompt_app') || ''
   sessionStorage.removeItem('clawpanel_assets_tab')
+  sessionStorage.removeItem('clawpanel_assets_prompt_app')
 
   const state = {
     tab: ['mcp', 'prompts', 'skills', 'snapshots'].includes(initialTab) ? initialTab : 'mcp',
@@ -206,9 +258,10 @@ export async function render() {
     prompts: [],
     promptLiveApps: [],
     promptTemplates: [],
-    selectedPromptId: '',
-    promptDraft: null,
-    promptTargetApps: new Set(),
+    selectedPromptAppId: initialPromptApp,
+    showAllPromptApps: false,
+    promptSyncPresetId: '',
+    promptSyncTargets: new Set(),
     skillsCentralDir: '',
     skills: [],
     discoveredSkills: [],
@@ -268,11 +321,10 @@ async function loadData(page, state) {
     state.prompts = Array.isArray(promptsRes?.presets) ? promptsRes.presets : []
     state.promptLiveApps = Array.isArray(promptsRes?.liveApps) ? promptsRes.liveApps : []
     state.promptTemplates = Array.isArray(promptsRes?.templates) ? promptsRes.templates : []
-    if (!state.promptDraft && state.prompts.length) {
-      selectPrompt(state, state.prompts[0])
-    } else if (state.selectedPromptId) {
-      const updated = state.prompts.find(p => p.id === state.selectedPromptId)
-      if (updated) selectPrompt(state, updated)
+    ensureSelectedPromptApp(state)
+    if (state.promptSyncPresetId && !state.prompts.some(p => p.id === state.promptSyncPresetId)) {
+      state.promptSyncPresetId = ''
+      state.promptSyncTargets = new Set()
     }
 
     state.skillsCentralDir = skillsRes?.centralDir || ''
@@ -296,14 +348,6 @@ async function loadData(page, state) {
       `
     }
   }
-}
-
-function selectPrompt(state, preset) {
-  state.selectedPromptId = preset?.id || ''
-  state.promptDraft = preset
-    ? { id: preset.id, name: preset.name, description: preset.description || '', content: preset.content || '' }
-    : { id: '', name: '', description: '', content: '' }
-  state.promptTargetApps = new Set(preset?.targetApps?.length ? preset.targetApps : (preset?.activeApps || []))
 }
 
 function orderedMatrixApps(allCatalogApps, stateApps) {
@@ -486,105 +530,465 @@ function renderMcpTab(state) {
 }
 
 function renderPromptsTab(state) {
-  const draft = state.promptDraft || { id: '', name: '', description: '', content: '' }
-  const existingLiveApps = state.promptLiveApps.filter(a => a.exists)
-  const chars = (draft.content || '').length
-  const estTokens = Math.ceil(chars / 3.2)
+  const selectedApp = ensureSelectedPromptApp(state)
+  const { ordered, primary, uninstalled, isInstalled } = getOrderedPromptApps(state)
+
+  // 若所有工具均未安装且无现存规则，直接展示全部以免选择栏为空；收起时保留当前已选中的未安装工具以免丢失上下文
+  const selectedInUninstalled = selectedApp && uninstalled.some(a => a.appId === selectedApp.appId)
+  const visibleApps = primary.length === 0 || state.showAllPromptApps
+    ? ordered
+    : (selectedInUninstalled ? [...primary, selectedApp] : primary)
+  const hiddenUninstalledCount = primary.length === 0
+    ? 0
+    : (state.showAllPromptApps
+        ? uninstalled.length
+        : uninstalled.filter(a => a.appId !== selectedApp?.appId).length)
+
+  const matchedPreset = selectedApp?.matchedPresetId
+    ? state.prompts.find(p => p.id === selectedApp.matchedPresetId)
+    : null
+  const siblings = selectedApp ? getSiblingPromptApps(state, selectedApp) : []
+
+  // 将当前选中工具已启用的预设排在最前面，一目了然
+  const orderedPresets = [...state.prompts].sort((a, b) => {
+    const aActive = selectedApp?.matchedPresetId === a.id ? 1 : 0
+    const bActive = selectedApp?.matchedPresetId === b.id ? 1 : 0
+    return bActive - aActive
+  })
+
+  const renderTemplatesGrid = () => `
+    <div class="sw-prompt-template-grid">
+      ${state.promptTemplates.map(tpl => `
+        <button type="button" class="sw-prompt-template-card" data-prompt-tpl="${esc(tpl.id)}">
+          <div class="sw-prompt-template-top">
+            <span class="sw-prompt-template-name">${esc(tpl.name)}</span>
+            <span class="sw-prompt-template-cta">+ ${esc(t('sw.promptUseTemplate'))}</span>
+          </div>
+          <span class="sw-prompt-template-desc">${esc(tpl.description)}</span>
+        </button>
+      `).join('')}
+    </div>
+  `
+
+  const liveStatusPill = !selectedApp
+    ? ''
+    : matchedPreset
+      ? `<span class="sw-pill is-ok">${esc(t('sw.promptStatusActive', { name: matchedPreset.name }))}</span>`
+      : selectedApp.nonUtf8
+        ? `<span class="sw-pill is-err">${esc(t('sw.promptStatusNonUtf8'))}</span>`
+        : selectedApp.exists
+          ? `<span class="sw-pill is-warn">${esc(t('sw.promptStatusUnmanaged'))}</span>`
+          : `<span class="sw-pill">${esc(t('sw.promptStatusNone'))}</span>`
+
+  const canImportLive = Boolean(selectedApp && selectedApp.exists && !selectedApp.matchedPresetId && !selectedApp.nonUtf8)
 
   return `
-    <div style="display:flex;flex-direction:column;gap:14px">
-      <div class="sw-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-        <div>
-          <span class="sw-panel-title">${esc(t('sw.promptsTitle'))}</span>
-          <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
-            ${esc(t('sw.promptsDesc'))}
+    <div class="sw-prompt-workbench">
+      <!-- 第一步：顶部工具选择胶囊条 -->
+      <div class="sw-prompt-appbar" role="tablist" aria-label="${esc(t('sw.promptsTitle'))}">
+        ${visibleApps.map(a => {
+          const isSel = selectedApp?.appId === a.appId
+          const hasRule = Boolean(a.matchedPresetId || (a.exists && !a.nonUtf8))
+          const uninst = !isInstalled(a) && !a.exists && !a.matchedPresetId
+          const dotCls = a.nonUtf8
+            ? 'sw-prompt-app-dot is-err-dot'
+            : hasRule
+              ? 'sw-prompt-app-dot is-active-dot'
+              : ''
+          return `
+            <button type="button"
+              class="sw-prompt-app-pill ${isSel ? 'is-selected' : ''} ${uninst ? 'is-uninstalled' : ''}"
+              role="tab" aria-selected="${isSel ? 'true' : 'false'}"
+              data-prompt-app="${esc(a.appId)}"
+              title="${esc(a.promptFile)}">
+              ${renderAppIcon(a.appId, a.glyph, 18)}
+              <span class="sw-prompt-app-name">${esc(a.name)}</span>
+              ${dotCls ? `<span class="${dotCls}"></span>` : ''}
+            </button>
+          `
+        }).join('')}
+        ${hiddenUninstalledCount > 0 ? `
+          <button type="button" class="sw-prompt-app-more" id="btn-prompt-toggle-uninstalled">
+            ${esc(state.showAllPromptApps
+              ? t('sw.promptHideUninstalled')
+              : t('sw.promptShowUninstalled', { count: hiddenUninstalledCount }))}
+          </button>
+        ` : ''}
+      </div>
+
+      <!-- 第二步：当前选中工具的实时状态卡 -->
+      ${selectedApp ? `
+        <div class="sw-panel sw-prompt-tool-card">
+          <div class="sw-prompt-tool-main">
+            <div class="sw-prompt-tool-icon">${renderAppIcon(selectedApp.appId, selectedApp.glyph, 28)}</div>
+            <div class="sw-prompt-tool-info">
+              <div class="sw-prompt-tool-head">
+                <strong class="sw-prompt-tool-name">${esc(selectedApp.name)}</strong>
+                ${liveStatusPill}
+              </div>
+              <div class="sw-prompt-tool-meta">
+                <code class="sw-prompt-path sw-mono" title="${esc(selectedApp.promptFile)}">${esc(selectedApp.promptFile)}</code>
+                <button type="button" class="btn btn-ghost btn-sm sw-copy-btn" data-prompt-copy-path="${esc(selectedApp.promptFile)}">
+                  ${esc(t('sw.promptCopyPath'))}
+                </button>
+                ${siblings.length ? `
+                  <span class="sw-pill is-router">${esc(t('sw.promptSharedFileBadge', { apps: siblings.map(s => s.name).join(' / ') }))}</span>
+                ` : ''}
+              </div>
+            </div>
+          </div>
+          <div class="sw-prompt-tool-actions">
+            ${canImportLive ? `
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-prompt-import-live">
+                ${esc(t('sw.promptImportCurrent'))}
+              </button>
+            ` : ''}
+            <button type="button" class="btn btn-primary btn-sm" id="btn-prompt-new">
+              + ${esc(t('sw.promptNewBtn'))}
+            </button>
           </div>
         </div>
-        <div class="sw-head-actions">
-          ${existingLiveApps.length ? `
-            <select class="sw-select" id="prompt-import-app" style="width:190px">
-              <option value="">${esc(t('sw.promptImportApp'))}…</option>
-              ${existingLiveApps.map(a => `<option value="${esc(a.appId)}" data-icon-app="${esc(a.appId)}">${esc(a.name)} (${a.bytes}B)</option>`).join('')}
-            </select>
+      ` : ''}
+
+      <!-- 第三步：预设卡片列表与一键切换启用 -->
+      ${orderedPresets.length ? `
+        <div class="sw-prompt-section-head">
+          <span class="sw-section-title">${esc(t('sw.promptPresetsTitle', { count: orderedPresets.length }))}</span>
+        </div>
+        <div class="sw-prompt-card-grid">
+          ${orderedPresets.map(p => {
+            const isActiveOnSelected = Boolean(selectedApp && selectedApp.matchedPresetId === p.id)
+            const chars = (p.content || '').length
+            const tokens = Math.ceil(chars / 3.2)
+            const otherActiveApps = state.promptLiveApps.filter(a =>
+              a.appId !== selectedApp?.appId
+              && (a.matchedPresetId === p.id || (!a.matchedPresetId && Array.isArray(p.activeApps) && p.activeApps.includes(a.appId) && a.exists))
+            )
+            const isSyncOpen = state.promptSyncPresetId === p.id
+            const syncCandidates = ordered.filter(a => a.appId !== selectedApp?.appId)
+
+            return `
+              <div class="sw-prompt-card ${isActiveOnSelected ? 'is-active' : ''}">
+                <div class="sw-prompt-card-top">
+                  <div class="sw-prompt-card-title-wrap">
+                    <div class="sw-prompt-card-title-row">
+                      <strong class="sw-prompt-card-name">${esc(p.name)}</strong>
+                      ${isActiveOnSelected ? `<span class="sw-pill is-ok">${esc(t('sw.promptActiveBadge'))}</span>` : ''}
+                      <span class="sw-pill sw-mono">${esc(t('sw.promptsCounter', { chars, tokens }))}</span>
+                    </div>
+                    ${p.description ? `<div class="sw-prompt-card-desc">${esc(p.description)}</div>` : ''}
+                  </div>
+                  ${selectedApp ? (
+                    isActiveOnSelected
+                      ? `<span class="sw-pill is-running" style="flex-shrink:0">✓ ${esc(t('sw.promptEnabledDone'))}</span>`
+                      : `<button type="button" class="btn btn-primary btn-sm" style="flex-shrink:0" data-prompt-enable="${esc(p.id)}">${esc(t('sw.promptEnableForApp', { app: selectedApp.name }))}</button>`
+                  ) : ''}
+                </div>
+
+                <div class="sw-prompt-snippet sw-clamp-2">${esc(extractPromptSnippet(p.content))}</div>
+
+                ${otherActiveApps.length ? `
+                  <div class="sw-prompt-also-row">
+                    <span>${esc(t('sw.promptAlsoActiveOn'))}</span>
+                    ${otherActiveApps.map(a => `
+                      <span class="sw-prompt-also-chip">
+                        ${renderAppIcon(a.appId, a.glyph, 14)}
+                        <span>${esc(a.name)}</span>
+                      </span>
+                    `).join('')}
+                  </div>
+                ` : ''}
+
+                ${isSyncOpen ? `
+                  <div class="sw-prompt-sync-box">
+                    <div class="sw-prompt-sync-head">${esc(t('sw.promptSyncOthersTitle'))}</div>
+                    ${syncCandidates.length ? `
+                      <div class="sw-target-chips">
+                        ${syncCandidates.map(a => {
+                          const checked = state.promptSyncTargets.has(a.appId)
+                          const uninst = !isInstalled(a) && !a.exists
+                          return `
+                            <label class="sw-target-chip ${checked ? 'is-checked' : ''}" style="${uninst && !checked ? 'opacity:0.68' : ''}">
+                              <input type="checkbox" data-prompt-sync-toggle="${esc(a.appId)}" ${checked ? 'checked' : ''}>
+                              ${renderAppIcon(a.appId, a.glyph, 14)}
+                              <span>${esc(a.name)}</span>
+                            </label>
+                          `
+                        }).join('')}
+                      </div>
+                    ` : `<div style="font-size:12px;color:var(--text-tertiary)">${esc(t('sw.promptNoOtherApps'))}</div>`}
+                    <div class="sw-prompt-sync-foot">
+                      <button type="button" class="btn btn-ghost btn-sm" data-prompt-sync-cancel>${esc(t('common.cancel'))}</button>
+                      ${syncCandidates.length ? `
+                        <button type="button" class="btn btn-primary btn-sm" data-prompt-sync-apply="${esc(p.id)}">
+                          ${esc(t('sw.promptSyncOneClick'))}
+                        </button>
+                      ` : ''}
+                    </div>
+                  </div>
+                ` : ''}
+
+                <div class="sw-prompt-card-actions">
+                  <div class="sw-prompt-card-actions-left">
+                    <button type="button" class="btn btn-secondary btn-sm" data-prompt-edit="${esc(p.id)}">${esc(t('common.edit'))}</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-prompt-sync-open="${esc(p.id)}">${esc(t('sw.promptSyncOthers'))}</button>
+                    ${selectedApp ? `
+                      <button type="button" class="btn btn-ghost btn-sm" data-prompt-diff="${esc(p.id)}">${esc(t('sw.promptPreviewDiff'))}</button>
+                    ` : ''}
+                  </div>
+                  <button type="button" class="btn btn-ghost btn-sm" style="color:var(--error)" data-prompt-del="${esc(p.id)}">${esc(t('common.delete'))}</button>
+                </div>
+              </div>
+            `
+          }).join('')}
+        </div>
+
+        ${state.promptTemplates.length ? `
+          <div class="sw-panel sw-prompt-templates-section">
+            <div class="sw-section-title">${esc(t('sw.promptTemplatesSection'))}</div>
+            ${renderTemplatesGrid()}
+          </div>
+        ` : ''}
+      ` : `
+        <div class="sw-panel sw-prompt-empty">
+          <div class="sw-prompt-empty-title">${esc(t('sw.promptEmptyTitle', { app: selectedApp?.name || 'AI' }))}</div>
+          <div class="sw-prompt-empty-sub">${esc(t('sw.promptEmptySub'))}</div>
+          <div class="sw-head-actions" style="justify-content:center">
+            ${canImportLive ? `
+              <button type="button" class="btn btn-primary btn-sm" id="btn-prompt-import-live-empty">
+                ${esc(t('sw.promptImportCurrent'))}
+              </button>
+            ` : ''}
+            <button type="button" class="btn ${canImportLive ? 'btn-secondary' : 'btn-primary'} btn-sm" id="btn-prompt-new-empty">
+              + ${esc(t('sw.promptNewBlank'))}
+            </button>
+          </div>
+          ${state.promptTemplates.length ? `
+            <div style="width:100%;text-align:left;margin-top:8px;padding-top:14px;border-top:1px solid var(--border-secondary)">
+              <div class="sw-section-title" style="margin-bottom:8px">${esc(t('sw.promptTemplatesSection'))}</div>
+              ${renderTemplatesGrid()}
+            </div>
           ` : ''}
-          <button type="button" class="btn btn-primary btn-sm" id="btn-prompt-new">+ ${esc(t('sw.promptNew'))}</button>
+        </div>
+      `}
+    </div>
+  `
+}
+
+/** 打开宽敞的全局提示词编辑弹窗（挂载至 document.body，全宽编写/实时预览分段切换） */
+function openPromptEditorModal(page, state, { preset = null, template = null } = {}) {
+  const old = document.getElementById('sw-prompt-editor-overlay')
+  if (old) old.remove()
+
+  const selectedApp = ensureSelectedPromptApp(state)
+  const isEdit = Boolean(preset?.id)
+  const initName = isEdit ? (preset.name || '') : (template?.name || '')
+  const initDesc = isEdit ? (preset.description || '') : (template?.description || '')
+  const initContent = isEdit ? (preset.content || '') : (template?.content || '')
+  const initChars = initContent.length
+  const initTokens = Math.ceil(initChars / 3.2)
+
+  const overlay = document.createElement('div')
+  overlay.id = 'sw-prompt-editor-overlay'
+  overlay.className = 'modal-overlay'
+  overlay.setAttribute('role', 'dialog')
+  overlay.setAttribute('aria-modal', 'true')
+  overlay.innerHTML = `
+    <div class="modal sw-prompt-editor-modal" tabindex="-1">
+      <div class="sw-prompt-editor-head">
+        <div>
+          <div class="sw-prompt-editor-title">${esc(isEdit ? t('sw.promptEditorEditTitle') : t('sw.promptEditorNewTitle'))}</div>
+          ${selectedApp ? `
+            <div class="sw-prompt-editor-sub">
+              ${renderAppIcon(selectedApp.appId, selectedApp.glyph, 16)}
+              <span>${esc(t('sw.promptEditorTargetSub', { app: selectedApp.name, file: promptFileBasename(selectedApp.promptFile) }))}</span>
+            </div>
+          ` : ''}
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-pr-ed-close" aria-label="${esc(t('common.close'))}">✕</button>
+      </div>
+
+      <div class="sw-prompt-editor-body">
+        <div class="sw-form-grid">
+          <div>
+            <label class="sw-field-label" for="pr-name">${esc(t('sw.promptsNameLabel'))}</label>
+            <input class="sw-input" id="pr-name" value="${esc(initName)}" placeholder="${esc(t('sw.promptNamePlaceholder'))}">
+          </div>
+          <div>
+            <label class="sw-field-label" for="pr-desc">${esc(t('sw.promptDescOptional'))}</label>
+            <input class="sw-input" id="pr-desc" value="${esc(initDesc)}" placeholder="${esc(t('sw.promptDescPlaceholder'))}">
+          </div>
+        </div>
+
+        <div>
+          <div class="sw-prompt-editor-toolbar">
+            <div class="sw-tabs" role="tablist">
+              <button type="button" class="sw-tab is-active" data-pr-ed-tab="write" role="tab" aria-selected="true">${esc(t('sw.promptTabWrite'))}</button>
+              <button type="button" class="sw-tab" data-pr-ed-tab="preview" role="tab" aria-selected="false">${esc(t('sw.promptTabPreview'))}</button>
+            </div>
+            <span class="sw-mono" id="pr-counter" style="font-size:11.5px;color:var(--text-tertiary)">
+              ${esc(t('sw.promptsCounter', { chars: initChars, tokens: initTokens }))}
+            </span>
+          </div>
+          <textarea class="sw-textarea sw-prompt-textarea" id="pr-content" placeholder="${esc(t('sw.promptContentPlaceholder'))}">${esc(initContent)}</textarea>
+          <div class="sw-md-preview sw-prompt-md-preview" id="pr-preview" hidden>${renderSimpleMarkdown(initContent)}</div>
         </div>
       </div>
 
-      <div class="sw-prompt-layout">
-        <div class="sw-panel" style="display:flex;flex-direction:column;gap:8px;padding:12px">
-          <div class="sw-section-title" style="margin-bottom:2px">${esc(t('sw.promptsSavedList', { count: state.prompts.length }))}</div>
-          ${state.prompts.map(p => `
-            <button type="button" class="sw-preset-item ${state.selectedPromptId === p.id ? 'is-active' : ''}" data-prompt-select="${esc(p.id)}">
-              <strong style="font-size:13px">${esc(p.name)}</strong>
-              <span style="font-size:11.5px;color:var(--text-secondary)">${esc(p.description || `${(p.content || '').length} chars`)}</span>
-              ${p.activeApps?.length ? `<span class="sw-mono" style="font-size:10.5px;color:var(--accent)">${esc(t('sw.promptsActiveOn', { apps: p.activeApps.join(', ') }))}</span>` : ''}
+      <div class="sw-prompt-editor-foot">
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-pr-cancel">${esc(t('common.cancel'))}</button>
+        <div class="sw-head-actions">
+          <button type="button" class="btn ${selectedApp ? 'btn-secondary' : 'btn-primary'} btn-sm" id="btn-pr-save">
+            ${esc(t('sw.promptSaveOnlyShort'))}
+          </button>
+          ${selectedApp ? `
+            <button type="button" class="btn btn-primary btn-sm" id="btn-pr-save-apply">
+              ${esc(t('sw.promptSaveAndEnable', { app: selectedApp.name }))}
             </button>
-          `).join('')}
-          ${!state.prompts.length ? `<div style="font-size:12px;color:var(--text-tertiary);padding:8px 2px">${esc(t('sw.promptsEmptyList'))}</div>` : ''}
-
-          <div class="sw-section-title" style="margin-top:8px">${esc(t('sw.promptsQuickTemplates'))}</div>
-          ${state.promptTemplates.map(tpl => `
-            <button type="button" class="sw-preset-item" data-prompt-tpl="${esc(tpl.id)}">
-              <strong style="font-size:12.5px">+ ${esc(tpl.name)}</strong>
-              <span style="font-size:11px;color:var(--text-tertiary)">${esc(tpl.description)}</span>
-            </button>
-          `).join('')}
-        </div>
-
-        <div class="sw-panel" style="display:flex;flex-direction:column;gap:12px">
-          <div class="sw-form-grid">
-            <div>
-              <label class="sw-field-label">${esc(t('sw.promptsNameLabel'))}</label>
-              <input class="sw-input" id="pr-name" value="${esc(draft.name || '')}">
-            </div>
-            <div>
-              <label class="sw-field-label">${esc(t('sw.promptsDescLabel'))}</label>
-              <input class="sw-input" id="pr-desc" value="${esc(draft.description || '')}">
-            </div>
-          </div>
-
-          <div>
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-              <label class="sw-field-label" style="margin:0">${esc(t('sw.promptsContentLabel'))}</label>
-              <span class="sw-mono" id="pr-counter" style="font-size:11px;color:var(--text-tertiary)">${esc(t('sw.promptsCounter', { chars, tokens: estTokens }))}</span>
-            </div>
-            <div class="sw-md-split">
-              <textarea class="sw-textarea" id="pr-content" style="min-height:240px;font-size:12.5px">${esc(draft.content || '')}</textarea>
-              <div class="sw-md-preview" id="pr-preview">${renderSimpleMarkdown(draft.content || '')}</div>
-            </div>
-          </div>
-
-          <div>
-            <label class="sw-field-label">${esc(t('sw.promptsTargetsLabel'))}</label>
-            <div class="sw-chip-row">
-              ${state.promptLiveApps.map(a => {
-                const selected = state.promptTargetApps.has(a.appId)
-                const matched = draft.id && a.matchedPresetId === draft.id
-                return `
-                  <button type="button" class="sw-chip-toggle ${selected ? 'is-on' : ''}"
-                    title="${esc(a.promptFile)}" data-pr-app="${esc(a.appId)}">
-                    ${renderAppIcon(a.appId, a.glyph, 14)}
-                    <span>${esc(a.name)}${matched ? ' ✓' : ''}</span>
-                  </button>
-                `
-              }).join('')}
-            </div>
-          </div>
-
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--border-secondary)">
-            <div>
-              ${draft.id ? `<button type="button" class="btn btn-ghost btn-sm" style="color:var(--error)" id="btn-pr-delete">${esc(t('common.delete'))}</button>` : ''}
-            </div>
-            <div class="sw-head-actions">
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-pr-save">${esc(t('sw.promptsSaveOnly'))}</button>
-              <button type="button" class="btn btn-primary btn-sm" id="btn-pr-apply">${esc(t('sw.promptApplyDiff'))}</button>
-            </div>
-          </div>
+          ` : ''}
         </div>
       </div>
     </div>
   `
+
+  const nameInput = overlay.querySelector('#pr-name')
+  const descInput = overlay.querySelector('#pr-desc')
+  const contentArea = overlay.querySelector('#pr-content')
+  const previewBox = overlay.querySelector('#pr-preview')
+  const counterEl = overlay.querySelector('#pr-counter')
+  const closeBtn = overlay.querySelector('#btn-pr-ed-close')
+  const cancelBtn = overlay.querySelector('#btn-pr-cancel')
+  const saveBtn = overlay.querySelector('#btn-pr-save')
+  const saveApplyBtn = overlay.querySelector('#btn-pr-save-apply')
+  let saving = false
+
+  const closeModal = () => {
+    if (saving) return
+    document.removeEventListener('keydown', onKeyDown)
+    overlay.remove()
+  }
+
+  const onKeyDown = e => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      closeModal()
+    }
+  }
+
+  const setSavingState = (busy, activeBtn = null) => {
+    saving = busy
+    if (closeBtn?.isConnected) closeBtn.disabled = busy
+    if (cancelBtn?.isConnected) cancelBtn.disabled = busy
+    if (saveBtn?.isConnected && saveBtn !== activeBtn) saveBtn.disabled = busy
+    if (saveApplyBtn?.isConnected && saveApplyBtn !== activeBtn) saveApplyBtn.disabled = busy
+  }
+
+  const collectPayload = () => {
+    const name = (nameInput?.value || '').trim()
+    if (!name) {
+      toast(t('sw.promptNameRequired'), 'warning')
+      nameInput?.focus()
+      return null
+    }
+    const existingTargets = Array.isArray(preset?.targetApps) ? preset.targetApps : []
+    const nextTargets = selectedApp
+      ? Array.from(new Set([...existingTargets, selectedApp.appId]))
+      : existingTargets
+    return {
+      id: isEdit ? preset.id : '',
+      name,
+      description: (descInput?.value || '').trim(),
+      content: contentArea?.value || '',
+      targetApps: nextTargets,
+    }
+  }
+
+  // 分段切换「编写 / 实时预览」，保留 textarea 内容与撤销栈
+  overlay.addEventListener('click', e => {
+    if (e.target === overlay) {
+      closeModal()
+      return
+    }
+    const tabBtn = e.target.closest('[data-pr-ed-tab]')
+    if (tabBtn) {
+      const mode = tabBtn.dataset.prEdTab
+      overlay.querySelectorAll('[data-pr-ed-tab]').forEach(btn => {
+        const active = btn.dataset.prEdTab === mode
+        btn.classList.toggle('is-active', active)
+        btn.setAttribute('aria-selected', active ? 'true' : 'false')
+      })
+      if (mode === 'preview') {
+        if (previewBox) {
+          previewBox.innerHTML = renderSimpleMarkdown(contentArea?.value || '')
+          previewBox.hidden = false
+        }
+        if (contentArea) contentArea.hidden = true
+      } else {
+        if (previewBox) previewBox.hidden = true
+        if (contentArea) {
+          contentArea.hidden = false
+          contentArea.focus()
+        }
+      }
+    }
+  })
+
+  contentArea?.addEventListener('input', () => {
+    const chars = (contentArea.value || '').length
+    if (counterEl) {
+      counterEl.textContent = t('sw.promptsCounter', { chars, tokens: Math.ceil(chars / 3.2) })
+    }
+  })
+
+  closeBtn?.addEventListener('click', closeModal)
+  cancelBtn?.addEventListener('click', closeModal)
+
+  saveBtn?.addEventListener('click', async () => {
+    if (saving) return
+    const payload = collectPayload()
+    if (!payload) return
+    setSavingState(true, saveBtn)
+    try {
+      await withButtonLoading(saveBtn, async () => {
+        await api.switchPromptsSave(payload)
+        toast(t('sw.promptsSavedToast'), 'success')
+        saving = false
+        closeModal()
+        await loadData(page, state)
+      })
+    } catch (err) {
+      toast(err?.message || String(err), 'error')
+    } finally {
+      setSavingState(false)
+    }
+  })
+
+  saveApplyBtn?.addEventListener('click', async () => {
+    if (saving || !selectedApp) return
+    const payload = collectPayload()
+    if (!payload) return
+    setSavingState(true, saveApplyBtn)
+    try {
+      await withButtonLoading(saveApplyBtn, async () => {
+        const saved = await api.switchPromptsSave(payload)
+        const presetId = saved?.preset?.id
+        await api.switchPromptsApply({ presetId, appIds: [selectedApp.appId], dryRun: false })
+        toast(t('sw.promptEnabledToast', { app: selectedApp.name, name: payload.name }), 'success')
+        saving = false
+        closeModal()
+        await loadData(page, state)
+      })
+    } catch (err) {
+      toast(err?.message || String(err), 'error')
+    } finally {
+      setSavingState(false)
+    }
+  })
+
+  document.addEventListener('keydown', onKeyDown)
+  document.body.appendChild(overlay)
+  if (!initName) nameInput?.focus()
+  else contentArea?.focus()
 }
 
 function renderDiscoveredSkillsHtml(state) {
@@ -979,36 +1383,15 @@ function bindEvents(page, state) {
       }
       return
     }
-    if (e.target.id === 'prompt-import-app' && e.target.value) {
-      const appId = e.target.value
-      e.target.value = ''
-      const trigger = page.querySelector('[data-sw-for="prompt-import-app"] .sw-cselect-trigger')
-      await withButtonLoading(trigger, async () => {
-        try {
-          const res = await api.switchPromptsImportFromApp({ appId })
-          if (res?.preset) selectPrompt(state, res.preset)
-          toast(t('sw.promptsImportedToast'), 'success')
-          await loadData(page, state)
-        } catch (err) {
-          toast(err?.message || String(err), 'error')
-        }
-      })
+    if (e.target.matches('[data-prompt-sync-toggle]')) {
+      const appId = e.target.dataset.promptSyncToggle
+      if (e.target.checked) state.promptSyncTargets.add(appId)
+      else state.promptSyncTargets.delete(appId)
+      e.target.closest('.sw-target-chip')?.classList.toggle('is-checked', e.target.checked)
     }
   })
 
   page.addEventListener('input', e => {
-    if (e.target.id === 'pr-content' && state.promptDraft) {
-      state.promptDraft.content = e.target.value
-      const preview = page.querySelector('#pr-preview')
-      if (preview) preview.innerHTML = renderSimpleMarkdown(e.target.value)
-      const counter = page.querySelector('#pr-counter')
-      if (counter) {
-        const chars = e.target.value.length
-        counter.textContent = t('sw.promptsCounter', { chars, tokens: Math.ceil(chars / 3.2) })
-      }
-    }
-    if (e.target.id === 'pr-name' && state.promptDraft) state.promptDraft.name = e.target.value
-    if (e.target.id === 'pr-desc' && state.promptDraft) state.promptDraft.description = e.target.value
     if (e.target.id === 'sk-discover-search') {
       state.discoveredQuery = e.target.value
       if (!state.discoveredComposing) {
@@ -1180,50 +1563,34 @@ function bindEvents(page, state) {
       return
     }
 
-    // --- Prompts 事件 ---
-    if (e.target.closest('#btn-prompt-new')) {
-      selectPrompt(state, null)
+    // --- Prompts 事件（App-First 全局提示词工作台） ---
+    const promptAppBtn = e.target.closest('[data-prompt-app]')
+    if (promptAppBtn) {
+      state.selectedPromptAppId = promptAppBtn.dataset.promptApp
+      state.promptSyncPresetId = ''
+      state.promptSyncTargets = new Set()
       renderBody(page, state)
       return
     }
-    const selPrBtn = e.target.closest('[data-prompt-select]')
-    if (selPrBtn) {
-      const p = state.prompts.find(x => x.id === selPrBtn.dataset.promptSelect)
-      if (p) {
-        selectPrompt(state, p)
-        renderBody(page, state)
-      }
-      return
-    }
-    const tplPrBtn = e.target.closest('[data-prompt-tpl]')
-    if (tplPrBtn) {
-      const tpl = state.promptTemplates.find(x => x.id === tplPrBtn.dataset.promptTpl)
-      if (tpl) {
-        state.selectedPromptId = ''
-        state.promptDraft = { id: '', name: tpl.name, description: tpl.description, content: tpl.content }
-        state.promptTargetApps = new Set()
-        renderBody(page, state)
-      }
-      return
-    }
-    const prAppBtn = e.target.closest('[data-pr-app]')
-    if (prAppBtn) {
-      const id = prAppBtn.dataset.prApp
-      if (state.promptTargetApps.has(id)) state.promptTargetApps.delete(id)
-      else state.promptTargetApps.add(id)
+    if (e.target.closest('#btn-prompt-toggle-uninstalled')) {
+      state.showAllPromptApps = !state.showAllPromptApps
       renderBody(page, state)
       return
     }
-    const savePrBtn = e.target.closest('#btn-pr-save')
-    if (savePrBtn && state.promptDraft) {
-      await withButtonLoading(savePrBtn, async () => {
+    const copyPathBtn = e.target.closest('[data-prompt-copy-path]')
+    if (copyPathBtn) {
+      const ok = await copyTextToClipboard(copyPathBtn.dataset.promptCopyPath)
+      if (ok) toast(t('sw.promptPathCopied'), 'success')
+      return
+    }
+    const importLiveBtn = e.target.closest('#btn-prompt-import-live') || e.target.closest('#btn-prompt-import-live-empty')
+    if (importLiveBtn) {
+      const selectedApp = ensureSelectedPromptApp(state)
+      if (!selectedApp) return
+      await withButtonLoading(importLiveBtn, async () => {
         try {
-          const res = await api.switchPromptsSave({
-            ...state.promptDraft,
-            targetApps: Array.from(state.promptTargetApps),
-          })
-          if (res?.preset) selectPrompt(state, res.preset)
-          toast(t('sw.promptsSavedToast'), 'success')
+          await api.switchPromptsImportFromApp({ appId: selectedApp.appId })
+          toast(t('sw.promptImportedLiveToast', { app: selectedApp.name }), 'success')
           await loadData(page, state)
         } catch (err) {
           toast(err?.message || String(err), 'error')
@@ -1231,50 +1598,112 @@ function bindEvents(page, state) {
       })
       return
     }
-    const applyPrBtn = e.target.closest('#btn-pr-apply')
-    if (applyPrBtn && state.promptDraft) {
-      const targets = Array.from(state.promptTargetApps)
+    if (e.target.closest('#btn-prompt-new') || e.target.closest('#btn-prompt-new-empty')) {
+      openPromptEditorModal(page, state, {})
+      return
+    }
+    const editPrBtn = e.target.closest('[data-prompt-edit]')
+    if (editPrBtn) {
+      const preset = state.prompts.find(x => x.id === editPrBtn.dataset.promptEdit)
+      if (preset) openPromptEditorModal(page, state, { preset })
+      return
+    }
+    const tplPrBtn = e.target.closest('[data-prompt-tpl]')
+    if (tplPrBtn) {
+      const tpl = state.promptTemplates.find(x => x.id === tplPrBtn.dataset.promptTpl)
+      if (tpl) openPromptEditorModal(page, state, { template: tpl })
+      return
+    }
+    const enablePrBtn = e.target.closest('[data-prompt-enable]')
+    if (enablePrBtn) {
+      const selectedApp = ensureSelectedPromptApp(state)
+      const preset = state.prompts.find(x => x.id === enablePrBtn.dataset.promptEnable)
+      if (!selectedApp || !preset) return
+      await withButtonLoading(enablePrBtn, async () => {
+        try {
+          await api.switchPromptsApply({
+            presetId: preset.id,
+            appIds: [selectedApp.appId],
+            dryRun: false,
+          })
+          toast(t('sw.promptEnabledToast', { app: selectedApp.name, name: preset.name }), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
+      return
+    }
+    const syncOpenBtn = e.target.closest('[data-prompt-sync-open]')
+    if (syncOpenBtn) {
+      const presetId = syncOpenBtn.dataset.promptSyncOpen
+      if (state.promptSyncPresetId === presetId) {
+        state.promptSyncPresetId = ''
+        state.promptSyncTargets = new Set()
+      } else {
+        const selectedApp = ensureSelectedPromptApp(state)
+        const preChecked = state.promptLiveApps
+          .filter(a => a.appId !== selectedApp?.appId && a.matchedPresetId === presetId)
+          .map(a => a.appId)
+        state.promptSyncPresetId = presetId
+        state.promptSyncTargets = new Set(preChecked)
+      }
+      renderBody(page, state)
+      return
+    }
+    if (e.target.closest('[data-prompt-sync-cancel]')) {
+      state.promptSyncPresetId = ''
+      state.promptSyncTargets = new Set()
+      renderBody(page, state)
+      return
+    }
+    const syncApplyBtn = e.target.closest('[data-prompt-sync-apply]')
+    if (syncApplyBtn) {
+      const preset = state.prompts.find(x => x.id === syncApplyBtn.dataset.promptSyncApply)
+      const targets = Array.from(state.promptSyncTargets)
+      if (!preset) return
       if (!targets.length) {
         toast(t('sw.promptsNeedTarget'), 'warning')
         return
       }
-      const draftSnapshot = { ...state.promptDraft }
-      let plan
-      await withButtonLoading(applyPrBtn, async () => {
+      await withButtonLoading(syncApplyBtn, async () => {
         try {
-          const cleanSaved = isPromptDraftClean(state)
-          if (cleanSaved) {
-            plan = await api.switchPromptsApply({
-              presetId: draftSnapshot.id,
-              appIds: targets,
-              dryRun: true,
-            })
-          } else {
-            // 未保存草稿在弹窗预览阶段绝不提前写入数据库；仅当用户明确点击确认后才保存并落盘
-            plan = buildUnsavedPromptDiffPlan(state, targets)
-          }
+          await api.switchPromptsApply({ presetId: preset.id, appIds: targets, dryRun: false })
+          state.promptSyncPresetId = ''
+          state.promptSyncTargets = new Set()
+          toast(t('sw.promptSyncedOthersToast', { name: preset.name, count: targets.length }), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
+      return
+    }
+    const diffPrBtn = e.target.closest('[data-prompt-diff]')
+    if (diffPrBtn) {
+      const selectedApp = ensureSelectedPromptApp(state)
+      const preset = state.prompts.find(x => x.id === diffPrBtn.dataset.promptDiff)
+      if (!selectedApp || !preset) return
+      let plan
+      await withButtonLoading(diffPrBtn, async () => {
+        try {
+          plan = await api.switchPromptsApply({
+            presetId: preset.id,
+            appIds: [selectedApp.appId],
+            dryRun: true,
+          })
         } catch (err) {
           toast(err?.message || String(err), 'error')
         }
       })
       if (!plan) return
-
       await showConfigDiffModal(
-        {
-          files: plan?.files || [],
-          warnings: plan?.warnings || [],
-        },
+        { files: plan?.files || [], warnings: plan?.warnings || [] },
         {
           onConfirm: async () => {
             try {
-              const saved = await api.switchPromptsSave({
-                ...draftSnapshot,
-                targetApps: targets,
-              })
-              const presetId = saved?.preset?.id
-              await api.switchPromptsApply({ presetId, appIds: targets, dryRun: false })
-              selectPrompt(state, saved.preset)
-              toast(t('sw.promptsAppliedToast'), 'success')
+              await api.switchPromptsApply({ presetId: preset.id, appIds: [selectedApp.appId], dryRun: false })
+              toast(t('sw.promptEnabledToast', { app: selectedApp.name, name: preset.name }), 'success')
               await loadData(page, state)
             } catch (err) {
               toast(err?.message || String(err), 'error')
@@ -1285,13 +1714,18 @@ function bindEvents(page, state) {
       )
       return
     }
-    const delPrBtn = e.target.closest('#btn-pr-delete')
-    if (delPrBtn && state.promptDraft?.id) {
-      if (!await showConfirm(t('sw.promptsDeleteConfirm', { name: state.promptDraft.name }))) return
+    const delPrBtn = e.target.closest('[data-prompt-del]')
+    if (delPrBtn) {
+      const preset = state.prompts.find(x => x.id === delPrBtn.dataset.promptDel)
+      if (!preset) return
+      if (!await showConfirm(t('sw.promptsDeleteConfirm', { name: preset.name }))) return
       await withButtonLoading(delPrBtn, async () => {
         try {
-          await api.switchPromptsDelete(state.promptDraft.id)
-          selectPrompt(state, null)
+          await api.switchPromptsDelete(preset.id)
+          if (state.promptSyncPresetId === preset.id) {
+            state.promptSyncPresetId = ''
+            state.promptSyncTargets = new Set()
+          }
           toast(t('sw.promptsDeletedToast'), 'success')
           await loadData(page, state)
         } catch (err) {
