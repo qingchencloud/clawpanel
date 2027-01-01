@@ -19,12 +19,63 @@ import { mountModelPicker } from './model-picker.js'
 import { showConfigDiffModal } from './config-diff-modal.js'
 import { showConfirm } from './modal.js'
 import { toast } from './toast.js'
+import { swProgress, formatElapsed } from './sw-progress-tray.js'
 import { withButtonLoading } from '../lib/sw-loading.js'
 import { navigate } from '../router.js'
 import { t } from '../lib/i18n.js'
 
 const TERM_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>'
+const STAR_OUTLINE_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>'
+const STAR_FILLED_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>'
 const MANAGED_ENGINES = new Set(['openclaw', 'hermes', 'opencode', 'deepseek-harness', 'pi'])
+
+const RECENT_INSTALLED_KEY = 'clawpanel_recent_installed_v1'
+export const RECENT_INSTALL_TTL_MS = 10 * 60 * 1000 // 10 分钟「刚刚安装」短暂置顶窗口
+
+/** 读取仍在 10 分钟有效期内的「刚刚安装」记录映射 { [appId]: timestampMs } */
+export function getRecentInstalledMap() {
+  try {
+    const raw = sessionStorage.getItem(RECENT_INSTALLED_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return {}
+    const now = Date.now()
+    const clean = {}
+    let pruned = false
+    for (const [id, ts] of Object.entries(parsed)) {
+      const n = Number(ts)
+      if (Number.isFinite(n) && n > 0 && (now - n) < RECENT_INSTALL_TTL_MS) {
+        clean[id] = n
+      } else {
+        pruned = true
+      }
+    }
+    if (pruned) {
+      sessionStorage.setItem(RECENT_INSTALLED_KEY, JSON.stringify(clean))
+    }
+    return clean
+  } catch {
+    return {}
+  }
+}
+
+/** 获取指定应用的「刚刚安装」时间戳（过期或未记录返回 0） */
+export function getRecentInstalledTimestamp(appId) {
+  if (!appId) return 0
+  return Number(getRecentInstalledMap()[appId] || 0)
+}
+
+/** 记录某应用刚刚通过 ClawPanel 完成安装，启动 10 分钟短暂置顶加权 */
+export function recordRecentInstalled(appId) {
+  if (!appId) return 0
+  const ts = Date.now()
+  try {
+    const map = getRecentInstalledMap()
+    map[appId] = ts
+    sessionStorage.setItem(RECENT_INSTALLED_KEY, JSON.stringify(map))
+  } catch { /* 隐私模式下忽略 */ }
+  return ts
+}
 
 function esc(s) {
   return String(s ?? '')
@@ -226,12 +277,30 @@ const LIFECYCLE_API = {
   uninstall: 'switchAppUninstall',
 }
 
-/** 统一下发 安装 / 升级 / 重装 / 卸载；旧后端缺少 upgrade 时回落为 install（npm @latest 等价升级） */
-export async function runAppLifecycle(action, appId) {
+/**
+ * 统一下发 安装 / 升级 / 重装 / 卸载；旧后端缺少 upgrade 时回落为 install（npm @latest 等价升级）。
+ * 自动接入全局实时进度系统（swProgress.trackLifecycle），并在安装成功时记录「刚刚安装」10 分钟置顶。
+ */
+export async function runAppLifecycle(action, appId, meta = {}) {
   let fn = api[LIFECYCLE_API[action]]
   if (typeof fn !== 'function' && action === 'upgrade') fn = api.switchAppInstall
   if (typeof fn !== 'function') throw new Error(t('sw.lcUnavailable'))
-  return fn.call(api, appId)
+
+  const tracker = swProgress.trackLifecycle({
+    appId,
+    appName: meta?.appName || appId,
+    glyph: meta?.glyph || '',
+    action,
+  })
+  try {
+    const res = await fn.call(api, appId)
+    if (action === 'install') recordRecentInstalled(appId)
+    await tracker.finish(res)
+    return res
+  } catch (err) {
+    await tracker.fail(err)
+    throw err
+  }
 }
 
 function lifecycleToast(action, name) {
@@ -302,6 +371,7 @@ export function openAppConfigDrawer({
       closed = true
       offPlatform?.()
       offPlatform = null
+      window.removeEventListener('clawpanel:lifecycle-progress', onLifecycleProgress)
       modelPicker?.destroy?.()
       modelPicker = null
       backdrop.classList.remove('is-open')
@@ -309,6 +379,43 @@ export function openAppConfigDrawer({
       document.removeEventListener('keydown', onKey)
       resolve(result)
     }
+
+    const renderInlineLifecycleProgress = task => {
+      if (!task || (task.status !== 'running' && task.status !== 'error')) return ''
+      const pct = Math.max(0, Math.min(100, Math.round(task.percent || 0)))
+      const isErr = task.status === 'error'
+      const step = isErr
+        ? (task.error || t('sw.progressFailed'))
+        : (task.stepLabel || t('sw.progressStepRunning'))
+      return `
+        <div class="sw-card-progress sw-drawer-inline-progress ${isErr ? 'is-error' : ''}">
+          <div class="sw-card-progress-head">
+            <span class="sw-card-progress-step" title="${esc(step)}">${esc(step)}</span>
+            <div class="sw-card-progress-right">
+              <span class="sw-card-progress-pct sw-mono">${pct}%</span>
+              <span class="sw-card-progress-time sw-mono">${esc(formatElapsed(task.elapsedMs || 0))}</span>
+              <button type="button" class="sw-card-progress-log-btn" data-dr-open-logs="${esc(task.appId)}">${esc(t('sw.progressCardViewDock'))}</button>
+            </div>
+          </div>
+          <div class="sw-card-progress-track">
+            <div class="sw-card-progress-fill ${isErr ? 'is-error' : ''}" style="width:${pct}%"></div>
+          </div>
+        </div>
+      `
+    }
+
+    const patchDrawerProgressSlot = () => {
+      if (closed) return
+      const slot = drawer.querySelector(`[data-dr-progress-slot="${CSS.escape(state.app.id)}"]`)
+      if (!slot) return
+      const task = swProgress.getLifecycleTask(state.app.id)
+      slot.innerHTML = renderInlineLifecycleProgress(task)
+    }
+
+    const onLifecycleProgress = () => {
+      patchDrawerProgressSlot()
+    }
+    window.addEventListener('clawpanel:lifecycle-progress', onLifecycleProgress)
 
     const onKey = e => {
       if (e.key === 'Escape') close(null)
@@ -478,6 +585,7 @@ export function openAppConfigDrawer({
               </div>
             ` : ''}
             ${actions.trim() ? `<div class="sw-lifecycle-actions">${actions}</div>` : ''}
+            <div class="sw-drawer-progress-slot" data-dr-progress-slot="${esc(currentApp.id)}">${renderInlineLifecycleProgress(swProgress.getLifecycleTask(currentApp.id))}</div>
             ${note ? `<div class="sw-lifecycle-note">${esc(note)}</div>` : ''}
           </div>
         </div>
@@ -972,7 +1080,15 @@ export function openAppConfigDrawer({
                 </div>
               </div>
             </div>
-            <button type="button" class="btn btn-ghost btn-sm" id="dr-close" aria-label="${esc(t('common.close'))}">✕</button>
+            <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+              <button type="button" class="btn btn-sm sw-drawer-pin-btn ${currentApp.preference?.pinned ? 'is-pinned' : ''}" id="dr-pin-toggle"
+                title="${esc(currentApp.preference?.pinned ? t('sw.unpinBtnTitle') : t('sw.pinBtnTitle'))}"
+                aria-pressed="${Boolean(currentApp.preference?.pinned)}">
+                ${currentApp.preference?.pinned ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}
+                <span>${esc(currentApp.preference?.pinned ? t('sw.drawerPinnedBtn') : t('sw.drawerPinBtn'))}</span>
+              </button>
+              <button type="button" class="btn btn-ghost btn-sm" id="dr-close" aria-label="${esc(t('common.close'))}">✕</button>
+            </div>
           </div>
           ${showQuickActions ? `
             <div class="sw-drawer-quick-actions">
@@ -1085,6 +1201,34 @@ export function openAppConfigDrawer({
     backdrop.addEventListener('click', async e => {
       if (e.target === backdrop || e.target.closest('#dr-close') || e.target.closest('#dr-cancel')) {
         close(null)
+        return
+      }
+
+      const openLogsBtn = e.target.closest('[data-dr-open-logs]')
+      if (openLogsBtn) {
+        swProgress.openDock({ appId: openLogsBtn.dataset.drOpenLogs, expandLogs: true })
+        return
+      }
+
+      const drPinBtn = e.target.closest('#dr-pin-toggle')
+      if (drPinBtn) {
+        const nextPinned = !Boolean(state.app.preference?.pinned)
+        await withButtonLoading(drPinBtn, async () => {
+          try {
+            await api.switchAppPrefsSave({ appId: state.app.id, pinned: nextPinned })
+            state.app = {
+              ...state.app,
+              preference: { ...(state.app.preference || {}), pinned: nextPinned },
+            }
+            toast(nextPinned
+              ? t('sw.pinnedToast', { name: state.app.name })
+              : t('sw.unpinnedToast', { name: state.app.name }), 'success')
+            await onSaved()
+            if (!closed) renderDrawer()
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          }
+        }, { compact: true })
         return
       }
 
@@ -1244,7 +1388,7 @@ export function openAppConfigDrawer({
         let done = false
         await withButtonLoading(lcBtn, async () => {
           try {
-            await runAppLifecycle(action, appId)
+            await runAppLifecycle(action, appId, { appName: name, glyph: state.app.glyph })
             done = true
             state.updateInfo = null
             onUpdateChecked?.(appId, null)
@@ -1256,7 +1400,7 @@ export function openAppConfigDrawer({
           } finally {
             state.actionBusy = false
           }
-        })
+        }, { skipDock: true })
         // 安装 / 卸载改变了工具所属分组：关闭抽屉，让用户直接看到工具台上的最新卡片
         if (done && (action === 'install' || action === 'uninstall')) close({ lifecycle: action, appId })
         else if (!closed) renderDrawer()

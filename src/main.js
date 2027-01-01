@@ -24,6 +24,7 @@ import { showFloorBlocker, hideFloorBlocker } from './components/floor-blocker.j
 import { isSwitchHubRoute } from './lib/hub-routes.js'
 import { registerEngine, initEngineManager, getActiveEngine, getActiveEngineId, needsInitialEngineChoice, isEngineSetupDeferred, adoptActiveEngineSelection, onEngineChange } from './lib/engine-manager.js'
 import { initSiteMessageCenter, refreshSiteMessageCenter } from './components/site-message-center.js'
+import { initProgressTray } from './components/sw-progress-tray.js'
 import openclawEngine from './engines/openclaw/index.js'
 import hermesEngine from './engines/hermes/index.js'
 import deepseekHarnessEngine from './engines/deepseek-harness/index.js'
@@ -708,6 +709,7 @@ async function boot() {
     }
   })
 
+  initProgressTray()
   renderSidebar(sidebar)
   initRouter(content)
   window.addEventListener('hashchange', () => {

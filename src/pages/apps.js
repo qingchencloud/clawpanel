@@ -17,8 +17,9 @@ import { switchEngine } from '../lib/engine-manager.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
 import { enhanceSwSelects } from '../components/sw-select.js'
-import { appSourceLabel, isWindowsHost, openAppConfigDrawer, resolveAppLifecycle, runAppLifecycle, wslSubdirForApp } from '../components/app-config-drawer.js'
+import { appSourceLabel, getRecentInstalledMap, isWindowsHost, openAppConfigDrawer, recordRecentInstalled, resolveAppLifecycle, runAppLifecycle, wslSubdirForApp } from '../components/app-config-drawer.js'
 import { showDeeplinkImportModal } from '../components/deeplink-import-modal.js'
+import { swProgress } from '../components/sw-progress-tray.js'
 import { withButtonLoading } from '../lib/sw-loading.js'
 import { t } from '../lib/i18n.js'
 
@@ -32,11 +33,28 @@ function esc(s) {
 
 const SEARCH_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>'
 const TERM_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>'
+const STAR_OUTLINE_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>'
+const STAR_FILLED_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>'
+const GRIP_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="3.5" r="1.2"/><circle cx="10.5" cy="3.5" r="1.2"/><circle cx="5.5" cy="8" r="1.2"/><circle cx="10.5" cy="8" r="1.2"/><circle cx="5.5" cy="12.5" r="1.2"/><circle cx="10.5" cy="12.5" r="1.2"/></svg>'
+const SORT_ICON_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M7 12h10M11 18h6"/></svg>'
 
 let disposeAccountSub = null
+let disposeProgressSub = null
 
 const INSTALL_FILTER_KEY = 'clawpanel_apps_install_filter'
 const INSTALL_FILTERS = ['installed', 'uninstalled', 'all']
+const SORT_MODE_KEY = 'clawpanel_apps_sort_mode'
+const SORT_MODES = ['smart', 'recent', 'custom', 'name']
+
+// 目录默认顺序锚点（供「恢复默认顺序」确定性还原）
+const CATALOG_DEFAULT_ORDER = [
+  'claude-code', 'claude-desktop', 'codex', 'chatgpt', 'gemini-cli', 'antigravity',
+  'cursor', 'windsurf', 'kimi-code', 'qwen-code', 'minimax-code', 'copilot-cli',
+  'qoder-cli', 'openclaw', 'hermes', 'opencode', 'deepseek-harness', 'pi', 'oh-my-pi',
+  'cline', 'roo-code', 'kiro', 'codebuddy', 'factory-droid', 'aider', 'grok-build',
+  'zcode', 'step-code', 'xintian-claw',
+]
+const CATALOG_RANK = new Map(CATALOG_DEFAULT_ORDER.map((id, idx) => [id, idx]))
 
 function readInstallFilter() {
   try {
@@ -51,9 +69,24 @@ function writeInstallFilter(v) {
   try { sessionStorage.setItem(INSTALL_FILTER_KEY, v) } catch { /* 隐私模式下忽略 */ }
 }
 
+function readSortMode() {
+  try {
+    const v = localStorage.getItem(SORT_MODE_KEY)
+    return SORT_MODES.includes(v) ? v : 'smart'
+  } catch {
+    return 'smart'
+  }
+}
+
+function writeSortMode(v) {
+  try { localStorage.setItem(SORT_MODE_KEY, v) } catch { /* 隐私模式下忽略 */ }
+}
+
 export function cleanup() {
   disposeAccountSub?.()
   disposeAccountSub = null
+  disposeProgressSub?.()
+  disposeProgressSub = null
 }
 
 export async function render() {
@@ -72,6 +105,9 @@ export async function render() {
     catalogKind: 'all',
     installFilter: readInstallFilter(), // installed | uninstalled | all
     viewFilter: 'all', // all | cli | ide | managed
+    sortMode: readSortMode(), // smart | recent | custom | name
+    reorderMode: false,
+    draggingAppId: '',
     freshAppId: '', // 刚完成安装的工具，卡片短暂高亮以便用户定位
     searchQuery: '',
     isComposing: false,
@@ -105,6 +141,13 @@ export async function render() {
   disposeAccountSub = onPlatformAccountChange(() => {
     if (page.isConnected) renderBody(page, state)
   })
+  disposeProgressSub?.()
+  const onLifecycleProgress = evt => {
+    if (!page.isConnected) return
+    patchCardProgressSlots(page, evt?.detail || swProgress.getLifecycleSnapshot())
+  }
+  window.addEventListener('clawpanel:lifecycle-progress', onLifecycleProgress)
+  disposeProgressSub = () => window.removeEventListener('clawpanel:lifecycle-progress', onLifecycleProgress)
   void restorePlatformAccount().catch(() => {})
   bindEvents(page, state)
   loadData(page, state)
@@ -365,7 +408,119 @@ function hasAppBinaryPath(app) {
   return Boolean(String(app?.binaryPath || '').trim())
 }
 
-function renderAppCard(app, state, installed, isRemoteNode) {
+function getAppSortOrder(app, fallbackIndex = 0) {
+  const raw = app?.preference?.sortOrder
+  if (raw !== null && raw !== undefined && raw !== '' && Number.isFinite(Number(raw))) {
+    return Number(raw)
+  }
+  return (getCatalogRank(app, fallbackIndex) + 1) * 10
+}
+
+function getCatalogRank(app, fallbackIndex = 0) {
+  if (Number.isFinite(Number(app?.catalogIndex))) return Number(app.catalogIndex)
+  if (CATALOG_RANK.has(app?.id)) return CATALOG_RANK.get(app.id)
+  return 1000 + fallbackIndex
+}
+
+function getInstalledEpochMs(app, recentMap) {
+  const boost = Number(recentMap?.[app?.id] || 0)
+  const iso = app?.installedAt || app?.preference?.installedAt || ''
+  const parsed = iso ? Date.parse(iso) : NaN
+  const fromBackend = Number.isFinite(parsed) ? parsed : 0
+  return Math.max(boost, fromBackend)
+}
+
+/**
+ * 按当前选定的排序策略对工具列表排序：
+ * - smart: 刚刚安装(10分钟内, 倒序) → 用户置顶(sortOrder 升序) → 自定义顺序(sortOrder 升序) → 目录默认顺序
+ * - recent: 用户置顶(sortOrder 升序) → installedAt 倒序 → 目录默认顺序
+ * - custom: 用户置顶(sortOrder 升序) → sortOrder 升序 → 目录默认顺序
+ * - name: 用户置顶(sortOrder 升序) → 名称 A-Z
+ */
+function sortAppsList(list, sortMode, recentMap) {
+  const mode = SORT_MODES.includes(sortMode) ? sortMode : 'smart'
+  const indexed = list.map((app, idx) => ({ app, idx }))
+  indexed.sort((A, B) => {
+    const a = A.app
+    const b = B.app
+    const aPinned = Boolean(a.preference?.pinned)
+    const bPinned = Boolean(b.preference?.pinned)
+    const aOrder = getAppSortOrder(a, A.idx)
+    const bOrder = getAppSortOrder(b, B.idx)
+    const aCat = getCatalogRank(a, A.idx)
+    const bCat = getCatalogRank(b, B.idx)
+
+    if (mode === 'smart') {
+      const aRecent = Number(recentMap?.[a.id] || 0)
+      const bRecent = Number(recentMap?.[b.id] || 0)
+      if ((aRecent > 0) !== (bRecent > 0)) return aRecent > 0 ? -1 : 1
+      if (aRecent > 0 && bRecent > 0 && aRecent !== bRecent) return bRecent - aRecent
+      if (aPinned !== bPinned) return aPinned ? -1 : 1
+      if (aOrder !== bOrder) return aOrder - bOrder
+      return aCat - bCat
+    }
+
+    if (mode === 'recent') {
+      if (aPinned !== bPinned) return aPinned ? -1 : 1
+      const aTs = getInstalledEpochMs(a, recentMap)
+      const bTs = getInstalledEpochMs(b, recentMap)
+      if (aTs !== bTs) return bTs - aTs
+      return aCat - bCat
+    }
+
+    if (mode === 'name') {
+      if (aPinned !== bPinned) return aPinned ? -1 : 1
+      const cmp = String(a.name || a.id).localeCompare(String(b.name || b.id), undefined, { sensitivity: 'base' })
+      if (cmp !== 0) return cmp
+      return aCat - bCat
+    }
+
+    // custom
+    if (aPinned !== bPinned) return aPinned ? -1 : 1
+    if (aOrder !== bOrder) return aOrder - bOrder
+    return aCat - bCat
+  })
+  return indexed.map(item => item.app)
+}
+
+function renderCardProgressHtml(task) {
+  if (!task || (task.status !== 'running' && task.status !== 'error')) return ''
+  const pct = Math.max(0, Math.min(100, Math.round(task.percent || 0)))
+  const isErr = task.status === 'error'
+  const step = isErr
+    ? (task.error || t('sw.progressFailed'))
+    : (task.stepLabel || t('sw.progressStepRunning'))
+  return `
+    <div class="sw-card-progress ${isErr ? 'is-error' : ''}" data-no-card-open>
+      <div class="sw-card-progress-head">
+        <span class="sw-card-progress-step" title="${esc(step)}">${esc(step)}</span>
+        <div class="sw-card-progress-right">
+          <span class="sw-card-progress-pct sw-mono">${pct}%</span>
+          <button type="button" class="sw-card-progress-log-btn" data-app-open-logs="${esc(task.appId)}">${esc(t('sw.progressCardViewDock'))}</button>
+        </div>
+      </div>
+      <div class="sw-card-progress-track">
+        <div class="sw-card-progress-fill ${isErr ? 'is-error' : ''}" style="width:${pct}%"></div>
+      </div>
+    </div>
+  `
+}
+
+function patchCardProgressSlots(page, snapshot) {
+  const byApp = snapshot?.byApp || {}
+  for (const slot of page.querySelectorAll('[data-app-progress-slot]')) {
+    const appId = slot.dataset.appProgressSlot
+    const task = byApp[appId] || null
+    const nextHtml = renderCardProgressHtml(task)
+    if (!nextHtml) {
+      if (slot.innerHTML) slot.innerHTML = ''
+      continue
+    }
+    slot.innerHTML = nextHtml
+  }
+}
+
+function renderAppCard(app, state, installed, isRemoteNode, { index = 0, total = 1, recentTs = 0, progressTask = null } = {}) {
   const busy = state.busyApp === app.id
   const lc = resolveAppLifecycle(app)
   const checkingUpdate = state.checkingUpdateApp === app.id
@@ -422,6 +577,8 @@ function renderAppCard(app, state, installed, isRemoteNode) {
     isSuite ? t('sw.drawerCapabilityVersion') : '',
   ].filter(Boolean)
   const pinned = Boolean(app.preference?.pinned)
+  const justInstalled = Boolean(installed && recentTs > 0)
+  const canReorderCard = Boolean(installed && state.reorderMode)
   const providerTitle = matched
     ? matched.name
     : (app.liveMode === 'router'
@@ -436,12 +593,16 @@ function renderAppCard(app, state, installed, isRemoteNode) {
   ]
 
   return `
-    <div class="sw-app-card ${installed ? '' : 'is-uninstalled'} ${pinned ? 'is-pinned' : ''} ${state.freshAppId === app.id ? 'is-fresh' : ''}" data-app-card="${esc(app.id)}">
+    <div class="sw-app-card ${installed ? '' : 'is-uninstalled'} ${pinned ? 'is-pinned' : ''} ${justInstalled ? 'is-just-installed' : ''} ${state.freshAppId === app.id ? 'is-fresh' : ''} ${canReorderCard ? 'is-reorderable' : ''}"
+      data-app-card="${esc(app.id)}" ${canReorderCard ? 'draggable="true"' : ''}>
       <div class="sw-app-card-head">
         <div class="sw-app-identity">
+          ${canReorderCard ? `
+            <span class="sw-drag-handle" title="${esc(t('sw.reorderDragHandleTitle'))}" data-no-card-open>${GRIP_SVG}</span>
+          ` : ''}
           ${renderAppBrandBadge(app, 38)}
           <div style="min-width:0;flex:1">
-            <div class="sw-app-title">${pinned ? '<span style="color:var(--accent)">★</span>' : ''}${esc(app.name)}</div>
+            <div class="sw-app-title">${esc(app.name)}</div>
             <div class="sw-app-sub-row">
               ${installed
                 ? `<span class="sw-app-sub" title="${esc(subTitle)}">${esc(app.version || app.description)}</span>`
@@ -464,10 +625,27 @@ function renderAppCard(app, state, installed, isRemoteNode) {
             </div>
           </div>
         </div>
-        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0">
+        <div class="sw-app-head-right">
+          ${justInstalled ? `<span class="sw-pill is-just-installed">${esc(t('sw.justInstalledBadge'))}</span>` : ''}
           ${installed ? liveBadge(app) : `<span class="sw-pill is-absent">${esc(t('sw.drawerBadgeUninstalled'))}</span>`}
+          ${installed ? `
+            <button type="button" class="sw-pin-btn ${pinned ? 'is-pinned' : ''}" data-app-pin-toggle="${esc(app.id)}"
+              title="${esc(pinned ? t('sw.unpinBtnTitle') : t('sw.pinBtnTitle'))}"
+              aria-label="${esc(pinned ? t('sw.unpinBtnTitle') : t('sw.pinBtnTitle'))}"
+              aria-pressed="${pinned}">
+              ${pinned ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}
+            </button>
+          ` : ''}
+          ${canReorderCard ? `
+            <div class="sw-move-btns" data-no-card-open>
+              <button type="button" class="sw-move-btn" data-app-move-up="${esc(app.id)}" ${index <= 0 ? 'disabled' : ''} title="${esc(t('sw.reorderMoveUpTitle'))}" aria-label="${esc(t('sw.reorderMoveUpTitle'))}">↑</button>
+              <button type="button" class="sw-move-btn" data-app-move-down="${esc(app.id)}" ${index >= total - 1 ? 'disabled' : ''} title="${esc(t('sw.reorderMoveDownTitle'))}" aria-label="${esc(t('sw.reorderMoveDownTitle'))}">↓</button>
+            </div>
+          ` : ''}
         </div>
       </div>
+
+      <div class="sw-card-progress-slot" data-app-progress-slot="${esc(app.id)}">${renderCardProgressHtml(progressTask)}</div>
 
       ${!installed ? `
         <div class="sw-app-preview">
@@ -627,13 +805,40 @@ function renderAppsGridArea(page, state) {
   const q = state.searchQuery.trim().toLowerCase()
   const matchesKind = a => state.viewFilter === 'all' || a.kind === state.viewFilter
   const pool = visibleApps.filter(a => matchesKind(a) && appMatchesQuery(a, q))
-  const inst = pool.filter(a => Boolean(a.installed))
-  const uninst = pool.filter(a => !a.installed)
+  const recentMap = getRecentInstalledMap()
+  const progressSnap = swProgress.getLifecycleSnapshot()
+  const byAppProgress = progressSnap?.byApp || {}
+  const inst = sortAppsList(pool.filter(a => Boolean(a.installed)), state.sortMode, recentMap)
+  const uninst = sortAppsList(pool.filter(a => !a.installed), state.sortMode === 'name' ? 'name' : 'custom', recentMap)
   const f = state.installFilter
 
+  const reorderToggleBtn = page.querySelector('#btn-sw-reorder-toggle')
+  if (reorderToggleBtn) {
+    reorderToggleBtn.classList.toggle('is-active', Boolean(state.reorderMode))
+    reorderToggleBtn.style.display = f === 'uninstalled' ? 'none' : ''
+  }
+
+  const reorderBar = state.reorderMode && f !== 'uninstalled' && inst.length > 0 ? `
+    <div class="sw-reorder-bar">
+      <div class="sw-reorder-bar-text">
+        ${GRIP_SVG}
+        <span>${esc(t('sw.reorderModeHint'))}</span>
+      </div>
+      <div class="sw-head-actions">
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-sw-reorder-reset">${esc(t('sw.reorderResetBtn'))}</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-sw-reorder-done">${esc(t('sw.reorderDoneBtn'))}</button>
+      </div>
+    </div>
+  ` : ''
+
   const grid = (list, installed) => `
-    <div class="sw-app-grid">
-      ${list.map(a => renderAppCard(a, state, installed, isRemoteNode)).join('')}
+    <div class="sw-app-grid ${installed && state.reorderMode ? 'is-reorder-grid' : ''}" data-grid-kind="${installed ? 'installed' : 'uninstalled'}">
+      ${list.map((a, idx) => renderAppCard(a, state, installed, isRemoteNode, {
+        index: idx,
+        total: list.length,
+        recentTs: installed ? Number(recentMap[a.id] || 0) : 0,
+        progressTask: byAppProgress[a.id] || null,
+      })).join('')}
     </div>
   `
   const switchBtn = (target, label) => `
@@ -649,7 +854,7 @@ function renderAppsGridArea(page, state) {
 
   let html = ''
   if (f === 'installed') {
-    html = inst.length ? grid(inst, true) : empty(
+    html = inst.length ? `${reorderBar}${grid(inst, true)}` : empty(
       q ? t('sw.noMatchingReadyApps', { query: state.searchQuery }) : t('sw.noReadyAppsInFilter', { count: state.apps.length }),
       `${uninst.length ? switchBtn('uninstalled', q
         ? t('sw.searchFoundInUninstalled', { count: uninst.length })
@@ -667,7 +872,7 @@ function renderAppsGridArea(page, state) {
     )
   } else {
     html = `
-      ${inst.length ? grid(inst, true) : ''}
+      ${inst.length ? `${reorderBar}${grid(inst, true)}` : ''}
       ${uninst.length ? `
         <div class="sw-section-bar" style="margin-top:${inst.length ? '6px' : '0'}">
           <span class="sw-section-title">${esc(t('sw.uninstalledGroupTitle', { count: uninst.length }))}</span>
@@ -723,6 +928,16 @@ function renderBody(page, state) {
         <div class="sw-filter-axes" id="sw-apps-filter-tabs"></div>
         <div class="sw-filter-tools">
           ${hiddenCount ? `<span class="sw-pill">${esc(t('sw.hiddenAppsCount', { count: hiddenCount }))}</span>` : ''}
+          <select class="sw-select sw-sort-select" id="sw-apps-sort" aria-label="${esc(t('sw.sortAria'))}" style="width:134px;height:32px;font-size:12px">
+            <option value="smart" ${state.sortMode === 'smart' ? 'selected' : ''}>${esc(t('sw.sortSmart'))}</option>
+            <option value="recent" ${state.sortMode === 'recent' ? 'selected' : ''}>${esc(t('sw.sortRecent'))}</option>
+            <option value="custom" ${state.sortMode === 'custom' ? 'selected' : ''}>${esc(t('sw.sortCustom'))}</option>
+            <option value="name" ${state.sortMode === 'name' ? 'selected' : ''}>${esc(t('sw.sortName'))}</option>
+          </select>
+          <button type="button" class="sw-reorder-toggle-btn ${state.reorderMode ? 'is-active' : ''}" id="btn-sw-reorder-toggle"
+            style="${state.installFilter === 'uninstalled' ? 'display:none' : ''}">
+            ${SORT_ICON_SVG}<span>${esc(t('sw.reorderToggleBtn'))}</span>
+          </button>
           <div class="sw-search-wrap">
             <span class="sw-search-icon">${SEARCH_SVG}</span>
             <input class="sw-input" id="sw-apps-search" value="${esc(state.searchQuery)}" placeholder="${esc(t('sw.searchAppsPlaceholder'))}">
@@ -740,20 +955,168 @@ function renderBody(page, state) {
 }
 
 function bindEvents(page, state) {
-  // 安装成功后：若处于「未安装」视图则切到「已安装」，并短暂高亮新卡片，让用户一眼看到结果
+  // 安装成功后：记录 10 分钟「刚刚安装」置顶加权，切到「已安装」视图，平滑滚到顶部并高亮新卡片
   let freshTimer = null
   const revealInstalled = appId => {
-    if (state.installFilter === 'uninstalled') {
-      state.installFilter = 'installed'
-      writeInstallFilter('installed')
-    }
+    recordRecentInstalled(appId)
+    state.installFilter = 'installed'
+    writeInstallFilter('installed')
     state.freshAppId = appId
     clearTimeout(freshTimer)
     freshTimer = setTimeout(() => {
       state.freshAppId = ''
       page.querySelector('.sw-app-card.is-fresh')?.classList.remove('is-fresh')
-    }, 2400)
+    }, 3200)
+    requestAnimationFrame(() => {
+      const scrollHost = document.getElementById('content')
+      if (scrollHost && typeof scrollHost.scrollTo === 'function') {
+        scrollHost.scrollTo({ top: 0, behavior: 'smooth' })
+      } else {
+        page.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+      }
+    })
   }
+
+  // 持久化自定义排序（优先调用 switchAppsReorder，兼容旧后端降级到 switchAppPrefsSave）
+  const persistOrderedIds = async (orderedIds, toastKey = 'sw.reorderSavedToast') => {
+    const orderMap = new Map(orderedIds.map((id, idx) => [id, (idx + 1) * 10]))
+    state.apps = state.apps.map(a => (
+      orderMap.has(a.id)
+        ? { ...a, preference: { ...(a.preference || {}), sortOrder: orderMap.get(a.id) } }
+        : a
+    ))
+    renderAppsGridArea(page, state)
+
+    try {
+      if (typeof api.switchAppsReorder === 'function') {
+        await api.switchAppsReorder(orderedIds)
+      } else {
+        await Promise.all(orderedIds.map((appId, idx) =>
+          api.switchAppPrefsSave({ appId, sortOrder: (idx + 1) * 10 })
+        ))
+      }
+      if (toastKey) toast(t(toastKey), 'success')
+    } catch (err) {
+      toast(err?.message || String(err), 'error')
+      await loadData(page, state)
+    }
+  }
+
+  // 按当前已安装列表顺序执行单步上移/下移或拖拽插入，并自动保存
+  const commitInstalledReorder = async (sourceId, targetId, insertAfter = false) => {
+    if (!sourceId || !targetId || sourceId === targetId) return
+    const recentMap = getRecentInstalledMap()
+    const visibleInstalled = sortAppsList(
+      state.apps.filter(a => a.preference?.visible !== false && Boolean(a.installed)),
+      state.sortMode,
+      recentMap
+    )
+    const ids = visibleInstalled.map(a => a.id)
+    const fromIdx = ids.indexOf(sourceId)
+    const toIdx = ids.indexOf(targetId)
+    if (fromIdx < 0 || toIdx < 0) return
+
+    const [moved] = ids.splice(fromIdx, 1)
+    let destIdx = ids.indexOf(targetId)
+    if (insertAfter) destIdx += 1
+    ids.splice(destIdx, 0, moved)
+
+    // 同步追加其余未安装/隐藏应用以保持全量 sortOrder 连续
+    const idSet = new Set(ids)
+    const rest = state.apps
+      .filter(a => !idSet.has(a.id))
+      .map(a => a.id)
+
+    if (state.sortMode === 'recent' || state.sortMode === 'name') {
+      state.sortMode = 'custom'
+      writeSortMode('custom')
+      const sel = page.querySelector('#sw-apps-sort')
+      if (sel) {
+        sel.value = 'custom'
+        sel._swSyncSelect?.()
+      }
+    }
+    await persistOrderedIds([...ids, ...rest])
+  }
+
+  const moveInstalledByOffset = async (appId, delta) => {
+    const recentMap = getRecentInstalledMap()
+    const q = state.searchQuery.trim().toLowerCase()
+    const matchesKind = a => state.viewFilter === 'all' || a.kind === state.viewFilter
+    const shownInstalled = sortAppsList(
+      state.apps.filter(a => a.preference?.visible !== false && Boolean(a.installed) && matchesKind(a) && appMatchesQuery(a, q)),
+      state.sortMode,
+      recentMap
+    )
+    const curIdx = shownInstalled.findIndex(a => a.id === appId)
+    const nextIdx = curIdx + delta
+    if (curIdx < 0 || nextIdx < 0 || nextIdx >= shownInstalled.length) return
+    const targetApp = shownInstalled[nextIdx]
+    await commitInstalledReorder(appId, targetApp.id, delta > 0)
+  }
+
+  const clearDragIndicators = () => {
+    for (const el of page.querySelectorAll('.sw-app-card.is-dragging, .sw-app-card.is-drop-before, .sw-app-card.is-drop-after')) {
+      el.classList.remove('is-dragging', 'is-drop-before', 'is-drop-after')
+    }
+  }
+
+  page.addEventListener('dragstart', e => {
+    if (!state.reorderMode) return
+    const card = e.target.closest('.sw-app-card.is-reorderable[data-app-card]')
+    if (!card) return
+    state.draggingAppId = card.dataset.appCard
+    card.classList.add('is-dragging')
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move'
+      try { e.dataTransfer.setData('text/plain', state.draggingAppId) } catch { /* ignore */ }
+    }
+  })
+
+  page.addEventListener('dragover', e => {
+    if (!state.reorderMode || !state.draggingAppId) return
+    const card = e.target.closest('.sw-app-card.is-reorderable[data-app-card]')
+    if (!card || card.dataset.appCard === state.draggingAppId) return
+    e.preventDefault()
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+    const rect = card.getBoundingClientRect()
+    const isAfter = (e.clientX - rect.left) > rect.width * 0.5 || (e.clientY - rect.top) > rect.height * 0.65
+    for (const other of page.querySelectorAll('.sw-app-card.is-drop-before, .sw-app-card.is-drop-after')) {
+      if (other !== card) other.classList.remove('is-drop-before', 'is-drop-after')
+    }
+    card.classList.toggle('is-drop-after', isAfter)
+    card.classList.toggle('is-drop-before', !isAfter)
+  })
+
+  page.addEventListener('dragleave', e => {
+    const card = e.target.closest('.sw-app-card.is-reorderable[data-app-card]')
+    if (!card) return
+    if (!card.contains(e.relatedTarget)) {
+      card.classList.remove('is-drop-before', 'is-drop-after')
+    }
+  })
+
+  page.addEventListener('drop', async e => {
+    if (!state.reorderMode) return
+    const card = e.target.closest('.sw-app-card.is-reorderable[data-app-card]')
+    const sourceId = state.draggingAppId || e.dataTransfer?.getData('text/plain') || ''
+    if (!card || !sourceId || card.dataset.appCard === sourceId) {
+      clearDragIndicators()
+      state.draggingAppId = ''
+      return
+    }
+    e.preventDefault()
+    const insertAfter = card.classList.contains('is-drop-after')
+    const targetId = card.dataset.appCard
+    clearDragIndicators()
+    state.draggingAppId = ''
+    await commitInstalledReorder(sourceId, targetId, insertAfter)
+  })
+
+  page.addEventListener('dragend', () => {
+    clearDragIndicators()
+    state.draggingAppId = ''
+  })
 
   const openCardDrawer = async (targetApp, overrideApp = null, initialTab = 'config') => {
     const appPayload = overrideApp || targetApp
@@ -800,6 +1163,20 @@ function bindEvents(page, state) {
   })
 
   page.addEventListener('change', async e => {
+    if (e.target.id === 'sw-apps-sort') {
+      const next = e.target.value
+      if (SORT_MODES.includes(next)) {
+        state.sortMode = next
+        writeSortMode(next)
+        if (next === 'custom' && state.installFilter !== 'uninstalled') {
+          state.reorderMode = true
+        } else if (next !== 'custom') {
+          state.reorderMode = false
+        }
+        renderAppsGridArea(page, state)
+      }
+      return
+    }
     const editionSel = e.target.closest('[data-pref-edition]')
     if (editionSel) {
       try {
@@ -824,6 +1201,71 @@ function bindEvents(page, state) {
   })
 
   page.addEventListener('click', async e => {
+    const openLogsBtn = e.target.closest('[data-app-open-logs]')
+    if (openLogsBtn) {
+      swProgress.openDock({ appId: openLogsBtn.dataset.appOpenLogs, expandLogs: true })
+      return
+    }
+    if (e.target.closest('#btn-sw-reorder-toggle')) {
+      state.reorderMode = !state.reorderMode
+      if (state.reorderMode && (state.sortMode === 'recent' || state.sortMode === 'name')) {
+        state.sortMode = 'custom'
+        writeSortMode('custom')
+        const sel = page.querySelector('#sw-apps-sort')
+        if (sel) {
+          sel.value = 'custom'
+          sel._swSyncSelect?.()
+        }
+      }
+      renderAppsGridArea(page, state)
+      return
+    }
+    if (e.target.closest('#btn-sw-reorder-done')) {
+      state.reorderMode = false
+      renderAppsGridArea(page, state)
+      return
+    }
+    const resetReorderBtn = e.target.closest('#btn-sw-reorder-reset')
+    if (resetReorderBtn) {
+      await withButtonLoading(resetReorderBtn, async () => {
+        const defaultOrdered = [...state.apps]
+          .map((app, idx) => ({ app, rank: getCatalogRank(app, idx) }))
+          .sort((a, b) => a.rank - b.rank)
+          .map(x => x.app.id)
+        await persistOrderedIds(defaultOrdered, 'sw.reorderResetToast')
+      })
+      return
+    }
+    const moveUpBtn = e.target.closest('[data-app-move-up]')
+    if (moveUpBtn) {
+      await moveInstalledByOffset(moveUpBtn.dataset.appMoveUp, -1)
+      return
+    }
+    const moveDownBtn = e.target.closest('[data-app-move-down]')
+    if (moveDownBtn) {
+      await moveInstalledByOffset(moveDownBtn.dataset.appMoveDown, 1)
+      return
+    }
+    const cardPinBtn = e.target.closest('[data-app-pin-toggle]')
+    if (cardPinBtn) {
+      const appId = cardPinBtn.dataset.appPinToggle
+      const app = state.apps.find(a => a.id === appId)
+      if (!app) return
+      const nextPinned = !Boolean(app.preference?.pinned)
+      await withButtonLoading(cardPinBtn, async () => {
+        try {
+          await api.switchAppPrefsSave({ appId: app.id, pinned: nextPinned })
+          app.preference = { ...(app.preference || {}), pinned: nextPinned }
+          toast(nextPinned
+            ? t('sw.pinnedToast', { name: app.name })
+            : t('sw.unpinnedToast', { name: app.name }), 'success')
+          renderAppsGridArea(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      }, { compact: true })
+      return
+    }
     const backLocalBtn = e.target.closest('#btn-node-back-local')
     if (backLocalBtn) {
       await withButtonLoading(backLocalBtn, async () => {
@@ -900,6 +1342,7 @@ function bindEvents(page, state) {
     if (installFilterBtn) {
       state.installFilter = installFilterBtn.dataset.installFilter
       writeInstallFilter(state.installFilter)
+      if (state.installFilter === 'uninstalled') state.reorderMode = false
       renderFilterTabs(page, state)
       renderAppsGridArea(page, state)
       return
@@ -1116,7 +1559,7 @@ function bindEvents(page, state) {
       state.busyApp = appId
       await withButtonLoading(lcBtn, async () => {
         try {
-          await runAppLifecycle(action, appId)
+          await runAppLifecycle(action, appId, { appName: name, glyph: appObj?.glyph })
           state.updateMap.delete(appId)
           toast(action === 'upgrade' ? t('sw.cliUpgradedToast', { name }) : t('sw.drawerInstalledToast', { name }), 'success')
           if (action === 'install') revealInstalled(appId)
@@ -1127,7 +1570,7 @@ function bindEvents(page, state) {
           state.busyApp = ''
           renderAppsGridArea(page, state)
         }
-      }, { compact: lcBtn.classList.contains('sw-inline-pill') })
+      }, { compact: lcBtn.classList.contains('sw-inline-pill'), skipDock: true })
       return
     }
 
@@ -1162,7 +1605,7 @@ function bindEvents(page, state) {
     }
 
     const cardEl = e.target.closest('.sw-app-card[data-app-card]')
-    if (cardEl && !e.target.closest('button, a, input, select, textarea, .sw-cselect, [data-no-card-open]')) {
+    if (cardEl && !state.reorderMode && !e.target.closest('button, a, input, select, textarea, .sw-cselect, [data-no-card-open]')) {
       const app = state.apps.find(a => a.id === cardEl.dataset.appCard)
       if (app && state.busyApp !== app.id) await openCardDrawer(app)
     }
