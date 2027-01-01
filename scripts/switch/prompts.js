@@ -1,8 +1,11 @@
 /**
  * 跨工具全局 Prompts / 规则预设引擎（Node Web 端）
  *
- * 与 Rust 端 `src-tauri/src/commands/switch/prompts.rs` 保持完全等价的预设管理、
- * 物理路径去重、SHA-256 快照与一键反向导入能力。
+ * 与 Rust 端 `src-tauri/src/commands/switch/prompts.rs` 保持完全等价的预设管理：
+ * - 物理路径共享应用同步更新 `activeApps`（`codex`+`chatgpt`、`gemini-cli`+`antigravity`）
+ * - Cursor `.mdc` 规则自动保留/注入 `alwaysApply: true` Frontmatter
+ * - 严格 UTF-8 解码（拒绝非 UTF-8 静默变空串）、剥离 BOM 且保留原有 CRLF 行尾
+ * - 重复导入/重名新建自动生成唯一 ID，绝不静默覆盖已有预设与 `activeApps`
  */
 import fs from 'node:fs'
 import os from 'node:os'
@@ -35,8 +38,12 @@ function sha256Hex(content) {
   return crypto.createHash('sha256').update(String(content || ''), 'utf8').digest('hex')
 }
 
+function stripBom(raw) {
+  return String(raw || '').replace(/^\uFEFF/, '')
+}
+
 function normalizePromptText(raw) {
-  const text = String(raw || '').replace(/\r\n/g, '\n')
+  const text = stripBom(raw).replace(/\r\n/g, '\n')
   if (!text || text.endsWith('\n')) return text
   return `${text}\n`
 }
@@ -46,46 +53,156 @@ function sanitizePresetId(raw) {
   return cleaned || `prompt-${Date.now()}`
 }
 
+function allocateUniquePresetId(existingIds, baseId) {
+  if (!existingIds.has(baseId)) return baseId
+  let idx = 2
+  while (existingIds.has(`${baseId}-${idx}`)) idx++
+  return `${baseId}-${idx}`
+}
+
+function isCursorMdcPath(filePath) {
+  return /\.mdc$/i.test(String(filePath || '').trim())
+}
+
+/** 为 Cursor `.mdc` 文件保留或注入 `alwaysApply: true` YAML Frontmatter */
+function ensureCursorMdcFrontmatter(normalizedLf) {
+  const text = normalizePromptText(normalizedLf)
+  if (text.startsWith('---\n')) {
+    const rest = text.slice(4)
+    let endIdx = rest.indexOf('\n---\n')
+    let closeLen = 5
+    if (endIdx < 0 && rest.endsWith('\n---')) {
+      endIdx = rest.length - 4
+      closeLen = 4
+    }
+    if (endIdx < 0 && rest.startsWith('---\n')) {
+      // 空 frontmatter: ---\n---\n
+      return `---\nalwaysApply: true\n---\n${rest.slice(4)}`
+    }
+    if (endIdx >= 0) {
+      const fmRaw = rest.slice(0, endIdx)
+      const body = rest.slice(endIdx + closeLen)
+      const fmLines = fmRaw ? fmRaw.split('\n') : []
+      let hasAlwaysApply = false
+      const nextFm = fmLines.map(line => {
+        if (/^\s*alwaysApply\s*:/.test(line)) {
+          hasAlwaysApply = true
+          return 'alwaysApply: true'
+        }
+        return line
+      })
+      if (!hasAlwaysApply) nextFm.push('alwaysApply: true')
+      const out = `---\n${nextFm.join('\n')}\n---\n${body}`
+      return out.endsWith('\n') ? out : `${out}\n`
+    }
+  }
+  if (!text) return '---\nalwaysApply: true\n---\n'
+  return `---\nalwaysApply: true\n---\n\n${text}`
+}
+
+function renderPromptForPath(filePath, normalizedLf) {
+  if (isCursorMdcPath(filePath)) return ensureCursorMdcFrontmatter(normalizedLf)
+  return normalizedLf
+}
+
+/** 严格按 UTF-8 读取 Prompt 文件；遇到 GBK/UTF-16 等非 UTF-8 编码直接抛出明确错误 */
+function readPromptFileStrict(filePath) {
+  if (!fs.existsSync(filePath)) return { exists: false, raw: '', bytes: 0 }
+  const buf = fs.readFileSync(filePath)
+  let raw
+  try {
+    raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf)
+  } catch {
+    throw new Error(`Prompt 文件 ${filePath} 不是有效的 UTF-8 编码，请先转换为 UTF-8 后再操作`)
+  }
+  return { exists: true, raw, bytes: buf.length }
+}
+
+/** 统计每个物理 Prompt 文件路径下共享的所有支持 Prompt 的应用列表 */
+function buildPathToSiblingApps(prefs, { homeDir, openclawDir }) {
+  const pathToApps = new Map()
+  for (const meta of APP_CATALOG) {
+    if (!meta.capabilities?.prompt) continue
+    const paths = resolveAppPaths(meta.id, { homeDir, openclawDir, pref: prefs.get(meta.id) || null })
+    if (!paths.promptFile) continue
+    const key = canonicalPathKey(paths.promptFile)
+    if (!pathToApps.has(key)) pathToApps.set(key, [])
+    pathToApps.get(key).push(meta.id)
+  }
+  return pathToApps
+}
+
 export function listPromptsOverview(store, { homeDir = os.homedir(), openclawDir = store.openclawDir } = {}) {
   const presets = store.listPromptPresets()
   const prefs = new Map(store.listAppPreferences().map(p => [p.appId, p]))
-  const hashToPreset = new Map()
-  for (const p of presets) {
-    hashToPreset.set(sha256Hex(normalizePromptText(p.content)), p.id)
-  }
 
   const liveApps = []
   for (const meta of APP_CATALOG) {
     if (!meta.capabilities?.prompt) continue
     const paths = resolveAppPaths(meta.id, { homeDir, openclawDir, pref: prefs.get(meta.id) || null })
     if (!paths.promptFile) continue
+
     const exists = fs.existsSync(paths.promptFile)
     let raw = ''
+    let bytes = 0
+    let nonUtf8 = false
     if (exists) {
-      try { raw = fs.readFileSync(paths.promptFile, 'utf8') } catch {}
+      const buf = fs.readFileSync(paths.promptFile)
+      bytes = buf.length
+      try {
+        raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf)
+      } catch {
+        nonUtf8 = true
+      }
     }
-    const digest = exists ? sha256Hex(normalizePromptText(raw)) : ''
+    const digest = exists && !nonUtf8 ? sha256Hex(normalizePromptText(raw)) : ''
+    let matchedPresetId = ''
+    if (exists && !nonUtf8) {
+      // 同哈希优先匹配当前已激活该应用的预设，其次匹配最新更新的预设（presets 已按 updated_at DESC 排序）
+      const hashMatches = p => {
+        const normContent = normalizePromptText(p.content)
+        const rawHash = sha256Hex(normContent)
+        if (rawHash === digest) return true
+        if (isCursorMdcPath(paths.promptFile)) {
+          return sha256Hex(renderPromptForPath(paths.promptFile, normContent)) === digest
+        }
+        return false
+      }
+      const activeMatch = presets.find(p => Array.isArray(p.activeApps) && p.activeApps.includes(meta.id) && hashMatches(p))
+      const firstMatch = activeMatch || presets.find(hashMatches)
+      if (firstMatch) matchedPresetId = firstMatch.id
+    }
+
     liveApps.push({
       appId: meta.id,
       name: meta.name,
       glyph: meta.glyph,
       promptFile: paths.promptFile,
       exists,
-      bytes: Buffer.byteLength(raw, 'utf8'),
+      bytes,
+      nonUtf8,
       sha256Short: digest.slice(0, 10),
-      matchedPresetId: exists ? (hashToPreset.get(digest) || '') : '',
+      matchedPresetId,
     })
   }
   return { presets, liveApps, templates: BUILTIN_PROMPT_TEMPLATES }
 }
 
 export function savePromptPreset(store, payload) {
-  const existing = payload?.id ? store.getPromptPreset(payload.id) : null
+  const requestedId = String(payload?.id || '').trim()
+  const existing = requestedId ? store.getPromptPreset(requestedId) : null
   const name = String(payload?.name ?? existing?.name ?? '').trim()
   if (!name) throw new Error('Prompt 预设名称不能为空')
-  const id = sanitizePresetId(payload?.id || existing?.id || name)
+
+  let id
+  if (requestedId) {
+    id = sanitizePresetId(requestedId)
+  } else {
+    const existingIds = new Set(store.listPromptPresets().map(p => p.id))
+    id = allocateUniquePresetId(existingIds, sanitizePresetId(name))
+  }
   const description = String(payload?.description ?? existing?.description ?? '').trim()
-  const content = payload?.content !== undefined ? String(payload.content) : (existing?.content ?? '')
+  const content = payload?.content != null ? String(payload.content) : (existing?.content ?? '')
 
   const targetSet = new Set()
   const srcTargets = Array.isArray(payload?.targetApps) ? payload.targetApps : (existing?.targetApps || [])
@@ -117,7 +234,8 @@ export function applyPromptPreset(
   if (!targets.length) throw new Error('请至少选择一个目标应用')
 
   const prefs = new Map(store.listAppPreferences().map(p => [p.appId, p]))
-  const after = normalizePromptText(preset.content)
+  const pathToSiblings = buildPathToSiblingApps(prefs, { homeDir, openclawDir })
+  const normalizedLf = normalizePromptText(preset.content)
 
   const byPath = new Map()
   for (const rawId of targets) {
@@ -126,18 +244,24 @@ export function applyPromptPreset(
     const paths = resolveAppPaths(meta.id, { homeDir, openclawDir, pref: prefs.get(meta.id) || null })
     if (!paths.promptFile) continue
     const key = canonicalPathKey(paths.promptFile)
-    if (!byPath.has(key)) byPath.set(key, { filePath: paths.promptFile, appIds: [] })
-    byPath.get(key).appIds.push(meta.id)
+    if (!byPath.has(key)) {
+      byPath.set(key, {
+        filePath: paths.promptFile,
+        appIds: pathToSiblings.get(key) || [meta.id],
+      })
+    }
   }
 
   const plan = []
   for (const { filePath, appIds: owners } of byPath.values()) {
-    let before = ''
-    try { before = fs.readFileSync(filePath, 'utf8') } catch {}
+    const { exists, raw: before } = readPromptFileStrict(filePath)
+    const renderedLf = renderPromptForPath(filePath, normalizedLf)
+    const preserveCrlf = exists && before.includes('\r\n')
+    const after = preserveCrlf ? renderedLf.replace(/\n/g, '\r\n') : renderedLf
     plan.push({
       appIds: owners,
       path: filePath,
-      exists: fs.existsSync(filePath),
+      exists,
       changed: before !== after,
       after,
       diff: unifiedDiff(path.basename(filePath), before, after),
@@ -165,6 +289,7 @@ export function applyPromptPreset(
     throw err
   }
 
+  // 将本次写入涉及的物理文件的全部兄弟应用同步到 activeApps
   const appliedSet = new Set(plan.flatMap(p => p.appIds))
   for (const other of store.listPromptPresets()) {
     if (other.id === preset.id) continue
@@ -196,14 +321,38 @@ export function importPromptFromApp(store, { appId, name = '', homeDir = os.home
   if (!paths.promptFile || !fs.existsSync(paths.promptFile)) {
     throw new Error(`文件不存在: ${paths.promptFile || '(未配置)'}`)
   }
-  const content = fs.readFileSync(paths.promptFile, 'utf8')
+  const { raw } = readPromptFileStrict(paths.promptFile)
+  const content = stripBom(raw)
+  const customTitle = String(name || '').trim()
+  const title = customTitle || `${meta.name} 现有规则`
+  const baseId = sanitizePresetId(`imported-${meta.id}`)
+
+  const existingPresets = store.listPromptPresets()
+  const existingIds = new Set(existingPresets.map(p => p.id))
+  const baseExisting = store.getPromptPreset(baseId)
+  let id = baseId
+  let targetApps = [meta.id]
+  let activeApps = [meta.id]
+
+  if (baseExisting) {
+    const sameContent = normalizePromptText(baseExisting.content) === normalizePromptText(content)
+    const sameName = !customTitle || customTitle === baseExisting.name
+    if (sameContent && sameName) {
+      id = baseExisting.id
+      targetApps = Array.from(new Set([...(baseExisting.targetApps || []), meta.id])).sort()
+      activeApps = Array.from(new Set([...(baseExisting.activeApps || []), meta.id])).sort()
+    } else {
+      id = allocateUniquePresetId(existingIds, baseId)
+    }
+  }
+
   const rec = {
-    id: sanitizePresetId(`imported-${meta.id}`),
-    name: String(name || '').trim() || `${meta.name} 现有规则`,
+    id,
+    name: title,
     description: `从 ${paths.promptFile} 导入`,
     content,
-    targetApps: [meta.id],
-    activeApps: [meta.id],
+    targetApps,
+    activeApps,
     updatedAt: new Date().toISOString(),
   }
   store.upsertPromptPreset(rec)

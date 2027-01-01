@@ -3,6 +3,12 @@
 //! 统一管理多套 Markdown 系统规则预设，一键应用至各工具原生规则文件
 //!（`CLAUDE.md` / `AGENTS.md` / `GEMINI.md` / `QWEN.md` / `SOUL.md` / `clawpanel-global.mdc` 等），
 //! 写入前自动生成 SHA-256 原子快照并支持随时回滚。
+//!
+//! 安全不变量：
+//! - 物理共享同一文件的兄弟应用（`codex`+`chatgpt`、`gemini-cli`+`antigravity`）同步更新 `activeApps`；
+//! - Cursor `.mdc` 文件自动保留/注入 `alwaysApply: true` YAML Frontmatter；
+//! - 严格校验 UTF-8 编码，剥离 BOM 而不破坏原有 CRLF 行尾；
+//! - 重复导入/重名新建自动生成唯一 ID，绝不覆盖已有预设或清空 `activeApps`。
 
 use super::catalog::{app_catalog, find_catalog_app, resolve_app_paths};
 use super::db::{
@@ -57,25 +63,158 @@ fn canonical_path_key(p: &Path) -> String {
     }
 }
 
+fn strip_bom(raw: &str) -> &str {
+    raw.trim_start_matches('\u{feff}')
+}
+
+fn normalize_prompt_text(raw: &str) -> String {
+    let trimmed = strip_bom(raw).replace("\r\n", "\n");
+    if trimmed.is_empty() || trimmed.ends_with('\n') {
+        trimmed
+    } else {
+        format!("{trimmed}\n")
+    }
+}
+
 fn sanitize_preset_id(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
+    let mut out = String::new();
+    let mut in_invalid_run = false;
+    for c in raw.trim().to_ascii_lowercase().chars() {
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            if in_invalid_run {
+                out.push('-');
+                in_invalid_run = false;
             }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('-');
+            out.push(c);
+        } else {
+            in_invalid_run = true;
+        }
+    }
+    if in_invalid_run {
+        out.push('-');
+    }
+    let trimmed = out.trim_matches('-');
     if trimmed.is_empty() {
         format!("prompt-{}", chrono::Utc::now().timestamp_millis())
     } else {
         trimmed.to_string()
     }
+}
+
+fn allocate_unique_preset_id(existing_ids: &BTreeSet<String>, base_id: &str) -> String {
+    if !existing_ids.contains(base_id) {
+        return base_id.to_string();
+    }
+    let mut idx = 2usize;
+    loop {
+        let candidate = format!("{base_id}-{idx}");
+        if !existing_ids.contains(&candidate) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+fn is_cursor_mdc_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mdc"))
+}
+
+/// 为 Cursor `.mdc` 规则文件保留现有 Frontmatter 并确保包含 `alwaysApply: true`
+fn ensure_cursor_mdc_frontmatter(normalized_lf: &str) -> String {
+    let text = normalize_prompt_text(normalized_lf);
+    if let Some(rest) = text.strip_prefix("---\n") {
+        if let Some(body) = rest.strip_prefix("---\n") {
+            return format!("---\nalwaysApply: true\n---\n{body}");
+        }
+        let close_pos = rest
+            .find("\n---\n")
+            .map(|i| (i, 5usize))
+            .or_else(|| rest.strip_suffix("\n---").map(|b| (b.len(), 4usize)));
+        if let Some((end_idx, close_len)) = close_pos {
+            let fm_raw = &rest[..end_idx];
+            let body = &rest[end_idx + close_len..];
+            let mut has_always_apply = false;
+            let mut fm_lines: Vec<String> = if fm_raw.is_empty() {
+                Vec::new()
+            } else {
+                fm_raw
+                    .lines()
+                    .map(|line| {
+                        let trimmed = line.trim_start();
+                        if trimmed.starts_with("alwaysApply")
+                            && trimmed["alwaysApply".len()..].trim_start().starts_with(':')
+                        {
+                            has_always_apply = true;
+                            "alwaysApply: true".to_string()
+                        } else {
+                            line.to_string()
+                        }
+                    })
+                    .collect()
+            };
+            if !has_always_apply {
+                fm_lines.push("alwaysApply: true".to_string());
+            }
+            let mut out = format!("---\n{}\n---\n{body}", fm_lines.join("\n"));
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            return out;
+        }
+    }
+    if text.is_empty() {
+        "---\nalwaysApply: true\n---\n".to_string()
+    } else {
+        format!("---\nalwaysApply: true\n---\n\n{text}")
+    }
+}
+
+fn render_prompt_for_path(path: &Path, normalized_lf: &str) -> String {
+    if is_cursor_mdc_path(path) {
+        ensure_cursor_mdc_frontmatter(normalized_lf)
+    } else {
+        normalized_lf.to_string()
+    }
+}
+
+/// 严格按 UTF-8 读取 Prompt 文件；遇到 GBK/UTF-16 等非 UTF-8 文件返回明确错误
+fn read_prompt_file_strict(path: &Path) -> Result<(bool, String, usize), String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((false, String::new(), 0)),
+        Err(e) => return Err(format!("读取 Prompt 文件 {} 失败: {e}", path.display())),
+    };
+    let len = bytes.len();
+    let raw = String::from_utf8(bytes).map_err(|_| {
+        format!(
+            "Prompt 文件 {} 不是有效的 UTF-8 编码，请先转换为 UTF-8 后再操作",
+            path.display()
+        )
+    })?;
+    Ok((true, raw, len))
+}
+
+fn build_path_to_sibling_apps(
+    prefs: &HashMap<String, AppPreferenceRecord>,
+    home_dir: &Path,
+    openclaw_dir: &Path,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for meta in app_catalog() {
+        if !meta.capabilities.prompt {
+            continue;
+        }
+        let paths = resolve_app_paths(&meta.id, home_dir, openclaw_dir, prefs.get(&meta.id))?;
+        let Some(pf) = paths.prompt_file else {
+            continue;
+        };
+        map.entry(canonical_path_key(&pf))
+            .or_default()
+            .push(meta.id.clone());
+    }
+    Ok(map)
 }
 
 pub fn builtin_prompt_templates() -> Value {
@@ -106,12 +245,6 @@ pub fn list_prompts_overview_in(
         .map(|p| (p.app_id.clone(), p))
         .collect();
 
-    let mut hash_to_preset: HashMap<String, String> = HashMap::new();
-    for p in &presets {
-        let norm = normalize_prompt_text(&p.content);
-        hash_to_preset.insert(sha256_hex(&norm), p.id.clone());
-    }
-
     let mut live_apps = Vec::new();
     for meta in app_catalog() {
         if !meta.capabilities.prompt {
@@ -122,29 +255,53 @@ pub fn list_prompts_overview_in(
             continue;
         };
         let exists = pf.is_file();
-        let raw = if exists {
-            std::fs::read_to_string(&pf).unwrap_or_default()
+        let mut raw = String::new();
+        let mut bytes = 0usize;
+        let mut non_utf8 = false;
+        if exists {
+            let buf = std::fs::read(&pf).unwrap_or_default();
+            bytes = buf.len();
+            match String::from_utf8(buf) {
+                Ok(text) => raw = text,
+                Err(_) => non_utf8 = true,
+            }
+        }
+        let digest = if exists && !non_utf8 {
+            sha256_hex(&normalize_prompt_text(&raw))
         } else {
             String::new()
         };
-        let norm = normalize_prompt_text(&raw);
-        let digest = if exists {
-            sha256_hex(&norm)
-        } else {
-            String::new()
-        };
-        let matched = if exists {
-            hash_to_preset.get(&digest).cloned().unwrap_or_default()
-        } else {
-            String::new()
-        };
+
+        let mut matched = String::new();
+        if exists && !non_utf8 {
+            let matches_preset = |p: &PromptPresetRecord| -> bool {
+                let norm = normalize_prompt_text(&p.content);
+                if sha256_hex(&norm) == digest {
+                    return true;
+                }
+                if is_cursor_mdc_path(&pf) {
+                    return sha256_hex(&render_prompt_for_path(&pf, &norm)) == digest;
+                }
+                false
+            };
+            // 同哈希匹配优先选择当前已激活该应用的预设，其次取最新更新预设（presets 已按 updated_at DESC 排序）
+            let found = presets
+                .iter()
+                .find(|p| p.active_apps.iter().any(|a| a == &meta.id) && matches_preset(p))
+                .or_else(|| presets.iter().find(|p| matches_preset(p)));
+            if let Some(p) = found {
+                matched = p.id.clone();
+            }
+        }
+
         live_apps.push(json!({
             "appId": meta.id,
             "name": meta.name,
             "glyph": meta.glyph,
             "promptFile": pf.to_string_lossy(),
             "exists": exists,
-            "bytes": raw.len(),
+            "bytes": bytes,
+            "nonUtf8": non_utf8,
             "sha256Short": digest.chars().take(10).collect::<String>(),
             "matchedPresetId": matched,
         }));
@@ -157,21 +314,13 @@ pub fn list_prompts_overview_in(
     }))
 }
 
-fn normalize_prompt_text(raw: &str) -> String {
-    let trimmed = raw.replace("\r\n", "\n");
-    if trimmed.is_empty() || trimmed.ends_with('\n') {
-        trimmed
-    } else {
-        format!("{trimmed}\n")
-    }
-}
-
 pub fn save_prompt_preset(conn: &Connection, payload: &Value) -> Result<Value, String> {
-    let existing = payload
+    let requested_id = payload
         .get("id")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .and_then(|id| get_prompt_preset_conn(conn, id).ok().flatten());
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let existing = requested_id.and_then(|id| get_prompt_preset_conn(conn, id).ok().flatten());
     let name = payload
         .get("name")
         .and_then(Value::as_str)
@@ -180,14 +329,17 @@ pub fn save_prompt_preset(conn: &Connection, payload: &Value) -> Result<Value, S
         .or_else(|| existing.as_ref().map(|e| e.name.as_str()))
         .ok_or_else(|| "Prompt 预设名称不能为空".to_string())?
         .to_string();
-    let id = payload
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(sanitize_preset_id)
-        .or_else(|| existing.as_ref().map(|e| e.id.clone()))
-        .unwrap_or_else(|| sanitize_preset_id(&name));
+
+    let id = if let Some(req_id) = requested_id {
+        sanitize_preset_id(req_id)
+    } else {
+        let existing_ids: BTreeSet<String> = list_prompt_presets_conn(conn)?
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        allocate_unique_preset_id(&existing_ids, &sanitize_preset_id(&name))
+    };
+
     let description = payload
         .get("description")
         .and_then(Value::as_str)
@@ -269,9 +421,10 @@ pub fn apply_prompt_preset_in(
         .into_iter()
         .map(|p| (p.app_id.clone(), p))
         .collect();
-    let after = normalize_prompt_text(&preset.content);
+    let path_to_siblings = build_path_to_sibling_apps(&prefs, home_dir, openclaw_dir)?;
+    let normalized_lf = normalize_prompt_text(&preset.content);
 
-    // 按物理路径去重，避免共享同文件的工具（如 codex + chatgpt、gemini-cli + antigravity）重复写入
+    // 按物理路径去重，并收集共享该物理文件的全部兄弟应用
     let mut by_path: BTreeMap<String, (PathBuf, Vec<String>)> = BTreeMap::new();
     for raw_id in &target_list {
         let Some(meta) = find_catalog_app(raw_id) else {
@@ -285,16 +438,25 @@ pub fn apply_prompt_preset_in(
             continue;
         };
         let key = canonical_path_key(&pf);
-        by_path
-            .entry(key)
-            .or_insert_with(|| (pf, Vec::new()))
-            .1
-            .push(meta.id.clone());
+        by_path.entry(key.clone()).or_insert_with(|| {
+            let siblings = path_to_siblings
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| vec![meta.id.clone()]);
+            (pf, siblings)
+        });
     }
 
     let mut plan = Vec::new();
     for (pf, owners) in by_path.into_values() {
-        let before = std::fs::read_to_string(&pf).unwrap_or_default();
+        let (exists, before, _) = read_prompt_file_strict(&pf)?;
+        let rendered_lf = render_prompt_for_path(&pf, &normalized_lf);
+        let preserve_crlf = exists && before.contains("\r\n");
+        let after = if preserve_crlf {
+            rendered_lf.replace('\n', "\r\n")
+        } else {
+            rendered_lf
+        };
         let label = pf
             .file_name()
             .and_then(|s| s.to_str())
@@ -303,9 +465,9 @@ pub fn apply_prompt_preset_in(
         plan.push(PlannedPromptFile {
             app_ids: owners,
             path: pf.to_string_lossy().into_owned(),
-            exists: pf.is_file(),
+            exists,
             changed: before != after,
-            after: after.clone(),
+            after,
             diff,
         });
     }
@@ -344,7 +506,7 @@ pub fn apply_prompt_preset_in(
         return Err(err);
     }
 
-    // 更新 activeApps：从其他预设中移除本次覆盖的应用，并加入当前预设
+    // 同步更新所有受影响物理文件的全部兄弟应用 activeApps
     let applied_set: BTreeSet<String> = plan
         .iter()
         .flat_map(|p| p.app_ids.iter().cloned())
@@ -364,6 +526,7 @@ pub fn apply_prompt_preset_in(
         next_active.insert(a);
     }
     preset.active_apps = next_active.into_iter().collect();
+    preset.updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     upsert_prompt_preset_conn(conn, &preset)?;
 
     Ok(json!({
@@ -398,20 +561,45 @@ pub fn import_prompt_from_app_in(
     if !pf.is_file() {
         return Err(format!("文件不存在: {}", pf.display()));
     }
-    let content = std::fs::read_to_string(&pf).map_err(|e| format!("读取 Prompt 文件失败: {e}"))?;
-    let title = name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let (_, raw_content, _) = read_prompt_file_strict(&pf)?;
+    let content = strip_bom(&raw_content).to_string();
+    let custom_title = name.map(str::trim).filter(|s| !s.is_empty());
+    let title = custom_title
         .map(str::to_string)
         .unwrap_or_else(|| format!("{} 现有规则", meta.name));
-    let id = sanitize_preset_id(&format!("imported-{}", meta.id));
+    let base_id = sanitize_preset_id(&format!("imported-{}", meta.id));
+
+    let existing_presets = list_prompt_presets_conn(conn)?;
+    let existing_ids: BTreeSet<String> = existing_presets.iter().map(|p| p.id.clone()).collect();
+    let base_existing = get_prompt_preset_conn(conn, &base_id)?;
+
+    let mut id = base_id.clone();
+    let mut target_apps = vec![meta.id.clone()];
+    let mut active_apps = vec![meta.id.clone()];
+
+    if let Some(prev) = base_existing {
+        let same_content = normalize_prompt_text(&prev.content) == normalize_prompt_text(&content);
+        let same_name = custom_title.is_none_or(|t| t == prev.name);
+        if same_content && same_name {
+            id = prev.id.clone();
+            let mut tset: BTreeSet<String> = prev.target_apps.into_iter().collect();
+            tset.insert(meta.id.clone());
+            target_apps = tset.into_iter().collect();
+            let mut aset: BTreeSet<String> = prev.active_apps.into_iter().collect();
+            aset.insert(meta.id.clone());
+            active_apps = aset.into_iter().collect();
+        } else {
+            id = allocate_unique_preset_id(&existing_ids, &base_id);
+        }
+    }
+
     let rec = PromptPresetRecord {
         id,
         name: title,
         description: format!("从 {} 导入", pf.display()),
         content,
-        target_apps: vec![meta.id.clone()],
-        active_apps: vec![meta.id.clone()],
+        target_apps,
+        active_apps,
         updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     };
     upsert_prompt_preset_conn(conn, &rec)?;
@@ -450,4 +638,88 @@ pub fn import_prompt_from_app(
         &default_home_dir(),
         &crate::commands::openclaw_dir(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "clawpanel-prompts-test-{tag}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn shared_file_active_apps_sync_unique_import_and_cursor_mdc() {
+        let home = temp_dir("prompts");
+        let openclaw = home.join(".openclaw");
+        std::fs::create_dir_all(&openclaw).unwrap();
+        let conn = super::super::db::open_db_at(&openclaw).unwrap();
+
+        // 1. 共享文件 codex + chatgpt 同步 activeApps
+        let a = save_prompt_preset(
+            &conn,
+            &json!({ "name": "Shared Rules", "content": "# A\n", "targetApps": ["codex"] }),
+        )
+        .unwrap();
+        let a_id = a["preset"]["id"].as_str().unwrap().to_string();
+        apply_prompt_preset_in(&conn, &a_id, &["codex".into()], false, &home, &openclaw).unwrap();
+        let a_after = get_prompt_preset_conn(&conn, &a_id).unwrap().unwrap();
+        assert!(a_after.active_apps.contains(&"codex".to_string()));
+        assert!(a_after.active_apps.contains(&"chatgpt".to_string()));
+
+        // 同名新建绝不覆盖原预设及其 activeApps
+        let b = save_prompt_preset(
+            &conn,
+            &json!({ "name": "Shared Rules", "content": "# B\n", "targetApps": ["codex"] }),
+        )
+        .unwrap();
+        let b_id = b["preset"]["id"].as_str().unwrap().to_string();
+        assert_ne!(a_id, b_id);
+        let a_still = get_prompt_preset_conn(&conn, &a_id).unwrap().unwrap();
+        assert!(a_still.active_apps.contains(&"chatgpt".to_string()));
+
+        // 应用 B 到 chatgpt 时，A 的 codex 与 chatgpt 均被清除
+        apply_prompt_preset_in(&conn, &b_id, &["chatgpt".into()], false, &home, &openclaw).unwrap();
+        let a_cleared = get_prompt_preset_conn(&conn, &a_id).unwrap().unwrap();
+        assert!(a_cleared.active_apps.is_empty());
+
+        // 2. Cursor .mdc 自动注入 alwaysApply: true，且总览仍可匹配
+        apply_prompt_preset_in(&conn, &b_id, &["cursor".into()], false, &home, &openclaw).unwrap();
+        let mdc = std::fs::read_to_string(
+            home.join(".cursor")
+                .join("rules")
+                .join("clawpanel-global.mdc"),
+        )
+        .unwrap();
+        assert!(mdc.contains("alwaysApply: true"));
+        let overview = list_prompts_overview_in(&conn, &home, &openclaw).unwrap();
+        let cursor_live = overview["liveApps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["appId"] == "cursor")
+            .unwrap();
+        assert_eq!(cursor_live["matchedPresetId"], b_id);
+
+        // 3. 重复导入不同内容不覆盖 imported-codex
+        let imp1 = import_prompt_from_app_in(&conn, "codex", None, &home, &openclaw).unwrap();
+        std::fs::write(home.join(".codex").join("AGENTS.md"), "# Modified\n").unwrap();
+        let imp2 = import_prompt_from_app_in(&conn, "codex", None, &home, &openclaw).unwrap();
+        assert_ne!(imp1["preset"]["id"], imp2["preset"]["id"]);
+
+        // 4. 非 UTF-8 文件禁止以空串 diff 覆写
+        std::fs::write(home.join(".codex").join("AGENTS.md"), [0xFFu8, 0xFE, 0x00]).unwrap();
+        assert!(
+            apply_prompt_preset_in(&conn, &b_id, &["codex".into()], true, &home, &openclaw)
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
