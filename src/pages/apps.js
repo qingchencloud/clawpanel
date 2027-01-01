@@ -136,6 +136,11 @@ function shortHost(url) {
 }
 
 function matchProvider(app, providers) {
+  if (app.liveMode && app.liveMode !== 'router') {
+    const norm = normalizeUrlHost(app.detectedBaseUrl)
+    if (!norm) return null
+    return providers.find(p => normalizeUrlHost(p.baseUrl) === norm) || null
+  }
   if (app.binding?.activeProviderId === 'clawpanel-official') {
     return {
       id: 'clawpanel-official',
@@ -208,7 +213,7 @@ function liveBadge(app) {
     return `<span class="sw-pill is-router">${esc(t('sw.badgeRouted'))}</span>`
   }
   if (app.liveMode === 'direct') return `<span class="sw-pill is-ok">${esc(t('sw.badgeDirect'))}</span>`
-  return `<span class="sw-pill">${esc(t('sw.badgeUnmanaged'))}</span>`
+  return `<span class="sw-pill">${esc(t('sw.badgeReadyDefault'))}</span>`
 }
 
 function kindLabel(kind) {
@@ -361,11 +366,55 @@ function renderCatalogDrawer(state) {
   `
 }
 
+function hasAppBinaryPath(app) {
+  return typeof app?.binaryPath === 'string'
+    ? Boolean(app.binaryPath.trim())
+    : Boolean(String(app?.binary || '').trim())
+}
+
 function renderAppCard(app, state, installed, isRemoteNode) {
   const busy = state.busyApp === app.id
   const supportsProvider = Boolean(app.capabilities?.provider)
   const matched = supportsProvider ? matchProvider(app, state.providers) : null
-  const modelLabel = app.binding?.activeModelId || app.detectedModel || matched?.defaultModel || ''
+  const modelLabel = app.liveMode === 'router'
+    ? (app.binding?.activeModelId || app.detectedModel || matched?.defaultModel || '')
+    : (app.detectedModel || matched?.defaultModel || app.binding?.activeModelId || '')
+  const mcpCount = app.mcpTotalCount ?? app.mcpEnabledCount ?? 0
+  const skillsCount = app.skillsTotalCount ?? app.skillsEnabledCount ?? 0
+  const managedMcpCount = app.mcpEnabledCount ?? 0
+  const nativeMcpCount = app.nativeMcpCount ?? 0
+  const managedSkillsCount = app.skillsEnabledCount ?? 0
+  const nativeSkillsCount = app.nativeSkillsCount ?? 0
+  const activePromptName = String(app.activePromptName || '').trim()
+  const promptLabel = activePromptName
+    ? t('sw.pillGlobalRules', { name: activePromptName })
+    : (app.promptExists ? t('sw.pillGlobalRulesDetected') : t('sw.pillGlobalRulesEmpty'))
+  const hasBinaryPath = hasAppBinaryPath(app)
+  const hasConfigDir = Boolean(String(app.configDir || '').trim())
+  const canOpenTerminal = installed && (hasBinaryPath || hasConfigDir)
+  const terminalTitle = isRemoteNode
+    ? t('sw.remoteTerminalUnsupported')
+    : (hasBinaryPath
+      ? t('sw.btnTerminalTitle', { bin: app.binary || app.binaryPath })
+      : t('sw.btnTerminalOpenDirTitle'))
+  const mcpTooltip = (nativeMcpCount > 0 || mcpCount > managedMcpCount)
+    ? t('sw.assetMcpTooltip', { total: mcpCount, managed: managedMcpCount, native: nativeMcpCount })
+    : (app.mcpFile || '')
+  const skillsTooltip = (nativeSkillsCount > 0 || skillsCount > managedSkillsCount)
+    ? t('sw.assetSkillsTooltip', { total: skillsCount, managed: managedSkillsCount, native: nativeSkillsCount })
+    : (app.skillsDir || '')
+  const hasNativeAssets = nativeMcpCount > 0 || nativeSkillsCount > 0 || mcpCount > managedMcpCount || skillsCount > managedSkillsCount
+  const footerTitle = supportsProvider && hasNativeAssets
+    ? `${t('sw.footerAssetsTooltip', {
+        mcpTotal: mcpCount,
+        mcpManaged: managedMcpCount,
+        mcpNative: nativeMcpCount,
+        skillsTotal: skillsCount,
+        skillsManaged: managedSkillsCount,
+        skillsNative: nativeSkillsCount,
+      })}${app.mcpFile || app.configDir ? ` · ${app.mcpFile || app.configDir}` : ''}`
+    : (app.mcpFile || app.configDir || '')
+  const subTitle = app.version ? `${app.version} · ${app.description}` : app.description
   const pinned = Boolean(app.preference?.pinned)
   const providerTitle = matched
     ? matched.name
@@ -387,7 +436,7 @@ function renderAppCard(app, state, installed, isRemoteNode) {
           ${renderAppBrandBadge(app, 38)}
           <div style="min-width:0">
             <div class="sw-app-title">${pinned ? '<span style="color:var(--accent)">★</span>' : ''}${esc(app.name)}</div>
-            <div class="sw-app-sub" title="${esc(app.version || app.description)}">
+            <div class="sw-app-sub" title="${esc(subTitle)}">
               ${esc(app.version || app.description)}
             </div>
           </div>
@@ -415,16 +464,16 @@ function renderAppCard(app, state, installed, isRemoteNode) {
         </div>
       ` : (installed ? `
         <div class="sw-asset-pills">
-          ${app.capabilities?.mcp ? `<button type="button" class="sw-asset-pill-btn" data-go-asset-tab="mcp">MCP · ${app.mcpEnabledCount || 0}</button>` : ''}
-          ${app.capabilities?.prompt ? `<button type="button" class="sw-asset-pill-btn" data-go-asset-tab="prompts">${esc(t('sw.pillGlobalRules'))}</button>` : ''}
-          ${app.capabilities?.skills ? `<button type="button" class="sw-asset-pill-btn" data-go-asset-tab="skills">Skills · ${app.skillsEnabledCount || 0}</button>` : ''}
+          ${app.capabilities?.mcp ? `<button type="button" class="sw-asset-pill-btn" data-go-asset-tab="mcp" title="${esc(mcpTooltip)}">MCP · ${mcpCount}</button>` : ''}
+          ${app.capabilities?.prompt ? `<button type="button" class="sw-asset-pill-btn" data-go-asset-tab="prompts" title="${esc(app.promptFile || '')}">${esc(promptLabel)}</button>` : ''}
+          ${app.capabilities?.skills ? `<button type="button" class="sw-asset-pill-btn" data-go-asset-tab="skills" title="${esc(skillsTooltip)}">Skills · ${skillsCount}</button>` : ''}
         </div>
       ` : '')}
 
       <div class="sw-app-footer">
-        <span class="sw-mono" style="font-size:11px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(app.mcpFile || app.configDir)}">
+        <span class="sw-mono" style="font-size:11px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(footerTitle)}">
           ${supportsProvider
-            ? `MCP ${app.mcpEnabledCount || 0} · Skills ${app.skillsEnabledCount || 0}`
+            ? `MCP ${mcpCount} · Skills ${skillsCount}`
             : esc(app.mcpFile || app.configDir || kindLabel(app.kind))}
         </span>
         <div class="sw-app-footer-actions">
@@ -441,10 +490,10 @@ function renderAppCard(app, state, installed, isRemoteNode) {
               ${esc(t('sw.installWizard'))} →
             </button>
           ` : '')))}
-          ${installed && app.binary ? `
+          ${canOpenTerminal ? `
             <button type="button" class="btn btn-secondary btn-sm" data-app-terminal="${esc(app.id)}"
               ${isRemoteNode ? 'disabled' : ''}
-              title="${esc(isRemoteNode ? t('sw.remoteTerminalUnsupported') : t('sw.btnTerminalTitle', { bin: app.binary }))}"
+              title="${esc(terminalTitle)}"
               style="display:inline-flex;align-items:center;gap:4px">
               ${TERM_SVG}<span>${esc(t('sw.btnTerminal'))}</span>
             </button>
@@ -823,10 +872,19 @@ function bindEvents(page, state) {
     const termBtn = e.target.closest('[data-app-terminal]')
     if (termBtn) {
       const appObj = state.apps.find(a => a.id === termBtn.dataset.appTerminal)
-      if (!appObj?.binary) return
+      if (!appObj) return
+      const hasBinaryPath = hasAppBinaryPath(appObj)
+      const cwd = String(appObj.configDir || '').trim()
+      if (!hasBinaryPath && !cwd) return
       try {
-        const res = await api.switchOpenTerminal({ command: appObj.binary })
-        toast(t('sw.terminalLaunched', { terminal: res?.terminal || 'default', bin: appObj.binary }), 'success')
+        if (hasBinaryPath) {
+          const binCmd = appObj.binary || appObj.binaryPath
+          const res = await api.switchOpenTerminal({ command: binCmd, cwd })
+          toast(t('sw.terminalLaunched', { terminal: res?.terminal || 'default', bin: binCmd }), 'success')
+        } else {
+          const res = await api.switchOpenTerminal({ command: '', cwd })
+          toast(t('sw.terminalDirLaunched', { terminal: res?.terminal || 'default', dir: cwd }), 'success')
+        }
       } catch (err) {
         toast(err?.message || String(err), 'error')
       }

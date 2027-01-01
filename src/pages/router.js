@@ -921,10 +921,11 @@ function renderBillingTab(state) {
         <div class="sw-chip-row" style="margin-bottom:10px">
           ${(state.accountsData?.services || []).map(svc => {
             const live = state.accountsData?.live?.[svc.id] || {}
+            const svcLabel = svc.label || svc.name || svc.id
             return `
               <span class="sw-pill ${live.exists ? 'is-ok' : ''}" style="display:inline-flex;align-items:center;gap:6px">
                 <span>${esc(svc.name)}</span>
-                ${live.exists ? `<button type="button" class="btn btn-ghost btn-sm" style="height:20px;padding:0 6px;font-size:11px" data-acc-capture="${esc(svc.id)}">${esc(t('sw.accountsCaptureBtn'))}</button>` : `<span style="opacity:0.6">${esc(t('sw.accountsNotLoggedIn'))}</span>`}
+                ${live.exists ? `<button type="button" class="btn btn-ghost btn-sm" style="height:20px;padding:0 6px;font-size:11px" data-acc-capture="${esc(svc.id)}">${esc(t('sw.accountsCaptureBtn', { service: svcLabel }))}</button>` : `<span style="opacity:0.6">${esc(t('sw.accountsNotLoggedIn'))}</span>`}
               </span>
             `
           }).join('')}
