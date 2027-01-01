@@ -27,7 +27,7 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="Minh họa tính năng ClawPanel">
+  <img src="docs/v1-apps-paper.png" width="880" alt="ClawPanel v1.0">
 </p>
 
 **ClawPanel v1.0** là **trung tâm điều khiển hợp nhất Switch-First, bộ định tuyến thông minh cục bộ và bảng vận hành vòng đời đầy đủ** cho AI Coding CLI, IDE và Agent. Quản lý thống nhất **28 công cụ AI phổ biến** cùng **5 động cơ quản lý chuyên sâu** ([OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode), [Pi](https://github.com/earendil-works/pi) thử nghiệm) với **84/84 lệnh đồng nhất tuyệt đối** giữa Desktop (Rust + Tauri v2) và Web Headless (Node.js).
@@ -53,6 +53,52 @@
 - **Docker ARM64** — `docker run ghcr.io/qingchencloud/openclaw:latest`
 - **Armbian / Debian / Ubuntu Server** — Tự động phát hiện kiến trúc
 - Không cần Rust / Tauri / GUI. Web cơ bản cần **Node.js 18+**; để kiểm tra đầy đủ các engine nên dùng Node.js 24.16.0+ (24.x). OpenClaw được kiểm tra theo yêu cầu `engines.node` của phiên bản đã cài.
+
+## 🖼️ Giao diện v1.0.0
+
+<p align="center">
+  <a href="docs/v1-apps-paper.png"><img src="docs/v1-apps-paper.png" width="880" alt="Bàn làm việc AI · Giấy Mực Ấm (Chế độ sáng mặc định)"></a>
+</p>
+<p align="center"><strong>Bàn làm việc AI · Giấy Mực Ấm (Chế độ sáng mặc định)</strong> — <sub>Quản lý tập trung 28 công cụ AI và 5 engine chuyên sâu cùng thanh trạng thái bộ định tuyến cục bộ và bộ lọc hai chiều.</sub></p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-apps-dark.png"><img src="docs/v1-apps-dark.png" alt="Bàn làm việc AI · Tối giản chính xác (Tối + Ngăn cấu hình)"></a><br>
+      <strong>Bàn làm việc AI · Tối giản chính xác (Tối + Ngăn cấu hình)</strong><br>
+      <sub>Ngăn cấu hình bên phải trong giao diện tối để chọn chế độ định tuyến, nhà cung cấp và mô hình theo tầng.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-router.png"><img src="docs/v1-router.png" alt="Bộ định tuyến cục bộ & Nhóm kênh mô hình"></a><br>
+      <strong>Bộ định tuyến cục bộ & Nhóm kênh mô hình</strong><br>
+      <sub>Trạng thái proxy SSE 4 giao thức, Kênh chính thức ClawPanel cùng độ trễ và số dư của từng nhà cung cấp.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-assets-prompts.png"><img src="docs/v1-assets-prompts.png" alt="Tài nguyên dùng chung · Bàn làm việc Prompts toàn cục"></a><br>
+      <strong>Tài nguyên dùng chung · Bàn làm việc Prompts toàn cục</strong><br>
+      <sub>Thanh chọn công cụ với biểu tượng chính thức, trạng thái tệp quy tắc cục bộ và bật preset chỉ với một cú nhấp.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-activity.png"><img src="docs/v1-activity.png" alt="Bảng điều khiển lưu lượng & chi phí"></a><br>
+      <strong>Bảng điều khiển lưu lượng & chi phí</strong><br>
+      <sub>5 thẻ KPI cốt lõi, tỷ lệ trúng cache, biểu đồ xu hướng 14 ngày và phân tích 3 cột theo Công cụ / Mô hình / Kênh.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-sessions.png"><img src="docs/v1-sessions.png" alt="Trình duyệt phiên làm việc toàn màn hình"></a><br>
+      <strong>Trình duyệt phiên làm việc toàn màn hình</strong><br>
+      <sub>Lọc phiên theo ứng dụng, hiển thị hội thoại Markdown sắc nét và khôi phục ngay trong terminal.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-themes.png"><img src="docs/v1-themes.png" alt="8 bộ giao diện chính thức & 4 bố cục"></a><br>
+      <strong>8 bộ giao diện chính thức & 4 bố cục</strong><br>
+      <sub>Màn hình cài đặt 2 cột hiển thị 8 thẻ xem trước giao diện cùng tính năng nhập/xuất `.clawtheme.json`.</sub>
+    </td>
+  </tr>
+</table>
 
 ## Cộng đồng
 

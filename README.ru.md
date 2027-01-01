@@ -27,7 +27,7 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="Демонстрация возможностей ClawPanel">
+  <img src="docs/v1-apps-paper.png" width="880" alt="ClawPanel v1.0">
 </p>
 
 **ClawPanel v1.0** — это **единый Switch-First центр управления, локальный умный маршрутизатор и консоль полного жизненного цикла** для AI Coding CLI, IDE и агентов. Управляйте **28 популярными ИИ-инструментами** и **5 глубоко интегрированными движками** ([OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode) и экспериментальным [Pi](https://github.com/earendil-works/pi)) с **полным паритетом 84/84 команд** между Десктопом (Rust + Tauri v2) и Web Headless (Node.js).
@@ -53,6 +53,52 @@
 - **Docker ARM64** — `docker run ghcr.io/qingchencloud/openclaw:latest`
 - **Armbian / Debian / Ubuntu Server** — Автоопределение архитектуры
 - Rust / Tauri / GUI не нужны. Базовый Web требует **Node.js 18+**; для проверки всех движков рекомендуется Node.js 24.16.0+ (24.x). OpenClaw проверяется по требованию `engines.node` установленной версии.
+
+## 🖼️ Обзор интерфейса v1.0.0
+
+<p align="center">
+  <a href="docs/v1-apps-paper.png"><img src="docs/v1-apps-paper.png" width="880" alt="AI-верстак · Тёплая бумага (светлая тема по умолчанию)"></a>
+</p>
+<p align="center"><strong>AI-верстак · Тёплая бумага (светлая тема по умолчанию)</strong> — <sub>Единое управление 28 AI-инструментами и 5 движками со статусом локального маршрутизатора и фильтрацией.</sub></p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-apps-dark.png"><img src="docs/v1-apps-dark.png" alt="AI-верстак · Минималистичная точность (тёмная тема + панель)"></a><br>
+      <strong>AI-верстак · Минималистичная точность (тёмная тема + панель)</strong><br>
+      <sub>Выдвижная панель настроек в тёмной теме для выбора режима маршрутизации, провайдера и моделей.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-router.png"><img src="docs/v1-router.png" alt="Локальный умный роутер и пул провайдеров"></a><br>
+      <strong>Локальный умный роутер и пул провайдеров</strong><br>
+      <sub>Статус 4-протокольного SSE-прокси, официальный канал ClawPanel, задержки и балансы провайдеров.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-assets-prompts.png"><img src="docs/v1-assets-prompts.png" alt="Общие активы · Глобальные Prompts"></a><br>
+      <strong>Общие активы · Глобальные Prompts</strong><br>
+      <sub>Панель выбора инструментов с официальными иконками, статус файла правил и активация пресетов в один клик.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-activity.png"><img src="docs/v1-activity.png" alt="Мониторинг трафика и расходов"></a><br>
+      <strong>Мониторинг трафика и расходов</strong><br>
+      <sub>5 карточек KPI, попадания в кэш, 14-дневный SVG-график и разбивка по инструментам, моделям и каналам.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-sessions.png"><img src="docs/v1-sessions.png" alt="Полноэкранный обозреватель сессий"></a><br>
+      <strong>Полноэкранный обозреватель сессий</strong><br>
+      <sub>Фильтры по инструментам с иконками, рендеринг Markdown-диалогов и быстрое восстановление в терминале.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-themes.png"><img src="docs/v1-themes.png" alt="8 официальных тем и 4 макета"></a><br>
+      <strong>8 официальных тем и 4 макета</strong><br>
+      <sub>Двухколоночные настройки с 8 миниатюрами тем и импортом/экспортом `.clawtheme.json`.</sub>
+    </td>
+  </tr>
+</table>
 
 ## Сообщество
 

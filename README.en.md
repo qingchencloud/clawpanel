@@ -30,7 +30,7 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel showcase">
+  <img src="docs/v1-apps-paper.png" width="880" alt="ClawPanel v1.0">
 </p>
 
 **ClawPanel v1.0** is a **Switch-First unified control center, local smart router, and full-lifecycle ops console** for AI Coding CLIs, IDEs, and Agents. Manage **28 mainstream AI tools** and **5 deep-managed engines** ([OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode), and experimental [Pi](https://github.com/earendil-works/pi)) in one place — with **zero-drift 84/84 command parity** across Desktop (Rust + Tauri v2) and Headless Web (Node.js + `node:sqlite`), plus a built-in AI assistant that can diagnose and fix your environment.
@@ -60,6 +60,52 @@ ClawPanel provides a **pure Web deployment mode** (zero GUI dependency), nativel
 - No Rust / Tauri / GUI needed. The basic Web backend requires **Node.js 18+**; full engine development and validation are recommended on Node.js 24.16.0+ (24.x), while OpenClaw is checked against the installed package's `engines.node` requirement.
 
 > 📖 See [Armbian Deployment Guide](docs/armbian-deploy.md) | [Build from Source](#build-from-source)
+
+## 🖼️ v1.0.0 Interface Showcase
+
+<p align="center">
+  <a href="docs/v1-apps-paper.png"><img src="docs/v1-apps-paper.png" width="880" alt="AI Workbench · Warm Paper Ink (Default Light)"></a>
+</p>
+<p align="center"><strong>AI Workbench · Warm Paper Ink (Default Light)</strong> — <sub>Unified control over 28 mainstream AI tools and 5 managed engines with live router telemetry and dual-axis filters.</sub></p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-apps-dark.png"><img src="docs/v1-apps-dark.png" alt="AI Workbench · Minimal Precision (Dark + Drawer)"></a><br>
+      <strong>AI Workbench · Minimal Precision (Dark + Drawer)</strong><br>
+      <sub>Right-side config drawer in Minimal Precision dark theme for route mode, provider pool, and tiered model selection.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-router.png"><img src="docs/v1-router.png" alt="Local Smart Router & Provider Pool"></a><br>
+      <strong>Local Smart Router & Provider Pool</strong><br>
+      <sub>4-protocol SSE proxy status, ClawPanel Official Channel card, and healthy third-party/local endpoints with latency & balance pills.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-assets-prompts.png"><img src="docs/v1-assets-prompts.png" alt="Shared Assets · Global Prompts Workbench"></a><br>
+      <strong>Shared Assets · Global Prompts Workbench</strong><br>
+      <sub>App-first selector bar with official icons, live local rule file status, and one-click cross-tool preset enablement.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-activity.png"><img src="docs/v1-activity.png" alt="Usage Observatory & Cost Analytics"></a><br>
+      <strong>Usage Observatory & Cost Analytics</strong><br>
+      <sub>5 KPI cards (requests, tokens, cache hit rate, TTFB, cost), 14-day SVG trend chart, and App / Model / Provider breakdowns.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-sessions.png"><img src="docs/v1-sessions.png" alt="Full-Height Session Explorer"></a><br>
+      <strong>Full-Height Session Explorer</strong><br>
+      <sub>Cross-tool session filtering with official app icons, Markdown-rendered coding threads, and one-click terminal resume.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-themes.png"><img src="docs/v1-themes.png" alt="8 Official Studio Themes & 4 Layouts"></a><br>
+      <strong>8 Official Studio Themes & 4 Layouts</strong><br>
+      <sub>Two-column settings workbench with 8 miniature theme previews and `.clawtheme.json` import/export.</sub>
+    </td>
+  </tr>
+</table>
 
 ## Community
 

@@ -27,7 +27,7 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 기능 데모">
+  <img src="docs/v1-apps-paper.png" width="880" alt="ClawPanel v1.0">
 </p>
 
 **ClawPanel v1.0**은 AI Coding CLI, IDE 및 Agent를 위한 **Switch-First 통합 제어 센터, 로컬 스마트 라우터 및 전 주기 운영 콘솔**입니다. **28개의 주요 AI 도구**와 **5개의 심층 관리 엔진**([OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode), 실험 버전 [Pi](https://github.com/earendil-works/pi))을 한 곳에서 관리하며, 데스크톱(Rust + Tauri v2)과 헤드리스 Web(Node.js) 간 **84/84 명령 완전 일치**를 제공합니다.
@@ -53,6 +53,52 @@
 - **Docker ARM64** — `docker run ghcr.io/qingchencloud/openclaw:latest`
 - **Armbian / Debian / Ubuntu Server** — 아키텍처 자동 감지
 - Rust / Tauri / GUI가 필요하지 않습니다. 기본 Web은 **Node.js 18+**, 전체 엔진 검증에는 Node.js 24.16.0+ (24.x)를 권장하며 OpenClaw는 설치된 버전의 `engines.node` 요구사항으로 검사합니다.
+
+## 🖼️ v1.0.0 인터페이스 미리보기
+
+<p align="center">
+  <a href="docs/v1-apps-paper.png"><img src="docs/v1-apps-paper.png" width="880" alt="AI 워크벤치 · 온윤지묵 (기본 라이트 테마)"></a>
+</p>
+<p align="center"><strong>AI 워크벤치 · 온윤지묵 (기본 라이트 테마)</strong> — <sub>28개 주요 AI 도구와 5개 관리형 엔진을 통합 관리하며 로컬 스마트 라우터 상태와 이중 필터를 제공합니다.</sub></p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-apps-dark.png"><img src="docs/v1-apps-dark.png" alt="AI 워크벤치 · 극간정밀 (다크 + 설정 드로어)"></a><br>
+      <strong>AI 워크벤치 · 극간정밀 (다크 + 설정 드로어)</strong><br>
+      <sub>다크 테마에서 우측 설정 드로어를 열어 라우팅 모드, 프로바이더 풀, 티어별 모델을 간편하게 전환합니다.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-router.png"><img src="docs/v1-router.png" alt="로컬 스마트 라우터 & 모델 채널 풀"></a><br>
+      <strong>로컬 스마트 라우터 & 모델 채널 풀</strong><br>
+      <sub>4개 프로토콜 SSE 변환 상태, ClawPanel 공식 채널, 서드파티 및 로컬 모델 지연 시간과 잔액을 한눈에 확인합니다.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-assets-prompts.png"><img src="docs/v1-assets-prompts.png" alt="공유 자산 · 글로벌 Prompts 워크벤치"></a><br>
+      <strong>공유 자산 · 글로벌 Prompts 워크벤치</strong><br>
+      <sub>공식 아이콘 상단 바에서 도구를 선택하고 규칙 파일 상태 확인 및 원클릭 프리셋 동기화를 수행합니다.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-activity.png"><img src="docs/v1-activity.png" alt="트래픽 및 비용 대시보드 (Usage Observatory)"></a><br>
+      <strong>트래픽 및 비용 대시보드 (Usage Observatory)</strong><br>
+      <sub>핵심 KPI 5종, 캐시 적중률, 14일 추이 차트와 도구·모델·채널별 3열 상세 분석을 제공합니다.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-sessions.png"><img src="docs/v1-sessions.png" alt="전체 화면 세션 탐색기"></a><br>
+      <strong>전체 화면 세션 탐색기</strong><br>
+      <sub>공식 아이콘 필터, 전체 높이 Markdown 대화 뷰어, 원클릭 터미널 세션 재개를 지원합니다.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-themes.png"><img src="docs/v1-themes.png" alt="8종 공식 테마 & 4종 레이아웃"></a><br>
+      <strong>8종 공식 테마 & 4종 레이아웃</strong><br>
+      <sub>2단 설정 워크벤치에서 8개 미니어처 테마 프리뷰와 `.clawtheme.json` 가져오기/내보내기를 지원합니다.</sub>
+    </td>
+  </tr>
+</table>
 
 ## 커뮤니티
 

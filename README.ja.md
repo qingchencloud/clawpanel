@@ -27,7 +27,7 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 機能デモ">
+  <img src="docs/v1-apps-paper.png" width="880" alt="ClawPanel v1.0">
 </p>
 
 **ClawPanel v1.0** は、AI Coding CLI・IDE・Agent のための **Switch-First 統合コントロールセンター＆ローカルスマートルーター**です。**28 種類の主要 AI ツール**と **5 つの管理対象エンジン**（[OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation)、[Hermes Agent](https://github.com/nousresearch/hermes-agent)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)、[OpenCode](https://github.com/anomalyco/opencode)、実験版 [Pi](https://github.com/earendil-works/pi)）を一元管理し、デスクトップ版（Rust + Tauri v2）と Web 版（Node.js Headless）で **84/84 コマンド完全互換**を実現します。
@@ -53,6 +53,52 @@
 - **Docker ARM64** — `docker run ghcr.io/qingchencloud/openclaw:latest`
 - **Armbian / Debian / Ubuntu Server** — アーキテクチャ自動検出
 - Rust / Tauri / GUI は不要です。基本 Web 版は **Node.js 18+**、全エンジンの検証には Node.js 24.16.0+（24.x）を推奨します。OpenClaw はインストール済み版の `engines.node` 要件で検証されます。
+
+## 🖼️ v1.0.0 インターフェース一覧
+
+<p align="center">
+  <a href="docs/v1-apps-paper.png"><img src="docs/v1-apps-paper.png" width="880" alt="AI ワークベンチ · 温潤紙墨（デフォルトライト）"></a>
+</p>
+<p align="center"><strong>AI ワークベンチ · 温潤紙墨（デフォルトライト）</strong> — <sub>28 種の主要 AI ツールと 5 大マネージドエンジンを統合管理。ローカルルーター稼働状況と二軸フィルタを一画面に集約。</sub></p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-apps-dark.png"><img src="docs/v1-apps-dark.png" alt="AI ワークベンチ · 極簡精密（ダーク + 設定ドロワー）"></a><br>
+      <strong>AI ワークベンチ · 極簡精密（ダーク + 設定ドロワー）</strong><br>
+      <sub>ダークテーマで右側の詳細設定ドロワーを開き、ルーティング方式・プロバイダー・モデルを即座に切替。</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-router.png"><img src="docs/v1-router.png" alt="ローカルスマートルーター & プロバイダープール"></a><br>
+      <strong>ローカルスマートルーター & プロバイダープール</strong><br>
+      <sub>4 プロトコル SSE 変換状態、ClawPanel 公式チャネル、各プロバイダーのレイテンシと残高を一目で確認。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-assets-prompts.png"><img src="docs/v1-assets-prompts.png" alt="共有アセット · グローバル Prompts ワークベンチ"></a><br>
+      <strong>共有アセット · グローバル Prompts ワークベンチ</strong><br>
+      <sub>公式アイコン付きツールバーで対象ツールを切替え、実ファイル状態の確認とワンクリック適用に対応。</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-activity.png"><img src="docs/v1-activity.png" alt="トラフィック & コスト分析（Usage Observatory）"></a><br>
+      <strong>トラフィック & コスト分析（Usage Observatory）</strong><br>
+      <sub>5 つの主要 KPI、キャッシュヒット率、14 日間トレンドグラフ、ツール・モデル・プロバイダー別内訳を可視化。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-sessions.png"><img src="docs/v1-sessions.png" alt="全画面セッションエクスプローラー"></a><br>
+      <strong>全画面セッションエクスプローラー</strong><br>
+      <sub>複数 AI ツールの履歴を横断検索し、Markdown レンダリング閲覧から端末でのワンクリック再開まで完結。</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-themes.png"><img src="docs/v1-themes.png" alt="8 種の公式テーマ & 4 レイアウト"></a><br>
+      <strong>8 種の公式テーマ & 4 レイアウト</strong><br>
+      <sub>2 カラム設定画面に 8 種のミニチュアテーマカードを一覧表示し、`.clawtheme.json` の入出力に対応。</sub>
+    </td>
+  </tr>
+</table>
 
 ## コミュニティ
 

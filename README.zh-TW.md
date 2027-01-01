@@ -27,7 +27,7 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 功能示範">
+  <img src="docs/v1-apps-paper.png" width="880" alt="ClawPanel v1.0">
 </p>
 
 **ClawPanel v1.0** 是面向 AI Coding CLI、IDE 與 Agent 的 **Switch-First 統一控制中心、本機智慧路由與全生命週期維運台**。在單一介面納管 **28 款主流 AI 工具**與 **5 大深度受管引擎**（[OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation)、[Hermes Agent](https://github.com/nousresearch/hermes-agent)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)、[OpenCode](https://github.com/anomalyco/opencode)、實驗版 [Pi](https://github.com/earendil-works/pi)），桌面端與純 Web 服務端共享 **84/84 命令契約**與 SQLite WAL 狀態庫，並內建**智慧 AI 助手**。
@@ -53,6 +53,52 @@
 - **Docker ARM64** — `docker run ghcr.io/qingchencloud/openclaw:latest`
 - **Armbian / Debian / Ubuntu Server** — 自動偵測架構
 - 無需 Rust / Tauri / GUI；基礎 Web 後端需要 **Node.js 18+**，完整引擎驗證建議使用 Node.js 24.16.0+（24.x），OpenClaw 會按已安裝版本的 `engines.node` 自動檢測
+
+## 🖼️ v1.0.0 介面一覽
+
+<p align="center">
+  <a href="docs/v1-apps-paper.png"><img src="docs/v1-apps-paper.png" width="880" alt="AI 工具台 · 溫潤紙墨（預設淺色）"></a>
+</p>
+<p align="center"><strong>AI 工具台 · 溫潤紙墨（預設淺色）</strong> — <sub>統一納管 28 款主流 AI 工具與 5 大受管引擎，頂部融合本機路由狀態與雙軸篩選排序。</sub></p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-apps-dark.png"><img src="docs/v1-apps-dark.png" alt="AI 工具台 · 極簡精密（深色 + 設定抽屜）"></a><br>
+      <strong>AI 工具台 · 極簡精密（深色 + 設定抽屜）</strong><br>
+      <sub>極簡精密深色主題下開啟右側設定抽屜，直覺切換智慧代理、線路池與分級模型。</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-router.png"><img src="docs/v1-router.png" alt="本機智慧路由與模型線路池"></a><br>
+      <strong>本機智慧路由與模型線路池</strong><br>
+      <sub>四協定 SSE 互轉代理狀態、ClawPanel 官方通道與第三方 / 本機模型測速及餘額一覽。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-assets-prompts.png"><img src="docs/v1-assets-prompts.png" alt="共享資產中心 · 全域 Prompts 工作台"></a><br>
+      <strong>共享資產中心 · 全域 Prompts 工作台</strong><br>
+      <sub>頂部官方圖示工具列一鍵切工具，直讀規則檔案路徑並支援跨工具一鍵啟用同步。</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-activity.png"><img src="docs/v1-activity.png" alt="流量與消費看板（Usage Observatory）"></a><br>
+      <strong>流量與消費看板（Usage Observatory）</strong><br>
+      <sub>5 格核心 KPI、快取命中率、14 天互動趨勢圖，以及依工具 / 模型 / 線路三欄拆解。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-sessions.png"><img src="docs/v1-sessions.png" alt="全螢幕跨工具工作階段瀏覽器"></a><br>
+      <strong>全螢幕跨工具工作階段瀏覽器</strong><br>
+      <sub>官方圖示應用膠囊篩選、全高度 Markdown 渲染對話流與一鍵終端恢復命令。</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-themes.png"><img src="docs/v1-themes.png" alt="8 套官方主題範本與 4 種版面"></a><br>
+      <strong>8 套官方主題範本與 4 種版面</strong><br>
+      <sub>雙欄設定工作台展示 8 套微縮主題預覽卡，支援 `.clawtheme.json` 跨端匯入匯出。</sub>
+    </td>
+  </tr>
+</table>
 
 ## 社群
 

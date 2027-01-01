@@ -30,7 +30,7 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 功能演示">
+  <img src="docs/v1-apps-paper.png" width="880" alt="ClawPanel v1.0">
 </p>
 
 <p align="center">
@@ -463,9 +463,6 @@ docker rmi $(docker images --filter "reference=*clawpanel*" -q) 2>/dev/null
 
 ## 功能特性
 
-<p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="ClawPanel 模型配置演示">
-</p>
 
 - **🤖 AI 助手（全新·重磅）** — 内置独立 AI 助手，4 种操作模式 + 8 大工具 + 交互式问答，详见下方 [AI 助手亮点](#-ai-助手亮点)
 - **🧩 多引擎架构** — 支持 OpenClaw、Hermes Agent、DeepSeek Harness、OpenCode，以及实验版 Pi；自由切换，各自独立管理
@@ -489,86 +486,51 @@ docker rmi $(docker images --filter "reference=*clawpanel*" -q) 2>/dev/null
 - **扩展工具** — cftunnel 内网穿透管理、ClawApp 状态监控
 - **关于** — 版本信息、社群入口、相关项目链接、一键升级
 
-## 功能截图
+## 🖼️ v1.0.0 界面一览
 
 <p align="center">
-  <img src="docs/quick-stats.gif" width="800" alt="模型配置与渠道管理（隔离演示）">
+  <a href="docs/v1-apps-paper.png"><img src="docs/v1-apps-paper.png" width="880" alt="AI 工具台 · 温润纸墨（默认浅色）"></a>
 </p>
+<p align="center"><strong>AI 工具台 · 温润纸墨（默认浅色）</strong> — <sub>统一纳管 28 款主流 AI 工具与 5 大受管引擎，顶部融合本地路由状态与双轴筛选排序。</sub></p>
 
-<p align="center">
-  <img src="docs/01.png" width="800" alt="AI 助手">
-</p>
-<p align="center"><em>🤖 AI 助手 — 8 大技能卡片，一键触发配置检查、Gateway 诊断、环境检测、一键排障等常用操作</em></p>
-
-<p align="center">
-  <img src="docs/00.png" width="800" alt="仪表盘">
-</p>
-<p align="center"><em>仪表盘 — Gateway / 隧道 / 服务实时状态，版本信息、Agent 数量、模型池一屏掌握</em></p>
-
-<p align="center">
-  <img src="docs/02.png" width="800" alt="助手设置 — 模型、工具、人设与知识库">
-</p>
-<p align="center"><em>⚙️ 助手设置 — 模型、工具、人设与知识库</em></p>
-
-<p align="center">
-  <img src="docs/05.png" width="800" alt="AI 助手人设 — Agent 灵魂">
-</p>
-<p align="center"><em>� 借尸还魂 — 从 OpenClaw Agent 加载灵魂（SOUL / IDENTITY / USER / AGENTS / TOOLS），继承人格与记忆</em></p>
-
-<p align="center">
-  <img src="docs/07.png" width="800" alt="实时聊天">
-</p>
-<p align="center"><em>实时聊天 — WebSocket 流式对话，多 Provider 模型自动聚合，支持多模态</em></p>
-
-<p align="center">
-  <img src="docs/09.png" width="800" alt="模型配置">
-</p>
-<p align="center"><em>模型配置 — 多服务商统一管理，公益接口一键添加全部模型，主模型+备选自动切换</em></p>
-
-<p align="center">
-  <img src="docs/13.png" width="800" alt="记忆文件">
-</p>
-<p align="center"><em>记忆文件 — 工作记忆、记忆归档、核心文件在线编辑，多 Agent 记忆隔离</em></p>
-
-<details>
-<summary><strong>查看更多截图</strong></summary>
-
-<p align="center">
-  <img src="docs/10.png" width="800" alt="Agent 管理">
-</p>
-<p align="center"><em>Agent 管理 — 多 Agent 创建、身份配置与独立工作区管理</em></p>
-
-<p align="center">
-  <img src="docs/11.png" width="800" alt="Gateway 安全认证">
-</p>
-<p align="center"><em>Gateway — Token / 密码双认证，Agent 工具权限三档管控，会话可见性控制</em></p>
-
-<p align="center">
-  <img src="docs/03.png" width="800" alt="服务管理">
-</p>
-<p align="center"><em>服务管理 — 启停控制、版本检测、一键升级、npm 源切换、配置备份</em></p>
-
-<p align="center">
-  <img src="docs/12.png" width="800" alt="安全设置">
-</p>
-<p align="center"><em>安全设置 — 访问密码保护与无视风险模式</em></p>
-
-<p align="center">
-  <img src="docs/14.png" width="800" alt="扩展工具">
-</p>
-<p align="center"><em>扩展工具 — cftunnel 内网穿透、ClawApp 移动客户端一键安装</em></p>
-
-<p align="center">
-  <img src="docs/15.png" width="800" alt="系统诊断">
-</p>
-<p align="center"><em>系统诊断 — 全面健康检测、WebSocket 测试、一键修复配对</em></p>
-
-<p align="center">
-  <img src="docs/16.png" width="800" alt="关于">
-</p>
-<p align="center"><em>关于 — 版本信息、社群入口（QQ / 微信 / 抖音）、相关项目链接</em></p>
-
-</details>
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-apps-dark.png"><img src="docs/v1-apps-dark.png" alt="AI 工具台 · 极简精密（深色 + 配置抽屉）"></a><br>
+      <strong>AI 工具台 · 极简精密（深色 + 配置抽屉）</strong><br>
+      <sub>极简精密深色主题下打开右侧配置抽屉，直观切换智能代理、线路池与分级模型。</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-router.png"><img src="docs/v1-router.png" alt="本地智能路由与模型线路池"></a><br>
+      <strong>本地智能路由与模型线路池</strong><br>
+      <sub>四协议 SSE 互转代理状态、ClawPanel 官方通道与第三方 / 本地模型测速及余额一览。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-assets-prompts.png"><img src="docs/v1-assets-prompts.png" alt="共享资产中心 · 全局 Prompts 工作台"></a><br>
+      <strong>共享资产中心 · 全局 Prompts 工作台</strong><br>
+      <sub>顶部官方图标工具栏一键切工具，直读规则文件路径并支持跨工具一键启用同步。</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-activity.png"><img src="docs/v1-activity.png" alt="流量与消费看板（Usage Observatory）"></a><br>
+      <strong>流量与消费看板（Usage Observatory）</strong><br>
+      <sub>5 格核心 KPI、缓存命中率、14 天交互趋势图，以及按工具 / 模型 / 线路三列深度拆解。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-sessions.png"><img src="docs/v1-sessions.png" alt="全屏跨工具会话浏览器"></a><br>
+      <strong>全屏跨工具会话浏览器</strong><br>
+      <sub>官方图标应用胶囊筛选、全高度 Markdown 渲染对话流与一键终端恢复命令。</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-themes.png"><img src="docs/v1-themes.png" alt="8 套官方主题模板与 4 种布局"></a><br>
+      <strong>8 套官方主题模板与 4 种布局</strong><br>
+      <sub>双栏设置工作台展示 8 套微缩主题预览卡，支持 `.clawtheme.json` 跨端导入导出。</sub>
+    </td>
+  </tr>
+</table>
 
 ## 🤖 AI 助手亮点
 

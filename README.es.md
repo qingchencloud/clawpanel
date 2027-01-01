@@ -27,7 +27,7 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="Demostración de ClawPanel">
+  <img src="docs/v1-apps-paper.png" width="880" alt="ClawPanel v1.0">
 </p>
 
 **ClawPanel v1.0** es un **centro de control unificado Switch-First, enrutador inteligente local y consola de operaciones de ciclo de vida completo** para CLIs, IDEs y Agentes de programación con IA. Administra **28 herramientas de IA populares** y **5 motores gestionados en profundidad** ([OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode) y [Pi](https://github.com/earendil-works/pi) experimental) con **paridad de 84/84 comandos sin deriva** entre Escritorio (Rust + Tauri v2) y Web Headless (Node.js).
@@ -53,6 +53,52 @@
 - **Docker ARM64** — `docker run ghcr.io/qingchencloud/openclaw:latest`
 - **Armbian / Debian / Ubuntu Server** — Detección automática de arquitectura
 - Sin necesidad de Rust / Tauri / GUI. El Web básico requiere **Node.js 18+**; para validar todos los motores se recomienda Node.js 24.16.0+ (24.x). OpenClaw se valida según su requisito `engines.node`.
+
+## 🖼️ Galería de interfaz v1.0.0
+
+<p align="center">
+  <a href="docs/v1-apps-paper.png"><img src="docs/v1-apps-paper.png" width="880" alt="Mesa de trabajo AI · Papel y Tinta (Tema claro predeterminado)"></a>
+</p>
+<p align="center"><strong>Mesa de trabajo AI · Papel y Tinta (Tema claro predeterminado)</strong> — <sub>Control unificado de 28 herramientas AI y 5 motores gestionados con estado del enrutador local y filtros de doble eje.</sub></p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-apps-dark.png"><img src="docs/v1-apps-dark.png" alt="Mesa de trabajo AI · Precisión Minimalista (Oscuro + Panel lateral)"></a><br>
+      <strong>Mesa de trabajo AI · Precisión Minimalista (Oscuro + Panel lateral)</strong><br>
+      <sub>Panel de configuración lateral en modo oscuro para elegir modo de ruta, proveedor y selector de modelos.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-router.png"><img src="docs/v1-router.png" alt="Enrutador inteligente local y pool de proveedores"></a><br>
+      <strong>Enrutador inteligente local y pool de proveedores</strong><br>
+      <sub>Estado del proxy SSE de 4 protocolos, Canal Oficial ClawPanel y proveedores locales o externos con latencia y saldo.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-assets-prompts.png"><img src="docs/v1-assets-prompts.png" alt="Activos compartidos · Prompts globales"></a><br>
+      <strong>Activos compartidos · Prompts globales</strong><br>
+      <sub>Barra superior con iconos oficiales, estado en vivo del archivo de reglas y activación de presets en un clic.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-activity.png"><img src="docs/v1-activity.png" alt="Observatorio de uso y costos"></a><br>
+      <strong>Observatorio de uso y costos</strong><br>
+      <sub>5 tarjetas KPI, tasa de acierto de caché, gráfico SVG de 14 días y desglose en 3 columnas por App / Modelo / Proveedor.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-sessions.png"><img src="docs/v1-sessions.png" alt="Explorador de sesiones a pantalla completa"></a><br>
+      <strong>Explorador de sesiones a pantalla completa</strong><br>
+      <sub>Filtros por herramienta con iconos oficiales, conversación en Markdown y reanudación en terminal en un clic.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-themes.png"><img src="docs/v1-themes.png" alt="8 temas oficiales y 4 diseños de navegación"></a><br>
+      <strong>8 temas oficiales y 4 diseños de navegación</strong><br>
+      <sub>Panel de ajustes en 2 columnas con 8 vistas previas de temas e importación/exportación `.clawtheme.json`.</sub>
+    </td>
+  </tr>
+</table>
 
 ## Comunidad
 

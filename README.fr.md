@@ -27,7 +27,7 @@
 ---
 
 <p align="center">
-  <img src="docs/feature-showcase.gif" width="800" alt="Démonstration ClawPanel">
+  <img src="docs/v1-apps-paper.png" width="880" alt="ClawPanel v1.0">
 </p>
 
 **ClawPanel v1.0** est un **centre de contrôle unifié Switch-First, routeur intelligent local et console d'exploitation de cycle de vie complet** pour CLI, IDE et Agents de développement IA. Pilotez **28 outils IA majeurs** et **5 moteurs gérés en profondeur** ([OpenClaw](https://github.com/1186258278/OpenClawChineseTranslation), [Hermes Agent](https://github.com/nousresearch/hermes-agent), [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), [OpenCode](https://github.com/anomalyco/opencode) et [Pi](https://github.com/earendil-works/pi) expérimental) avec une **parité 84/84 commandes sans dérive** entre Bureau (Rust + Tauri v2) et Web Headless (Node.js).
@@ -53,6 +53,52 @@
 - **Docker ARM64** — `docker run ghcr.io/qingchencloud/openclaw:latest`
 - **Armbian / Debian / Ubuntu Server** — Détection automatique d'architecture
 - Sans Rust / Tauri / GUI. Le Web de base nécessite **Node.js 18+** ; pour valider tous les moteurs, Node.js 24.16.0+ (24.x) est recommandé. OpenClaw est vérifié selon son exigence `engines.node`.
+
+## 🖼️ Aperçu de l’interface v1.0.0
+
+<p align="center">
+  <a href="docs/v1-apps-paper.png"><img src="docs/v1-apps-paper.png" width="880" alt="Établi AI · Papier & Encre (Thème clair par défaut)"></a>
+</p>
+<p align="center"><strong>Établi AI · Papier & Encre (Thème clair par défaut)</strong> — <sub>Pilotage unifié de 28 outils AI et 5 moteurs gérés avec télémétrie du routeur local et filtres double axe.</sub></p>
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-apps-dark.png"><img src="docs/v1-apps-dark.png" alt="Établi AI · Précision Minimale (Sombre + Tiroir)"></a><br>
+      <strong>Établi AI · Précision Minimale (Sombre + Tiroir)</strong><br>
+      <sub>Tiroir latéral de configuration en thème sombre pour choisir le mode de routage, le fournisseur et le modèle.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-router.png"><img src="docs/v1-router.png" alt="Routeur intelligent local & pool de fournisseurs"></a><br>
+      <strong>Routeur intelligent local & pool de fournisseurs</strong><br>
+      <sub>Statut du proxy SSE 4 protocoles, Canal Officiel ClawPanel et fournisseurs tiers/locaux avec latence et solde.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-assets-prompts.png"><img src="docs/v1-assets-prompts.png" alt="Ressources partagées · Prompts globaux"></a><br>
+      <strong>Ressources partagées · Prompts globaux</strong><br>
+      <sub>Barre de sélection avec icônes officielles, statut du fichier de règles local et activation des presets en un clic.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-activity.png"><img src="docs/v1-activity.png" alt="Observatoire d’usage et des coûts"></a><br>
+      <strong>Observatoire d’usage et des coûts</strong><br>
+      <sub>5 cartes KPI, taux de cache, graphique SVG sur 14 jours et répartition sur 3 colonnes par Outil / Modèle / Canal.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <a href="docs/v1-sessions.png"><img src="docs/v1-sessions.png" alt="Explorateur de sessions plein écran"></a><br>
+      <strong>Explorateur de sessions plein écran</strong><br>
+      <sub>Filtrage par outil avec icônes officielles, rendu Markdown des échanges et reprise en terminal en un clic.</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="docs/v1-themes.png"><img src="docs/v1-themes.png" alt="8 thèmes officiels & 4 mises en page"></a><br>
+      <strong>8 thèmes officiels & 4 mises en page</strong><br>
+      <sub>Paramètres en 2 colonnes avec 8 aperçus de thèmes miniatures et import/export `.clawtheme.json`.</sub>
+    </td>
+  </tr>
+</table>
 
 ## Communauté
 
