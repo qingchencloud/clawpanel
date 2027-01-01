@@ -137,6 +137,7 @@ fn default_home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_default()
 }
 
+#[cfg(not(target_os = "macos"))]
 fn has_command(bin: &str) -> bool {
     let finder = if cfg!(windows) { "where" } else { "which" };
     let mut cmd = Command::new(finder);

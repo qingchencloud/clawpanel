@@ -174,3 +174,20 @@ test('Windows真实三活跃：原25ms kill0加短句柄native身份，owned3必
   assert.equal(r.rawUnqualifiedPeak, 3); assert.equal(r.ownedPeak, 3); assert.equal(r.exclusions.length, 0)
   assert.throws(() => assert.ok(r.ownedPeak <= 2), { code: 'ERR_ASSERTION' })
 })
+
+test('跨进程 Date.now() 1ms 包络：s.at === sweep.startedAtMs + 1 允许，+2ms 仍严格报 RAW_START_IDENTITY_CONFLICT', async () => {
+  const { qualifyFixtureIdentityHistory } = await load()
+  const ok = replacement(material())
+  ok.events[2].at = ok.rawSweeps[0].startedAtMs + 1
+  ok.rawSweeps[0].starts[2].at = ok.events[2].at
+  ok.nativeRows = ok.nativeRows.filter(r => r.pid !== 3)
+  ok.nativeRows.push(native(3, ok.events[2].at + 5, ok.events[2].at - 10))
+  ok.nativeRows.push({ ...native(3, ok.rawSweeps[0].startedAtMs + 20, ok.events[2].at + 10), belongsToFixture: false })
+  const res = qualifyFixtureIdentityHistory(ok)
+  assert.equal(res.rawUnqualifiedPeak, 3)
+  assert.equal(res.ownedPeak, 3)
+  const future = copy(ok)
+  future.events[2].at = future.rawSweeps[0].startedAtMs + 2
+  future.rawSweeps[0].starts[2].at = future.events[2].at
+  assert.throws(() => qualifyFixtureIdentityHistory(future), /RAW_START_IDENTITY_CONFLICT/)
+})

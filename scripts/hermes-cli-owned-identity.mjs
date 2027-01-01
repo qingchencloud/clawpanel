@@ -115,7 +115,9 @@ export function qualifyFixtureIdentityHistory(material, { nativeIdentityAvailabl
     const seen = new Map()
     for (const s of sweep.starts) {
       const known = byPid.get(s.pid)?.start
-      if (!known || startKey(s) !== startKey(known) || known.birthId !== s.birthId || seen.has(s.pid) || s.at > sweep.startedAtMs) fail('RAW_START_IDENTITY_CONFLICT')
+      // 跨进程 Date.now() 截断/校准存在 1ms 包络（子进程刚写盘且同毫秒被主进程读出时可出现 s.at === sweep.startedAtMs + 1）；
+      // 此处仅做非未来 start 一致性校验，不用于任何排除证明，超过 1ms 仍严格失败。
+      if (!known || startKey(s) !== startKey(known) || known.birthId !== s.birthId || seen.has(s.pid) || s.at > sweep.startedAtMs + 1) fail('RAW_START_IDENTITY_CONFLICT')
       seen.set(s.pid, s)
     }
     if ([...historical].some(pid => !seen.has(pid))) fail('RAW_HISTORY_MISSING')

@@ -262,198 +262,116 @@ fn has_win_local_app(subpaths: &[&str]) -> bool {
     env_path("LOCALAPPDATA").is_some_and(|base| subpaths.iter().any(|rel| base.join(rel).exists()))
 }
 
+#[cfg(target_os = "macos")]
+fn has_platform_desktop_app(mac_apps: &[&str], _win_subpaths: &[&str]) -> bool {
+    has_mac_app(mac_apps)
+}
+
+#[cfg(target_os = "windows")]
+fn has_platform_desktop_app(_mac_apps: &[&str], win_subpaths: &[&str]) -> bool {
+    has_win_local_app(win_subpaths)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn has_platform_desktop_app(_mac_apps: &[&str], _win_subpaths: &[&str]) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn has_xintian_platform_app(home_dir: &Path) -> bool {
+    has_mac_app(&["心甜Claw.app", "XinTianClaw.app"])
+        || home_dir.join("Applications").join("心甜Claw.app").exists()
+        || home_dir
+            .join("Applications")
+            .join("XinTianClaw.app")
+            .exists()
+}
+
+#[cfg(target_os = "windows")]
+fn has_xintian_platform_app(_home_dir: &Path) -> bool {
+    has_win_local_app(&[
+        r"心甜Claw\xintian-claw.exe",
+        r"心甜Claw\xtcli.exe",
+        r"Programs\心甜Claw\xintian-claw.exe",
+        r"Programs\XinTianClaw\xintian-claw.exe",
+    ])
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn has_xintian_platform_app(_home_dir: &Path) -> bool {
+    false
+}
+
 pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
     match canonical_app_id(app_id) {
         "claude-desktop" => {
-            if claude_desktop_base_dir(home_dir).exists() {
-                return true;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&["Claude.app"])
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[
-                    "AnthropicClaude",
-                    r"Programs\claude-desktop",
-                    r"Programs\Claude",
-                ])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
+            claude_desktop_base_dir(home_dir).exists()
+                || has_platform_desktop_app(
+                    &["Claude.app"],
+                    &[
+                        "AnthropicClaude",
+                        r"Programs\claude-desktop",
+                        r"Programs\Claude",
+                    ],
+                )
         }
         "chatgpt" => {
             // 仅检查 ChatGPT / Codex 桌面端本体目录，禁止仅因 ~/.codex/config.toml 存在就误判已安装
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&["ChatGPT.app"])
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[r"Programs\ChatGPT", r"Programs\Codex++", r"OpenAI\ChatGPT"])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
+            has_platform_desktop_app(
+                &["ChatGPT.app"],
+                &[r"Programs\ChatGPT", r"Programs\Codex++", r"OpenAI\ChatGPT"],
+            )
         }
         "antigravity" => {
-            if home_dir.join(".gemini").join("antigravity").exists()
+            home_dir.join(".gemini").join("antigravity").exists()
                 || home_dir
                     .join(".gemini")
                     .join("config")
                     .join("mcp_config.json")
                     .is_file()
-            {
-                return true;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&["Antigravity.app"])
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[r"Programs\Antigravity"])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
+                || has_platform_desktop_app(&["Antigravity.app"], &[r"Programs\Antigravity"])
         }
         "devin-desktop" => {
-            if home_dir.join(".devin").exists()
+            home_dir.join(".devin").exists()
                 || home_dir.join(".codeium").join("windsurf").exists()
-            {
-                return true;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&["Devin.app", "Devin Desktop.app", "Windsurf.app"])
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[
-                    r"Programs\Devin",
-                    r"Programs\Devin Desktop",
-                    r"Programs\Windsurf",
-                ])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
+                || has_platform_desktop_app(
+                    &["Devin.app", "Devin Desktop.app", "Windsurf.app"],
+                    &[
+                        r"Programs\Devin",
+                        r"Programs\Devin Desktop",
+                        r"Programs\Windsurf",
+                    ],
+                )
         }
-        "kimi-code" => {
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&["Kimi Code.app"])
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[r"Programs\Kimi Code"])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
-        }
-        "opencode" => {
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&["OpenCode.app"])
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[r"Programs\@opencode-aidesktop", r"Programs\OpenCode"])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
-        }
+        "kimi-code" => has_platform_desktop_app(&["Kimi Code.app"], &[r"Programs\Kimi Code"]),
+        "opencode" => has_platform_desktop_app(
+            &["OpenCode.app"],
+            &[r"Programs\@opencode-aidesktop", r"Programs\OpenCode"],
+        ),
         "grok-build" => {
-            if home_dir.join(".grok").exists() || home_dir.join(".cursor").exists() {
-                return true;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&[
-                    "Grok Desktop.app",
-                    "Grok Build.app",
-                    "Grok.app",
-                    "Cursor.app",
-                ])
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[
-                    r"Programs\Grok Desktop",
-                    r"Programs\Grok Build",
-                    r"Programs\cursor",
-                ])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
+            home_dir.join(".grok").exists()
+                || home_dir.join(".cursor").exists()
+                || has_platform_desktop_app(
+                    &[
+                        "Grok Desktop.app",
+                        "Grok Build.app",
+                        "Grok.app",
+                        "Cursor.app",
+                    ],
+                    &[
+                        r"Programs\Grok Desktop",
+                        r"Programs\Grok Build",
+                        r"Programs\cursor",
+                    ],
+                )
         }
-        "kiro" => {
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&["Kiro.app"])
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[r"Programs\Kiro"])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
-        }
-        "codebuddy" => {
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&["CodeBuddy.app", "WorkBuddy.app"])
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[r"Programs\CodeBuddy", r"Programs\WorkBuddy"])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
-        }
+        "kiro" => has_platform_desktop_app(&["Kiro.app"], &[r"Programs\Kiro"]),
+        "codebuddy" => has_platform_desktop_app(
+            &["CodeBuddy.app", "WorkBuddy.app"],
+            &[r"Programs\CodeBuddy", r"Programs\WorkBuddy"],
+        ),
         "xintian-claw" => {
-            if home_dir.join(".xintian-claw").exists() {
-                return true;
-            }
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&["心甜Claw.app", "XinTianClaw.app"])
-                    || home_dir.join("Applications").join("心甜Claw.app").exists()
-                    || home_dir
-                        .join("Applications")
-                        .join("XinTianClaw.app")
-                        .exists()
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[
-                    r"心甜Claw\xintian-claw.exe",
-                    r"心甜Claw\xtcli.exe",
-                    r"Programs\心甜Claw\xintian-claw.exe",
-                    r"Programs\XinTianClaw\xintian-claw.exe",
-                ])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
+            home_dir.join(".xintian-claw").exists() || has_xintian_platform_app(home_dir)
         }
         _ => false,
     }
