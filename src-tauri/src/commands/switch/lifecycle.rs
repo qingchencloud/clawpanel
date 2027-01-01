@@ -1122,7 +1122,7 @@ mod tests {
             ("opencode", "opencode-ai"),
             ("pi", "@earendil-works/pi-coding-agent"),
         ];
-        assert_eq!(app_catalog().len(), 29);
+        assert_eq!(app_catalog().len(), 28);
         for meta in app_catalog() {
             assert!(
                 !meta.download_url.is_empty(),
@@ -1149,7 +1149,13 @@ mod tests {
             app("deepseek-harness").install_method(),
             InstallMethod::Wizard
         );
-        assert_eq!(app("cursor").install_method(), InstallMethod::Download);
+        assert_eq!(app("grok-build").install_method(), InstallMethod::Download);
+        assert_eq!(app("cursor").id, "grok-build");
+        assert_eq!(
+            app("devin-desktop").install_method(),
+            InstallMethod::Download
+        );
+        assert_eq!(app("windsurf").id, "devin-desktop");
     }
 
     #[test]
@@ -1241,13 +1247,13 @@ mod tests {
 
     #[test]
     fn unsupported_apps_get_clear_chinese_guidance() {
-        let err = build_lifecycle_plan(app("cursor"), Uninstall, "", "").unwrap_err();
+        let err = build_lifecycle_plan(app("grok-build"), Uninstall, "", "").unwrap_err();
         assert!(
             err.contains("无法一键卸载") && err.contains("设置 → 应用"),
             "{err}"
         );
         let err = build_lifecycle_plan(app("cursor"), Reinstall, "", "").unwrap_err();
-        assert!(err.contains("https://cursor.com/downloads"), "{err}");
+        assert!(err.contains("https://x.ai"), "{err}");
         let err = build_lifecycle_plan(app("hermes"), Install, "", "").unwrap_err();
         assert!(err.contains("专属安装向导"), "{err}");
         let err = execute_lifecycle(
@@ -1428,14 +1434,16 @@ mod tests {
         ] {
             assert_eq!(get_app("claude-code")[key], true, "{key}");
             assert_eq!(get_app("aider")[key], true, "{key}");
-            assert_eq!(get_app("cursor")[key], false, "{key}");
+            assert_eq!(get_app("grok-build")[key], false, "{key}");
+            assert_eq!(get_app("devin-desktop")[key], false, "{key}");
             assert_eq!(get_app("hermes")[key], false, "{key}");
         }
         assert_eq!(get_app("aider")["installMethod"], "pip");
         assert_eq!(get_app("hermes")["installMethod"], "wizard");
+        assert_eq!(get_app("grok-build")["downloadUrl"], "https://x.ai");
         assert_eq!(
-            get_app("cursor")["downloadUrl"],
-            "https://cursor.com/downloads"
+            get_app("devin-desktop")["downloadUrl"],
+            "https://cognition.ai"
         );
         assert!(apps.iter().all(|a| a["downloadUrl"] != ""));
 

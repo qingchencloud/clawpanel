@@ -45,8 +45,8 @@ const fakeDeps = (runStep, runner = '') => ({
   probeVersion: () => ({ binaryPath: '/fake/bin', version: '9.9.9' }),
 })
 
-test('应用目录：29 个应用均有安装方式与官方链接，仅真实 npm/pip 包可一键管理', () => {
-  assert.equal(APP_CATALOG.length, 29)
+test('应用目录：28 个应用均有安装方式与官方链接，仅真实 npm/pip 包可一键管理', () => {
+  assert.equal(APP_CATALOG.length, 28)
   for (const meta of APP_CATALOG) {
     const flags = appLifecycleFlags(meta)
     assert.ok(flags.downloadUrl, `${meta.id} 缺少 downloadUrl`)
@@ -136,8 +136,9 @@ test('pip 步骤清单：优先 uv（固定 Python 3.12），回退 python -m pi
 })
 
 test('不支持一键管理的应用返回清晰中文指引', async () => {
-  assert.throws(() => buildLifecyclePlan(findCatalogApp('cursor'), 'uninstall'), /无法一键卸载.*设置 → 应用/)
-  assert.throws(() => buildLifecyclePlan(findCatalogApp('cursor'), 'reinstall'), /https:\/\/cursor\.com\/downloads/)
+  assert.throws(() => buildLifecyclePlan(findCatalogApp('grok-build'), 'uninstall'), /无法一键卸载.*设置 → 应用/)
+  assert.throws(() => buildLifecyclePlan(findCatalogApp('cursor'), 'reinstall'), /https:\/\/x\.ai/)
+  assert.throws(() => buildLifecyclePlan(findCatalogApp('devin-desktop'), 'reinstall'), /https:\/\/cognition\.ai/)
   assert.throws(() => buildLifecyclePlan(findCatalogApp('hermes'), 'install'), /专属安装向导/)
   const neverRun = () => { throw new Error('不应执行任何命令') }
   await assert.rejects(runAppLifecycle('nope', 'install', fakeDeps(neverRun)), /未知工具: nope/)
@@ -271,12 +272,14 @@ test('switch_apps_status 每项携带生命周期能力位；PyPI 版本检查',
     for (const key of ['canAutoInstall', 'canAutoUpgrade', 'canAutoReinstall', 'canAutoUninstall']) {
       assert.equal(byId('claude-code')[key], true, key)
       assert.equal(byId('aider')[key], true, key)
-      assert.equal(byId('cursor')[key], false, key)
+      assert.equal(byId('grok-build')[key], false, key)
+      assert.equal(byId('devin-desktop')[key], false, key)
       assert.equal(byId('hermes')[key], false, key)
     }
     assert.equal(byId('aider').installMethod, 'pip')
     assert.equal(byId('hermes').installMethod, 'wizard')
-    assert.equal(byId('cursor').downloadUrl, 'https://cursor.com/downloads')
+    assert.equal(byId('grok-build').downloadUrl, 'https://x.ai')
+    assert.equal(byId('devin-desktop').downloadUrl, 'https://cognition.ai')
     assert.ok(apps.every(a => a.downloadUrl))
 
     const upd = await checkAppUpdate(store, { appId: 'aider' }, {

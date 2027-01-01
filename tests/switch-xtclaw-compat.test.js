@@ -54,7 +54,7 @@ function startMockServer(handler) {
 }
 
 test('心甜Claw (xintian-claw) 目录元数据、置顶索引 0、跨平台路径解析与运行态检测', async () => {
-  assert.equal(APP_CATALOG.length, 29)
+  assert.equal(APP_CATALOG.length, 28)
   assert.equal(APP_CATALOG[0].id, 'xintian-claw', '心甜Claw 必须位于工具目录首位 (index 0)')
   const xt = findCatalogApp('xintian-claw')
   assert.ok(xt)
@@ -97,7 +97,7 @@ test('心甜Claw (xintian-claw) 目录元数据、置顶索引 0、跨平台路�
     fs.writeFileSync(path.join(xtDir, 'runtime', 'debug-server.json'), JSON.stringify({ port: 50974, pid: 1234, client_version: '1.2.103' }), 'utf8')
 
     const apps = detectAllApps(store, { homeDir, openclawDir, detectBinaries: false })
-    assert.equal(apps.length, 29)
+    assert.equal(apps.length, 28)
     assert.equal(apps[0].id, 'xintian-claw', 'detectAllApps 首项应为心甜Claw')
     const xtApp = apps.find(a => a.id === 'xintian-claw')
     assert.equal(xtApp.installed, true)

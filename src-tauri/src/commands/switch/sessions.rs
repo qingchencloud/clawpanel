@@ -82,6 +82,8 @@ enum RootKind {
     QwenJsonl,
     QwenGemini,
     Kimi,
+    OpenClawAgents,
+    OpenClaw,
 }
 
 fn session_roots(home_dir: &Path) -> Vec<(&'static str, &'static str, RootKind, PathBuf)> {
@@ -191,6 +193,18 @@ fn session_roots(home_dir: &Path) -> Vec<(&'static str, &'static str, RootKind, 
             RootKind::Kimi,
             home_dir.join(".kimi-code").join("sessions"),
         ),
+        (
+            "openclaw",
+            "OpenClaw",
+            RootKind::OpenClawAgents,
+            home_dir.join(".openclaw").join("agents"),
+        ),
+        (
+            "openclaw",
+            "OpenClaw",
+            RootKind::OpenClaw,
+            home_dir.join(".openclaw").join("sessions"),
+        ),
     ]
 }
 
@@ -249,6 +263,7 @@ fn resume_cmd_for(app_id: &str, session_id: &str, file_path: &Path) -> String {
         "oh-my-pi" => format!("omp --session \"{}\"", file_path.to_string_lossy()),
         "qwen-code" => format!("qwen --resume {session_id}"),
         "kimi-code" => format!("kimi --session {session_id}"),
+        "openclaw" => "openclaw".into(),
         _ => format!("{app_id} --resume {session_id}"),
     }
 }
@@ -487,18 +502,21 @@ fn summarize_jsonl_session(
     let file = File::open(file_path).ok()?;
     let reader = BufReader::new(file);
     let stem = file_path.file_stem()?.to_string_lossy().to_string();
-    let dir_fallback = if app_id == "kimi-code" {
+    let raw_parent = file_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let dir_fallback = if app_id == "openclaw" && raw_parent == "sessions" {
         file_path
             .parent()
+            .and_then(|p| p.parent())
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default()
+            .filter(|s| !s.is_empty() && s != ".openclaw")
+            .unwrap_or_else(|| "openclaw".to_string())
     } else {
-        file_path
-            .parent()
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default()
+        raw_parent
     };
 
     let mut session_id = if app_id == "kimi-code" {
@@ -849,6 +867,14 @@ pub fn list_sessions_in(
             {
                 continue;
             }
+            if kind == RootKind::OpenClawAgents
+                && !p
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .is_some_and(|n| n == "sessions")
+            {
+                continue;
+            }
             if kind == RootKind::Kimi {
                 let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if fname != "wire.jsonl" && fname != "context.jsonl" {
@@ -949,17 +975,38 @@ fn validate_session_file_in(home_dir: &Path, file_path: &str) -> Result<PathBuf,
     let canon = target
         .canonicalize()
         .map_err(|_| "会话文件不存在或无法访问".to_string())?;
-    let ok_ext = canon
+    let ext = canon
         .extension()
         .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl") || e.eq_ignore_ascii_case("json"));
-    if !ok_ext {
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "jsonl" && ext != "json" {
         return Err("安全限制：仅允许访问 .jsonl / .json 会话文件".into());
     }
     let in_known_root = session_roots(home_dir)
         .into_iter()
-        .filter_map(|(_, _, _, r)| r.canonicalize().ok())
-        .any(|r| canon.starts_with(&r));
+        .filter_map(|(_, _, kind, r)| r.canonicalize().ok().map(|cr| (kind, cr)))
+        .any(|(kind, r)| {
+            if !canon.starts_with(&r) {
+                return false;
+            }
+            let expected_ext = match kind {
+                RootKind::Gemini | RootKind::QwenGemini | RootKind::OpenCodeJson => "json",
+                _ => "jsonl",
+            };
+            if ext != expected_ext {
+                return false;
+            }
+            if kind == RootKind::OpenClawAgents
+                && !canon
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .is_some_and(|n| n == "sessions")
+            {
+                return false;
+            }
+            true
+        });
     if !in_known_root {
         return Err("安全限制：目标路径不在受支持的 CLI 会话目录内".into());
     }
@@ -1193,6 +1240,59 @@ mod tests {
         assert!(!title.contains('#'));
         assert!(!title.contains("AGENTS.md"));
         assert!(title.chars().count() <= 80);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn scans_openclaw_agent_and_root_sessions_with_safe_delete_allowlist() {
+        let home = std::env::temp_dir().join(format!(
+            "clawpanel-openclaw-sess-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let agent_sess_dir = home
+            .join(".openclaw")
+            .join("agents")
+            .join("main")
+            .join("sessions");
+        let root_sess_dir = home.join(".openclaw").join("sessions");
+        let non_sess_auth = home
+            .join(".openclaw")
+            .join("agents")
+            .join("main")
+            .join("auth.json");
+        std::fs::create_dir_all(&agent_sess_dir).unwrap();
+        std::fs::create_dir_all(&root_sess_dir).unwrap();
+
+        let s1 = agent_sess_dir.join("oc-1.jsonl");
+        std::fs::write(
+            &s1,
+            "{\"type\":\"session\",\"id\":\"oc-1\",\"cwd\":\"/workspace/clawpanel\"}\n{\"role\":\"user\",\"content\":\"检查 OpenClaw 会话\"}\n{\"role\":\"assistant\",\"content\":\"扫描成功\"}\n",
+        )
+        .unwrap();
+        let s2 = root_sess_dir.join("oc-2.jsonl");
+        std::fs::write(&s2, "{\"role\":\"user\",\"content\":\"根目录会话\"}\n").unwrap();
+        std::fs::write(&non_sess_auth, "{\"secret\":true}\n").unwrap();
+
+        let res = list_sessions_in(&home, Some("openclaw"), None, 20);
+        let arr = res["sessions"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert!(arr.iter().all(|s| s["appId"] == "openclaw"
+            && s["appName"] == "OpenClaw"
+            && s["resumeCmd"] == "openclaw"));
+
+        let detail = read_session_detail_in(&home, &s1.to_string_lossy()).unwrap();
+        assert_eq!(detail["messages"].as_array().unwrap().len(), 2);
+
+        // 非会话 JSON 必须被安全白名单拒绝删除
+        assert!(delete_session_in(&home, &non_sess_auth.to_string_lossy()).is_err());
+        assert!(non_sess_auth.exists());
+
+        // 白名单内 OpenClaw 会话允许安全删除
+        assert!(delete_session_in(&home, &s1.to_string_lossy()).is_ok());
+        assert!(!s1.exists());
+        assert!(delete_session_in(&home, &s2.to_string_lossy()).is_ok());
+        assert!(!s2.exists());
 
         let _ = std::fs::remove_dir_all(&home);
     }

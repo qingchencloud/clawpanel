@@ -163,9 +163,27 @@ pub fn app_catalog() -> &'static [CatalogApp] {
         .as_slice()
 }
 
+/// 将历史品牌 ID 静默映射到 2027 规范 ID（保证旧 switch.db 记录零丢失）
+pub fn canonical_app_id(raw_id: &str) -> &str {
+    match raw_id.trim() {
+        "cursor" => "grok-build",
+        "windsurf" => "devin-desktop",
+        other => other,
+    }
+}
+
+/// 返回某个规范 ID 对应的历史别名列表
+pub fn legacy_app_aliases(app_id: &str) -> &'static [&'static str] {
+    match canonical_app_id(app_id) {
+        "grok-build" => &["cursor"],
+        "devin-desktop" => &["windsurf"],
+        _ => &[],
+    }
+}
+
 pub fn find_catalog_app(app_id: &str) -> Option<&'static CatalogApp> {
-    let trimmed = app_id.trim();
-    app_catalog().iter().find(|a| a.id == trimmed)
+    let canonical = canonical_app_id(app_id);
+    app_catalog().iter().find(|a| a.id == canonical)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -245,7 +263,7 @@ fn has_win_local_app(subpaths: &[&str]) -> bool {
 }
 
 pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
-    match app_id {
+    match canonical_app_id(app_id) {
         "claude-desktop" => {
             if claude_desktop_base_dir(home_dir).exists() {
                 return true;
@@ -305,31 +323,23 @@ pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
                 false
             }
         }
-        "cursor" => {
-            if home_dir.join(".cursor").exists() {
+        "devin-desktop" => {
+            if home_dir.join(".devin").exists()
+                || home_dir.join(".codeium").join("windsurf").exists()
+            {
                 return true;
             }
             #[cfg(target_os = "macos")]
             {
-                has_mac_app(&["Cursor.app"])
+                has_mac_app(&["Devin.app", "Devin Desktop.app", "Windsurf.app"])
             }
             #[cfg(target_os = "windows")]
             {
-                has_win_local_app(&[r"Programs\cursor"])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
-        }
-        "windsurf" => {
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&["Windsurf.app"])
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[r"Programs\Windsurf"])
+                has_win_local_app(&[
+                    r"Programs\Devin",
+                    r"Programs\Devin Desktop",
+                    r"Programs\Windsurf",
+                ])
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
@@ -365,13 +375,25 @@ pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
             }
         }
         "grok-build" => {
+            if home_dir.join(".grok").exists() || home_dir.join(".cursor").exists() {
+                return true;
+            }
             #[cfg(target_os = "macos")]
             {
-                has_mac_app(&["Grok Desktop.app", "Grok.app"])
+                has_mac_app(&[
+                    "Grok Desktop.app",
+                    "Grok Build.app",
+                    "Grok.app",
+                    "Cursor.app",
+                ])
             }
             #[cfg(target_os = "windows")]
             {
-                has_win_local_app(&[r"Programs\Grok Desktop"])
+                has_win_local_app(&[
+                    r"Programs\Grok Desktop",
+                    r"Programs\Grok Build",
+                    r"Programs\cursor",
+                ])
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
@@ -443,11 +465,12 @@ pub fn resolve_app_paths(
     openclaw_dir: &Path,
     pref: Option<&AppPreferenceRecord>,
 ) -> Result<ResolvedAppPaths, String> {
+    let canonical_id = canonical_app_id(app_id);
     let custom = custom_dir_of(pref, home_dir);
     let has_custom = custom.is_some();
     let edition = pref.map(|p| p.edition.trim()).unwrap_or("");
 
-    let resolved = match app_id {
+    let resolved = match canonical_id {
         "claude-code" => {
             let env_claude_dir = std::env::var("CLAUDE_CONFIG_DIR")
                 .ok()
@@ -510,18 +533,6 @@ pub fn resolve_app_paths(
                 prompt_file: Some(dir.join("GEMINI.md")),
                 skills_dir: Some(shared_skills),
                 extra_skills_dirs: vec![extra_skills],
-                config_dir: dir,
-                ..Default::default()
-            }
-        }
-        "cursor" => {
-            let dir = custom.unwrap_or_else(|| home_dir.join(".cursor"));
-            let mcp = dir.join("mcp.json");
-            ResolvedAppPaths {
-                primary_config: Some(mcp.clone()),
-                mcp_file: Some(mcp),
-                prompt_file: Some(dir.join("rules").join("clawpanel-global.mdc")),
-                skills_dir: Some(dir.join("skills")),
                 config_dir: dir,
                 ..Default::default()
             }
@@ -686,9 +697,29 @@ pub fn resolve_app_paths(
                 ..Default::default()
             }
         }
-        "windsurf" => {
-            let dir = custom.unwrap_or_else(|| home_dir.join(".codeium").join("windsurf"));
-            let mcp = dir.join("mcp_config.json");
+        "devin-desktop" => {
+            let devin_dir = home_dir.join(".devin");
+            let legacy_windsurf_dir = home_dir.join(".codeium").join("windsurf");
+            let has_devin_active =
+                devin_dir.join("mcp.json").exists() || devin_dir.join("skills").exists();
+            let has_legacy_windsurf = legacy_windsurf_dir.join("mcp_config.json").exists()
+                || legacy_windsurf_dir.exists();
+            let use_legacy_windsurf = !has_custom && !has_devin_active && has_legacy_windsurf;
+            let dir = custom.unwrap_or(if use_legacy_windsurf {
+                legacy_windsurf_dir
+            } else {
+                devin_dir
+            });
+            let is_windsurf_dir = use_legacy_windsurf
+                || dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("windsurf"));
+            let mcp = if is_windsurf_dir {
+                dir.join("mcp_config.json")
+            } else {
+                dir.join("mcp.json")
+            };
             ResolvedAppPaths {
                 primary_config: Some(mcp.clone()),
                 mcp_file: Some(mcp),
@@ -798,12 +829,34 @@ pub fn resolve_app_paths(
             }
         }
         "grok-build" => {
-            let dir = custom.unwrap_or_else(|| home_dir.join(".grok"));
+            let grok_dir = home_dir.join(".grok");
+            let cursor_dir = home_dir.join(".cursor");
+            let has_grok_active = grok_dir.join("mcp.json").exists()
+                || grok_dir.join("GROK.md").exists()
+                || grok_dir.join("skills").exists();
+            let has_legacy_cursor = cursor_dir.join("mcp.json").exists() || cursor_dir.exists();
+            let use_legacy_cursor = !has_custom && !has_grok_active && has_legacy_cursor;
+            let dir = custom.unwrap_or(if use_legacy_cursor {
+                cursor_dir
+            } else {
+                grok_dir
+            });
+            let is_cursor_dir = use_legacy_cursor
+                || dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(".cursor"));
             let mcp = dir.join("mcp.json");
+            let prompt = if is_cursor_dir {
+                dir.join("rules").join("clawpanel-global.mdc")
+            } else {
+                dir.join("GROK.md")
+            };
             ResolvedAppPaths {
                 primary_config: Some(mcp.clone()),
                 mcp_file: Some(mcp),
-                prompt_file: Some(dir.join("GROK.md")),
+                prompt_file: Some(prompt),
+                skills_dir: Some(dir.join("skills")),
                 config_dir: dir,
                 ..Default::default()
             }
@@ -925,4 +978,68 @@ pub fn resolve_app_paths(
         other => return Err(format!("未知工具: {other}")),
     };
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modernizes_2027_catalog_aliases_and_legacy_path_fallbacks() {
+        assert_eq!(app_catalog().len(), 28);
+        assert!(app_catalog()
+            .iter()
+            .all(|a| a.id != "cursor" && a.id != "windsurf"));
+
+        let grok = find_catalog_app("grok-build").unwrap();
+        assert_eq!(grok.kind, "ide");
+        assert_eq!(grok.tier, 1);
+        assert!(grok.capabilities.skills);
+        assert_eq!(find_catalog_app("cursor").unwrap().id, "grok-build");
+
+        let devin = find_catalog_app("devin-desktop").unwrap();
+        assert_eq!(devin.kind, "ide");
+        assert_eq!(devin.tier, 2);
+        assert_eq!(devin.binary, "devin");
+        assert_eq!(find_catalog_app("windsurf").unwrap().id, "devin-desktop");
+
+        let home = std::env::temp_dir().join(format!(
+            "clawpanel-cat2027-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let openclaw = home.join(".openclaw");
+        std::fs::create_dir_all(&openclaw).unwrap();
+
+        // 干净目录默认使用 ~/.grok 与 ~/.devin
+        let g0 = resolve_app_paths("grok-build", &home, &openclaw, None).unwrap();
+        assert_eq!(g0.config_dir, home.join(".grok"));
+        assert_eq!(g0.prompt_file, Some(home.join(".grok").join("GROK.md")));
+        assert_eq!(g0.skills_dir, Some(home.join(".grok").join("skills")));
+
+        let d0 = resolve_app_paths("devin-desktop", &home, &openclaw, None).unwrap();
+        assert_eq!(d0.config_dir, home.join(".devin"));
+        assert_eq!(d0.mcp_file, Some(home.join(".devin").join("mcp.json")));
+
+        // 存在旧目录时自动平滑回退
+        let cursor_dir = home.join(".cursor");
+        std::fs::create_dir_all(&cursor_dir).unwrap();
+        std::fs::write(cursor_dir.join("mcp.json"), "{}\n").unwrap();
+        let g1 = resolve_app_paths("cursor", &home, &openclaw, None).unwrap();
+        assert_eq!(g1.config_dir, cursor_dir);
+        assert_eq!(
+            g1.prompt_file,
+            Some(cursor_dir.join("rules").join("clawpanel-global.mdc"))
+        );
+        assert!(detect_desktop_app_installed("grok-build", &home));
+
+        let ws_dir = home.join(".codeium").join("windsurf");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(ws_dir.join("mcp_config.json"), "{}\n").unwrap();
+        let d1 = resolve_app_paths("windsurf", &home, &openclaw, None).unwrap();
+        assert_eq!(d1.config_dir, ws_dir);
+        assert_eq!(d1.mcp_file, Some(ws_dir.join("mcp_config.json")));
+        assert!(detect_desktop_app_installed("devin-desktop", &home));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

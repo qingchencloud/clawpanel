@@ -1310,8 +1310,52 @@ export class SwitchStore {
   }
 
   queryTrafficAnalytics(days = 14) {
-    const span = Math.min(90, Math.max(1, Number(days) || 14))
+    const span = Math.min(3650, Math.max(1, Math.trunc(Number(days)) || 14))
     const cutoff = new Date(Date.now() - (span - 1) * 86400_000).toISOString().slice(0, 10)
+
+    const sRow = this.db.prepare(
+      `SELECT
+        COUNT(*) AS total,
+        COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0) AS ok_count,
+        COALESCE(SUM(CASE WHEN status_code >= 400 OR status_code = 0 THEN 1 ELSE 0 END), 0) AS err_count,
+        COALESCE(SUM(is_failover), 0) AS failovers,
+        COALESCE(AVG(CASE WHEN ttfb_ms > 0 THEN ttfb_ms END), 0) AS avg_ttfb,
+        COALESCE(AVG(CASE WHEN total_ms > 0 THEN total_ms END), 0) AS avg_total,
+        COALESCE(SUM(input_tokens), 0) AS input_tokens,
+        COALESCE(SUM(output_tokens), 0) AS output_tokens,
+        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+        COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+        COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+       FROM request_logs
+       WHERE substr(created_at, 1, 10) >= ?`
+    ).get(cutoff)
+    const totalReqs = Number(sRow?.total || 0)
+    const okCount = Number(sRow?.ok_count || 0)
+    const errCount = Number(sRow?.err_count || 0)
+    const sumInput = Number(sRow?.input_tokens || 0)
+    const sumOutput = Number(sRow?.output_tokens || 0)
+    const sumCacheRead = Number(sRow?.cache_read_tokens || 0)
+    const sumCacheWrite = Number(sRow?.cache_write_tokens || 0)
+    const cacheDenom = sumInput + sumCacheRead
+    const cacheHitRate = cacheDenom > 0
+      ? Math.round((sumCacheRead / cacheDenom) * 1000) / 10
+      : 0
+    const summary = {
+      requests: totalReqs,
+      successCount: okCount,
+      errorCount: errCount,
+      successRate: totalReqs > 0 ? Math.round((okCount / totalReqs) * 1000) / 10 : 100.0,
+      failoverCount: Number(sRow?.failovers || 0),
+      avgTtfbMs: Math.round(Number(sRow?.avg_ttfb || 0)),
+      avgTotalMs: Math.round(Number(sRow?.avg_total || 0)),
+      inputTokens: sumInput,
+      outputTokens: sumOutput,
+      cacheReadTokens: sumCacheRead,
+      cacheWriteTokens: sumCacheWrite,
+      cacheHitRate,
+      estimatedCostUsd: Math.round(Number(sRow?.cost_usd || 0) * 10000) / 10000,
+    }
+
     const daily = this.db.prepare(
       `SELECT substr(created_at, 1, 10) AS day,
               COUNT(*) AS reqs,
@@ -1324,16 +1368,20 @@ export class SwitchStore {
        FROM request_logs
        WHERE substr(created_at, 1, 10) >= ?
        GROUP BY day ORDER BY day ASC`
-    ).all(cutoff).map(r => ({
-      day: r.day,
-      requests: Number(r.reqs || 0),
-      errors: Number(r.errs || 0),
-      inputTokens: Number(r.input_tokens || 0),
-      outputTokens: Number(r.output_tokens || 0),
-      cacheReadTokens: Number(r.cache_read_tokens || 0),
-      cacheWriteTokens: Number(r.cache_write_tokens || 0),
-      costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
-    }))
+    ).all(cutoff).map(r => {
+      const errCnt = Number(r.errs || 0)
+      return {
+        day: r.day,
+        requests: Number(r.reqs || 0),
+        errors: errCnt,
+        errorCount: errCnt,
+        inputTokens: Number(r.input_tokens || 0),
+        outputTokens: Number(r.output_tokens || 0),
+        cacheReadTokens: Number(r.cache_read_tokens || 0),
+        cacheWriteTokens: Number(r.cache_write_tokens || 0),
+        costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
+      }
+    })
 
     const byApp = this.db.prepare(
       `SELECT app_id, COUNT(*) AS reqs, COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens, COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
@@ -1347,22 +1395,62 @@ export class SwitchStore {
     }))
 
     const byProvider = this.db.prepare(
-      `SELECT provider_id, MAX(provider_name) AS provider_name, COUNT(*) AS reqs, COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+      `SELECT provider_id,
+              MAX(provider_name) AS provider_name,
+              COUNT(*) AS reqs,
+              COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0) AS ok_count,
+              COALESCE(AVG(CASE WHEN ttfb_ms > 0 THEN ttfb_ms END), 0) AS avg_ttfb,
+              COALESCE(SUM(input_tokens), 0) AS input_tokens,
+              COALESCE(SUM(output_tokens), 0) AS output_tokens,
+              COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
        FROM request_logs WHERE substr(created_at, 1, 10) >= ?
        GROUP BY provider_id ORDER BY cost_usd DESC, reqs DESC LIMIT 12`
     ).all(cutoff).map(r => ({
       providerId: r.provider_id,
       providerName: r.provider_name || r.provider_id,
       requests: Number(r.reqs || 0),
+      successCount: Number(r.ok_count || 0),
+      avgTtfbMs: Math.round(Number(r.avg_ttfb || 0)),
+      inputTokens: Number(r.input_tokens || 0),
+      outputTokens: Number(r.output_tokens || 0),
+      costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
+    }))
+
+    const byModel = this.db.prepare(
+      `SELECT COALESCE(NULLIF(TRIM(model_id), ''), 'unknown') AS model_key,
+              COUNT(*) AS reqs,
+              COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0) AS ok_count,
+              COALESCE(SUM(input_tokens), 0) AS input_tokens,
+              COALESCE(SUM(output_tokens), 0) AS output_tokens,
+              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+              COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+              COALESCE(AVG(CASE WHEN ttfb_ms > 0 THEN ttfb_ms END), 0) AS avg_ttfb,
+              COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+       FROM request_logs
+       WHERE substr(created_at, 1, 10) >= ?
+       GROUP BY model_key
+       ORDER BY cost_usd DESC, reqs DESC
+       LIMIT 20`
+    ).all(cutoff).map(r => ({
+      modelId: r.model_key,
+      requests: Number(r.reqs || 0),
+      successCount: Number(r.ok_count || 0),
+      inputTokens: Number(r.input_tokens || 0),
+      outputTokens: Number(r.output_tokens || 0),
+      cacheReadTokens: Number(r.cache_read_tokens || 0),
+      cacheWriteTokens: Number(r.cache_write_tokens || 0),
+      avgTtfbMs: Math.round(Number(r.avg_ttfb || 0)),
       costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
     }))
 
     const prefs = this.getMetaJson('pricing_prefs') || { currency: 'USD', cnyRate: 7.25 }
     return {
       days: span,
+      summary,
       daily,
       byApp,
       byProvider,
+      byModel,
       currency: prefs.currency || 'USD',
       cnyRate: Number(prefs.cnyRate) || 7.25,
     }

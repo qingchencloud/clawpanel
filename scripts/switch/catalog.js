@@ -14,8 +14,30 @@ const CATALOG_DATA = JSON.parse(
 
 export const APP_CATALOG = Object.freeze(CATALOG_DATA.apps || [])
 
+const LEGACY_APP_ID_ALIASES = Object.freeze({
+  cursor: 'grok-build',
+  windsurf: 'devin-desktop',
+})
+
+const CANONICAL_TO_LEGACY_ALIASES = Object.freeze({
+  'grok-build': Object.freeze(['cursor']),
+  'devin-desktop': Object.freeze(['windsurf']),
+})
+
+/** 将历史品牌 ID 静默映射到 2027 规范 ID（保证旧 switch.db 记录零丢失） */
+export function canonicalAppId(rawId) {
+  const trimmed = String(rawId || '').trim()
+  return LEGACY_APP_ID_ALIASES[trimmed] || trimmed
+}
+
+/** 返回某个规范 ID 对应的历史别名列表 */
+export function legacyAppAliases(appId) {
+  const id = canonicalAppId(appId)
+  return CANONICAL_TO_LEGACY_ALIASES[id] || []
+}
+
 export function findCatalogApp(appId) {
-  const id = String(appId || '').trim()
+  const id = canonicalAppId(appId)
   return APP_CATALOG.find(a => a.id === id) || null
 }
 
@@ -91,6 +113,7 @@ function hasWinSubpath(baseDir, subpaths) {
 }
 
 export function detectDesktopAppInstalled(appId, homeDir = os.homedir(), opts = {}) {
+  const canonicalId = canonicalAppId(appId)
   const platform = opts.platform || process.platform
   const isMac = platform === 'darwin'
   const isWin = platform === 'win32'
@@ -99,7 +122,7 @@ export function detectDesktopAppInstalled(appId, homeDir = os.homedir(), opts = 
   const programFiles = opts.programFiles !== undefined ? opts.programFiles : (envPath('ProgramFiles') || '')
   const programFilesX86 = opts.programFilesX86 !== undefined ? opts.programFilesX86 : (envPath('ProgramFiles(x86)') || '')
 
-  switch (appId) {
+  switch (canonicalId) {
     case 'claude-desktop':
       if (fs.existsSync(claudeDesktopBaseDir(homeDir))) return true
       if (isMac) return hasMacApp(applicationsDir, 'Claude.app')
@@ -122,14 +145,15 @@ export function detectDesktopAppInstalled(appId, homeDir = os.homedir(), opts = 
       if (isMac) return hasMacApp(applicationsDir, 'Antigravity.app')
       if (isWin) return hasWinSubpath(localAppData, ['Programs/Antigravity'])
       return false
-    case 'cursor':
-      if (fs.existsSync(path.join(homeDir, '.cursor'))) return true
-      if (isMac) return hasMacApp(applicationsDir, 'Cursor.app')
-      if (isWin) return hasWinSubpath(localAppData, ['Programs/cursor'])
-      return false
-    case 'windsurf':
-      if (isMac) return hasMacApp(applicationsDir, 'Windsurf.app')
-      if (isWin) return hasWinSubpath(localAppData, ['Programs/Windsurf'])
+    case 'devin-desktop':
+      if (
+        fs.existsSync(path.join(homeDir, '.devin'))
+        || fs.existsSync(path.join(homeDir, '.codeium', 'windsurf'))
+      ) {
+        return true
+      }
+      if (isMac) return hasMacApp(applicationsDir, 'Devin.app', 'Devin Desktop.app', 'Windsurf.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/Devin', 'Programs/Devin Desktop', 'Programs/Windsurf'])
       return false
     case 'kimi-code':
       if (isMac) return hasMacApp(applicationsDir, 'Kimi Code.app')
@@ -140,8 +164,14 @@ export function detectDesktopAppInstalled(appId, homeDir = os.homedir(), opts = 
       if (isWin) return hasWinSubpath(localAppData, ['Programs/@opencode-aidesktop', 'Programs/OpenCode'])
       return false
     case 'grok-build':
-      if (isMac) return hasMacApp(applicationsDir, 'Grok Desktop.app', 'Grok.app')
-      if (isWin) return hasWinSubpath(localAppData, ['Programs/Grok Desktop'])
+      if (
+        fs.existsSync(path.join(homeDir, '.grok'))
+        || fs.existsSync(path.join(homeDir, '.cursor'))
+      ) {
+        return true
+      }
+      if (isMac) return hasMacApp(applicationsDir, 'Grok Desktop.app', 'Grok Build.app', 'Grok.app', 'Cursor.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/Grok Desktop', 'Programs/Grok Build', 'Programs/cursor'])
       return false
     case 'kiro':
       if (isMac) return hasMacApp(applicationsDir, 'Kiro.app')
@@ -175,10 +205,11 @@ export function resolveAppPaths(
   appId,
   { homeDir = os.homedir(), openclawDir = path.join(os.homedir(), '.openclaw'), pref = null } = {}
 ) {
+  const canonicalId = canonicalAppId(appId)
   const custom = customDirOf(pref, homeDir)
   const edition = String(pref?.edition || '').trim()
 
-  switch (appId) {
+  switch (canonicalId) {
     case 'claude-code': {
       const envClaudeDir = envPath('CLAUDE_CONFIG_DIR')
       const dirOverride = custom || (envClaudeDir ? expandTildePath(envClaudeDir, homeDir) : null)
@@ -234,18 +265,6 @@ export function resolveAppPaths(
         promptFile: path.join(dir, 'GEMINI.md'),
         skillsDir: path.join(homeDir, '.agents', 'skills'),
         extraSkillsDirs: [path.join(dir, 'config', 'skills')],
-      }
-    }
-    case 'cursor': {
-      const dir = custom || path.join(homeDir, '.cursor')
-      const mcpFile = path.join(dir, 'mcp.json')
-      return {
-        configDir: dir,
-        primaryConfig: mcpFile,
-        mcpFile,
-        promptFile: path.join(dir, 'rules', 'clawpanel-global.mdc'),
-        skillsDir: path.join(dir, 'skills'),
-        extraSkillsDirs: [],
       }
     }
     case 'claude-desktop': {
@@ -407,9 +426,19 @@ export function resolveAppPaths(
         extraSkillsDirs: [],
       }
     }
-    case 'windsurf': {
-      const dir = custom || path.join(homeDir, '.codeium', 'windsurf')
-      const mcpFile = path.join(dir, 'mcp_config.json')
+    case 'devin-desktop': {
+      const devinDir = path.join(homeDir, '.devin')
+      const legacyWindsurfDir = path.join(homeDir, '.codeium', 'windsurf')
+      const hasDevinActive = fs.existsSync(path.join(devinDir, 'mcp.json'))
+        || fs.existsSync(path.join(devinDir, 'skills'))
+      const hasLegacyWindsurf = fs.existsSync(path.join(legacyWindsurfDir, 'mcp_config.json'))
+        || fs.existsSync(legacyWindsurfDir)
+      const useLegacyWindsurf = !custom && !hasDevinActive && hasLegacyWindsurf
+      const dir = custom || (useLegacyWindsurf ? legacyWindsurfDir : devinDir)
+      const isWindsurfDir = useLegacyWindsurf || path.basename(dir).toLowerCase() === 'windsurf'
+      const mcpFile = isWindsurfDir
+        ? path.join(dir, 'mcp_config.json')
+        : path.join(dir, 'mcp.json')
       return { configDir: dir, primaryConfig: mcpFile, mcpFile, promptFile: null, skillsDir: path.join(dir, 'skills'), extraSkillsDirs: [] }
     }
     case 'cline': {
@@ -448,9 +477,28 @@ export function resolveAppPaths(
       return { configDir: dir, primaryConfig: cfg, mcpFile: null, promptFile: null, skillsDir: null, extraSkillsDirs: [] }
     }
     case 'grok-build': {
-      const dir = custom || path.join(homeDir, '.grok')
+      const grokDir = path.join(homeDir, '.grok')
+      const cursorDir = path.join(homeDir, '.cursor')
+      const hasGrokActive = fs.existsSync(path.join(grokDir, 'mcp.json'))
+        || fs.existsSync(path.join(grokDir, 'GROK.md'))
+        || fs.existsSync(path.join(grokDir, 'skills'))
+      const hasLegacyCursor = fs.existsSync(path.join(cursorDir, 'mcp.json'))
+        || fs.existsSync(cursorDir)
+      const useLegacyCursor = !custom && !hasGrokActive && hasLegacyCursor
+      const dir = custom || (useLegacyCursor ? cursorDir : grokDir)
+      const isCursorDir = useLegacyCursor || path.basename(dir).toLowerCase() === '.cursor'
       const mcpFile = path.join(dir, 'mcp.json')
-      return { configDir: dir, primaryConfig: mcpFile, mcpFile, promptFile: path.join(dir, 'GROK.md'), skillsDir: null, extraSkillsDirs: [] }
+      const promptFile = isCursorDir
+        ? path.join(dir, 'rules', 'clawpanel-global.mdc')
+        : path.join(dir, 'GROK.md')
+      return {
+        configDir: dir,
+        primaryConfig: mcpFile,
+        mcpFile,
+        promptFile,
+        skillsDir: path.join(dir, 'skills'),
+        extraSkillsDirs: [],
+      }
     }
     case 'oh-my-pi': {
       const dir = custom || path.join(homeDir, '.omp')

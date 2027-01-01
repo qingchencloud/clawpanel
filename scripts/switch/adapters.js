@@ -30,8 +30,10 @@ function getYamlLib() {
 import {
   APP_CATALOG,
   appLifecycleFlags,
+  canonicalAppId,
   detectDesktopAppInstalled,
   findCatalogApp,
+  legacyAppAliases,
   resolveAppPaths,
   resolveInstallMethod,
 } from './catalog.js'
@@ -54,6 +56,8 @@ const WIN_PROGRAM_SUBDIRS = {
   zcode: ['ZCode\\bin', 'ZCode\\resources\\app\\bin'],
   opencode: ['@opencode-aidesktop\\resources\\app\\bin', 'OpenCode\\bin'],
   openclaw: ['OpenClaw'],
+  devin: ['Devin\\bin', 'Devin Desktop\\bin'],
+  grok: ['Grok Desktop\\bin', 'Grok Build\\bin', 'Grok\\bin'],
   windsurf: ['Windsurf\\bin'],
   cursor: ['cursor\\resources\\app\\bin'],
   kiro: ['Kiro\\bin', 'Kiro\\resources\\app\\bin'],
@@ -970,18 +974,27 @@ export function detectAllApps(store, opts = {}) {
   const detectBins = opts.detectBinaries !== false
 
   return APP_CATALOG.map((meta, idx) => {
-    const pref = prefs.get(meta.id) || {
-      appId: meta.id,
-      visible: meta.defaultVisible !== false,
-      pinned: false,
-      customConfigDir: '',
-      edition: '',
-      sortOrder: (idx + 1) * 10,
-      installedAt: '',
-      updatedAt: '',
-    }
+    const legacyAliases = legacyAppAliases(meta.id)
+    const pref = prefs.get(meta.id)
+      || legacyAliases.map(a => prefs.get(a)).find(Boolean)
+      || {
+        appId: meta.id,
+        visible: meta.defaultVisible !== false,
+        pinned: false,
+        customConfigDir: '',
+        edition: '',
+        sortOrder: (idx + 1) * 10,
+        installedAt: '',
+        updatedAt: '',
+      }
     const paths = resolveAppPaths(meta.id, { homeDir, openclawDir, pref })
     let binPath = detectBins && meta.binary ? findBinaryInPath(meta.binary, { homeDir }) : null
+    if (detectBins && !binPath) {
+      const legacyBin = meta.id === 'grok-build'
+        ? 'cursor'
+        : (meta.id === 'devin-desktop' ? 'windsurf' : '')
+      if (legacyBin) binPath = findBinaryInPath(legacyBin, { homeDir })
+    }
     if (detectBins && !binPath && paths.cliPath && isRegularFile(paths.cliPath)) {
       binPath = paths.cliPath
     }
@@ -1061,14 +1074,14 @@ export function detectAllApps(store, opts = {}) {
         || fs.existsSync(path.join(homeDir, '.gemini', 'antigravity'))
       )
       if (configExists) installed = true
-    } else if (['cursor', 'claude-desktop', 'windsurf', 'cline', 'roo-code', 'kiro'].includes(meta.id)) {
+    } else if (['grok-build', 'claude-desktop', 'devin-desktop', 'cline', 'roo-code', 'kiro'].includes(meta.id)) {
       configExists = Boolean(
         (paths.mcpFile && isRegularFile(paths.mcpFile))
         || (paths.promptFile && isRegularFile(paths.promptFile))
-        || ((meta.id === 'cursor' || meta.id === 'claude-desktop') && fs.existsSync(paths.configDir))
+        || ((meta.id === 'grok-build' || meta.id === 'devin-desktop' || meta.id === 'claude-desktop') && fs.existsSync(paths.configDir))
       )
       if (configExists) installed = true
-    } else if (['copilot-cli', 'codebuddy', 'factory-droid', 'grok-build'].includes(meta.id)) {
+    } else if (['copilot-cli', 'codebuddy', 'factory-droid'].includes(meta.id)) {
       // 纯 CLI 工具严禁因 ~/.copilot、~/.factory 等目录存在而误判为已安装
       configExists = Boolean(
         (paths.mcpFile && isRegularFile(paths.mcpFile))
@@ -1193,22 +1206,24 @@ export function detectAllApps(store, opts = {}) {
     const version = meta.id === 'xintian-claw'
       ? resolvedVersion
       : (binPath ? readVersionFast(binPath) : '')
-    const binding = bindings.get(meta.id) || {
-      appId: meta.id,
-      routeMode: liveMode === 'router' ? 'router' : 'direct',
-      activeProviderId: '',
-      activeModelId: detectedModel,
-      tierModels: {},
-      failoverChain: [],
-      failoverEnabled: true,
-      officialFallback: false,
-      lastSyncedHash: '',
-      updatedAt: '',
-    }
+    const binding = bindings.get(meta.id)
+      || legacyAliases.map(a => bindings.get(a)).find(Boolean)
+      || {
+        appId: meta.id,
+        routeMode: liveMode === 'router' ? 'router' : 'direct',
+        activeProviderId: '',
+        activeModelId: detectedModel,
+        tierModels: {},
+        failoverChain: [],
+        failoverEnabled: true,
+        officialFallback: false,
+        lastSyncedHash: '',
+        updatedAt: '',
+      }
     const activeProvider = binding.activeProviderId ? providers.get(binding.activeProviderId) : null
 
     const managedMcpIds = mcpList
-      .filter(m => Array.isArray(m.enabledApps) && m.enabledApps.includes(meta.id))
+      .filter(m => Array.isArray(m.enabledApps) && m.enabledApps.some(a => canonicalAppId(a) === meta.id))
       .map(m => normalizeAssetId(m.id))
       .filter(Boolean)
     const mcpEnabledCount = managedMcpIds.length
@@ -1222,7 +1237,7 @@ export function detectAllApps(store, opts = {}) {
     const mcpTotalCount = mcpUnion.size
 
     const managedSkillSlugs = skillList
-      .filter(s => Array.isArray(s.enabledApps) && s.enabledApps.includes(meta.id))
+      .filter(s => Array.isArray(s.enabledApps) && s.enabledApps.some(a => canonicalAppId(a) === meta.id))
       .map(s => normalizeSkillSlug(s.slug))
       .filter(Boolean)
     const skillsEnabledCount = managedSkillSlugs.length
@@ -1231,7 +1246,7 @@ export function detectAllApps(store, opts = {}) {
     const skillsTotalCount = new Set([...managedSkillSlugs, ...nativeSkillSet]).size
 
     const activePrompt = meta.capabilities?.prompt
-      ? promptPresets.find(p => Array.isArray(p.activeApps) && p.activeApps.includes(meta.id))
+      ? promptPresets.find(p => Array.isArray(p.activeApps) && p.activeApps.some(a => canonicalAppId(a) === meta.id))
       : null
     const activePromptName = activePrompt?.name || ''
     const promptExists = Boolean(meta.capabilities?.prompt && (
@@ -1277,7 +1292,7 @@ export function detectAllApps(store, opts = {}) {
 
 /** 计划写入目标工具的精准文件变更（Dry-run，零磁盘副作用） */
 export function planAppApply(store, intent, opts = {}) {
-  const appId = String(intent?.appId || '').trim()
+  const appId = canonicalAppId(intent?.appId)
   const providerId = String(intent?.providerId || '').trim()
   const warnings = []
   let routeMode = intent?.routeMode === 'router'
@@ -1547,8 +1562,8 @@ export function planAppApply(store, intent, opts = {}) {
     const after = lines.length ? lines.join('\n') + '\n' : ''
     pushFile(paths.primaryConfig, before, after, '更新 Aider .aider.conf.yml 配置')
   } else if ([
-    'antigravity', 'cursor', 'claude-desktop', 'copilot-cli',
-    'windsurf', 'cline', 'roo-code', 'kiro', 'codebuddy', 'factory-droid', 'grok-build', 'xintian-claw',
+    'antigravity', 'grok-build', 'claude-desktop', 'copilot-cli',
+    'devin-desktop', 'cline', 'roo-code', 'kiro', 'codebuddy', 'factory-droid', 'xintian-claw',
   ].includes(appId)) {
     warnings.push('该应用的模型账号由客户端自身安全管理，ClawPanel 不篡改其登录态；请前往「共享资产」统一管理其 MCP、规则与 Skills')
   } else if (appId === 'openclaw') {

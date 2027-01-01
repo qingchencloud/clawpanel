@@ -2269,10 +2269,69 @@ pub fn delete_model_pricing_conn(conn: &Connection, pattern: &str) -> Result<boo
 }
 
 pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Value, String> {
-    let span = days.clamp(1, 90);
+    let span = days.clamp(1, 3650);
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(span - 1))
         .format("%Y-%m-%d")
         .to_string();
+
+    let summary = conn
+        .query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status_code >= 400 OR status_code = 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(is_failover), 0),
+                COALESCE(AVG(CASE WHEN ttfb_ms > 0 THEN ttfb_ms END), 0.0),
+                COALESCE(AVG(CASE WHEN total_ms > 0 THEN total_ms END), 0.0),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cache_read_tokens), 0),
+                COALESCE(SUM(cache_write_tokens), 0),
+                COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM request_logs
+             WHERE substr(created_at, 1, 10) >= ?1",
+            params![cutoff],
+            |r| {
+                let total: i64 = r.get(0)?;
+                let ok_count: i64 = r.get(1)?;
+                let err_count: i64 = r.get(2)?;
+                let failovers: i64 = r.get(3)?;
+                let avg_ttfb: f64 = r.get(4)?;
+                let avg_total: f64 = r.get(5)?;
+                let input_tokens: i64 = r.get(6)?;
+                let output_tokens: i64 = r.get(7)?;
+                let cache_read_tokens: i64 = r.get(8)?;
+                let cache_write_tokens: i64 = r.get(9)?;
+                let cost_usd: f64 = r.get(10)?;
+                let success_rate = if total > 0 {
+                    ((ok_count as f64 / total as f64) * 1000.0).round() / 10.0
+                } else {
+                    100.0
+                };
+                let cache_denom = input_tokens + cache_read_tokens;
+                let cache_hit_rate = if cache_denom > 0 {
+                    ((cache_read_tokens as f64 / cache_denom as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                Ok(json!({
+                    "requests": total,
+                    "successCount": ok_count,
+                    "errorCount": err_count,
+                    "successRate": success_rate,
+                    "failoverCount": failovers,
+                    "avgTtfbMs": avg_ttfb.round() as i64,
+                    "avgTotalMs": avg_total.round() as i64,
+                    "inputTokens": input_tokens,
+                    "outputTokens": output_tokens,
+                    "cacheReadTokens": cache_read_tokens,
+                    "cacheWriteTokens": cache_write_tokens,
+                    "cacheHitRate": cache_hit_rate,
+                    "estimatedCostUsd": (cost_usd * 10000.0).round() / 10000.0,
+                }))
+            },
+        )
+        .map_err(|e| format!("查询流量汇总失败: {e}"))?;
 
     let mut daily_stmt = conn
         .prepare(
@@ -2291,10 +2350,12 @@ pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Valu
         .map_err(|e| format!("查询每日统计失败: {e}"))?;
     let daily: Vec<Value> = daily_stmt
         .query_map(params![cutoff], |r| {
+            let err_cnt: i64 = r.get(2)?;
             Ok(json!({
                 "day": r.get::<_, String>(0)?,
                 "requests": r.get::<_, i64>(1)?,
-                "errors": r.get::<_, i64>(2)?,
+                "errors": err_cnt,
+                "errorCount": err_cnt,
                 "inputTokens": r.get::<_, i64>(3)?,
                 "outputTokens": r.get::<_, i64>(4)?,
                 "cacheReadTokens": r.get::<_, i64>(5)?,
@@ -2328,18 +2389,72 @@ pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Valu
 
     let mut prov_stmt = conn
         .prepare(
-            "SELECT provider_id, MAX(provider_name), COUNT(*), COALESCE(SUM(estimated_cost_usd), 0.0)
+            "SELECT provider_id,
+                    MAX(provider_name),
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0),
+                    COALESCE(AVG(CASE WHEN ttfb_ms > 0 THEN ttfb_ms END), 0.0),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(estimated_cost_usd), 0.0)
              FROM request_logs WHERE substr(created_at, 1, 10) >= ?1
              GROUP BY provider_id ORDER BY SUM(estimated_cost_usd) DESC, COUNT(*) DESC LIMIT 12",
         )
         .map_err(|e| format!("按线路统计失败: {e}"))?;
     let by_provider: Vec<Value> = prov_stmt
         .query_map(params![cutoff], |r| {
+            let prov_id: String = r.get(0)?;
+            let prov_name_raw: String = r.get(1)?;
+            let prov_name = if prov_name_raw.is_empty() {
+                prov_id.clone()
+            } else {
+                prov_name_raw
+            };
             Ok(json!({
-                "providerId": r.get::<_, String>(0)?,
-                "providerName": r.get::<_, String>(1)?,
+                "providerId": prov_id,
+                "providerName": prov_name,
                 "requests": r.get::<_, i64>(2)?,
-                "costUsd": (r.get::<_, f64>(3)? * 10000.0).round() / 10000.0,
+                "successCount": r.get::<_, i64>(3)?,
+                "avgTtfbMs": r.get::<_, f64>(4)?.round() as i64,
+                "inputTokens": r.get::<_, i64>(5)?,
+                "outputTokens": r.get::<_, i64>(6)?,
+                "costUsd": (r.get::<_, f64>(7)? * 10000.0).round() / 10000.0,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut model_stmt = conn
+        .prepare(
+            "SELECT COALESCE(NULLIF(TRIM(model_id), ''), 'unknown') AS model_key,
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cache_read_tokens), 0),
+                    COALESCE(SUM(cache_write_tokens), 0),
+                    COALESCE(AVG(CASE WHEN ttfb_ms > 0 THEN ttfb_ms END), 0.0),
+                    COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM request_logs
+             WHERE substr(created_at, 1, 10) >= ?1
+             GROUP BY model_key
+             ORDER BY SUM(estimated_cost_usd) DESC, COUNT(*) DESC
+             LIMIT 20",
+        )
+        .map_err(|e| format!("按模型统计失败: {e}"))?;
+    let by_model: Vec<Value> = model_stmt
+        .query_map(params![cutoff], |r| {
+            Ok(json!({
+                "modelId": r.get::<_, String>(0)?,
+                "requests": r.get::<_, i64>(1)?,
+                "successCount": r.get::<_, i64>(2)?,
+                "inputTokens": r.get::<_, i64>(3)?,
+                "outputTokens": r.get::<_, i64>(4)?,
+                "cacheReadTokens": r.get::<_, i64>(5)?,
+                "cacheWriteTokens": r.get::<_, i64>(6)?,
+                "avgTtfbMs": r.get::<_, f64>(7)?.round() as i64,
+                "costUsd": (r.get::<_, f64>(8)? * 10000.0).round() / 10000.0,
             }))
         })
         .map_err(|e| e.to_string())?
@@ -2351,9 +2466,11 @@ pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Valu
 
     Ok(json!({
         "days": span,
+        "summary": summary,
         "daily": daily,
         "byApp": by_app,
         "byProvider": by_provider,
+        "byModel": by_model,
         "currency": prefs.get("currency").and_then(Value::as_str).unwrap_or("USD"),
         "cnyRate": prefs.get("cnyRate").and_then(Value::as_f64).unwrap_or(7.25),
     }))
@@ -2878,6 +2995,96 @@ mod tests {
                 .installed_at,
             ""
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn traffic_analytics_returns_summary_by_model_and_3650_day_window() {
+        let dir = temp_openclaw_dir("analytics-2027");
+        let conn = open_db_at(&dir).unwrap();
+
+        let empty = query_traffic_analytics_conn(&conn, 3650).unwrap();
+        assert_eq!(empty["days"], 3650);
+        assert_eq!(empty["summary"]["requests"], 0);
+        assert_eq!(empty["summary"]["cacheHitRate"], 0.0);
+        assert_eq!(empty["summary"]["successRate"], 100.0);
+        assert_eq!(empty["byModel"].as_array().unwrap().len(), 0);
+
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        insert_traffic_log_conn(
+            &conn,
+            &TrafficLogEntry {
+                created_at: format!("{today}T10:00:00.000Z"),
+                app_id: "claude-code".into(),
+                provider_id: "p1".into(),
+                provider_name: "Anthropic".into(),
+                model_id: "claude-sonnet-4-6".into(),
+                status_code: 200,
+                ttfb_ms: 400,
+                total_ms: 1200,
+                input_tokens: 1000,
+                output_tokens: 500,
+                cache_read_tokens: 3000,
+                cache_write_tokens: 200,
+                estimated_cost_usd: 0.05,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        insert_traffic_log_conn(
+            &conn,
+            &TrafficLogEntry {
+                created_at: format!("{today}T10:05:00.000Z"),
+                app_id: "codex".into(),
+                provider_id: "p2".into(),
+                provider_name: "OpenAI".into(),
+                model_id: "gpt-5.4".into(),
+                status_code: 500,
+                ttfb_ms: 800,
+                total_ms: 2400,
+                estimated_cost_usd: 0.01,
+                is_failover: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        insert_traffic_log_conn(
+            &conn,
+            &TrafficLogEntry {
+                created_at: "2025-01-15T08:00:00.000Z".into(),
+                app_id: "openclaw".into(),
+                provider_id: "p1".into(),
+                provider_name: "Anthropic".into(),
+                model_id: "claude-opus-4-6".into(),
+                status_code: 200,
+                ttfb_ms: 600,
+                total_ms: 1800,
+                input_tokens: 2000,
+                output_tokens: 1000,
+                estimated_cost_usd: 0.12,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let day1 = query_traffic_analytics_conn(&conn, 1).unwrap();
+        assert_eq!(day1["summary"]["requests"], 2);
+        assert_eq!(day1["summary"]["successCount"], 1);
+        assert_eq!(day1["summary"]["errorCount"], 1);
+        assert_eq!(day1["summary"]["successRate"], 50.0);
+        assert_eq!(day1["summary"]["failoverCount"], 1);
+        assert_eq!(day1["summary"]["avgTtfbMs"], 600);
+        assert_eq!(day1["summary"]["avgTotalMs"], 1800);
+        assert_eq!(day1["summary"]["cacheHitRate"], 75.0);
+        assert_eq!(day1["daily"][0]["errorCount"], 1);
+        assert_eq!(day1["byModel"][0]["modelId"], "claude-sonnet-4-6");
+        assert_eq!(day1["byProvider"][0]["successCount"], 1);
+        assert_eq!(day1["byProvider"][0]["avgTtfbMs"], 400);
+
+        let all_time = query_traffic_analytics_conn(&conn, 3650).unwrap();
+        assert_eq!(all_time["summary"]["requests"], 3);
+        assert_eq!(all_time["byModel"][0]["modelId"], "claude-opus-4-6");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

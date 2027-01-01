@@ -87,11 +87,11 @@ test('跨工具 MCP 矩阵同步：Antigravity / Cursor / Codex+ChatGPT 共享�
       },
     }, null, 2) + '\n', 'utf8')
 
-    // 1. 一键从本机工具导入
+    // 1. 一键从本机工具导入（兼容旧 ~/.cursor/mcp.json 自动归入 grok-build）
     const imp = importMcpFromApps(store, { homeDir, openclawDir })
     assert.equal(imp.imported, 2)
     assert.ok(imp.scannedApps.includes('antigravity'))
-    assert.ok(imp.scannedApps.includes('cursor'))
+    assert.ok(imp.scannedApps.includes('grok-build'))
 
     // 2. 新建一个跨 Codex + ChatGPT + Antigravity + Gemini 的 MCP
     // 注意：codex 勾选 s-a，chatgpt 勾选 s-b，两者共享 ~/.codex/config.toml 时绝不能互相覆盖！
@@ -213,24 +213,24 @@ test('跨工具 Skills 中心仓：扫描发现 Antigravity 技能 -> 纳管 -> 
     assert.ok(found, '应发现 ~/.agents/skills/my-audit')
     assert.equal(found.name, 'Security Audit')
 
-    // 2. 纳管进中心仓，再分发给 Claude Code 与 Cursor
+    // 2. 纳管进中心仓，再分发给 Claude Code 与 Grok Build（旧 cursor 目录不存在时写入 ~/.grok/skills）
     scanImportSkill(store, { sourcePath: agSkill, sourceAppId: 'antigravity', openclawDir })
     const toggled = toggleSkillApps(store, {
       slug: 'my-audit',
-      enabledApps: ['antigravity', 'claude-code', 'cursor'],
+      enabledApps: ['antigravity', 'claude-code', 'grok-build'],
       homeDir,
       openclawDir,
     })
     assert.ok(toggled.skill.enabledApps.includes('claude-code'))
-    assert.ok(toggled.skill.enabledApps.includes('cursor'))
+    assert.ok(toggled.skill.enabledApps.includes('grok-build'))
     assert.ok(fs.existsSync(path.join(homeDir, '.claude', 'skills', 'my-audit', 'SKILL.md')))
-    assert.ok(fs.existsSync(path.join(homeDir, '.cursor', 'skills', 'my-audit', 'SKILL.md')))
+    assert.ok(fs.existsSync(path.join(homeDir, '.grok', 'skills', 'my-audit', 'SKILL.md')))
 
     // 3. 取消勾选 Claude Code 与 Antigravity：
     // Claude Code 是托管分发，应安全清理；Antigravity 原生目录未受管，必须保留不误删！
     const off = toggleSkillApps(store, {
       slug: 'my-audit',
-      enabledApps: ['cursor'],
+      enabledApps: ['grok-build'],
       homeDir,
       openclawDir,
     })

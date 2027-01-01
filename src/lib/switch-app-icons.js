@@ -3,8 +3,8 @@
  *
  * 设计约束：
  * - 100% 本地静态资源（src/assets/app-icons/*.svg|png），经 Vite 静态打包内联，零外链 CDN；
- * - 全彩品牌标（Claude / Gemini / DeepSeek / Qwen / MiniMax / Windsurf / Kiro / OpenClaw 等）保留官方原色；
- * - 单色深色品牌标（Codex / ChatGPT / Cursor / Copilot / Grok / OpenCode / Factory / Cline / Roo Code）通过 currentColor 自动适配亮/暗双主题。
+ * - 全彩品牌标（Claude / Gemini / DeepSeek / Qwen / MiniMax / Devin Desktop / Kiro / OpenClaw 等）保留官方原色；
+ * - 单色深色品牌标（Codex / ChatGPT / Grok Build / Copilot / OpenCode / Factory / Cline / Roo Code）通过 currentColor 自动适配亮/暗双主题。
  */
 
 import claudeCodeSvg from '../assets/app-icons/claude-code.svg?raw'
@@ -13,8 +13,7 @@ import codexSvg from '../assets/app-icons/codex.svg?raw'
 import chatgptSvg from '../assets/app-icons/chatgpt.svg?raw'
 import geminiCliSvg from '../assets/app-icons/gemini-cli.svg?raw'
 import antigravitySvg from '../assets/app-icons/antigravity.svg?raw'
-import cursorSvg from '../assets/app-icons/cursor.svg?raw'
-import windsurfSvg from '../assets/app-icons/windsurf.svg?raw'
+import devinDesktopSvg from '../assets/app-icons/devin-desktop.svg?raw'
 import kimiCodeSvg from '../assets/app-icons/kimi-code.svg?raw'
 import qwenCodeSvg from '../assets/app-icons/qwen-code.svg?raw'
 import minimaxCodeSvg from '../assets/app-icons/minimax-code.svg?raw'
@@ -98,23 +97,14 @@ const BRAND_META = {
     format: 'svg',
     svg: antigravitySvg,
   },
-  cursor: {
-    id: 'cursor',
-    name: 'Cursor',
-    color: '#64748b',
-    bg: 'rgba(113, 113, 122, 0.11)',
-    mono: true,
-    format: 'svg',
-    svg: cursorSvg,
-  },
-  windsurf: {
-    id: 'windsurf',
-    name: 'Windsurf',
-    color: '#09b6a2',
-    bg: 'rgba(9, 182, 162, 0.12)',
+  'devin-desktop': {
+    id: 'devin-desktop',
+    name: 'Devin Desktop',
+    color: '#10b981',
+    bg: 'rgba(16, 185, 129, 0.12)',
     mono: false,
     format: 'svg',
-    svg: windsurfSvg,
+    svg: devinDesktopSvg,
   },
   'kimi-code': {
     id: 'kimi-code',
@@ -324,8 +314,15 @@ function esc(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
 
+const LEGACY_ICON_ALIASES = {
+  cursor: 'grok-build',
+  windsurf: 'devin-desktop',
+}
+
 function resolveAppId(appOrId) {
-  return typeof appOrId === 'string' ? appOrId : (appOrId?.id || '')
+  const raw = typeof appOrId === 'string' ? appOrId : (appOrId?.id || '')
+  const trimmed = String(raw || '').trim()
+  return LEGACY_ICON_ALIASES[trimmed] || trimmed
 }
 
 function injectSvgSize(rawSvg, iconSize, mono) {

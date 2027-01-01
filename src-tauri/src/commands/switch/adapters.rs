@@ -4,8 +4,8 @@
 //! 严格遵循「Dry-run Diff 预览 -> 原子快照备份 -> 精准 Patch -> 回读校验 -> 失败自动回滚」。
 
 use super::catalog::{
-    app_catalog, detect_desktop_app_installed, find_catalog_app, resolve_app_paths, CatalogApp,
-    InstallMethod, ResolvedAppPaths,
+    app_catalog, canonical_app_id, detect_desktop_app_installed, find_catalog_app,
+    legacy_app_aliases, resolve_app_paths, CatalogApp, InstallMethod, ResolvedAppPaths,
 };
 use super::db::{
     get_app_binding_conn, get_app_preference_conn, get_meta_json_conn, get_provider_private_conn,
@@ -166,6 +166,8 @@ fn collect_windows_fallback_dirs(bin: &str, home_dir: &Path) -> Vec<PathBuf> {
                 "zcode" => &[r"ZCode\bin", r"ZCode\resources\app\bin"],
                 "opencode" => &[r"@opencode-aidesktop\resources\app\bin", r"OpenCode\bin"],
                 "openclaw" => &["OpenClaw"],
+                "devin" => &[r"Devin\bin", r"Devin Desktop\bin"],
+                "grok" => &[r"Grok Desktop\bin", r"Grok Build\bin", r"Grok\bin"],
                 "windsurf" => &[r"Windsurf\bin"],
                 "cursor" => &[r"cursor\resources\app\bin"],
                 "kiro" => &[r"Kiro\bin", r"Kiro\resources\app\bin"],
@@ -1627,8 +1629,10 @@ pub fn detect_all_apps_in(
     let catalog = app_catalog();
     let mut out = Vec::with_capacity(catalog.len());
     for (idx, meta) in catalog.iter().enumerate() {
+        let legacy_aliases = legacy_app_aliases(&meta.id);
         let pref = prefs
             .get(&meta.id)
+            .or_else(|| legacy_aliases.iter().find_map(|a| prefs.get(*a)))
             .cloned()
             .unwrap_or_else(|| AppPreferenceRecord {
                 app_id: meta.id.clone(),
@@ -1646,6 +1650,16 @@ pub fn detect_all_apps_in(
         } else {
             None
         };
+        if detect_binaries && bin_path.is_none() {
+            let legacy_bin = match meta.id.as_str() {
+                "grok-build" => Some("cursor"),
+                "devin-desktop" => Some("windsurf"),
+                _ => None,
+            };
+            if let Some(lb) = legacy_bin {
+                bin_path = find_binary_in(lb, home_dir);
+            }
+        }
         if detect_binaries && bin_path.is_none() {
             if let Some(cli_p) = paths.cli_path.as_ref().filter(|p| p.is_file()) {
                 bin_path = Some(cli_p.to_string_lossy().into_owned());
@@ -1844,16 +1858,18 @@ pub fn detect_all_apps_in(
                     installed = true;
                 }
             }
-            "cursor" | "claude-desktop" | "windsurf" | "cline" | "roo-code" | "kiro" => {
+            "grok-build" | "claude-desktop" | "devin-desktop" | "cline" | "roo-code" | "kiro" => {
                 config_exists = paths.mcp_file.as_ref().is_some_and(|m| m.is_file())
                     || paths.prompt_file.as_ref().is_some_and(|f| f.is_file())
-                    || ((meta.id == "cursor" || meta.id == "claude-desktop")
+                    || ((meta.id == "grok-build"
+                        || meta.id == "devin-desktop"
+                        || meta.id == "claude-desktop")
                         && paths.config_dir.exists());
                 if config_exists {
                     installed = true;
                 }
             }
-            "copilot-cli" | "codebuddy" | "factory-droid" | "grok-build" => {
+            "copilot-cli" | "codebuddy" | "factory-droid" => {
                 // 纯 CLI 工具严禁因 ~/.copilot、~/.factory 等目录存在而误判为已安装
                 config_exists = paths.mcp_file.as_ref().is_some_and(|m| m.is_file())
                     || paths.prompt_file.as_ref().is_some_and(|f| f.is_file());
@@ -2131,6 +2147,7 @@ pub fn detect_all_apps_in(
         };
         let binding = bindings
             .get(&meta.id)
+            .or_else(|| legacy_aliases.iter().find_map(|a| bindings.get(*a)))
             .cloned()
             .unwrap_or_else(|| AppBindingRecord {
                 app_id: meta.id.clone(),
@@ -2148,7 +2165,11 @@ pub fn detect_all_apps_in(
             .unwrap_or_default();
         let managed_mcp_ids: Vec<String> = mcp_list
             .iter()
-            .filter(|m| m.enabled_apps.iter().any(|a| a == &meta.id))
+            .filter(|m| {
+                m.enabled_apps
+                    .iter()
+                    .any(|a| canonical_app_id(a) == meta.id)
+            })
             .map(|m| normalize_asset_id(&m.id))
             .filter(|s| !s.is_empty())
             .collect();
@@ -2166,7 +2187,11 @@ pub fn detect_all_apps_in(
 
         let managed_skill_slugs: Vec<String> = skill_list
             .iter()
-            .filter(|s| s.enabled_apps.iter().any(|a| a == &meta.id))
+            .filter(|s| {
+                s.enabled_apps
+                    .iter()
+                    .any(|a| canonical_app_id(a) == meta.id)
+            })
             .map(|s| sanitize_slug_id(&s.slug))
             .filter(|s| !s.is_empty())
             .collect();
@@ -2182,7 +2207,7 @@ pub fn detect_all_apps_in(
         let active_prompt_name = if meta.capabilities.prompt {
             prompt_presets
                 .iter()
-                .find(|p| p.active_apps.iter().any(|a| a == &meta.id))
+                .find(|p| p.active_apps.iter().any(|a| canonical_app_id(a) == meta.id))
                 .map(|p| p.name.clone())
                 .unwrap_or_default()
         } else {
@@ -2277,7 +2302,7 @@ pub fn plan_app_apply_in(
     openclaw_dir: &Path,
     active_router_port: Option<u16>,
 ) -> Result<ApplyPlan, String> {
-    let app_id = intent.app_id.trim();
+    let app_id = canonical_app_id(&intent.app_id);
     let raw_provider_id = intent.provider_id.trim();
     let mut warnings = Vec::new();
     let route_mode = match intent.route_mode.as_str() {
@@ -2773,8 +2798,8 @@ pub fn plan_app_apply_in(
             )?;
             push_file(p, before, after, "更新 Aider .aider.conf.yml 配置".into());
         }
-        "antigravity" | "cursor" | "claude-desktop" | "copilot-cli" | "windsurf" | "cline"
-        | "roo-code" | "kiro" | "codebuddy" | "factory-droid" | "grok-build" | "xintian-claw" => {
+        "antigravity" | "grok-build" | "claude-desktop" | "copilot-cli" | "devin-desktop"
+        | "cline" | "roo-code" | "kiro" | "codebuddy" | "factory-droid" | "xintian-claw" => {
             warnings.push(
                 "该应用的模型账号由客户端自身安全管理，ClawPanel 不篡改其登录态；请前往「共享资产」统一管理其 MCP、规则与 Skills"
                     .into(),
@@ -4311,7 +4336,7 @@ mod tests {
         );
 
         let apps = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
-        assert_eq!(apps.len(), 29);
+        assert_eq!(apps.len(), 28);
 
         let _ = std::fs::remove_dir_all(&home);
     }

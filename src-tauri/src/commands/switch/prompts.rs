@@ -689,7 +689,8 @@ mod tests {
         let a_cleared = get_prompt_preset_conn(&conn, &a_id).unwrap().unwrap();
         assert!(a_cleared.active_apps.is_empty());
 
-        // 2. Cursor .mdc 自动注入 alwaysApply: true，且总览仍可匹配
+        // 2. 兼容旧 Cursor 目录：.cursor 存在时 .mdc 自动注入 alwaysApply: true，且总览仍可按 grok-build 匹配
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
         apply_prompt_preset_in(&conn, &b_id, &["cursor".into()], false, &home, &openclaw).unwrap();
         let mdc = std::fs::read_to_string(
             home.join(".cursor")
@@ -699,13 +700,13 @@ mod tests {
         .unwrap();
         assert!(mdc.contains("alwaysApply: true"));
         let overview = list_prompts_overview_in(&conn, &home, &openclaw).unwrap();
-        let cursor_live = overview["liveApps"]
+        let grok_live = overview["liveApps"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|x| x["appId"] == "cursor")
+            .find(|x| x["appId"] == "grok-build")
             .unwrap();
-        assert_eq!(cursor_live["matchedPresetId"], b_id);
+        assert_eq!(grok_live["matchedPresetId"], b_id);
 
         // 3. 重复导入不同内容不覆盖 imported-codex
         let imp1 = import_prompt_from_app_in(&conn, "codex", None, &home, &openclaw).unwrap();

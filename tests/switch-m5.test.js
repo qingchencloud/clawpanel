@@ -287,7 +287,7 @@ test('M5 聚合模式（Aggregation Mode）：统一 /v1/models 合并多渠道 
   }
 })
 
-test('M5 Rectifier 图片降级黄金用例 + Skills ZIP 导入与 Zip-Slip 拦截 + 官方多账号中心 + 29 款应用', async () => {
+test('M5 Rectifier 图片降级黄金用例 + Skills ZIP 导入与 Zip-Slip 拦截 + 官方多账号中心 + 28 款应用', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-m5-full-'))
   const openclawDir = path.join(home, '.openclaw')
   fs.mkdirSync(openclawDir, { recursive: true })
@@ -378,7 +378,7 @@ test('M5 Rectifier 图片降级黄金用例 + Skills ZIP 导入与 Zip-Slip 拦�
       if (prevCodexHome !== undefined) process.env.CODEX_HOME = prevCodexHome
     }
 
-    // 4. 终端检测 + savePreferredTerminal 持久化 + 29 款应用 + aggregate 模式 Dry-Run
+    // 4. 终端检测 + savePreferredTerminal 持久化 + 28 款应用 + aggregate 模式 Dry-Run
     const terms = listTerminals(store)
     assert.ok(Array.isArray(terms.terminals))
     if (terms.terminals.length > 0) {
@@ -400,7 +400,7 @@ test('M5 Rectifier 图片降级黄金用例 + Skills ZIP 导入与 Zip-Slip 拦�
     assert.match(linuxDeploy, /PANEL_NODE_MIN_VERSION="22\.13\.0"/)
 
     const apps = detectAllApps(store, { homeDir: home, openclawDir, detectBinaries: false })
-    assert.equal(apps.length, 29)
+    assert.equal(apps.length, 28)
     for (const id of ['oh-my-pi', 'zcode', 'step-code', 'xintian-claw']) {
       assert.ok(apps.some(a => a.id === id), `应用目录缺少 ${id}`)
     }

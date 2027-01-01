@@ -40,6 +40,8 @@ function sessionRoots(homeDir) {
     { appId: 'qwen-code', appName: 'Qwen Code', kind: 'qwen-gemini', root: path.join(homeDir, '.qwen', 'tmp'), ext: '.json' },
     { appId: 'kimi-code', appName: 'Kimi Code', kind: 'kimi', root: path.join(kimiDir, 'sessions'), ext: '.jsonl' },
     { appId: 'kimi-code', appName: 'Kimi Code', kind: 'kimi', root: path.join(homeDir, '.kimi-code', 'sessions'), ext: '.jsonl' },
+    { appId: 'openclaw', appName: 'OpenClaw', kind: 'openclaw-agents', root: path.join(homeDir, '.openclaw', 'agents'), ext: '.jsonl' },
+    { appId: 'openclaw', appName: 'OpenClaw', kind: 'openclaw', root: path.join(homeDir, '.openclaw', 'sessions'), ext: '.jsonl' },
   ]
 }
 
@@ -69,6 +71,7 @@ function resumeCmdFor(appId, sessionId, filePath) {
     case 'oh-my-pi': return `omp --session ${JSON.stringify(filePath)}`
     case 'qwen-code': return `qwen --resume ${sessionId}`
     case 'kimi-code': return `kimi --session ${sessionId}`
+    case 'openclaw': return 'openclaw'
     default: return `${appId} --resume ${sessionId}`
   }
 }
@@ -198,7 +201,13 @@ function summarizeJsonl(appId, appName, filePath, mtimeMs, bytes) {
   let raw = ''
   try { raw = fs.readFileSync(filePath, 'utf8') } catch { return null }
   const stem = path.basename(filePath, path.extname(filePath))
-  const dirFallback = path.basename(path.dirname(filePath))
+  const rawParent = path.basename(path.dirname(filePath))
+  const dirFallback = appId === 'openclaw' && rawParent === 'sessions'
+    ? (() => {
+      const grandParent = path.basename(path.dirname(path.dirname(filePath)))
+      return grandParent && grandParent !== '.openclaw' ? grandParent : 'openclaw'
+    })()
+    : rawParent
   let sessionId = appId === 'kimi-code' ? dirFallback : stem
   let cwd = ''
   let title = ''
@@ -381,6 +390,7 @@ export function listSessions({ homeDir = os.homedir(), appId = '', query = '', l
     collectFiles(item.root, item.ext, 5, files)
     for (const f of files) {
       if ((item.kind === 'gemini' || item.kind === 'qwen-gemini') && path.basename(path.dirname(f.filePath)) !== 'chats') continue
+      if (item.kind === 'openclaw-agents' && path.basename(path.dirname(f.filePath)) !== 'sessions') continue
       if (item.kind === 'kimi') {
         const fname = path.basename(f.filePath)
         if (fname !== 'wire.jsonl' && fname !== 'context.jsonl') continue
@@ -455,7 +465,10 @@ function validateSessionFile(homeDir, filePath) {
     .filter(r => fs.existsSync(r.root))
     .some(r => {
       const realRoot = fs.realpathSync(r.root)
-      return real === realRoot || real.startsWith(realRoot + path.sep)
+      if (real !== realRoot && !real.startsWith(realRoot + path.sep)) return false
+      if (r.ext && ext !== r.ext) return false
+      if (r.kind === 'openclaw-agents' && path.basename(path.dirname(real)) !== 'sessions') return false
+      return true
     })
   if (!ok) throw new Error('安全限制：目标路径不在受支持的 CLI 会话目录内')
   return real
