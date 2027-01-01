@@ -1,7 +1,10 @@
 /**
  * Switch-First 默认首页：AI 工具台（#/apps）
  *
- * 立即返回骨架 DOM，后台异步加载本机 8 大工具状态、本地路由与模型线路列表。
+ * 立即返回骨架 DOM，后台异步加载本机 17 大 AI CLI / IDE / 受管引擎状态：
+ * - 装了才亮：主工作台默认只展示「本机已检测到且未隐藏」的应用（置顶优先），避免空卡片堆积；
+ * - 能力解耦：支持 Provider 切换的显示模型/模式热切控件；仅资产协同的 IDE/桌面端显示 MCP/Skills 快捷入口；
+ * - 应用目录与显隐面板：支持按分类查看全部应用、一键显隐/置顶、自定义配置目录与切换国内/国际版。
  */
 import { api } from '../lib/tauri-api.js'
 import { navigate } from '../router.js'
@@ -18,17 +21,6 @@ function esc(s) {
     .replace(/"/g, '&quot;')
 }
 
-const APP_GLYPHS = {
-  'claude-code': 'CC',
-  codex: 'CX',
-  'gemini-cli': 'GM',
-  openclaw: 'OC',
-  hermes: 'HM',
-  opencode: 'OP',
-  'deepseek-harness': 'DS',
-  pi: 'π',
-}
-
 export async function render() {
   const page = document.createElement('div')
   page.className = 'page sw-page'
@@ -40,6 +32,9 @@ export async function render() {
     drafts: new Map(), // appId -> { routeMode, providerId, modelId }
     busyApp: '',
     routerBusy: false,
+    showCatalog: false,
+    showUninstalled: false,
+    catalogKind: 'all',
   }
 
   page.innerHTML = `
@@ -49,6 +44,7 @@ export async function render() {
         <p class="page-desc">${esc(t('sw.appsDesc'))}</p>
       </div>
       <div class="sw-head-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-sw-catalog">${esc(t('sw.appsCatalogBtn'))}</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-sw-refresh">${esc(t('common.refresh'))}</button>
         <button type="button" class="btn btn-primary btn-sm" id="btn-sw-go-router">${esc(t('sw.manageProviders'))}</button>
       </div>
@@ -68,6 +64,17 @@ export async function render() {
   return page
 }
 
+function normalizeUrlHost(url) {
+  return String(url || '').trim().replace(/\/+$/, '').replace(/\/v1$/i, '').toLowerCase()
+}
+
+function matchProviderByBaseUrl(detectedBaseUrl, providers) {
+  const norm = normalizeUrlHost(detectedBaseUrl)
+  if (!norm) return ''
+  const hit = providers.find(p => normalizeUrlHost(p.baseUrl) === norm)
+  return hit?.id || ''
+}
+
 async function loadData(page, state) {
   try {
     const [appsRes, provRes] = await Promise.all([
@@ -79,9 +86,12 @@ async function loadData(page, state) {
     state.providers = Array.isArray(provRes?.providers) ? provRes.providers : []
     for (const app of state.apps) {
       if (!state.drafts.has(app.id)) {
+        const matchedId = app.binding?.activeProviderId
+          || matchProviderByBaseUrl(app.detectedBaseUrl, state.providers)
+          || ''
         state.drafts.set(app.id, {
-          routeMode: app.binding?.routeMode || (app.liveMode === 'router' ? 'router' : 'router'),
-          providerId: app.binding?.activeProviderId || state.providers[0]?.id || '',
+          routeMode: app.binding?.routeMode || (app.liveMode === 'direct' ? 'direct' : 'router'),
+          providerId: matchedId,
           modelId: app.binding?.activeModelId || app.detectedModel || '',
         })
       }
@@ -94,9 +104,18 @@ async function loadData(page, state) {
 }
 
 function liveBadge(app) {
+  if (!app.capabilities?.provider) {
+    return `<span class="sw-pill is-ok">资产协同</span>`
+  }
   if (app.liveMode === 'router') return `<span class="sw-pill is-router">${esc(t('sw.liveRouter'))}</span>`
   if (app.liveMode === 'direct') return `<span class="sw-pill is-ok">${esc(t('sw.liveDirect'))}</span>`
   return `<span class="sw-pill">${esc(t('sw.liveUnmanaged'))}</span>`
+}
+
+function kindLabel(kind) {
+  if (kind === 'cli') return 'CLI'
+  if (kind === 'ide') return 'IDE / 桌面'
+  return '受管引擎'
 }
 
 function renderRouterStrip(state) {
@@ -116,7 +135,79 @@ function renderRouterStrip(state) {
         <button type="button" class="btn btn-secondary btn-sm" data-router-action="${running ? 'stop' : 'start'}" ${state.routerBusy ? 'disabled' : ''}>
           ${esc(running ? t('sw.routerStop') : t('sw.routerStart'))}
         </button>
+        <button type="button" class="btn btn-ghost btn-sm" data-go-route="/assets">${esc(t('sw.navAssets'))} →</button>
         <button type="button" class="btn btn-ghost btn-sm" data-go-route="/activity">${esc(t('sw.navActivity'))} →</button>
+      </div>
+    </div>
+  `
+}
+
+function renderCatalogPanel(state) {
+  const list = state.apps.filter(a => state.catalogKind === 'all' || a.kind === state.catalogKind)
+  return `
+    <div class="sw-panel" id="sw-catalog-panel">
+      <div class="sw-panel-head">
+        <div>
+          <span class="sw-panel-title">${esc(t('sw.appsCatalogBtn'))}（${state.apps.length} 款支持应用）</span>
+          <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">${esc(t('sw.appsCatalogDesc'))}</div>
+        </div>
+        <div class="sw-head-actions">
+          <div class="sw-tabs">
+            ${[
+              ['all', '全部'],
+              ['cli', 'Coding CLI'],
+              ['ide', 'IDE / 桌面'],
+              ['managed', '受管引擎'],
+            ].map(([k, label]) => `
+              <button type="button" class="sw-tab ${state.catalogKind === k ? 'is-active' : ''}" data-cat-kind="${k}">${label}</button>
+            `).join('')}
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-sw-catalog-close">收起</button>
+        </div>
+      </div>
+
+      <div class="sw-catalog-list">
+        ${list.map(app => {
+          const pref = app.preference || { visible: true, pinned: false, customConfigDir: '', edition: '' }
+          const caps = app.capabilities || {}
+          return `
+            <div class="sw-catalog-row">
+              <div style="display:flex;align-items:center;gap:10px;min-width:220px;flex:1">
+                <div class="sw-app-icon" style="width:28px;height:28px;font-size:11px">${esc(app.glyph || 'AI')}</div>
+                <div style="min-width:0">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <strong style="font-size:13px">${esc(app.name)}</strong>
+                    <span class="sw-pill">${esc(kindLabel(app.kind))}</span>
+                    ${app.installed || app.configExists ? '<span class="sw-pill is-ok">本机已检测到</span>' : ''}
+                    ${caps.provider ? '<span class="sw-pill">模型热切</span>' : ''}
+                    ${caps.mcp ? '<span class="sw-pill">MCP</span>' : ''}
+                    ${caps.prompt ? '<span class="sw-pill">规则</span>' : ''}
+                    ${caps.skills ? '<span class="sw-pill">Skills</span>' : ''}
+                  </div>
+                  <div class="sw-mono" style="font-size:11px;color:var(--text-tertiary);margin-top:2px;word-break:break-all">
+                    ${esc(app.configDir || app.description)}
+                  </div>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                ${Array.isArray(app.editions) && app.editions.length ? `
+                  <select class="sw-select" style="width:155px;height:28px;font-size:11.5px" data-pref-edition="${esc(app.id)}">
+                    ${app.editions.map(ed => `<option value="${esc(ed.id)}" ${(pref.edition || app.editions[0].id) === ed.id ? 'selected' : ''}>${esc(ed.label)}</option>`).join('')}
+                  </select>
+                ` : ''}
+                <input class="sw-input sw-mono" style="width:190px;height:28px;font-size:11.5px"
+                  data-pref-dir="${esc(app.id)}" value="${esc(pref.customConfigDir || '')}"
+                  placeholder="自定义配置目录（留空默认）">
+                <button type="button" class="btn btn-secondary btn-sm" data-pref-pin="${esc(app.id)}">
+                  ${pref.pinned ? '★ 已置顶' : '☆ 置顶'}
+                </button>
+                <button type="button" class="btn ${pref.visible !== false ? 'btn-primary' : 'btn-ghost'} btn-sm" data-pref-vis="${esc(app.id)}">
+                  ${pref.visible !== false ? '显示中' : '已隐藏'}
+                </button>
+              </div>
+            </div>
+          `
+        }).join('')}
       </div>
     </div>
   `
@@ -125,26 +216,28 @@ function renderRouterStrip(state) {
 function renderAppCard(app, state, installed) {
   const draft = state.drafts.get(app.id) || { routeMode: 'router', providerId: '', modelId: '' }
   const busy = state.busyApp === app.id
-  const canHotSwitch = app.liveMode === 'router' && draft.routeMode === 'router'
+  const supportsProvider = Boolean(app.capabilities?.provider)
+  const canHotSwitch = supportsProvider && app.liveMode === 'router' && draft.routeMode === 'router'
   const selectedProvider = state.providers.find(p => p.id === draft.providerId)
   const modelSuggestions = (selectedProvider?.models || []).map(m => m.id).filter(Boolean)
+  const pinned = Boolean(app.preference?.pinned)
 
   return `
-    <div class="sw-app-card ${installed ? '' : 'is-uninstalled'}" data-app-card="${esc(app.id)}">
+    <div class="sw-app-card ${installed ? '' : 'is-uninstalled'} ${pinned ? 'is-pinned' : ''}" data-app-card="${esc(app.id)}">
       <div class="sw-app-card-head">
         <div class="sw-app-identity">
-          <div class="sw-app-icon">${esc(APP_GLYPHS[app.id] || 'AI')}</div>
+          <div class="sw-app-icon">${esc(app.glyph || 'AI')}</div>
           <div style="min-width:0">
-            <div class="sw-app-title">${esc(app.name)}</div>
+            <div class="sw-app-title">${pinned ? '★ ' : ''}${esc(app.name)}</div>
             <div class="sw-app-sub" title="${esc(app.version || app.description)}">
               ${esc(app.version || app.description)}
             </div>
           </div>
         </div>
-        ${installed ? liveBadge(app) : `<span class="sw-pill">${esc(app.kind === 'cli' ? 'CLI' : 'Agent')}</span>`}
+        ${installed ? liveBadge(app) : `<span class="sw-pill">${esc(kindLabel(app.kind))}</span>`}
       </div>
 
-      ${installed ? `
+      ${installed && supportsProvider ? `
         <div class="sw-app-controls">
           <div>
             <label class="sw-field-label">${esc(t('sw.fieldMode'))}</label>
@@ -168,18 +261,34 @@ function renderAppCard(app, state, installed) {
             </datalist>
           </div>
         </div>
-      ` : ''}
+      ` : (installed ? `
+        <div class="sw-asset-meta-box">
+          <div>${esc(t('sw.appsIdeOnlyHint'))}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${app.capabilities?.mcp ? `<span class="sw-pill">MCP: ${app.mcpEnabledCount || 0}</span>` : ''}
+            ${app.capabilities?.skills ? `<span class="sw-pill">Skills: ${app.skillsEnabledCount || 0}</span>` : ''}
+            ${app.capabilities?.prompt ? `<span class="sw-pill">全局规则</span>` : ''}
+          </div>
+          <div class="sw-mono" style="font-size:11px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(app.mcpFile || app.configDir)}">
+            ${esc(app.mcpFile || app.configDir)}
+          </div>
+        </div>
+      ` : '')}
 
       <div class="sw-app-footer">
         <span class="sw-mono" style="font-size:11px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-          ${esc(app.activeProviderName || (app.detectedBaseUrl ? app.detectedBaseUrl : app.nativeProtocol))}
+          ${supportsProvider
+            ? esc(app.activeProviderName || app.detectedBaseUrl || `MCP ${app.mcpEnabledCount || 0} · Skills ${app.skillsEnabledCount || 0}`)
+            : esc(kindLabel(app.kind))}
         </span>
         <div class="sw-app-footer-actions">
-          ${installed ? `
+          ${installed && supportsProvider ? `
             ${canHotSwitch ? `<button type="button" class="btn btn-primary btn-sm" data-app-hotswitch="${esc(app.id)}" ${busy ? 'disabled' : ''}>${esc(t('sw.hotSwitch'))}</button>` : ''}
             <button type="button" class="btn ${canHotSwitch ? 'btn-secondary' : 'btn-primary'} btn-sm" data-app-apply="${esc(app.id)}" ${busy ? 'disabled' : ''}>
               ${esc(t('sw.previewApply'))}
             </button>
+          ` : (installed ? `
+            <button type="button" class="btn btn-secondary btn-sm" data-go-route="/assets">管理 MCP / Skills →</button>
           ` : (app.installPkg ? `
             <button type="button" class="btn btn-primary btn-sm" data-app-install="${esc(app.id)}" ${busy ? 'disabled' : ''}>
               ${esc(busy ? t('sw.installing') : t('sw.installBtn'))}
@@ -188,7 +297,7 @@ function renderAppCard(app, state, installed) {
             <button type="button" class="btn btn-secondary btn-sm" data-app-deep="${esc(app.id)}" data-deep-route="${esc(app.setupRoute)}">
               ${esc(t('sw.installWizard'))} →
             </button>
-          ` : ''))}
+          ` : '')))}
           ${app.deepRoute && installed ? `
             <button type="button" class="btn btn-ghost btn-sm" data-app-deep="${esc(app.id)}" data-deep-route="${esc(app.deepRoute)}">
               ${esc(t('sw.deepManage'))} →
@@ -203,11 +312,22 @@ function renderAppCard(app, state, installed) {
 function renderBody(page, state) {
   const root = page.querySelector('#sw-apps-root')
   if (!root) return
-  const readyApps = state.apps.filter(a => a.installed || a.configExists)
-  const availApps = state.apps.filter(a => !a.installed && !a.configExists)
+
+  const visibleApps = state.apps
+    .filter(a => a.preference?.visible !== false)
+    .sort((a, b) => {
+      const pinDiff = (b.preference?.pinned ? 1 : 0) - (a.preference?.pinned ? 1 : 0)
+      if (pinDiff !== 0) return pinDiff
+      return (a.preference?.sortOrder ?? 100) - (b.preference?.sortOrder ?? 100)
+    })
+
+  const readyApps = visibleApps.filter(a => a.installed || a.configExists)
+  const availApps = visibleApps.filter(a => !a.installed && !a.configExists)
+  const hiddenCount = state.apps.length - visibleApps.length
 
   root.innerHTML = `
     ${renderRouterStrip(state)}
+    ${state.showCatalog ? renderCatalogPanel(state) : ''}
     ${!state.providers.length ? `
       <div class="sw-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
         <span style="font-size:13px;color:var(--text-secondary)">${esc(t('sw.noProviderHint'))}</span>
@@ -218,37 +338,68 @@ function renderBody(page, state) {
     ${readyApps.length ? `
       <div class="sw-section-bar">
         <span class="sw-section-title">${esc(t('sw.installedSection'))} (${readyApps.length})</span>
+        ${hiddenCount > 0 ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-sw-open-hidden">已隐藏 ${hiddenCount} 款应用 · 管理</button>` : ''}
       </div>
       <div class="sw-app-grid">
         ${readyApps.map(a => renderAppCard(a, state, true)).join('')}
       </div>
-    ` : ''}
+    ` : `<div class="sw-empty">暂未检测到已安装的 AI CLI / IDE；可展开下方「可一键安装 / 接入」或打开「应用目录与显隐」指定自定义配置目录。</div>`}
 
     ${availApps.length ? `
       <div class="sw-section-bar" style="margin-top:8px">
         <span class="sw-section-title">${esc(t('sw.installableSection'))} (${availApps.length})</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-toggle-uninstalled">
+          ${state.showUninstalled || !readyApps.length ? '收起未安装应用 ▲' : `展开其余 ${availApps.length} 款支持应用 ▼`}
+        </button>
       </div>
-      <div class="sw-app-grid">
-        ${availApps.map(a => renderAppCard(a, state, false)).join('')}
-      </div>
+      ${state.showUninstalled || !readyApps.length ? `
+        <div class="sw-app-grid">
+          ${availApps.map(a => renderAppCard(a, state, false)).join('')}
+        </div>
+      ` : ''}
     ` : ''}
   `
 }
 
 function bindEvents(page, state) {
-  page.addEventListener('change', e => {
+  page.addEventListener('change', async e => {
     const fieldEl = e.target.closest('[data-draft-field]')
-    if (!fieldEl) return
-    const appId = fieldEl.dataset.appId
-    const field = fieldEl.dataset.draftField
-    const draft = state.drafts.get(appId) || { routeMode: 'router', providerId: '', modelId: '' }
-    draft[field] = fieldEl.value
-    if (field === 'providerId') {
-      const prov = state.providers.find(p => p.id === fieldEl.value)
-      if (prov?.defaultModel) draft.modelId = prov.defaultModel
+    if (fieldEl) {
+      const appId = fieldEl.dataset.appId
+      const field = fieldEl.dataset.draftField
+      const draft = state.drafts.get(appId) || { routeMode: 'router', providerId: '', modelId: '' }
+      draft[field] = fieldEl.value
+      if (field === 'providerId') {
+        const prov = state.providers.find(p => p.id === fieldEl.value)
+        if (prov?.defaultModel) draft.modelId = prov.defaultModel
+      }
+      state.drafts.set(appId, draft)
+      renderBody(page, state)
+      return
     }
-    state.drafts.set(appId, draft)
-    renderBody(page, state)
+
+    const edEl = e.target.closest('[data-pref-edition]')
+    if (edEl) {
+      try {
+        await api.switchAppPrefsSave({ appId: edEl.dataset.prefEdition, edition: edEl.value })
+        toast('已切换版本目录', 'success')
+        await loadData(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    const dirEl = e.target.closest('[data-pref-dir]')
+    if (dirEl) {
+      try {
+        await api.switchAppPrefsSave({ appId: dirEl.dataset.prefDir, customConfigDir: dirEl.value.trim() })
+        toast('自定义配置目录已保存', 'success')
+        await loadData(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+    }
   })
 
   page.addEventListener('input', e => {
@@ -266,6 +417,51 @@ function bindEvents(page, state) {
     }
     if (e.target.closest('#btn-sw-go-router')) {
       navigate('/router')
+      return
+    }
+    if (e.target.closest('#btn-sw-catalog') || e.target.closest('#btn-sw-open-hidden')) {
+      state.showCatalog = !state.showCatalog || Boolean(e.target.closest('#btn-sw-open-hidden'))
+      renderBody(page, state)
+      return
+    }
+    if (e.target.closest('#btn-sw-catalog-close')) {
+      state.showCatalog = false
+      renderBody(page, state)
+      return
+    }
+    if (e.target.closest('#btn-toggle-uninstalled')) {
+      state.showUninstalled = !state.showUninstalled
+      renderBody(page, state)
+      return
+    }
+    const catKindBtn = e.target.closest('[data-cat-kind]')
+    if (catKindBtn) {
+      state.catalogKind = catKindBtn.dataset.catKind
+      renderBody(page, state)
+      return
+    }
+    const pinBtn = e.target.closest('[data-pref-pin]')
+    if (pinBtn) {
+      const app = state.apps.find(a => a.id === pinBtn.dataset.prefPin)
+      if (!app) return
+      try {
+        await api.switchAppPrefsSave({ appId: app.id, pinned: !app.preference?.pinned })
+        await loadData(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+    const visBtn = e.target.closest('[data-pref-vis]')
+    if (visBtn) {
+      const app = state.apps.find(a => a.id === visBtn.dataset.prefVis)
+      if (!app) return
+      try {
+        await api.switchAppPrefsSave({ appId: app.id, visible: app.preference?.visible === false })
+        await loadData(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
       return
     }
     const goRoute = e.target.closest('[data-go-route]')

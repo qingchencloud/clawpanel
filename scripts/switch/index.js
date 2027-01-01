@@ -5,6 +5,27 @@ import { openSwitchStore, normalizeProviderInput, sanitizeProviderForRead } from
 import { LocalRouter } from './router.js'
 import { probeProviders } from './probe.js'
 import { detectAllApps, planAppApply, applyAppPlan, installCliApp } from './adapters.js'
+import { findCatalogApp } from './catalog.js'
+import {
+  listMcpOverview,
+  normalizeMcpInput,
+  planMcpSync,
+  applyMcpSync,
+  importMcpFromApps,
+} from './mcp.js'
+import {
+  listPromptsOverview,
+  savePromptPreset,
+  applyPromptPreset,
+  importPromptFromApp,
+} from './prompts.js'
+import {
+  listSkillsOverview,
+  scanImportSkill,
+  toggleSkillApps,
+  installSkill,
+  deleteSkill,
+} from './skills-hub.js'
 import { restoreSnapshot } from './snapshot.js'
 
 export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
@@ -215,6 +236,118 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
       const { store } = await ensureReady()
       const snap = restoreSnapshot(store, snapshotId)
       return { ok: true, snapshot: snap }
+    },
+
+    async switch_app_prefs_save({ appId, visible, pinned, customConfigDir, edition, sortOrder } = {}) {
+      const { store } = await ensureReady()
+      const id = String(appId || '').trim()
+      if (!findCatalogApp(id)) throw new Error(`未知工具: ${id}`)
+      const prev = store.getAppPreference(id) || {
+        appId: id,
+        visible: true,
+        pinned: false,
+        customConfigDir: '',
+        edition: '',
+        sortOrder: 100,
+      }
+      const next = {
+        appId: id,
+        visible: typeof visible === 'boolean' ? visible : prev.visible,
+        pinned: typeof pinned === 'boolean' ? pinned : prev.pinned,
+        customConfigDir: customConfigDir !== undefined ? String(customConfigDir || '').trim() : prev.customConfigDir,
+        edition: edition !== undefined ? String(edition || '').trim() : prev.edition,
+        sortOrder: Number.isFinite(Number(sortOrder)) ? Number(sortOrder) : prev.sortOrder,
+        updatedAt: new Date().toISOString(),
+      }
+      store.upsertAppPreference(next)
+      return { ok: true, preference: next }
+    },
+
+    async switch_mcp_list() {
+      const { store } = await ensureReady()
+      return listMcpOverview(store)
+    },
+
+    async switch_mcp_save({ server, autoSync = false } = {}) {
+      const { store } = await ensureReady()
+      const existing = server?.id ? store.getMcpServer(server.id) : null
+      const rec = normalizeMcpInput(server, existing)
+      store.upsertMcpServer(rec)
+      const sync = autoSync ? applyMcpSync(store) : null
+      return { server: rec, sync }
+    },
+
+    async switch_mcp_delete({ id, autoSync = false } = {}) {
+      const { store } = await ensureReady()
+      const deleted = store.deleteMcpServer(id)
+      const sync = deleted && autoSync ? applyMcpSync(store, { extraRemovedIds: [String(id || '')] }) : null
+      return { deleted, sync }
+    },
+
+    async switch_mcp_plan_sync({ appIds = null } = {}) {
+      const { store } = await ensureReady()
+      const files = planMcpSync(store, { appIds }).map(({ after: _a, ...rest }) => rest)
+      return { files }
+    },
+
+    async switch_mcp_sync({ appIds = null } = {}) {
+      const { store } = await ensureReady()
+      return applyMcpSync(store, { appIds })
+    },
+
+    async switch_mcp_import_from_apps({ appIds = null } = {}) {
+      const { store } = await ensureReady()
+      return importMcpFromApps(store, { appIds })
+    },
+
+    async switch_prompts_list() {
+      const { store } = await ensureReady()
+      return listPromptsOverview(store)
+    },
+
+    async switch_prompts_save({ preset } = {}) {
+      const { store } = await ensureReady()
+      return savePromptPreset(store, preset)
+    },
+
+    async switch_prompts_delete({ id } = {}) {
+      const { store } = await ensureReady()
+      return { deleted: store.deletePromptPreset(id) }
+    },
+
+    async switch_prompts_apply({ presetId, appIds = [], dryRun = false } = {}) {
+      const { store } = await ensureReady()
+      return applyPromptPreset(store, { presetId, appIds, dryRun })
+    },
+
+    async switch_prompts_import_from_app({ appId, name = '' } = {}) {
+      const { store } = await ensureReady()
+      return importPromptFromApp(store, { appId, name })
+    },
+
+    async switch_skills_list() {
+      const { store } = await ensureReady()
+      return listSkillsOverview(store)
+    },
+
+    async switch_skills_scan_import({ sourcePath, sourceAppId = '' } = {}) {
+      const { store } = await ensureReady()
+      return scanImportSkill(store, { sourcePath, sourceAppId })
+    },
+
+    async switch_skills_toggle({ slug, enabledApps = [] } = {}) {
+      const { store } = await ensureReady()
+      return toggleSkillApps(store, { slug, enabledApps })
+    },
+
+    async switch_skills_install({ payload } = {}) {
+      const { store } = await ensureReady()
+      return installSkill(store, payload)
+    },
+
+    async switch_skills_delete({ slug } = {}) {
+      const { store } = await ensureReady()
+      return deleteSkill(store, { slug })
     },
   }
 

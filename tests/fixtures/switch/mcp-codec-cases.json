@@ -1,0 +1,66 @@
+{
+  "codexTomlStdioAndHttp": {
+    "source": "# Codex user config\nmodel_provider = \"openai\"\nmodel = \"gpt-5-codex\" # keep inline\n\n[mcp_servers.unmanaged_local]\ncommand = \"node\"\nargs = [\"/tmp/keep-me.js\"]\n",
+    "servers": [
+      {
+        "id": "context7",
+        "name": "Context7 Docs",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@upstash/context7-mcp"],
+        "env": { "CONTEXT7_API_KEY": "c7-demo" },
+        "url": "",
+        "headers": {}
+      },
+      {
+        "id": "remote-docs",
+        "name": "Remote Docs",
+        "transport": "http",
+        "command": "",
+        "args": [],
+        "env": {},
+        "url": "https://mcp.example.com/v1",
+        "headers": { "Authorization": "Bearer tok-1" }
+      }
+    ],
+    "managedIds": ["context7", "remote-docs", "removed-one"],
+    "mustContain": [
+      "# Codex user config",
+      "model = \"gpt-5-codex\" # keep inline",
+      "[mcp_servers.unmanaged_local]",
+      "/tmp/keep-me.js",
+      "[mcp_servers.context7]",
+      "command = \"npx\"",
+      "@upstash/context7-mcp",
+      "CONTEXT7_API_KEY",
+      "[mcp_servers.remote-docs]",
+      "https://mcp.example.com/v1"
+    ]
+  },
+  "opencodeJsonSchema": {
+    "source": "{\n  \"model\": \"openai/gpt-4o\",\n  \"mcp\": {\n    \"keep-manual\": { \"type\": \"remote\", \"url\": \"https://manual.test\" }\n  }\n}\n",
+    "servers": [
+      {
+        "id": "filesystem",
+        "name": "Filesystem",
+        "transport": "stdio",
+        "command": "npx",
+        "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"],
+        "env": { "NODE_ENV": "production" },
+        "url": "",
+        "headers": {}
+      },
+      {
+        "id": "cloud-mcp",
+        "name": "Cloud MCP",
+        "transport": "http",
+        "command": "",
+        "args": [],
+        "env": {},
+        "url": "https://api.example.com/mcp",
+        "headers": { "X-Api-Key": "k-123" }
+      }
+    ],
+    "managedIds": ["filesystem", "cloud-mcp"]
+  }
+}

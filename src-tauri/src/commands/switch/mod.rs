@@ -1,14 +1,20 @@
 //! Switch-First 统一控制中枢模块
 //!
 //! 职责划分：
+//! - `catalog`：共享声明式应用目录（`scripts/switch/app-catalog.json`）与跨平台路径解析
 //! - `db`：SQLite WAL 单一事实源（`openclaw_dir()/clawpanel/switch.db`）与旧渠道无损迁移
 //! - `snapshot`：外部 CLI 配置文件写入前原子快照、行级 Diff 预览与字节级回滚
 //! - `router`：通用本地智能路由代理（四协议互转 + 3 态熔断 Failover + 流量记账）
-//! - `adapters`：8 大工具统一适配器（Claude Code / Codex / Gemini CLI + 5 受管引擎）
+//! - `adapters`：17 大工具统一适配器（Coding CLI / AI IDE / 受管引擎）
+//! - `mcp` / `prompts` / `skills_hub`：跨工具 MCP 矩阵、全局 Prompts 预设与 Skills 中心仓
 
 pub mod adapters;
+pub mod catalog;
 pub mod db;
+pub mod mcp;
+pub mod prompts;
 pub mod router;
+pub mod skills_hub;
 pub mod snapshot;
 
 use self::adapters::ApplyIntent;
@@ -301,4 +307,150 @@ pub async fn switch_snapshot_restore(app: AppHandle, snapshot_id: String) -> Res
     let snap = snapshot::restore_snapshot(&conn, &crate::commands::openclaw_dir(), &snapshot_id)?;
     refresh_tray_best_effort(&app);
     Ok(json!({ "ok": true, "snapshot": snap }))
+}
+
+#[tauri::command]
+pub async fn switch_app_prefs_save(
+    app: AppHandle,
+    app_id: String,
+    visible: Option<bool>,
+    pinned: Option<bool>,
+    custom_config_dir: Option<String>,
+    edition: Option<String>,
+    sort_order: Option<i64>,
+) -> Result<Value, String> {
+    let id = app_id.trim();
+    if catalog::find_catalog_app(id).is_none() {
+        return Err(format!("未知工具: {id}"));
+    }
+    let conn = db::open_default_db()?;
+    let prev = db::get_app_preference_conn(&conn, id)?.unwrap_or_else(|| db::AppPreferenceRecord {
+        app_id: id.to_string(),
+        ..Default::default()
+    });
+    let next = db::AppPreferenceRecord {
+        app_id: id.to_string(),
+        visible: visible.unwrap_or(prev.visible),
+        pinned: pinned.unwrap_or(prev.pinned),
+        custom_config_dir: custom_config_dir.unwrap_or(prev.custom_config_dir),
+        edition: edition.unwrap_or(prev.edition),
+        sort_order: sort_order.unwrap_or(prev.sort_order),
+        updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    };
+    db::upsert_app_preference_conn(&conn, &next)?;
+    refresh_tray_best_effort(&app);
+    Ok(json!({ "ok": true, "preference": next }))
+}
+
+#[tauri::command]
+pub async fn switch_mcp_list() -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    mcp::list_mcp_overview(&conn)
+}
+
+#[tauri::command]
+pub async fn switch_mcp_save(server: Value, auto_sync: Option<bool>) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    mcp::save_mcp_server(&conn, &server, auto_sync.unwrap_or(false))
+}
+
+#[tauri::command]
+pub async fn switch_mcp_delete(id: String, auto_sync: Option<bool>) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    mcp::delete_mcp_server(&conn, &id, auto_sync.unwrap_or(false))
+}
+
+#[tauri::command]
+pub async fn switch_mcp_plan_sync(app_ids: Option<Vec<String>>) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    mcp::plan_mcp_sync(&conn, app_ids)
+}
+
+#[tauri::command]
+pub async fn switch_mcp_sync(app_ids: Option<Vec<String>>) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    mcp::apply_mcp_sync(&conn, app_ids)
+}
+
+#[tauri::command]
+pub async fn switch_mcp_import_from_apps(app_ids: Option<Vec<String>>) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    mcp::import_mcp_from_apps(&conn, app_ids)
+}
+
+#[tauri::command]
+pub async fn switch_prompts_list() -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    prompts::list_prompts_overview(&conn)
+}
+
+#[tauri::command]
+pub async fn switch_prompts_save(preset: Value) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    prompts::save_prompt_preset(&conn, &preset)
+}
+
+#[tauri::command]
+pub async fn switch_prompts_delete(id: String) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    prompts::delete_prompt_preset(&conn, &id)
+}
+
+#[tauri::command]
+pub async fn switch_prompts_apply(
+    preset_id: String,
+    app_ids: Option<Vec<String>>,
+    dry_run: Option<bool>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    prompts::apply_prompt_preset(
+        &conn,
+        &preset_id,
+        &app_ids.unwrap_or_default(),
+        dry_run.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+pub async fn switch_prompts_import_from_app(
+    app_id: String,
+    name: Option<String>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    prompts::import_prompt_from_app(&conn, &app_id, name.as_deref())
+}
+
+#[tauri::command]
+pub async fn switch_skills_list() -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    skills_hub::list_skills_overview(&conn)
+}
+
+#[tauri::command]
+pub async fn switch_skills_scan_import(
+    source_path: String,
+    source_app_id: Option<String>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    skills_hub::scan_import_skill(&conn, &source_path, source_app_id.as_deref())
+}
+
+#[tauri::command]
+pub async fn switch_skills_toggle(
+    slug: String,
+    enabled_apps: Vec<String>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    skills_hub::toggle_skill_apps(&conn, &slug, &enabled_apps)
+}
+
+#[tauri::command]
+pub async fn switch_skills_install(payload: Value) -> Result<Value, String> {
+    skills_hub::install_skill(payload).await
+}
+
+#[tauri::command]
+pub async fn switch_skills_delete(slug: String) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    skills_hub::delete_skill(&conn, &slug)
 }

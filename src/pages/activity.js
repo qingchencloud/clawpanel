@@ -34,6 +34,7 @@ export async function render() {
   const state = {
     appId: '',
     statusFilter: '',
+    apps: [],
     items: [],
     today: {},
   }
@@ -45,15 +46,8 @@ export async function render() {
         <p class="page-desc">${esc(t('sw.activityDesc'))}</p>
       </div>
       <div class="sw-head-actions">
-        <select class="sw-select" id="act-app" style="width:150px">
+        <select class="sw-select" id="act-app" style="width:170px">
           <option value="">${esc(t('sw.filterAllApps'))}</option>
-          <option value="claude-code">Claude Code</option>
-          <option value="codex">Codex CLI</option>
-          <option value="gemini-cli">Gemini CLI</option>
-          <option value="openclaw">OpenClaw</option>
-          <option value="hermes">Hermes</option>
-          <option value="opencode">OpenCode</option>
-          <option value="pi">Pi</option>
         </select>
         <select class="sw-select" id="act-status" style="width:130px">
           <option value="">${esc(t('sw.filterAllStatus'))}</option>
@@ -76,11 +70,22 @@ export async function render() {
 
 async function loadData(page, state) {
   try {
-    const res = await api.switchTrafficQuery({
-      appId: state.appId || null,
-      statusFilter: state.statusFilter || null,
-      limit: 100,
-    })
+    const [res, appsRes] = await Promise.all([
+      api.switchTrafficQuery({
+        appId: state.appId || null,
+        statusFilter: state.statusFilter || null,
+        limit: 100,
+      }),
+      state.apps.length ? Promise.resolve({ apps: state.apps }) : api.switchAppsStatus().catch(() => ({ apps: [] })),
+    ])
+    if (!state.apps.length && Array.isArray(appsRes?.apps) && appsRes.apps.length) {
+      state.apps = appsRes.apps.filter(a => a.capabilities?.provider !== false)
+      const sel = page.querySelector('#act-app')
+      if (sel) {
+        sel.innerHTML = `<option value="">${esc(t('sw.filterAllApps'))}</option>` +
+          state.apps.map(a => `<option value="${esc(a.id)}" ${state.appId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')
+      }
+    }
     state.items = Array.isArray(res?.items) ? res.items : []
     state.today = res?.today || {}
     renderBody(page, state)

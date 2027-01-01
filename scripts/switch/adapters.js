@@ -1,10 +1,7 @@
 /**
- * 8 大 AI CLI & 受管引擎统一适配器（Node Web 端）
+ * 17 大 AI CLI / IDE / 受管引擎统一适配器（Node Web 端）
  *
- * 覆盖：
- * - 轻量 Coding CLI：claude-code, codex, gemini-cli
- * - 受管 Agent 运行时：openclaw, hermes, opencode, deepseek-harness, pi
- *
+ * 元数据与跨平台路径统一由 `catalog.js`（读取 `scripts/switch/app-catalog.json`）驱动，
  * 严格遵循「Dry-run Diff 预览 -> 原子快照备份 -> 精准 Patch -> 回读校验 -> 失败自动回滚」闭环。
  */
 import fs from 'node:fs'
@@ -13,94 +10,14 @@ import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
 import { captureSnapshot, restoreSnapshot, unifiedDiff, writeTextAtomic } from './snapshot.js'
 import { patchTomlDocument, readSimpleToml } from './toml-patch.js'
+import {
+  APP_CATALOG,
+  detectDesktopAppInstalled,
+  findCatalogApp,
+  resolveAppPaths,
+} from './catalog.js'
 
-export const APP_CATALOG = [
-  {
-    id: 'claude-code',
-    name: 'Claude Code',
-    kind: 'cli',
-    nativeProtocol: 'anthropic-messages',
-    description: 'Anthropic 官方终端编程 Agent',
-    installPkg: '@anthropic-ai/claude-code',
-    binary: 'claude',
-    deepRoute: '',
-  },
-  {
-    id: 'codex',
-    name: 'Codex CLI',
-    kind: 'cli',
-    nativeProtocol: 'openai-responses',
-    description: 'OpenAI 官方终端编程 Agent',
-    installPkg: '@openai/codex',
-    binary: 'codex',
-    deepRoute: '',
-  },
-  {
-    id: 'gemini-cli',
-    name: 'Gemini CLI',
-    kind: 'cli',
-    nativeProtocol: 'google-generative-ai',
-    description: 'Google 官方 Gemini 终端编程助手',
-    installPkg: '@google/gemini-cli',
-    binary: 'gemini',
-    deepRoute: '',
-  },
-  {
-    id: 'openclaw',
-    name: 'OpenClaw',
-    kind: 'managed',
-    nativeProtocol: 'openai-completions',
-    description: '本地优先自主多通道 AI Agent 框架',
-    installPkg: 'openclaw',
-    binary: 'openclaw',
-    deepRoute: '/dashboard',
-    setupRoute: '/setup',
-  },
-  {
-    id: 'hermes',
-    name: 'Hermes Agent',
-    kind: 'managed',
-    nativeProtocol: 'openai-completions',
-    description: '多工具调用、长期记忆与人格化 Agent 系统',
-    installPkg: '',
-    binary: 'hermes',
-    deepRoute: '/h/dashboard',
-    setupRoute: '/h/setup',
-  },
-  {
-    id: 'opencode',
-    name: 'OpenCode',
-    kind: 'managed',
-    nativeProtocol: 'openai-completions',
-    description: '开源终端与 Web 编程 Agent',
-    installPkg: 'opencode-ai',
-    binary: 'opencode',
-    deepRoute: '/opencode/dashboard',
-    setupRoute: '/opencode/dashboard',
-  },
-  {
-    id: 'deepseek-harness',
-    name: 'DeepSeek Harness',
-    kind: 'managed',
-    nativeProtocol: 'openai-completions',
-    description: 'DeepSeek 本地回环 Agent 工作台',
-    installPkg: '',
-    binary: 'dsh',
-    deepRoute: '/dsh/dashboard',
-    setupRoute: '/dsh/dashboard',
-  },
-  {
-    id: 'pi',
-    name: 'Pi',
-    kind: 'managed',
-    nativeProtocol: 'openai-completions',
-    description: '轻量独立 RPC 编程 Agent',
-    installPkg: '@earendil-works/pi-coding-agent',
-    binary: 'pi',
-    deepRoute: '/pi/dashboard',
-    setupRoute: '/pi/dashboard',
-  },
-]
+export { APP_CATALOG, resolveAppPaths }
 
 function findBinaryInPath(binName) {
   if (!binName) return null
@@ -203,18 +120,19 @@ function slugifyProvider(provider) {
   return slug || provider?.id || 'provider'
 }
 
-/** 轻量 YAML `model:` 区块精准补丁（面向 Hermes config.yaml） */
-function patchHermesModelYaml(source, { provider, model }) {
+/** 轻量 YAML 顶级区块精准补丁（面向 Hermes `model:` 与 MiniMax `custom_provider:`） */
+function patchYamlSection(source, sectionName, pairs = {}) {
   const eol = source.includes('\r\n') ? '\r\n' : '\n'
   const lines = source ? source.split(/\r?\n/) : []
-  let modelHeaderIdx = -1
-  let modelEndIdx = lines.length
+  const reHeader = new RegExp(`^${sectionName}:\\s*(#.*)?$`)
+  let headerIdx = -1
+  let endIdx = lines.length
   for (let i = 0; i < lines.length; i++) {
-    if (/^model:\s*(#.*)?$/.test(lines[i])) {
-      modelHeaderIdx = i
+    if (reHeader.test(lines[i])) {
+      headerIdx = i
       for (let j = i + 1; j < lines.length; j++) {
         if (lines[j].trim() && !/^\s+/.test(lines[j]) && !lines[j].trim().startsWith('#')) {
-          modelEndIdx = j
+          endIdx = j
           break
         }
       }
@@ -222,22 +140,23 @@ function patchHermesModelYaml(source, { provider, model }) {
     }
   }
   const updates = new Map()
-  if (provider) updates.set('provider', provider)
-  if (model) updates.set('default', model)
-  if (modelHeaderIdx < 0) {
+  for (const [k, v] of Object.entries(pairs)) {
+    if (v) updates.set(k, v)
+  }
+  if (headerIdx < 0) {
     if (lines.length && lines[lines.length - 1].trim() !== '') lines.push('')
-    lines.push('model:')
+    lines.push(`${sectionName}:`)
     for (const [k, v] of updates.entries()) lines.push(`  ${k}: ${JSON.stringify(v)}`)
   } else {
-    for (let i = modelHeaderIdx + 1; i < modelEndIdx; i++) {
+    for (let i = headerIdx + 1; i < endIdx; i++) {
       const m = lines[i].match(/^(\s+)([a-zA-Z0-9_-]+):\s*(.*)$/)
       if (m && updates.has(m[2])) {
         lines[i] = `${m[1]}${m[2]}: ${JSON.stringify(updates.get(m[2]))}`
         updates.delete(m[2])
       }
     }
-    let insertAt = modelEndIdx
-    while (insertAt > modelHeaderIdx + 1 && lines[insertAt - 1].trim() === '') insertAt--
+    let insertAt = endIdx
+    while (insertAt > headerIdx + 1 && lines[insertAt - 1].trim() === '') insertAt--
     for (const [k, v] of updates.entries()) {
       lines.splice(insertAt, 0, `  ${k}: ${JSON.stringify(v)}`)
       insertAt++
@@ -247,49 +166,28 @@ function patchHermesModelYaml(source, { provider, model }) {
   return joined && !joined.endsWith(eol) ? joined + eol : joined
 }
 
-export function resolveAppPaths(appId, { homeDir = os.homedir(), openclawDir = path.join(os.homedir(), '.openclaw') } = {}) {
-  switch (appId) {
-    case 'claude-code':
-      return { settings: path.join(homeDir, '.claude', 'settings.json') }
-    case 'codex':
-      return {
-        configToml: path.join(homeDir, '.codex', 'config.toml'),
-        authJson: path.join(homeDir, '.codex', 'auth.json'),
-      }
-    case 'gemini-cli':
-      return {
-        envFile: path.join(homeDir, '.gemini', '.env'),
-        settings: path.join(homeDir, '.gemini', 'settings.json'),
-      }
-    case 'openclaw':
-      return { config: path.join(openclawDir, 'openclaw.json') }
-    case 'hermes': {
-      const hermesHome = process.env.HERMES_HOME || path.join(homeDir, '.hermes')
-      return {
-        home: hermesHome,
-        envFile: path.join(hermesHome, '.env'),
-        configYaml: path.join(hermesHome, 'config.yaml'),
+function patchHermesModelYaml(source, { provider, model }) {
+  return patchYamlSection(source, 'model', { provider, default: model })
+}
+
+function readYamlSimpleValue(source, sectionName, key) {
+  let inSection = false
+  const reHeader = new RegExp(`^${sectionName}:\\s*(#.*)?$`)
+  for (const line of String(source || '').split(/\r?\n/)) {
+    if (reHeader.test(line)) { inSection = true; continue }
+    if (inSection) {
+      if (line.trim() && !/^\s+/.test(line) && !line.trim().startsWith('#')) break
+      const m = line.match(/^\s+([a-zA-Z0-9_-]+):\s*(.*)$/)
+      if (m && m[1] === key) {
+        let v = m[2].trim()
+        if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+          v = v.slice(1, -1)
+        }
+        return v
       }
     }
-    case 'opencode': {
-      const managedRoot = path.join(openclawDir, 'clawpanel', 'opencode')
-      const managedCfg = path.join(managedRoot, 'home', 'config', 'opencode.json')
-      const globalCfg = path.join(homeDir, '.config', 'opencode', 'opencode.json')
-      const config = fs.existsSync(managedCfg) || fs.existsSync(path.join(managedRoot, 'runtime')) ? managedCfg : globalCfg
-      return { managedRoot, config }
-    }
-    case 'deepseek-harness':
-      return { managedRoot: path.join(openclawDir, 'clawpanel', 'deepseek-harness') }
-    case 'pi': {
-      const managedRoot = path.join(openclawDir, 'clawpanel', 'pi')
-      return {
-        managedRoot,
-        modelsJson: path.join(managedRoot, 'home', 'agent', 'models.json'),
-      }
-    }
-    default:
-      throw new Error(`未知工具: ${appId}`)
   }
+  return ''
 }
 
 export function detectAllApps(store, opts = {}) {
@@ -297,25 +195,38 @@ export function detectAllApps(store, opts = {}) {
   const openclawDir = opts.openclawDir || store.openclawDir
   const routerSettings = store.getRouterSettings()
   const bindings = new Map(store.listAppBindings().map(b => [b.appId, b]))
+  const prefs = new Map(store.listAppPreferences().map(p => [p.appId, p]))
   const providers = new Map(store.listProvidersPrivate().map(p => [p.id, p]))
+  const mcpList = store.listMcpServers()
+  const skillList = store.listSkillRegistry()
   const detectBins = opts.detectBinaries !== false
 
-  return APP_CATALOG.map(meta => {
-    const paths = resolveAppPaths(meta.id, { homeDir, openclawDir })
-    let binPath = detectBins ? findBinaryInPath(meta.binary) : null
-    let installed = Boolean(binPath)
+  return APP_CATALOG.map((meta, idx) => {
+    const pref = prefs.get(meta.id) || {
+      appId: meta.id,
+      visible: meta.defaultVisible !== false,
+      pinned: false,
+      customConfigDir: '',
+      edition: '',
+      sortOrder: (idx + 1) * 10,
+      updatedAt: '',
+    }
+    const paths = resolveAppPaths(meta.id, { homeDir, openclawDir, pref })
+    const binPath = detectBins && meta.binary ? findBinaryInPath(meta.binary) : null
+    let installed = Boolean(binPath) || (detectBins && detectDesktopAppInstalled(meta.id, homeDir))
     let configExists = false
     let detectedBaseUrl = ''
     let detectedModel = ''
     let liveMode = 'unmanaged'
 
     if (meta.id === 'claude-code') {
-      configExists = fs.existsSync(paths.settings)
+      configExists = fs.existsSync(paths.settings) || (paths.mcpFile && fs.existsSync(paths.mcpFile))
       const cfg = readJsonOrEmpty(paths.settings)
       detectedBaseUrl = String(cfg?.env?.ANTHROPIC_BASE_URL || '')
       detectedModel = String(cfg?.env?.ANTHROPIC_MODEL || '')
-    } else if (meta.id === 'codex') {
+    } else if (meta.id === 'codex' || meta.id === 'chatgpt') {
       configExists = fs.existsSync(paths.configToml)
+      if (meta.id === 'chatgpt' && configExists) installed = true
       const toml = readSimpleToml(readTextOrEmpty(paths.configToml))
       const mp = String(toml.root.model_provider || '')
       detectedModel = String(toml.root.model || '')
@@ -325,6 +236,34 @@ export function detectAllApps(store, opts = {}) {
       const env = readSimpleEnv(readTextOrEmpty(paths.envFile))
       detectedBaseUrl = String(env.GOOGLE_GEMINI_BASE_URL || '')
       detectedModel = String(env.GEMINI_MODEL || '')
+    } else if (meta.id === 'qwen-code') {
+      configExists = fs.existsSync(paths.envFile) || fs.existsSync(paths.settings)
+      const env = readSimpleEnv(readTextOrEmpty(paths.envFile))
+      detectedBaseUrl = String(env.OPENAI_BASE_URL || '')
+      detectedModel = String(env.OPENAI_MODEL || '')
+    } else if (meta.id === 'kimi-code') {
+      configExists = fs.existsSync(paths.configToml) || (paths.mcpFile && fs.existsSync(paths.mcpFile))
+      const toml = readSimpleToml(readTextOrEmpty(paths.configToml))
+      detectedModel = String(toml.root.default_model || '')
+      const provKey = String(toml.sections[`models.${detectedModel}`]?.provider || '')
+      if (provKey) detectedBaseUrl = String(toml.sections[`providers.${provKey}`]?.base_url || '')
+    } else if (meta.id === 'minimax-code') {
+      configExists = fs.existsSync(paths.configYaml) || (paths.mcpFile && fs.existsSync(paths.mcpFile))
+      const yaml = readTextOrEmpty(paths.configYaml)
+      detectedBaseUrl = readYamlSimpleValue(yaml, 'custom_provider', 'base_url')
+      detectedModel = readYamlSimpleValue(yaml, 'custom_provider', 'model')
+    } else if (meta.id === 'qoder-cli') {
+      configExists = fs.existsSync(paths.settings) || fs.existsSync(paths.configDir)
+      const cfg = readJsonOrEmpty(paths.settings)
+      detectedBaseUrl = String(cfg?.baseUrl || cfg?.provider?.baseUrl || '')
+      detectedModel = String(cfg?.model || cfg?.provider?.model || '')
+    } else if (['antigravity', 'cursor', 'claude-desktop', 'copilot-cli'].includes(meta.id)) {
+      configExists = Boolean(
+        (paths.mcpFile && fs.existsSync(paths.mcpFile))
+        || (paths.promptFile && fs.existsSync(paths.promptFile))
+        || fs.existsSync(paths.configDir)
+      )
+      if (configExists) installed = true
     } else if (meta.id === 'openclaw') {
       configExists = fs.existsSync(paths.config)
       if (configExists) installed = true
@@ -373,6 +312,8 @@ export function detectAllApps(store, opts = {}) {
       updatedAt: '',
     }
     const activeProvider = binding.activeProviderId ? providers.get(binding.activeProviderId) : null
+    const mcpEnabledCount = mcpList.filter(m => Array.isArray(m.enabledApps) && m.enabledApps.includes(meta.id)).length
+    const skillsEnabledCount = skillList.filter(s => Array.isArray(s.enabledApps) && s.enabledApps.includes(meta.id)).length
 
     return {
       ...meta,
@@ -380,11 +321,18 @@ export function detectAllApps(store, opts = {}) {
       binaryPath: binPath || '',
       version,
       configExists,
+      configDir: paths.configDir || '',
+      mcpFile: paths.mcpFile || '',
+      promptFile: paths.promptFile || '',
+      skillsDir: paths.skillsDir || '',
       liveMode,
       detectedBaseUrl,
       detectedModel,
       binding,
+      preference: pref,
       activeProviderName: activeProvider?.name || '',
+      mcpEnabledCount,
+      skillsEnabledCount,
     }
   })
 }
@@ -405,7 +353,8 @@ export function planAppApply(store, intent, opts = {}) {
   const router = store.getRouterSettings()
   const activePort = Number(opts.activeRouterPort) || router.port
   const modelId = String(intent?.modelId || provider?.defaultModel || '').trim()
-  const paths = resolveAppPaths(appId, { homeDir, openclawDir })
+  const pref = store.getAppPreference(appId)
+  const paths = resolveAppPaths(appId, { homeDir, openclawDir, pref })
 
   const plannedFiles = []
   const warnings = []
@@ -442,11 +391,11 @@ export function planAppApply(store, intent, opts = {}) {
     if (tierModels.opus) env.ANTHROPIC_DEFAULT_OPUS_MODEL = String(tierModels.opus)
     const nextDoc = { ...doc, env }
     pushFile(paths.settings, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 Claude Code ${routeMode === 'router' ? '本地路由' : '直连'}配置`)
-  } else if (appId === 'codex') {
+  } else if (appId === 'codex' || appId === 'chatgpt') {
     const beforeToml = readTextOrEmpty(paths.configToml)
     const providerKey = routeMode === 'router' ? 'clawpanel' : slugifyProvider(provider)
     const baseUrl = routeMode === 'router'
-      ? `http://127.0.0.1:${activePort}/app/codex/v1`
+      ? `http://127.0.0.1:${activePort}/app/${appId}/v1`
       : provider.baseUrl
     const wireApi = routeMode === 'router' || provider.protocol === 'openai-responses' ? 'responses' : 'chat'
     const nextToml = patchTomlDocument(beforeToml, {
@@ -463,7 +412,14 @@ export function planAppApply(store, intent, opts = {}) {
         },
       },
     })
-    pushFile(paths.configToml, beforeToml, nextToml, '无损更新 Codex config.toml（保留全部注释与自定义配置）')
+    pushFile(
+      paths.configToml,
+      beforeToml,
+      nextToml,
+      appId === 'chatgpt'
+        ? '无损更新 ChatGPT / Codex 桌面端 config.toml（保留全部注释与自定义配置）'
+        : '无损更新 Codex config.toml（保留全部注释与自定义配置）'
+    )
 
     const beforeAuth = readTextOrEmpty(paths.authJson)
     const authDoc = readJsonOrEmpty(paths.authJson)
@@ -496,6 +452,92 @@ export function planAppApply(store, intent, opts = {}) {
       },
     }
     pushFile(paths.settings, beforeSettings, JSON.stringify(nextSettings, null, 2) + '\n', '确保 Gemini CLI 使用 API Key 认证模式')
+  } else if (appId === 'qwen-code') {
+    const beforeEnv = readTextOrEmpty(paths.envFile)
+    const nextEnv = patchEnvFile(beforeEnv, {
+      OPENAI_BASE_URL: routeMode === 'router'
+        ? `http://127.0.0.1:${activePort}/app/qwen-code/v1`
+        : provider.baseUrl,
+      OPENAI_API_KEY: routeMode === 'router' ? router.token : provider.apiKey,
+      ...(modelId ? { OPENAI_MODEL: modelId } : {}),
+    })
+    pushFile(paths.envFile, beforeEnv, nextEnv, '精准更新 Qwen Code .env')
+
+    const beforeSettings = readTextOrEmpty(paths.settings)
+    const settingsDoc = readJsonOrEmpty(paths.settings)
+    const nextSettings = {
+      ...settingsDoc,
+      security: {
+        ...(settingsDoc.security || {}),
+        auth: {
+          ...(settingsDoc.security?.auth || {}),
+          selectedType: 'openai',
+        },
+      },
+      ...(modelId ? { model: { ...(settingsDoc.model || {}), name: modelId } } : {}),
+    }
+    pushFile(paths.settings, beforeSettings, JSON.stringify(nextSettings, null, 2) + '\n', '更新 Qwen Code settings.json 认证与默认模型')
+  } else if (appId === 'kimi-code') {
+    const beforeToml = readTextOrEmpty(paths.configToml)
+    const providerKey = routeMode === 'router' ? 'clawpanel' : slugifyProvider(provider)
+    const baseUrl = routeMode === 'router'
+      ? `http://127.0.0.1:${activePort}/app/kimi-code/v1`
+      : provider.baseUrl
+    const apiKey = routeMode === 'router' ? router.token : provider.apiKey
+    const effectiveModel = modelId || 'kimi-k2'
+    const nextToml = patchTomlDocument(beforeToml, {
+      root: { default_model: effectiveModel },
+      sections: {
+        [`providers.${providerKey}`]: {
+          type: 'openai_legacy',
+          base_url: baseUrl,
+          api_key: apiKey,
+        },
+        [`models.${effectiveModel}`]: {
+          provider: providerKey,
+          model: effectiveModel,
+        },
+      },
+    })
+    pushFile(paths.configToml, beforeToml, nextToml, '无损更新 Kimi Code config.toml（保留原有注释与模型表）')
+  } else if (appId === 'minimax-code') {
+    const beforeYaml = readTextOrEmpty(paths.configYaml)
+    const baseUrl = routeMode === 'router'
+      ? `http://127.0.0.1:${activePort}/app/minimax-code`
+      : provider.baseUrl
+    const apiKey = routeMode === 'router' ? router.token : provider.apiKey
+    const proto = routeMode === 'router' || provider.protocol === 'anthropic-messages' ? 'anthropic' : 'openai'
+    const nextYaml = patchYamlSection(beforeYaml, 'custom_provider', {
+      base_url: baseUrl,
+      api_key: apiKey,
+      model: modelId,
+      protocol: proto,
+    })
+    pushFile(paths.configYaml, beforeYaml, nextYaml, '更新 MiniMax Code config.yaml 自定义渠道')
+  } else if (appId === 'qoder-cli') {
+    const before = readTextOrEmpty(paths.settings)
+    const doc = readJsonOrEmpty(paths.settings)
+    const baseUrl = routeMode === 'router'
+      ? `http://127.0.0.1:${activePort}/app/qoder-cli/v1`
+      : provider.baseUrl
+    const apiKey = routeMode === 'router' ? router.token : provider.apiKey
+    const provName = routeMode === 'router' ? 'ClawPanel Smart Router' : provider.name
+    const nextDoc = {
+      ...doc,
+      baseUrl,
+      apiKey,
+      ...(modelId ? { model: modelId } : {}),
+      provider: {
+        ...(doc.provider && typeof doc.provider === 'object' ? doc.provider : {}),
+        name: provName,
+        baseUrl,
+        apiKey,
+        ...(modelId ? { model: modelId } : {}),
+      },
+    }
+    pushFile(paths.settings, before, JSON.stringify(nextDoc, null, 2) + '\n', '更新 Qoder CLI settings.json 模型配置')
+  } else if (['antigravity', 'cursor', 'claude-desktop', 'copilot-cli'].includes(appId)) {
+    warnings.push('该应用的模型账号由客户端自身安全管理，ClawPanel 不篡改其登录态；请前往「扩展资产」统一管理其 MCP、规则与 Skills')
   } else if (appId === 'openclaw') {
     const before = readTextOrEmpty(paths.config)
     const doc = readJsonOrEmpty(paths.config)
@@ -672,9 +714,9 @@ export function applyAppPlan(store, intent, opts = {}) {
 
 /** 一键安装轻量 CLI 工具（npm 全局安装，自动复用镜像源） */
 export function installCliApp(appId, { npmRegistry = '' } = {}) {
-  const meta = APP_CATALOG.find(item => item.id === appId)
+  const meta = findCatalogApp(appId)
   if (!meta) throw new Error(`未知工具: ${appId}`)
-  if (!meta.installPkg) throw new Error(`${meta.name} 请进入其专属安装向导完成安装`)
+  if (!meta.installPkg) throw new Error(`${meta.name} 请进入其专属安装向导或官网完成安装`)
   return new Promise((resolve, reject) => {
     const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm'
     const args = ['install', '-g', meta.installPkg]

@@ -170,7 +170,74 @@ export function patchTomlDocument(source, { root = {}, sections = {} } = {}) {
   return joined.endsWith(eol) || !joined ? joined : joined + eol
 }
 
-/** 轻量读取根级与段落内的字符串值（供探测与回读校验用） */
+/** 无损删除指定段落名（及其子段落，例如 `mcp_servers.foo` 与 `mcp_servers.foo.env`） */
+export function removeTomlSections(source, sectionPaths = []) {
+  if (!source || !sectionPaths.length) return source || ''
+  const eol = source.includes('\r\n') ? '\r\n' : '\n'
+  const targets = sectionPaths.map(s => normalizeSectionSegments(s))
+  const shouldDrop = norm => targets.some(t => norm === t || norm.startsWith(`${t}.`))
+  const lines = source.split(/\r?\n/)
+  const out = []
+  let skipping = false
+  for (const line of lines) {
+    const h = parseHeaderName(line)
+    if (h !== null) {
+      skipping = shouldDrop(normalizeSectionSegments(h))
+      if (!skipping) out.push(line)
+      continue
+    }
+    if (!skipping) out.push(line)
+  }
+  // 折叠因删段产生的连续多余空行
+  const cleaned = []
+  for (const line of out) {
+    if (line.trim() === '' && cleaned.length && cleaned[cleaned.length - 1].trim() === '') continue
+    cleaned.push(line)
+  }
+  while (cleaned.length && cleaned[cleaned.length - 1].trim() === '') cleaned.pop()
+  const joined = cleaned.join(eol)
+  return joined ? joined + eol : ''
+}
+
+function parseTomlScalar(raw) {
+  const s = String(raw || '').trim()
+  if (s.startsWith('"') && s.endsWith('"')) {
+    try { return JSON.parse(s) } catch { return s.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\') }
+  }
+  if (s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1)
+  if (s === 'true') return true
+  if (s === 'false') return false
+  if (s.startsWith('[') && s.endsWith(']')) {
+    const inner = s.slice(1, -1).trim()
+    if (!inner) return []
+    const items = []
+    let cur = ''
+    let inStr = false
+    let quote = ''
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i]
+      if (inStr) {
+        cur += ch
+        if (ch === quote && inner[i - 1] !== '\\') inStr = false
+      } else if (ch === '"' || ch === "'") {
+        inStr = true
+        quote = ch
+        cur += ch
+      } else if (ch === ',') {
+        if (cur.trim()) items.push(parseTomlScalar(cur))
+        cur = ''
+      } else {
+        cur += ch
+      }
+    }
+    if (cur.trim()) items.push(parseTomlScalar(cur))
+    return items
+  }
+  if (/^-?\d+(\.\d+)?$/.test(s)) return Number(s)
+  return s
+}
+
+/** 轻量读取根级与段落内的标量/数组值（供探测、MCP 导入与回读校验用） */
 export function readSimpleToml(source) {
   const result = { root: {}, sections: {} }
   let current = null
@@ -194,11 +261,7 @@ export function readSimpleToml(source) {
       if (raw[i] === '"' && raw[i - 1] !== '\\') inStr = !inStr
       else if (raw[i] === '#' && !inStr) { raw = raw.slice(0, i).trim(); break }
     }
-    let val = raw
-    if (raw.startsWith('"') && raw.endsWith('"')) {
-      val = raw.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\')
-    } else if (raw === 'true') val = true
-    else if (raw === 'false') val = false
+    const val = parseTomlScalar(raw)
     if (current) result.sections[current][k] = val
     else result.root[k] = val
   }

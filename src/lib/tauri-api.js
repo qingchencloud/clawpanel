@@ -418,8 +418,64 @@ export const api = {
   switchTrafficQuery: (args = {}) => cachedInvoke('switch_traffic_query', args, 2000),
   switchSnapshotsList: (appId = '', limit = 50) => cachedInvoke('switch_snapshots_list', { appId: appId || null, limit }, 3000),
   switchSnapshotRestore: (snapshotId) => {
-    invalidate('switch_snapshots_list', 'switch_apps_status', 'read_openclaw_config')
+    invalidate('switch_snapshots_list', 'switch_apps_status', 'switch_mcp_list', 'switch_prompts_list', 'read_openclaw_config')
     return invoke('switch_snapshot_restore', { snapshotId })
+  },
+  switchAppPrefsSave: (args) => {
+    invalidate('switch_apps_status', 'switch_mcp_list', 'switch_prompts_list', 'switch_skills_list')
+    return invoke('switch_app_prefs_save', args)
+  },
+  switchMcpList: () => cachedInvoke('switch_mcp_list', {}, 3000),
+  switchMcpSave: (server, autoSync = false) => {
+    invalidate('switch_mcp_list', 'switch_apps_status', 'switch_snapshots_list')
+    return invoke('switch_mcp_save', { server, autoSync })
+  },
+  switchMcpDelete: (id, autoSync = false) => {
+    invalidate('switch_mcp_list', 'switch_apps_status', 'switch_snapshots_list')
+    return invoke('switch_mcp_delete', { id, autoSync })
+  },
+  switchMcpPlanSync: (appIds = null) => invoke('switch_mcp_plan_sync', { appIds }),
+  switchMcpSync: (appIds = null) => {
+    invalidate('switch_mcp_list', 'switch_apps_status', 'switch_snapshots_list')
+    return invoke('switch_mcp_sync', { appIds })
+  },
+  switchMcpImportFromApps: (appIds = null) => {
+    invalidate('switch_mcp_list', 'switch_apps_status')
+    return invoke('switch_mcp_import_from_apps', { appIds })
+  },
+  switchPromptsList: () => cachedInvoke('switch_prompts_list', {}, 3000),
+  switchPromptsSave: (preset) => {
+    invalidate('switch_prompts_list')
+    return invoke('switch_prompts_save', { preset })
+  },
+  switchPromptsDelete: (id) => {
+    invalidate('switch_prompts_list')
+    return invoke('switch_prompts_delete', { id })
+  },
+  switchPromptsApply: ({ presetId, appIds = [], dryRun = false }) => {
+    if (!dryRun) invalidate('switch_prompts_list', 'switch_snapshots_list')
+    return invoke('switch_prompts_apply', { presetId, appIds, dryRun })
+  },
+  switchPromptsImportFromApp: ({ appId, name = '' }) => {
+    invalidate('switch_prompts_list')
+    return invoke('switch_prompts_import_from_app', { appId, name: name || null })
+  },
+  switchSkillsList: () => cachedInvoke('switch_skills_list', {}, 3000),
+  switchSkillsScanImport: ({ sourcePath, sourceAppId = '' }) => {
+    invalidate('switch_skills_list', 'switch_apps_status')
+    return invoke('switch_skills_scan_import', { sourcePath, sourceAppId: sourceAppId || null })
+  },
+  switchSkillsToggle: ({ slug, enabledApps }) => {
+    invalidate('switch_skills_list', 'switch_apps_status')
+    return invoke('switch_skills_toggle', { slug, enabledApps })
+  },
+  switchSkillsInstall: (payload) => {
+    invalidate('switch_skills_list', 'switch_apps_status')
+    return invoke('switch_skills_install', { payload })
+  },
+  switchSkillsDelete: (slug) => {
+    invalidate('switch_skills_list', 'switch_apps_status')
+    return invoke('switch_skills_delete', { slug })
   },
 
   // DeepSeek Harness（回环服务；Web 与 Tauri 使用同名后端命令）

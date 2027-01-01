@@ -52,6 +52,23 @@ test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等', (
     'switch_traffic_query',
     'switch_snapshots_list',
     'switch_snapshot_restore',
+    'switch_app_prefs_save',
+    'switch_mcp_list',
+    'switch_mcp_save',
+    'switch_mcp_delete',
+    'switch_mcp_plan_sync',
+    'switch_mcp_sync',
+    'switch_mcp_import_from_apps',
+    'switch_prompts_list',
+    'switch_prompts_save',
+    'switch_prompts_delete',
+    'switch_prompts_apply',
+    'switch_prompts_import_from_app',
+    'switch_skills_list',
+    'switch_skills_scan_import',
+    'switch_skills_toggle',
+    'switch_skills_install',
+    'switch_skills_delete',
   ]
 
   for (const cmd of expectedCmds) {

@@ -107,6 +107,54 @@ CREATE TABLE IF NOT EXISTS sync_state (
   state_json TEXT NOT NULL,
   PRIMARY KEY (target, channel_id)
 );
+
+CREATE TABLE IF NOT EXISTS app_preferences (
+  app_id TEXT PRIMARY KEY,
+  visible INTEGER NOT NULL DEFAULT 1,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  custom_config_dir TEXT NOT NULL DEFAULT '',
+  edition TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 100,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  transport TEXT NOT NULL DEFAULT 'stdio',
+  command TEXT NOT NULL DEFAULT '',
+  args_json TEXT NOT NULL DEFAULT '[]',
+  env_json TEXT NOT NULL DEFAULT '{}',
+  url TEXT NOT NULL DEFAULT '',
+  headers_json TEXT NOT NULL DEFAULT '{}',
+  enabled_apps_json TEXT NOT NULL DEFAULT '[]',
+  description TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS prompt_presets (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  target_apps_json TEXT NOT NULL DEFAULT '[]',
+  active_apps_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS skill_registry (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  source_type TEXT NOT NULL DEFAULT 'local',
+  source_url TEXT NOT NULL DEFAULT '',
+  store_rel_path TEXT NOT NULL DEFAULT '',
+  enabled_apps_json TEXT NOT NULL DEFAULT '[]',
+  install_mode TEXT NOT NULL DEFAULT 'symlink',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
 `
 
 let _sqliteModule = undefined
@@ -118,6 +166,16 @@ async function loadSqlite() {
     _sqliteModule = null
   }
   return _sqliteModule
+}
+
+function safeJsonParse(raw, fallback) {
+  if (!raw || typeof raw !== 'string') return fallback
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed ?? fallback
+  } catch {
+    return fallback
+  }
 }
 
 export function apiKeyMask(apiKey) {
@@ -713,6 +771,284 @@ export class SwitchStore {
       estimatedCostUsd: Math.round(Number(r?.cost_usd || 0) * 10000) / 10000,
       failoverCount: Number(r?.failovers || 0),
     }
+  }
+
+  listAppPreferences() {
+    const rows = this.db.prepare(
+      `SELECT app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at
+       FROM app_preferences ORDER BY sort_order ASC, app_id ASC`
+    ).all()
+    return rows.map(r => ({
+      appId: r.app_id,
+      visible: Boolean(r.visible),
+      pinned: Boolean(r.pinned),
+      customConfigDir: r.custom_config_dir || '',
+      edition: r.edition || '',
+      sortOrder: Number(r.sort_order ?? 100),
+      updatedAt: r.updated_at || '',
+    }))
+  }
+
+  getAppPreference(appId) {
+    const r = this.db.prepare(
+      `SELECT app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at
+       FROM app_preferences WHERE app_id = ?`
+    ).get(String(appId || '').trim())
+    if (!r) return null
+    return {
+      appId: r.app_id,
+      visible: Boolean(r.visible),
+      pinned: Boolean(r.pinned),
+      customConfigDir: r.custom_config_dir || '',
+      edition: r.edition || '',
+      sortOrder: Number(r.sort_order ?? 100),
+      updatedAt: r.updated_at || '',
+    }
+  }
+
+  upsertAppPreference(pref) {
+    this.db.prepare(
+      `INSERT INTO app_preferences (
+        app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at
+       ) VALUES (?,?,?,?,?,?,?)
+       ON CONFLICT(app_id) DO UPDATE SET
+        visible = excluded.visible,
+        pinned = excluded.pinned,
+        custom_config_dir = excluded.custom_config_dir,
+        edition = excluded.edition,
+        sort_order = excluded.sort_order,
+        updated_at = excluded.updated_at`
+    ).run(
+      String(pref.appId || '').trim(),
+      pref.visible !== false ? 1 : 0,
+      pref.pinned ? 1 : 0,
+      String(pref.customConfigDir || '').trim(),
+      String(pref.edition || '').trim(),
+      Number.isFinite(Number(pref.sortOrder)) ? Number(pref.sortOrder) : 100,
+      pref.updatedAt || new Date().toISOString()
+    )
+  }
+
+  listMcpServers() {
+    const rows = this.db.prepare(
+      `SELECT id, name, transport, command, args_json, env_json, url, headers_json,
+              enabled_apps_json, description, tags_json, updated_at
+       FROM mcp_servers ORDER BY name ASC, id ASC`
+    ).all()
+    return rows.map(r => ({
+      id: r.id,
+      name: r.name,
+      transport: r.transport || 'stdio',
+      command: r.command || '',
+      args: safeJsonParse(r.args_json, []),
+      env: safeJsonParse(r.env_json, {}),
+      url: r.url || '',
+      headers: safeJsonParse(r.headers_json, {}),
+      enabledApps: safeJsonParse(r.enabled_apps_json, []),
+      description: r.description || '',
+      tags: safeJsonParse(r.tags_json, []),
+      updatedAt: r.updated_at || '',
+    }))
+  }
+
+  getMcpServer(id) {
+    const r = this.db.prepare(
+      `SELECT id, name, transport, command, args_json, env_json, url, headers_json,
+              enabled_apps_json, description, tags_json, updated_at
+       FROM mcp_servers WHERE id = ?`
+    ).get(String(id || '').trim())
+    if (!r) return null
+    return {
+      id: r.id,
+      name: r.name,
+      transport: r.transport || 'stdio',
+      command: r.command || '',
+      args: safeJsonParse(r.args_json, []),
+      env: safeJsonParse(r.env_json, {}),
+      url: r.url || '',
+      headers: safeJsonParse(r.headers_json, {}),
+      enabledApps: safeJsonParse(r.enabled_apps_json, []),
+      description: r.description || '',
+      tags: safeJsonParse(r.tags_json, []),
+      updatedAt: r.updated_at || '',
+    }
+  }
+
+  upsertMcpServer(rec) {
+    this.db.prepare(
+      `INSERT INTO mcp_servers (
+        id, name, transport, command, args_json, env_json, url, headers_json,
+        enabled_apps_json, description, tags_json, updated_at
+       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        transport = excluded.transport,
+        command = excluded.command,
+        args_json = excluded.args_json,
+        env_json = excluded.env_json,
+        url = excluded.url,
+        headers_json = excluded.headers_json,
+        enabled_apps_json = excluded.enabled_apps_json,
+        description = excluded.description,
+        tags_json = excluded.tags_json,
+        updated_at = excluded.updated_at`
+    ).run(
+      String(rec.id || '').trim(),
+      String(rec.name || '').trim(),
+      String(rec.transport || 'stdio').trim(),
+      String(rec.command || '').trim(),
+      JSON.stringify(Array.isArray(rec.args) ? rec.args.map(String) : []),
+      JSON.stringify(rec.env && typeof rec.env === 'object' ? rec.env : {}),
+      String(rec.url || '').trim(),
+      JSON.stringify(rec.headers && typeof rec.headers === 'object' ? rec.headers : {}),
+      JSON.stringify(Array.isArray(rec.enabledApps) ? rec.enabledApps.map(String) : []),
+      String(rec.description || '').trim(),
+      JSON.stringify(Array.isArray(rec.tags) ? rec.tags.map(String) : []),
+      rec.updatedAt || new Date().toISOString()
+    )
+  }
+
+  deleteMcpServer(id) {
+    const info = this.db.prepare('DELETE FROM mcp_servers WHERE id = ?').run(String(id || '').trim())
+    return Number(info.changes || 0) > 0
+  }
+
+  listPromptPresets() {
+    const rows = this.db.prepare(
+      `SELECT id, name, description, content, target_apps_json, active_apps_json, updated_at
+       FROM prompt_presets ORDER BY updated_at DESC, name ASC`
+    ).all()
+    return rows.map(r => ({
+      id: r.id,
+      name: r.name,
+      description: r.description || '',
+      content: r.content || '',
+      targetApps: safeJsonParse(r.target_apps_json, []),
+      activeApps: safeJsonParse(r.active_apps_json, []),
+      updatedAt: r.updated_at || '',
+    }))
+  }
+
+  getPromptPreset(id) {
+    const r = this.db.prepare(
+      `SELECT id, name, description, content, target_apps_json, active_apps_json, updated_at
+       FROM prompt_presets WHERE id = ?`
+    ).get(String(id || '').trim())
+    if (!r) return null
+    return {
+      id: r.id,
+      name: r.name,
+      description: r.description || '',
+      content: r.content || '',
+      targetApps: safeJsonParse(r.target_apps_json, []),
+      activeApps: safeJsonParse(r.active_apps_json, []),
+      updatedAt: r.updated_at || '',
+    }
+  }
+
+  upsertPromptPreset(rec) {
+    this.db.prepare(
+      `INSERT INTO prompt_presets (
+        id, name, description, content, target_apps_json, active_apps_json, updated_at
+       ) VALUES (?,?,?,?,?,?,?)
+       ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        description = excluded.description,
+        content = excluded.content,
+        target_apps_json = excluded.target_apps_json,
+        active_apps_json = excluded.active_apps_json,
+        updated_at = excluded.updated_at`
+    ).run(
+      String(rec.id || '').trim(),
+      String(rec.name || '').trim(),
+      String(rec.description || '').trim(),
+      String(rec.content ?? ''),
+      JSON.stringify(Array.isArray(rec.targetApps) ? rec.targetApps.map(String) : []),
+      JSON.stringify(Array.isArray(rec.activeApps) ? rec.activeApps.map(String) : []),
+      rec.updatedAt || new Date().toISOString()
+    )
+  }
+
+  deletePromptPreset(id) {
+    const info = this.db.prepare('DELETE FROM prompt_presets WHERE id = ?').run(String(id || '').trim())
+    return Number(info.changes || 0) > 0
+  }
+
+  listSkillRegistry() {
+    const rows = this.db.prepare(
+      `SELECT id, slug, name, description, source_type, source_url, store_rel_path,
+              enabled_apps_json, install_mode, updated_at
+       FROM skill_registry ORDER BY name ASC, slug ASC`
+    ).all()
+    return rows.map(r => ({
+      id: r.id,
+      slug: r.slug,
+      name: r.name,
+      description: r.description || '',
+      sourceType: r.source_type || 'local',
+      sourceUrl: r.source_url || '',
+      storeRelPath: r.store_rel_path || '',
+      enabledApps: safeJsonParse(r.enabled_apps_json, []),
+      installMode: r.install_mode || 'symlink',
+      updatedAt: r.updated_at || '',
+    }))
+  }
+
+  getSkillBySlug(slugOrId) {
+    const key = String(slugOrId || '').trim()
+    const r = this.db.prepare(
+      `SELECT id, slug, name, description, source_type, source_url, store_rel_path,
+              enabled_apps_json, install_mode, updated_at
+       FROM skill_registry WHERE slug = ? OR id = ?`
+    ).get(key, key)
+    if (!r) return null
+    return {
+      id: r.id,
+      slug: r.slug,
+      name: r.name,
+      description: r.description || '',
+      sourceType: r.source_type || 'local',
+      sourceUrl: r.source_url || '',
+      storeRelPath: r.store_rel_path || '',
+      enabledApps: safeJsonParse(r.enabled_apps_json, []),
+      installMode: r.install_mode || 'symlink',
+      updatedAt: r.updated_at || '',
+    }
+  }
+
+  upsertSkillRegistry(rec) {
+    this.db.prepare(
+      `INSERT INTO skill_registry (
+        id, slug, name, description, source_type, source_url, store_rel_path,
+        enabled_apps_json, install_mode, updated_at
+       ) VALUES (?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(slug) DO UPDATE SET
+        name = excluded.name,
+        description = excluded.description,
+        source_type = excluded.source_type,
+        source_url = excluded.source_url,
+        store_rel_path = excluded.store_rel_path,
+        enabled_apps_json = excluded.enabled_apps_json,
+        install_mode = excluded.install_mode,
+        updated_at = excluded.updated_at`
+    ).run(
+      String(rec.id || '').trim(),
+      String(rec.slug || '').trim(),
+      String(rec.name || '').trim(),
+      String(rec.description || '').trim(),
+      String(rec.sourceType || 'local').trim(),
+      String(rec.sourceUrl || '').trim(),
+      String(rec.storeRelPath || '').trim(),
+      JSON.stringify(Array.isArray(rec.enabledApps) ? rec.enabledApps.map(String) : []),
+      String(rec.installMode || 'symlink').trim(),
+      rec.updatedAt || new Date().toISOString()
+    )
+  }
+
+  deleteSkillRegistry(slugOrId) {
+    const key = String(slugOrId || '').trim()
+    const info = this.db.prepare('DELETE FROM skill_registry WHERE slug = ? OR id = ?').run(key, key)
+    return Number(info.changes || 0) > 0
   }
 }
 

@@ -79,6 +79,13 @@ fn build_tray_menu(app: &AppHandle) -> Result<Menu<Wry>, Box<dyn std::error::Err
             if app_id == "openclaw" && config_exists {
                 openclaw_installed = true;
             }
+            let supports_provider = app_val["capabilities"]["provider"]
+                .as_bool()
+                .unwrap_or(false);
+            let visible = app_val["preference"]["visible"].as_bool().unwrap_or(true);
+            if !supports_provider || !visible {
+                continue;
+            }
             let binding = bindings.iter().find(|b| b.app_id == app_id);
             // 仅把已配置或已绑定的工具放入托盘热切列表，保持托盘简洁
             if !config_exists && binding.is_none() {

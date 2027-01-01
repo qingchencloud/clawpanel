@@ -229,15 +229,21 @@ function renderBody(page, state) {
               </div>
             `).join('')}
           </div>
-        ` : `<div class="sw-empty">${esc(t('sw.noProviderHint'))}</div>`}
+        ` : `<div class="sw-empty">${esc(t('sw.noProviderInRouter'))}</div>`}
       </div>
 
-      ${selectedApp ? `
+      ${selectedApp ? (() => {
+        const routableApps = state.apps.filter(a => a.capabilities?.provider !== false)
+        const curApp = routableApps.find(a => a.id === state.selectedAppId) || routableApps[0] || selectedApp
+        const curBinding = curApp?.binding || {}
+        const curTiers = curBinding.tierModels || {}
+        const chainList = Array.isArray(curBinding.failoverChain) ? curBinding.failoverChain : []
+        return `
         <div class="sw-panel">
           <div class="sw-panel-head">
             <span class="sw-panel-title">${esc(t('sw.failoverTitle'))}</span>
             <select class="sw-select" id="fo-app-select" style="width:200px">
-              ${state.apps.map(a => `<option value="${esc(a.id)}" ${a.id === selectedApp.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
+              ${routableApps.map(a => `<option value="${esc(a.id)}" ${a.id === curApp.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
             </select>
           </div>
           <div class="sw-form-grid">
@@ -245,33 +251,40 @@ function renderBody(page, state) {
               <label class="sw-field-label">${esc(t('sw.fieldProvider'))}</label>
               <select class="sw-select" id="fo-primary">
                 <option value="">${esc(t('sw.selectProvider'))}</option>
-                ${state.providers.map(p => `<option value="${esc(p.id)}" ${p.id === binding.activeProviderId ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+                ${state.providers.map(p => `<option value="${esc(p.id)}" ${p.id === curBinding.activeProviderId ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
               </select>
             </div>
             <div>
               <label class="sw-field-label">${esc(t('sw.failoverChainLabel'))}</label>
-              <input class="sw-input sw-mono" id="fo-chain" value="${esc((binding.failoverChain || []).join(', '))}" placeholder="ch-backup1, ch-backup2">
+              <input type="hidden" id="fo-chain" value="${esc(chainList.join(','))}">
+              <div class="sw-chip-row" style="min-height:32px;align-items:center">
+                ${state.providers.map(p => {
+                  const idx = chainList.indexOf(p.id)
+                  const on = idx >= 0
+                  return `<button type="button" class="sw-chip-toggle ${on ? 'is-on' : ''}" data-fo-chain-toggle="${esc(p.id)}">${on ? `#${idx + 1} ` : '+ '}${esc(p.name)}</button>`
+                }).join('') || '<span style="font-size:12px;color:var(--text-tertiary)">暂无备选线路</span>'}
+              </div>
             </div>
             <div>
               <label class="sw-field-label">${esc(t('sw.tierHaiku'))}</label>
-              <input class="sw-input sw-mono" id="fo-tier-haiku" value="${esc(tiers.haiku || '')}" placeholder="可选，如 deepseek-chat">
+              <input class="sw-input sw-mono" id="fo-tier-haiku" value="${esc(curTiers.haiku || '')}" placeholder="可选，如 deepseek-chat">
             </div>
             <div>
               <label class="sw-field-label">${esc(t('sw.tierSonnet'))}</label>
-              <input class="sw-input sw-mono" id="fo-tier-sonnet" value="${esc(tiers.sonnet || '')}" placeholder="可选，如 claude-sonnet-4-5">
+              <input class="sw-input sw-mono" id="fo-tier-sonnet" value="${esc(curTiers.sonnet || '')}" placeholder="可选，如 claude-sonnet-4-5">
             </div>
             <div>
               <label class="sw-field-label">${esc(t('sw.tierOpus'))}</label>
-              <input class="sw-input sw-mono" id="fo-tier-opus" value="${esc(tiers.opus || '')}" placeholder="可选，如 deepseek-reasoner">
+              <input class="sw-input sw-mono" id="fo-tier-opus" value="${esc(curTiers.opus || '')}" placeholder="可选，如 deepseek-reasoner">
             </div>
             <div style="display:flex;flex-direction:column;justify-content:center;gap:6px">
               <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
-                <input type="checkbox" id="fo-enabled" ${binding.failoverEnabled !== false ? 'checked' : ''}>
+                <input type="checkbox" id="fo-enabled" ${curBinding.failoverEnabled !== false ? 'checked' : ''}>
                 ${esc(t('sw.failoverEnable'))}
               </label>
               ${isTauriRuntime() ? `
                 <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
-                  <input type="checkbox" id="fo-official" ${binding.officialFallback ? 'checked' : ''}>
+                  <input type="checkbox" id="fo-official" ${curBinding.officialFallback ? 'checked' : ''}>
                   ${esc(t('sw.officialFallback'))}
                 </label>
               ` : ''}
@@ -281,7 +294,8 @@ function renderBody(page, state) {
             <button type="button" class="btn btn-primary btn-sm" id="btn-fo-save">${esc(t('sw.saveRouting'))}</button>
           </div>
         </div>
-      ` : ''}
+      `
+      })() : ''}
     </div>
   `
 }
@@ -438,6 +452,22 @@ function bindEvents(page, state) {
         renderBody(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    const chainBtn = e.target.closest('[data-fo-chain-toggle]')
+    if (chainBtn) {
+      const pid = chainBtn.dataset.foChainToggle
+      const appObj = state.apps.find(a => a.id === state.selectedAppId)
+      if (appObj) {
+        if (!appObj.binding) appObj.binding = { appId: appObj.id, failoverChain: [] }
+        const cur = Array.isArray(appObj.binding.failoverChain) ? [...appObj.binding.failoverChain] : []
+        const idx = cur.indexOf(pid)
+        if (idx >= 0) cur.splice(idx, 1)
+        else cur.push(pid)
+        appObj.binding.failoverChain = cur
+        renderBody(page, state)
       }
       return
     }

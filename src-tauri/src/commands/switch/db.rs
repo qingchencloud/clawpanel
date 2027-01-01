@@ -114,6 +114,54 @@ CREATE TABLE IF NOT EXISTS sync_state (
   state_json TEXT NOT NULL,
   PRIMARY KEY (target, channel_id)
 );
+
+CREATE TABLE IF NOT EXISTS app_preferences (
+  app_id TEXT PRIMARY KEY,
+  visible INTEGER NOT NULL DEFAULT 1,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  custom_config_dir TEXT NOT NULL DEFAULT '',
+  edition TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 100,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  transport TEXT NOT NULL DEFAULT 'stdio',
+  command TEXT NOT NULL DEFAULT '',
+  args_json TEXT NOT NULL DEFAULT '[]',
+  env_json TEXT NOT NULL DEFAULT '{}',
+  url TEXT NOT NULL DEFAULT '',
+  headers_json TEXT NOT NULL DEFAULT '{}',
+  enabled_apps_json TEXT NOT NULL DEFAULT '[]',
+  description TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS prompt_presets (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  target_apps_json TEXT NOT NULL DEFAULT '[]',
+  active_apps_json TEXT NOT NULL DEFAULT '[]',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS skill_registry (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  source_type TEXT NOT NULL DEFAULT 'local',
+  source_url TEXT NOT NULL DEFAULT '',
+  store_rel_path TEXT NOT NULL DEFAULT '',
+  enabled_apps_json TEXT NOT NULL DEFAULT '[]',
+  install_mode TEXT NOT NULL DEFAULT 'symlink',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,6 +260,76 @@ pub struct TrafficLogEntry {
     pub is_official_fallback: bool,
     pub error_code: String,
     pub error_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPreferenceRecord {
+    pub app_id: String,
+    pub visible: bool,
+    pub pinned: bool,
+    pub custom_config_dir: String,
+    pub edition: String,
+    pub sort_order: i64,
+    pub updated_at: String,
+}
+
+impl Default for AppPreferenceRecord {
+    fn default() -> Self {
+        Self {
+            app_id: String::new(),
+            visible: true,
+            pinned: false,
+            custom_config_dir: String::new(),
+            edition: String::new(),
+            sort_order: 100,
+            updated_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerRecord {
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: std::collections::BTreeMap<String, String>,
+    pub url: String,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub enabled_apps: Vec<String>,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptPresetRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub content: String,
+    pub target_apps: Vec<String>,
+    pub active_apps: Vec<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillRegistryRecord {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub source_type: String,
+    pub source_url: String,
+    pub store_rel_path: String,
+    pub enabled_apps: Vec<String>,
+    pub install_mode: String,
+    pub updated_at: String,
 }
 
 pub fn switch_dir_in(base_openclaw_dir: &Path) -> PathBuf {
@@ -1203,6 +1321,428 @@ pub fn query_today_summary_conn(conn: &Connection, day_prefix: &str) -> Result<V
         },
     )
     .map_err(|e| format!("汇总今日流量失败: {e}"))
+}
+
+pub fn list_app_preferences_conn(conn: &Connection) -> Result<Vec<AppPreferenceRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at
+             FROM app_preferences ORDER BY sort_order ASC, app_id ASC",
+        )
+        .map_err(|e| format!("查询应用偏好失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(AppPreferenceRecord {
+                app_id: r.get(0)?,
+                visible: r.get::<_, i64>(1)? != 0,
+                pinned: r.get::<_, i64>(2)? != 0,
+                custom_config_dir: r.get(3)?,
+                edition: r.get(4)?,
+                sort_order: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })
+        .map_err(|e| format!("读取应用偏好失败: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("解析应用偏好失败: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub fn get_app_preference_conn(
+    conn: &Connection,
+    app_id: &str,
+) -> Result<Option<AppPreferenceRecord>, String> {
+    conn.query_row(
+        "SELECT app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at
+         FROM app_preferences WHERE app_id = ?1",
+        params![app_id.trim()],
+        |r| {
+            Ok(AppPreferenceRecord {
+                app_id: r.get(0)?,
+                visible: r.get::<_, i64>(1)? != 0,
+                pinned: r.get::<_, i64>(2)? != 0,
+                custom_config_dir: r.get(3)?,
+                edition: r.get(4)?,
+                sort_order: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("读取单个应用偏好失败: {e}"))
+}
+
+pub fn upsert_app_preference_conn(
+    conn: &Connection,
+    pref: &AppPreferenceRecord,
+) -> Result<(), String> {
+    let updated = if pref.updated_at.is_empty() {
+        now_iso()
+    } else {
+        pref.updated_at.clone()
+    };
+    conn.execute(
+        "INSERT INTO app_preferences (
+            app_id, visible, pinned, custom_config_dir, edition, sort_order, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(app_id) DO UPDATE SET
+            visible = excluded.visible,
+            pinned = excluded.pinned,
+            custom_config_dir = excluded.custom_config_dir,
+            edition = excluded.edition,
+            sort_order = excluded.sort_order,
+            updated_at = excluded.updated_at",
+        params![
+            pref.app_id.trim(),
+            if pref.visible { 1 } else { 0 },
+            if pref.pinned { 1 } else { 0 },
+            pref.custom_config_dir.trim(),
+            pref.edition.trim(),
+            pref.sort_order,
+            updated,
+        ],
+    )
+    .map_err(|e| format!("保存应用偏好失败: {e}"))?;
+    Ok(())
+}
+
+fn parse_str_vec_json(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+fn parse_str_map_json(raw: &str) -> std::collections::BTreeMap<String, String> {
+    serde_json::from_str::<std::collections::BTreeMap<String, String>>(raw).unwrap_or_default()
+}
+
+pub fn list_mcp_servers_conn(conn: &Connection) -> Result<Vec<McpServerRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, transport, command, args_json, env_json, url, headers_json,
+                    enabled_apps_json, description, tags_json, updated_at
+             FROM mcp_servers ORDER BY name ASC, id ASC",
+        )
+        .map_err(|e| format!("查询 MCP 列表失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let args_raw: String = r.get(4)?;
+            let env_raw: String = r.get(5)?;
+            let headers_raw: String = r.get(7)?;
+            let enabled_raw: String = r.get(8)?;
+            let tags_raw: String = r.get(10)?;
+            Ok(McpServerRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                transport: r.get(2)?,
+                command: r.get(3)?,
+                args: parse_str_vec_json(&args_raw),
+                env: parse_str_map_json(&env_raw),
+                url: r.get(6)?,
+                headers: parse_str_map_json(&headers_raw),
+                enabled_apps: parse_str_vec_json(&enabled_raw),
+                description: r.get(9)?,
+                tags: parse_str_vec_json(&tags_raw),
+                updated_at: r.get(11)?,
+            })
+        })
+        .map_err(|e| format!("读取 MCP 列表失败: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("解析 MCP 列表失败: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub fn get_mcp_server_conn(conn: &Connection, id: &str) -> Result<Option<McpServerRecord>, String> {
+    conn.query_row(
+        "SELECT id, name, transport, command, args_json, env_json, url, headers_json,
+                enabled_apps_json, description, tags_json, updated_at
+         FROM mcp_servers WHERE id = ?1",
+        params![id.trim()],
+        |r| {
+            let args_raw: String = r.get(4)?;
+            let env_raw: String = r.get(5)?;
+            let headers_raw: String = r.get(7)?;
+            let enabled_raw: String = r.get(8)?;
+            let tags_raw: String = r.get(10)?;
+            Ok(McpServerRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                transport: r.get(2)?,
+                command: r.get(3)?,
+                args: parse_str_vec_json(&args_raw),
+                env: parse_str_map_json(&env_raw),
+                url: r.get(6)?,
+                headers: parse_str_map_json(&headers_raw),
+                enabled_apps: parse_str_vec_json(&enabled_raw),
+                description: r.get(9)?,
+                tags: parse_str_vec_json(&tags_raw),
+                updated_at: r.get(11)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("读取 MCP 配置失败: {e}"))
+}
+
+pub fn upsert_mcp_server_conn(conn: &Connection, rec: &McpServerRecord) -> Result<(), String> {
+    let updated = if rec.updated_at.is_empty() {
+        now_iso()
+    } else {
+        rec.updated_at.clone()
+    };
+    conn.execute(
+        "INSERT INTO mcp_servers (
+            id, name, transport, command, args_json, env_json, url, headers_json,
+            enabled_apps_json, description, tags_json, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            transport = excluded.transport,
+            command = excluded.command,
+            args_json = excluded.args_json,
+            env_json = excluded.env_json,
+            url = excluded.url,
+            headers_json = excluded.headers_json,
+            enabled_apps_json = excluded.enabled_apps_json,
+            description = excluded.description,
+            tags_json = excluded.tags_json,
+            updated_at = excluded.updated_at",
+        params![
+            rec.id.trim(),
+            rec.name.trim(),
+            rec.transport.trim(),
+            rec.command.trim(),
+            serde_json::to_string(&rec.args).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&rec.env).unwrap_or_else(|_| "{}".into()),
+            rec.url.trim(),
+            serde_json::to_string(&rec.headers).unwrap_or_else(|_| "{}".into()),
+            serde_json::to_string(&rec.enabled_apps).unwrap_or_else(|_| "[]".into()),
+            rec.description.trim(),
+            serde_json::to_string(&rec.tags).unwrap_or_else(|_| "[]".into()),
+            updated,
+        ],
+    )
+    .map_err(|e| format!("保存 MCP 服务器失败: {e}"))?;
+    Ok(())
+}
+
+pub fn delete_mcp_server_conn(conn: &Connection, id: &str) -> Result<bool, String> {
+    let n = conn
+        .execute("DELETE FROM mcp_servers WHERE id = ?1", params![id.trim()])
+        .map_err(|e| format!("删除 MCP 服务器失败: {e}"))?;
+    Ok(n > 0)
+}
+
+pub fn list_prompt_presets_conn(conn: &Connection) -> Result<Vec<PromptPresetRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, description, content, target_apps_json, active_apps_json, updated_at
+             FROM prompt_presets ORDER BY updated_at DESC, name ASC",
+        )
+        .map_err(|e| format!("查询 Prompt 预设失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let target_raw: String = r.get(4)?;
+            let active_raw: String = r.get(5)?;
+            Ok(PromptPresetRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                content: r.get(3)?,
+                target_apps: parse_str_vec_json(&target_raw),
+                active_apps: parse_str_vec_json(&active_raw),
+                updated_at: r.get(6)?,
+            })
+        })
+        .map_err(|e| format!("读取 Prompt 预设失败: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("解析 Prompt 预设失败: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub fn get_prompt_preset_conn(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<PromptPresetRecord>, String> {
+    conn.query_row(
+        "SELECT id, name, description, content, target_apps_json, active_apps_json, updated_at
+         FROM prompt_presets WHERE id = ?1",
+        params![id.trim()],
+        |r| {
+            let target_raw: String = r.get(4)?;
+            let active_raw: String = r.get(5)?;
+            Ok(PromptPresetRecord {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                content: r.get(3)?,
+                target_apps: parse_str_vec_json(&target_raw),
+                active_apps: parse_str_vec_json(&active_raw),
+                updated_at: r.get(6)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("读取单个 Prompt 预设失败: {e}"))
+}
+
+pub fn upsert_prompt_preset_conn(
+    conn: &Connection,
+    rec: &PromptPresetRecord,
+) -> Result<(), String> {
+    let updated = if rec.updated_at.is_empty() {
+        now_iso()
+    } else {
+        rec.updated_at.clone()
+    };
+    conn.execute(
+        "INSERT INTO prompt_presets (
+            id, name, description, content, target_apps_json, active_apps_json, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            description = excluded.description,
+            content = excluded.content,
+            target_apps_json = excluded.target_apps_json,
+            active_apps_json = excluded.active_apps_json,
+            updated_at = excluded.updated_at",
+        params![
+            rec.id.trim(),
+            rec.name.trim(),
+            rec.description.trim(),
+            rec.content,
+            serde_json::to_string(&rec.target_apps).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&rec.active_apps).unwrap_or_else(|_| "[]".into()),
+            updated,
+        ],
+    )
+    .map_err(|e| format!("保存 Prompt 预设失败: {e}"))?;
+    Ok(())
+}
+
+pub fn delete_prompt_preset_conn(conn: &Connection, id: &str) -> Result<bool, String> {
+    let n = conn
+        .execute(
+            "DELETE FROM prompt_presets WHERE id = ?1",
+            params![id.trim()],
+        )
+        .map_err(|e| format!("删除 Prompt 预设失败: {e}"))?;
+    Ok(n > 0)
+}
+
+pub fn list_skill_registry_conn(conn: &Connection) -> Result<Vec<SkillRegistryRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, slug, name, description, source_type, source_url, store_rel_path,
+                    enabled_apps_json, install_mode, updated_at
+             FROM skill_registry ORDER BY name ASC, slug ASC",
+        )
+        .map_err(|e| format!("查询 Skills 注册表失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let enabled_raw: String = r.get(7)?;
+            Ok(SkillRegistryRecord {
+                id: r.get(0)?,
+                slug: r.get(1)?,
+                name: r.get(2)?,
+                description: r.get(3)?,
+                source_type: r.get(4)?,
+                source_url: r.get(5)?,
+                store_rel_path: r.get(6)?,
+                enabled_apps: parse_str_vec_json(&enabled_raw),
+                install_mode: r.get(8)?,
+                updated_at: r.get(9)?,
+            })
+        })
+        .map_err(|e| format!("读取 Skills 注册表失败: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("解析 Skills 注册表失败: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub fn get_skill_by_slug_conn(
+    conn: &Connection,
+    slug: &str,
+) -> Result<Option<SkillRegistryRecord>, String> {
+    conn.query_row(
+        "SELECT id, slug, name, description, source_type, source_url, store_rel_path,
+                enabled_apps_json, install_mode, updated_at
+         FROM skill_registry WHERE slug = ?1 OR id = ?1",
+        params![slug.trim()],
+        |r| {
+            let enabled_raw: String = r.get(7)?;
+            Ok(SkillRegistryRecord {
+                id: r.get(0)?,
+                slug: r.get(1)?,
+                name: r.get(2)?,
+                description: r.get(3)?,
+                source_type: r.get(4)?,
+                source_url: r.get(5)?,
+                store_rel_path: r.get(6)?,
+                enabled_apps: parse_str_vec_json(&enabled_raw),
+                install_mode: r.get(8)?,
+                updated_at: r.get(9)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("读取单个 Skill 记录失败: {e}"))
+}
+
+pub fn upsert_skill_registry_conn(
+    conn: &Connection,
+    rec: &SkillRegistryRecord,
+) -> Result<(), String> {
+    let updated = if rec.updated_at.is_empty() {
+        now_iso()
+    } else {
+        rec.updated_at.clone()
+    };
+    conn.execute(
+        "INSERT INTO skill_registry (
+            id, slug, name, description, source_type, source_url, store_rel_path,
+            enabled_apps_json, install_mode, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(slug) DO UPDATE SET
+            name = excluded.name,
+            description = excluded.description,
+            source_type = excluded.source_type,
+            source_url = excluded.source_url,
+            store_rel_path = excluded.store_rel_path,
+            enabled_apps_json = excluded.enabled_apps_json,
+            install_mode = excluded.install_mode,
+            updated_at = excluded.updated_at",
+        params![
+            rec.id.trim(),
+            rec.slug.trim(),
+            rec.name.trim(),
+            rec.description.trim(),
+            rec.source_type.trim(),
+            rec.source_url.trim(),
+            rec.store_rel_path.trim(),
+            serde_json::to_string(&rec.enabled_apps).unwrap_or_else(|_| "[]".into()),
+            rec.install_mode.trim(),
+            updated,
+        ],
+    )
+    .map_err(|e| format!("保存 Skill 注册记录失败: {e}"))?;
+    Ok(())
+}
+
+pub fn delete_skill_registry_conn(conn: &Connection, slug_or_id: &str) -> Result<bool, String> {
+    let n = conn
+        .execute(
+            "DELETE FROM skill_registry WHERE slug = ?1 OR id = ?1",
+            params![slug_or_id.trim()],
+        )
+        .map_err(|e| format!("删除 Skill 注册记录失败: {e}"))?;
+    Ok(n > 0)
 }
 
 #[cfg(test)]
