@@ -339,7 +339,7 @@ function renderCatalogDrawer(state) {
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                     <strong style="font-size:13px">${esc(app.name)}</strong>
                     <span class="sw-pill">${esc(kindLabel(app.kind))}</span>
-                    ${app.installed || app.configExists ? `<span class="sw-pill is-ok">${esc(t('sw.readyBadge'))}</span>` : ''}
+                    ${app.installed ? `<span class="sw-pill is-ok">${esc(t('sw.readyBadge'))}</span>` : ''}
                     ${caps.provider ? `<span class="sw-pill">${esc(t('sw.capModelSwitch'))}</span>` : ''}
                     ${caps.mcp ? '<span class="sw-pill">MCP</span>' : ''}
                     ${caps.skills ? '<span class="sw-pill">Skills</span>' : ''}
@@ -375,9 +375,7 @@ function renderCatalogDrawer(state) {
 }
 
 function hasAppBinaryPath(app) {
-  return typeof app?.binaryPath === 'string'
-    ? Boolean(app.binaryPath.trim())
-    : Boolean(String(app?.binary || '').trim())
+  return Boolean(String(app?.binaryPath || '').trim())
 }
 
 function renderAppCard(app, state, installed, isRemoteNode) {
@@ -403,13 +401,12 @@ function renderAppCard(app, state, installed, isRemoteNode) {
     ? t('sw.pillGlobalRules', { name: activePromptName })
     : (app.promptExists ? t('sw.pillGlobalRulesDetected') : t('sw.pillGlobalRulesEmpty'))
   const hasBinaryPath = hasAppBinaryPath(app)
-  const hasConfigDir = Boolean(String(app.configDir || '').trim())
-  const canOpenTerminal = installed && (hasBinaryPath || hasConfigDir)
+  // 仅当真实 CLI 可执行文件存在且非桌面套件（如心甜Claw）时显示「开终端」
+  const canOpenTerminal = Boolean(installed && hasBinaryPath && !isSuite)
   const terminalTitle = isRemoteNode
     ? t('sw.remoteTerminalUnsupported')
-    : (hasBinaryPath
-      ? t('sw.btnTerminalTitle', { bin: app.binary || app.binaryPath })
-      : t('sw.btnTerminalOpenDirTitle'))
+    : t('sw.btnTerminalTitle', { bin: app.binary || app.binaryPath })
+  const showInlineUpdate = Boolean(installed && (isSuite || app.installPkg))
   const mcpTooltip = (nativeMcpCount > 0 || mcpCount > managedMcpCount)
     ? t('sw.assetMcpTooltip', { total: mcpCount, managed: managedMcpCount, native: nativeMcpCount })
     : (app.mcpFile || '')
@@ -447,19 +444,26 @@ function renderAppCard(app, state, installed, isRemoteNode) {
       <div class="sw-app-card-head">
         <div class="sw-app-identity">
           ${renderAppBrandBadge(app, 38)}
-          <div style="min-width:0">
+          <div style="min-width:0;flex:1">
             <div class="sw-app-title">${pinned ? '<span style="color:var(--accent)">★</span>' : ''}${esc(app.name)}</div>
-            <div class="sw-app-sub" title="${esc(subTitle)}">
-              ${esc(app.version || app.description)}
+            <div class="sw-app-sub-row">
+              <span class="sw-app-sub" title="${esc(subTitle)}">${esc(app.version || app.description)}</span>
+              ${showInlineUpdate ? `
+                <span class="sw-sub-sep" aria-hidden="true">·</span>
+                ${upd?.hasUpdate ? (
+                  !isSuite && app.installPkg
+                    ? `<button type="button" class="sw-inline-pill is-update" data-app-install="${esc(app.id)}" ${busy ? 'disabled' : ''}>${esc(busy ? t('sw.upgradingBtn') : `v${latestClean} ${t('sw.oneClickUpgradeBtn')}`)}</button>`
+                    : `<button type="button" class="sw-inline-pill is-update" data-app-download="${esc(upd.downloadUrl || app.downloadUrl)}">${esc(`v${latestClean} ${t('sw.downloadUpdateBtn')}`)}</button>`
+                ) : `
+                  <button type="button" class="sw-inline-pill ${upd ? 'is-ok' : ''}" data-app-check-update="${esc(app.id)}" ${checkingUpdate ? 'disabled' : ''}>
+                    ${esc(checkingUpdate ? t('sw.checkingUpdateBtn') : (upd ? t('sw.upToDateShort') : t('sw.btnCheckUpdate')))}
+                  </button>
+                `}
+              ` : ''}
             </div>
           </div>
         </div>
-        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:flex-end">
-          ${installed && !isSuite && upd ? (
-            upd.hasUpdate
-              ? `<span class="sw-pill is-update">${esc(t('sw.cliUpdateFoundBadge', { version: latestClean }))}</span>`
-              : `<span class="sw-pill is-ok">${esc(t('sw.upToDateShort'))}</span>`
-          ) : ''}
+        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0">
           ${installed ? liveBadge(app) : `<span class="sw-pill">${esc(kindLabel(app.kind))}</span>`}
         </div>
       </div>
@@ -507,7 +511,7 @@ function renderAppCard(app, state, installed, isRemoteNode) {
       ` : ''))}
 
       <div class="sw-app-footer">
-        <span class="sw-mono" style="font-size:11px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(footerTitle)}">
+        <span class="sw-mono ${!isSuite && supportsProvider ? 'sw-footer-meta' : 'sw-footer-path'}" style="font-size:11px;color:var(--text-tertiary)" title="${esc(footerTitle)}">
           ${isSuite
             ? esc(app.configDir || app.description || kindLabel(app.kind))
             : (supportsProvider
@@ -521,21 +525,13 @@ function renderAppCard(app, state, installed, isRemoteNode) {
               title="${esc(isRemoteNode ? t('sw.remoteTerminalUnsupported') : '')}">
               ${esc(t('sw.btnLaunchClient'))}
             </button>
-            <button type="button" class="btn btn-secondary btn-sm" data-app-check-update="${esc(app.id)}" ${checkingUpdate ? 'disabled' : ''}>
-              ${esc(checkingUpdate ? t('sw.checkingUpdateBtn') : t('sw.btnCheckUpdate'))}
-            </button>
-            ${upd?.hasUpdate && (upd.downloadUrl || app.downloadUrl) ? `
-              <button type="button" class="btn btn-accent btn-sm" data-app-download="${esc(upd.downloadUrl || app.downloadUrl)}">
-                ${esc(t('sw.downloadUpdateBtn'))}
-              </button>
-            ` : ''}
             ${app.deepRoute ? `
               <button type="button" class="btn btn-ghost btn-sm" data-app-deep="${esc(app.id)}" data-deep-route="${esc(app.deepRoute)}">
                 ${esc(t('sw.btnLearnDownload'))}
               </button>
             ` : ''}
           ` : (installed && supportsProvider ? `
-            <button type="button" class="btn btn-primary btn-sm" data-app-config="${esc(app.id)}" ${busy ? 'disabled' : ''}>${esc(t('sw.btnConfigSwitch'))}</button>
+            <button type="button" class="btn ${app.liveMode === 'unmanaged' ? 'btn-secondary' : 'btn-primary'} btn-sm" data-app-config="${esc(app.id)}" ${busy ? 'disabled' : ''}>${esc(t('sw.btnConfigSwitch'))}</button>
           ` : (installed ? `
             <button type="button" class="btn btn-secondary btn-sm" data-go-asset-tab="mcp">${esc(t('sw.btnSyncAssets'))}</button>
           ` : (app.installPkg ? `
@@ -547,16 +543,6 @@ function renderAppCard(app, state, installed, isRemoteNode) {
               ${esc(isSuite ? t('sw.btnLearnDownload') : t('sw.installWizard'))} →
             </button>
           ` : ''))))}
-          ${installed && !isSuite && app.installPkg ? `
-            ${upd?.hasUpdate ? `
-              <button type="button" class="btn btn-accent btn-sm" data-app-install="${esc(app.id)}" ${busy ? 'disabled' : ''}>
-                ${esc(busy ? t('sw.upgradingBtn') : t('sw.oneClickUpgradeBtn'))}
-              </button>
-            ` : ''}
-            <button type="button" class="btn btn-ghost btn-sm" data-app-check-update="${esc(app.id)}" ${checkingUpdate ? 'disabled' : ''}>
-              ${esc(checkingUpdate ? t('sw.checkingUpdateBtn') : t('sw.btnCheckUpdate'))}
-            </button>
-          ` : ''}
           ${canOpenTerminal ? `
             <button type="button" class="btn btn-secondary btn-sm" data-app-terminal="${esc(app.id)}"
               ${isRemoteNode ? 'disabled' : ''}
@@ -588,8 +574,8 @@ function renderAppsGridArea(page, state) {
   const matchesSearch = a => !q || `${a.name} ${a.id} ${a.description} ${a.binary || ''}`.toLowerCase().includes(q)
   const matchesFilter = a => state.viewFilter === 'all' || a.kind === state.viewFilter
 
-  const readyApps = visibleApps.filter(a => (a.installed || a.configExists) && matchesSearch(a) && matchesFilter(a))
-  const uninstalledApps = visibleApps.filter(a => !(a.installed || a.configExists) && matchesSearch(a) && matchesFilter(a))
+  const readyApps = visibleApps.filter(a => Boolean(a.installed) && matchesSearch(a) && matchesFilter(a))
+  const uninstalledApps = visibleApps.filter(a => !a.installed && matchesSearch(a) && matchesFilter(a))
 
   gridArea.innerHTML = `
     <div style="display:flex;flex-direction:column;gap:14px">
@@ -633,7 +619,7 @@ function renderBody(page, state) {
   const activeNode = getActiveSwitchNode()
   const visibleApps = state.apps.filter(a => a.preference?.visible !== false)
   const hiddenCount = state.apps.length - visibleApps.length
-  const allReadyVisible = visibleApps.filter(a => a.installed || a.configExists)
+  const allReadyVisible = visibleApps.filter(a => Boolean(a.installed))
 
   const filterTabs = [
     { id: 'all', label: t('sw.kindAllReady', { count: allReadyVisible.length }) },
@@ -748,7 +734,7 @@ function bindEvents(page, state) {
       return
     }
     if (e.target.closest('#btn-apps-zero-official')) {
-      const firstProviderApp = state.apps.find(a => (a.installed || a.configExists) && a.capabilities?.provider)
+      const firstProviderApp = state.apps.find(a => Boolean(a.installed) && a.capabilities?.provider)
       if (firstProviderApp) {
         await openAppConfigDrawer({
           app: { ...firstProviderApp, binding: { ...(firstProviderApp.binding || {}), activeProviderId: 'clawpanel-official' } },
@@ -1002,19 +988,14 @@ function bindEvents(page, state) {
     const termBtn = e.target.closest('[data-app-terminal]')
     if (termBtn) {
       const appObj = state.apps.find(a => a.id === termBtn.dataset.appTerminal)
-      if (!appObj) return
+      if (!appObj || appObj.capabilities?.versionManage) return
       const hasBinaryPath = hasAppBinaryPath(appObj)
+      if (!hasBinaryPath) return
       const cwd = String(appObj.configDir || '').trim()
-      if (!hasBinaryPath && !cwd) return
       try {
-        if (hasBinaryPath) {
-          const binCmd = appObj.binary || appObj.binaryPath
-          const res = await api.switchOpenTerminal({ command: binCmd, cwd })
-          toast(t('sw.terminalLaunched', { terminal: res?.terminal || 'default', bin: binCmd }), 'success')
-        } else {
-          const res = await api.switchOpenTerminal({ command: '', cwd })
-          toast(t('sw.terminalDirLaunched', { terminal: res?.terminal || 'default', dir: cwd }), 'success')
-        }
+        const binCmd = appObj.binary || appObj.binaryPath
+        const res = await api.switchOpenTerminal({ command: binCmd, cwd })
+        toast(t('sw.terminalLaunched', { terminal: res?.terminal || 'default', bin: binCmd }), 'success')
       } catch (err) {
         toast(err?.message || String(err), 'error')
       }

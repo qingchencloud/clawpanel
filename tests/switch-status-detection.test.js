@@ -13,6 +13,7 @@ import {
 import { detectDesktopAppInstalled } from '../scripts/switch/catalog.js'
 import {
   detectAllApps,
+  isBrokenCliStub,
   readVersionFast,
   selectWindowsBinary,
 } from '../scripts/switch/adapters.js'
@@ -80,6 +81,8 @@ test('Windows 二进制优先级选择 .exe > .com > .cmd > .bat 并完全忽略
       const badCmd = path.join(tmpDir, 'bad-cli.cmd')
       fs.writeFileSync(badCmd, '@echo off\r\necho Qoder CLI is not installed\r\nexit /b 127\r\n', 'utf8')
       assert.equal(readVersionFast(badCmd), '')
+      assert.equal(isBrokenCliStub('qoder-cli', badCmd), true)
+      assert.equal(isBrokenCliStub('qoder-cli', okCmd), false)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
@@ -229,9 +232,14 @@ test('ChatGPT Desktop 仅在桌面端存在或 config.toml 含 [desktop] 节时�
       detectDesktopAppInstalled('kimi-code', homeDir, { platform: 'win32', localAppData: fakeLocal, programFiles: '', programFilesX86: '' }),
       true
     )
+    // ZCode IDE 桌面目录不得再误判 ZCode CLI 已安装
     assert.equal(
       detectDesktopAppInstalled('zcode', homeDir, { platform: 'win32', localAppData: fakeLocal, programFiles: '', programFilesX86: '' }),
-      true
+      false
+    )
+    assert.equal(
+      detectDesktopAppInstalled('qoder-cli', homeDir, { platform: 'win32', localAppData: fakeLocal, programFiles: '', programFilesX86: '' }),
+      false
     )
     assert.equal(
       detectDesktopAppInstalled('chatgpt', homeDir, { platform: 'win32', localAppData: fakeLocal, programFiles: '', programFilesX86: '' }),
@@ -241,6 +249,57 @@ test('ChatGPT Desktop 仅在桌面端存在或 config.toml 含 [desktop] 节时�
       detectDesktopAppInstalled('windsurf', homeDir, { platform: 'win32', localAppData: fakeLocal, programFiles: '', programFilesX86: '' }),
       false
     )
+  } finally {
+    store.close()
+    fs.rmSync(homeDir, { recursive: true, force: true })
+  }
+})
+
+test('严格安装态检测：拒绝空目录/桌面空壳/残留 package.json 误报，仅真实 CLI 或完整受管运行时判为已安装', async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-strict-install-'))
+  const openclawDir = path.join(homeDir, '.openclaw')
+  fs.mkdirSync(openclawDir, { recursive: true })
+  const store = await openSwitchStore(openclawDir)
+  try {
+    // 1. 仅存在 ~/.copilot (VS Code Copilot 残留)、~/.zcode、~/.qoder、~/.factory、~/.omp、~/.pi 不得判为已安装
+    fs.mkdirSync(path.join(homeDir, '.copilot'), { recursive: true })
+    fs.writeFileSync(path.join(homeDir, '.copilot', 'mcp-config.json'), '{"mcpServers":{}}\n', 'utf8')
+    fs.mkdirSync(path.join(homeDir, '.zcode'), { recursive: true })
+    fs.mkdirSync(path.join(homeDir, '.qoder'), { recursive: true })
+    fs.mkdirSync(path.join(homeDir, '.factory'), { recursive: true })
+    fs.mkdirSync(path.join(homeDir, '.omp'), { recursive: true })
+    fs.mkdirSync(path.join(homeDir, '.pi', 'agent'), { recursive: true })
+
+    // 2. deepseek-harness 仅残留 package.json（无 @deepseek-ai/dsh/lib/bin.js）不得判为已安装
+    const dshRoot = path.join(openclawDir, 'clawpanel', 'deepseek-harness')
+    fs.mkdirSync(dshRoot, { recursive: true })
+    fs.writeFileSync(path.join(dshRoot, 'package.json'), '{"dependencies":{"@deepseek-ai/dsh":"0.1.1"}}\n', 'utf8')
+
+    // 3. pi 仅建 runtime 空壳（缺 config.json 或 @earendil-works/pi-coding-agent）不得判为已安装
+    const piRoot = path.join(openclawDir, 'clawpanel', 'pi')
+    fs.mkdirSync(path.join(piRoot, 'runtime'), { recursive: true })
+
+    // 4. kimi-code 空 config.toml 不判已安装
+    fs.mkdirSync(path.join(homeDir, '.kimi-code'), { recursive: true })
+    fs.writeFileSync(path.join(homeDir, '.kimi-code', 'config.toml'), 'telemetry = true\n', 'utf8')
+
+    const appsBare = detectAllApps(store, { homeDir, openclawDir, detectBinaries: false })
+    for (const id of ['copilot-cli', 'zcode', 'qoder-cli', 'factory-droid', 'oh-my-pi', 'pi', 'deepseek-harness', 'kimi-code']) {
+      assert.equal(appsBare.find(a => a.id === id)?.installed, false, `${id} 不应仅因配置目录或空壳误报 installed=true`)
+    }
+
+    // 补齐真实可运行产物与显式 default_model 后应精确转为已安装
+    fs.mkdirSync(path.join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh', 'lib'), { recursive: true })
+    fs.writeFileSync(path.join(dshRoot, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'), 'console.log("ok")\n', 'utf8')
+    fs.mkdirSync(path.join(piRoot, 'runtime', 'node_modules', '@earendil-works', 'pi-coding-agent'), { recursive: true })
+    fs.writeFileSync(path.join(piRoot, 'config.json'), '{"allowTools":false}\n', 'utf8')
+    fs.writeFileSync(path.join(homeDir, '.kimi-code', 'config.toml'), 'default_model = "kimi-code/k3-256k"\n', 'utf8')
+
+    const appsReady = detectAllApps(store, { homeDir, openclawDir, detectBinaries: false })
+    assert.equal(appsReady.find(a => a.id === 'deepseek-harness')?.installed, true)
+    assert.equal(appsReady.find(a => a.id === 'pi')?.installed, true)
+    assert.equal(appsReady.find(a => a.id === 'oh-my-pi')?.installed, false)
+    assert.equal(appsReady.find(a => a.id === 'kimi-code')?.installed, true)
   } finally {
     store.close()
     fs.rmSync(homeDir, { recursive: true, force: true })

@@ -176,13 +176,84 @@ export function findBinaryInPath(binName, opts = {}) {
   return isRegularFile(localBin) ? localBin : null
 }
 
-export function readVersionFast(binPath, args = ['--version']) {
-  if (!binPath) return ''
+function buildVersionCacheKey(binPath) {
   let cacheKey = binPath
   try {
     const st = fs.statSync(binPath)
     cacheKey = `${binPath}|${st.mtimeMs}|${st.size}`
   } catch {}
+  return cacheKey
+}
+
+function probeCommandOutput(binPath, args = ['--version'], timeoutMs = VERSION_PROBE_TIMEOUT_MS, extraEnv = null) {
+  if (!binPath) return { ok: false, status: null, stdout: '', stderr: '' }
+  try {
+    const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)
+    const cmd = isWinCmd ? (process.env.ComSpec || 'cmd.exe') : binPath
+    const cmdArgs = isWinCmd ? ['/d', '/c', binPath, ...args] : args
+    const r = spawnSync(cmd, cmdArgs, {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
+    })
+    return {
+      ok: !r.error && r.status === 0,
+      status: r.status,
+      stdout: String(r.stdout || ''),
+      stderr: String(r.stderr || ''),
+    }
+  } catch {
+    return { ok: false, status: null, stdout: '', stderr: '' }
+  }
+}
+
+/** 拦截 Qoder IDE 附带的假 CLI 占位脚本（退出码 127 且提示 not installed） */
+export function isBrokenCliStub(appId, binPath) {
+  if (appId !== 'qoder-cli' || !binPath) return false
+  const cacheKey = `stub|${buildVersionCacheKey(binPath)}`
+  const now = Date.now()
+  const cached = VERSION_CACHE.get(cacheKey)
+  if (cached && now < cached.expiresAt) {
+    return cached.version === '1'
+  }
+  const r = probeCommandOutput(binPath, ['--version'], VERSION_PROBE_TIMEOUT_MS)
+  const combined = `${r.stdout}\n${r.stderr}`
+  const isStub = !r.ok && (r.status === 127 || /not installed/i.test(combined))
+  if (VERSION_CACHE.size > 256) VERSION_CACHE.clear()
+  VERSION_CACHE.set(cacheKey, { version: isStub ? '1' : '0', expiresAt: now + VERSION_CACHE_TTL_MS })
+  return isStub
+}
+
+/** Windows PE ProductVersion/FileVersion 兜底读取（仅当 CLI 与缓存均不可用时触发，结果带缓存） */
+function readWindowsExeVersionFast(exePath) {
+  if (process.platform !== 'win32' || !exePath || !isRegularFile(exePath)) return ''
+  const cacheKey = `pever|${buildVersionCacheKey(exePath)}`
+  const now = Date.now()
+  const cached = VERSION_CACHE.get(cacheKey)
+  if (cached && now < cached.expiresAt) {
+    return cached.version
+  }
+  let version = ''
+  const psScript = '$v=(Get-Item -LiteralPath $env:CLAWPANEL_PE_TARGET).VersionInfo; if($v.ProductVersion){$v.ProductVersion}elseif($v.FileVersion){$v.FileVersion}'
+  const r = probeCommandOutput(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', psScript],
+    2000,
+    { CLAWPANEL_PE_TARGET: exePath }
+  )
+  if (r.ok) {
+    version = extractSemver(r.stdout.trim())
+  }
+  if (VERSION_CACHE.size > 256) VERSION_CACHE.clear()
+  VERSION_CACHE.set(cacheKey, { version, expiresAt: now + VERSION_CACHE_TTL_MS })
+  return version
+}
+
+export function readVersionFast(binPath, args = ['--version']) {
+  if (!binPath) return ''
+  const cacheKey = buildVersionCacheKey(binPath)
   const argsKey = `${cacheKey}|${args.join('\0')}`
   const now = Date.now()
   const cached = VERSION_CACHE.get(argsKey)
@@ -191,23 +262,11 @@ export function readVersionFast(binPath, args = ['--version']) {
   }
 
   let version = ''
-  try {
-    const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)
-    const cmd = isWinCmd ? (process.env.ComSpec || 'cmd.exe') : binPath
-    const cmdArgs = isWinCmd ? ['/d', '/c', binPath, ...args] : args
-    const r = spawnSync(cmd, cmdArgs, {
-      encoding: 'utf8',
-      timeout: VERSION_PROBE_TIMEOUT_MS,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    })
-    // 严格仅接受退出码为 0 的输出，拒绝诸如 qoder.cmd exit 127 或损坏 Python shim exit 103 的报错文本
-    if (!r.error && r.status === 0) {
-      const first = String(r.stdout || '').trim().split(/\r?\n/).map(s => s.trim()).find(Boolean) || ''
-      version = first.slice(0, 64)
-    }
-  } catch {
-    version = ''
+  const r = probeCommandOutput(binPath, args, VERSION_PROBE_TIMEOUT_MS)
+  // 严格仅接受退出码为 0 的输出，拒绝诸如 qoder.cmd exit 127 或损坏 Python shim exit 103 的报错文本
+  if (r.ok) {
+    const first = r.stdout.trim().split(/\r?\n/).map(s => s.trim()).find(Boolean) || ''
+    version = first.slice(0, 64)
   }
 
   if (VERSION_CACHE.size > 256) VERSION_CACHE.clear()
@@ -905,16 +964,22 @@ export function detectAllApps(store, opts = {}) {
     if (detectBins && !binPath && paths.cliPath && isRegularFile(paths.cliPath)) {
       binPath = paths.cliPath
     }
-    let installed = Boolean(binPath) || (detectBins && detectDesktopAppInstalled(meta.id, homeDir))
+    if (detectBins && binPath && isBrokenCliStub(meta.id, binPath)) {
+      binPath = null
+    }
+    // CLI 工具默认要求真实可执行命令，仅对提供对应桌面端形态的入口（kimi-code / codebuddy）与非 CLI 工具开放桌面目录回退
+    const allowDesktopFallback = meta.kind !== 'cli' || meta.id === 'kimi-code' || meta.id === 'codebuddy'
+    let installed = Boolean(binPath) || (detectBins && allowDesktopFallback && detectDesktopAppInstalled(meta.id, homeDir))
     let configExists = false
     let detectedBaseUrl = ''
     let detectedModel = ''
     let liveMode = 'unmanaged'
     let running = false
     let launchPath = ''
+    let resolvedVersion = ''
 
     if (meta.id === 'claude-code') {
-      configExists = fs.existsSync(paths.settings) || (paths.mcpFile && fs.existsSync(paths.mcpFile))
+      configExists = isRegularFile(paths.settings) || Boolean(paths.mcpFile && isRegularFile(paths.mcpFile))
       const cfg = readJsonObjectBestEffort(paths.settings)
       detectedBaseUrl = String(cfg?.env?.ANTHROPIC_BASE_URL || '')
       detectedModel = String(
@@ -925,7 +990,7 @@ export function detectAllApps(store, opts = {}) {
         || ''
       ).trim()
     } else if (meta.id === 'codex' || meta.id === 'chatgpt') {
-      const tomlExists = fs.existsSync(paths.configToml)
+      const tomlExists = isRegularFile(paths.configToml)
       const toml = readSimpleToml(readTextOrEmpty(paths.configToml))
       const hasDesktopSection = Boolean(
         toml.sections?.desktop || (toml.sectionEntries || []).some(e => e.segments[0] === 'desktop')
@@ -941,56 +1006,62 @@ export function detectAllApps(store, opts = {}) {
       detectedModel = String(toml.root.model || '')
       detectedBaseUrl = String(toml.sections[`model_providers.${mp}`]?.base_url || '')
     } else if (meta.id === 'gemini-cli') {
-      configExists = fs.existsSync(paths.envFile) || fs.existsSync(paths.settings)
+      configExists = isRegularFile(paths.envFile) || isRegularFile(paths.settings)
       const env = readSimpleEnv(readTextOrEmpty(paths.envFile))
       detectedBaseUrl = String(env.GOOGLE_GEMINI_BASE_URL || '')
       detectedModel = String(env.GEMINI_MODEL || '')
     } else if (meta.id === 'qwen-code') {
-      configExists = fs.existsSync(paths.envFile) || fs.existsSync(paths.settings)
+      configExists = isRegularFile(paths.envFile) || isRegularFile(paths.settings)
       const env = readSimpleEnv(readTextOrEmpty(paths.envFile))
       detectedBaseUrl = String(env.OPENAI_BASE_URL || '')
       detectedModel = String(env.OPENAI_MODEL || '')
     } else if (meta.id === 'kimi-code') {
-      configExists = fs.existsSync(paths.configToml) || (paths.mcpFile && fs.existsSync(paths.mcpFile))
+      configExists = isRegularFile(paths.configToml) || Boolean(paths.mcpFile && isRegularFile(paths.mcpFile))
       const toml = readSimpleToml(readTextOrEmpty(paths.configToml))
       detectedModel = String(toml.root.default_model || '')
       const provKey = String(toml.sections[`models.${detectedModel}`]?.provider || '')
       if (provKey) detectedBaseUrl = String(toml.sections[`providers.${provKey}`]?.base_url || '')
+      // Kimi Code 允许在用户确实已配置有效 default_model 或端点时视为已就绪
+      if (detectedModel || detectedBaseUrl) installed = true
     } else if (meta.id === 'minimax-code') {
-      configExists = fs.existsSync(paths.configYaml) || (paths.mcpFile && fs.existsSync(paths.mcpFile))
+      configExists = isRegularFile(paths.configYaml) || Boolean(paths.mcpFile && isRegularFile(paths.mcpFile))
       const yaml = readTextOrEmpty(paths.configYaml)
       detectedBaseUrl = readYamlSimpleValue(yaml, 'custom_provider', 'base_url')
       detectedModel = readYamlSimpleValue(yaml, 'custom_provider', 'model')
     } else if (['qoder-cli', 'zcode', 'step-code'].includes(meta.id)) {
-      configExists = fs.existsSync(paths.settings) || fs.existsSync(paths.configDir)
+      // 严禁仅因 ~/.qoder 或 ~/.zcode 残留目录就把 CLI 工具标为已安装，必须有真实可用可执行文件
+      configExists = isRegularFile(paths.settings)
       const cfg = readJsonObjectBestEffort(paths.settings)
       detectedBaseUrl = String(cfg?.baseUrl || cfg?.provider?.baseUrl || '')
       detectedModel = String(cfg?.model || cfg?.provider?.model || '')
     } else if (meta.id === 'antigravity') {
       configExists = Boolean(
-        (paths.mcpFile && fs.existsSync(paths.mcpFile))
+        (paths.mcpFile && isRegularFile(paths.mcpFile))
         || fs.existsSync(path.join(homeDir, '.gemini', 'antigravity'))
       )
       if (configExists) installed = true
-    } else if ([
-      'cursor', 'claude-desktop', 'copilot-cli',
-      'windsurf', 'cline', 'roo-code', 'kiro', 'codebuddy', 'factory-droid', 'grok-build',
-    ].includes(meta.id)) {
+    } else if (['cursor', 'claude-desktop', 'windsurf', 'cline', 'roo-code', 'kiro'].includes(meta.id)) {
       configExists = Boolean(
-        (paths.mcpFile && fs.existsSync(paths.mcpFile))
-        || (paths.promptFile && fs.existsSync(paths.promptFile))
-        || fs.existsSync(paths.configDir)
+        (paths.mcpFile && isRegularFile(paths.mcpFile))
+        || (paths.promptFile && isRegularFile(paths.promptFile))
+        || ((meta.id === 'cursor' || meta.id === 'claude-desktop') && fs.existsSync(paths.configDir))
       )
       if (configExists) installed = true
+    } else if (['copilot-cli', 'codebuddy', 'factory-droid', 'grok-build'].includes(meta.id)) {
+      // 纯 CLI 工具严禁因 ~/.copilot、~/.factory 等目录存在而误判为已安装
+      configExists = Boolean(
+        (paths.mcpFile && isRegularFile(paths.mcpFile))
+        || (paths.promptFile && isRegularFile(paths.promptFile))
+      )
     } else if (meta.id === 'aider') {
-      configExists = fs.existsSync(paths.primaryConfig)
+      configExists = isRegularFile(paths.primaryConfig)
       const yaml = readTextOrEmpty(paths.primaryConfig)
       const mBase = yaml.match(/^openai-api-base:\s*(.+)$/m)
       const mModel = yaml.match(/^model:\s*(.+)$/m)
       detectedBaseUrl = mBase ? mBase[1].trim().replace(/^['"]|['"]$/g, '') : ''
       detectedModel = mModel ? mModel[1].trim().replace(/^['"]|['"]$/g, '') : ''
     } else if (meta.id === 'openclaw') {
-      configExists = fs.existsSync(paths.config)
+      configExists = isRegularFile(paths.config)
       if (configExists) installed = true
       const cfg = readJsonObjectBestEffort(paths.config)
       const primary = String(cfg?.agents?.defaults?.model?.primary || '')
@@ -998,7 +1069,7 @@ export function detectAllApps(store, opts = {}) {
       const [provKey] = primary.split('/')
       detectedBaseUrl = String(cfg?.models?.providers?.[provKey]?.baseUrl || '')
     } else if (meta.id === 'hermes') {
-      configExists = fs.existsSync(paths.configYaml) || fs.existsSync(paths.envFile)
+      configExists = isRegularFile(paths.configYaml) || isRegularFile(paths.envFile)
       if (configExists) installed = true
       const yamlRaw = readTextOrEmpty(paths.configYaml)
       let yamlProv = ''
@@ -1022,7 +1093,7 @@ export function detectAllApps(store, opts = {}) {
         detectedBaseUrl = 'https://generativelanguage.googleapis.com'
       }
     } else if (meta.id === 'opencode') {
-      configExists = fs.existsSync(paths.config)
+      configExists = isRegularFile(paths.config)
       if (fs.existsSync(path.join(paths.managedRoot, 'runtime')) || configExists) installed = true
       const cfg = readJsonObjectBestEffort(paths.config)
       detectedModel = String(cfg?.model || '')
@@ -1033,17 +1104,36 @@ export function detectAllApps(store, opts = {}) {
         : (provObj['clawpanel-router'] ? 'clawpanel-router' : (Object.keys(provObj)[0] || ''))
       detectedBaseUrl = activeProvKey ? String(provObj[activeProvKey]?.options?.baseURL || '') : ''
     } else if (meta.id === 'deepseek-harness') {
-      const runtimeExists = fs.existsSync(path.join(paths.managedRoot, 'runtime'))
-        || fs.existsSync(path.join(paths.managedRoot, 'node_modules', '@deepseek-ai', 'dsh'))
-      configExists = Boolean(paths.primaryConfig && fs.existsSync(paths.primaryConfig)) || runtimeExists
-      if (runtimeExists || (paths.primaryConfig && fs.existsSync(paths.primaryConfig))) installed = true
+      // 要求真实 dsh 命令或包含可执行 @deepseek-ai/dsh/lib/bin.js 的受管目录，拒绝因残留 package.json 或桌面空壳误报
+      const runtimeDshExists = isRegularFile(path.join(paths.managedRoot, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
+        || isRegularFile(path.join(paths.managedRoot, 'runtime', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js'))
+      configExists = Boolean(paths.primaryConfig && isRegularFile(paths.primaryConfig)) || runtimeDshExists
+      installed = Boolean(binPath) || runtimeDshExists
       const cfg = paths.primaryConfig ? readJsonObjectBestEffort(paths.primaryConfig) : {}
       detectedBaseUrl = String(cfg?.baseURL || cfg?.baseUrl || '')
       detectedModel = String(cfg?.defaultModel || cfg?.model || '')
-    } else if (meta.id === 'pi' || meta.id === 'oh-my-pi') {
+    } else if (meta.id === 'pi') {
       const settingsPath = path.join(paths.configDir, 'settings.json')
-      configExists = fs.existsSync(paths.modelsJson) || fs.existsSync(settingsPath) || fs.existsSync(paths.configDir)
-      if ((paths.managedRoot && fs.existsSync(path.join(paths.managedRoot, 'runtime'))) || configExists) installed = true
+      // Pi 仅在存在 PATH 可执行命令，或 ClawPanel Pi 运行时已完整初始化（含 pi-coding-agent 包与 config.json）时判为已安装
+      const piRuntimeExists = Boolean(
+        paths.managedRoot
+        && fs.existsSync(path.join(paths.managedRoot, 'runtime', 'node_modules', '@earendil-works', 'pi-coding-agent'))
+        && isRegularFile(path.join(paths.managedRoot, 'config.json'))
+      )
+      configExists = isRegularFile(paths.modelsJson) || isRegularFile(settingsPath)
+      installed = Boolean(binPath) || piRuntimeExists
+      const modelsDoc = readJsonObjectBestEffort(paths.modelsJson)
+      const settingsDoc = readJsonObjectBestEffort(settingsPath)
+      const defProv = String(settingsDoc?.defaultProvider || '')
+      detectedModel = String(settingsDoc?.defaultModel || '')
+      const provs = modelsDoc?.providers && typeof modelsDoc.providers === 'object' ? modelsDoc.providers : {}
+      const targetProv = (defProv && provs[defProv])
+        ? defProv
+        : (provs['clawpanel-router'] ? 'clawpanel-router' : (Object.keys(provs)[0] || ''))
+      if (targetProv) detectedBaseUrl = String(provs[targetProv]?.baseUrl || '')
+    } else if (meta.id === 'oh-my-pi') {
+      const settingsPath = path.join(paths.configDir, 'settings.json')
+      configExists = isRegularFile(paths.modelsJson) || isRegularFile(settingsPath)
       const modelsDoc = readJsonObjectBestEffort(paths.modelsJson)
       const settingsDoc = readJsonObjectBestEffort(settingsPath)
       const defProv = String(settingsDoc?.defaultProvider || '')
@@ -1055,16 +1145,19 @@ export function detectAllApps(store, opts = {}) {
       if (targetProv) detectedBaseUrl = String(provs[targetProv]?.baseUrl || '')
     } else if (meta.id === 'xintian-claw') {
       const debugFile = path.join(paths.configDir, 'runtime', 'debug-server.json')
+      const promptsCacheFile = path.join(paths.configDir, 'remote_prompts_cache.json')
       configExists = Boolean(
-        (paths.primaryConfig && fs.existsSync(paths.primaryConfig))
-        || fs.existsSync(debugFile)
-        || fs.existsSync(paths.configDir)
+        (paths.primaryConfig && isRegularFile(paths.primaryConfig))
+        || isRegularFile(debugFile)
+        || isRegularFile(promptsCacheFile)
       )
-      if (configExists) installed = true
       if (paths.launchPath && fs.existsSync(paths.launchPath)) {
         launchPath = paths.launchPath
       }
-      running = detectXintianRunning(paths.configDir, binPath, detectBins)
+      if (configExists || Boolean(launchPath)) installed = true
+      const xtState = resolveXintianClientState(paths, binPath, detectBins)
+      running = xtState.running
+      resolvedVersion = xtState.version
     }
 
     const isCodexSiblingRouter = (meta.id === 'codex' || meta.id === 'chatgpt')
@@ -1076,8 +1169,9 @@ export function detectAllApps(store, opts = {}) {
       liveMode = 'direct'
     }
 
-    const rawVer = binPath ? readVersionFast(binPath) : ''
-    const version = meta.id === 'xintian-claw' ? (extractSemver(rawVer) || rawVer) : rawVer
+    const version = meta.id === 'xintian-claw'
+      ? resolvedVersion
+      : (binPath ? readVersionFast(binPath) : '')
     const binding = bindings.get(meta.id) || {
       appId: meta.id,
       routeMode: liveMode === 'router' ? 'router' : 'direct',
@@ -1708,48 +1802,85 @@ export function compareSemver(a, b) {
   return 0
 }
 
-function detectXintianRunning(configDir, binPath, detectBins) {
+/**
+ * 解析 心甜Claw 运行态与真实客户端版本（与 xtcli 辅助工具版本严格区分）
+ * 优先级：1. xtcli health --json -> 2. xtcli version --json -> 3. remote_prompts_cache.json -> 4. Windows PE / xtcli --version 兜底
+ */
+export function resolveXintianClientState(paths, binPath, detectBins = true) {
+  const configDir = paths?.configDir || ''
   const debugFile = path.join(configDir, 'runtime', 'debug-server.json')
+  const promptsCacheFile = path.join(configDir, 'remote_prompts_cache.json')
+  let running = false
+  let version = ''
+
   if (detectBins && binPath) {
-    try {
-      const isWinCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(binPath)
-      const cmd = isWinCmd ? (process.env.ComSpec || 'cmd.exe') : binPath
-      const cmdArgs = isWinCmd ? ['/d', '/c', binPath, 'health', '--json'] : ['health', '--json']
-      const r = spawnSync(cmd, cmdArgs, {
-        encoding: 'utf8',
-        timeout: 1200,
-        stdio: ['ignore', 'pipe', 'ignore'],
-        windowsHide: true,
-      })
-      if (!r.error && r.status === 0 && r.stdout) {
-        const doc = JSON.parse(String(r.stdout).trim())
-        return Boolean(doc?.ok)
-      }
-      return false
-    } catch {
-      return false
-    }
-  }
-  try {
-    if (!fs.existsSync(debugFile)) return false
-    const doc = JSON.parse(fs.readFileSync(debugFile, 'utf8'))
-    const port = Number(doc?.port)
-    if (!Number.isInteger(port) || port <= 0 || port > 65535 || doc?.ok === false) return false
-    if (!detectBins) return true
-    // 无 xtcli 时快速校验端口（Node 同步阶段仅当非测试模式无 xtcli 时做轻量 PID 检查）
-    const pid = Number(doc?.pid)
-    if (Number.isInteger(pid) && pid > 0) {
+    // 1. 单次 1200ms 快速调用 xtcli health --json 同时拿到 running 与 client_version
+    const h = probeCommandOutput(binPath, ['health', '--json'], 1200)
+    if (h.ok && h.stdout) {
       try {
-        process.kill(pid, 0)
-        return true
-      } catch {
-        return false
+        const doc = JSON.parse(h.stdout.trim())
+        running = Boolean(doc?.ok)
+        version = extractSemver(doc?.client_version || doc?.clientVersion || '')
+      } catch {}
+    }
+    // 2. 若 health 未返回 client_version，尝试 xtcli version --json
+    if (!version) {
+      const v = probeCommandOutput(binPath, ['version', '--json'], 1200)
+      if (v.ok && v.stdout) {
+        try {
+          const doc = JSON.parse(v.stdout.trim())
+          version = extractSemver(doc?.client_version || doc?.clientVersion || '')
+        } catch {}
       }
     }
-    return false
-  } catch {
-    return false
+  } else {
+    try {
+      if (fs.existsSync(debugFile)) {
+        const doc = JSON.parse(fs.readFileSync(debugFile, 'utf8'))
+        const port = Number(doc?.port)
+        if (Number.isInteger(port) && port > 0 && port <= 65535 && doc?.ok !== false) {
+          if (!detectBins) {
+            running = true
+          } else {
+            const pid = Number(doc?.pid)
+            if (Number.isInteger(pid) && pid > 0) {
+              try {
+                process.kill(pid, 0)
+                running = true
+              } catch {}
+            }
+          }
+        }
+      }
+    } catch {}
   }
+
+  // 3. 未运行或调试服务未响应时，从 ~/.xintian-claw/remote_prompts_cache.json 读取 app_version
+  if (!version && isRegularFile(promptsCacheFile)) {
+    try {
+      const cacheDoc = JSON.parse(fs.readFileSync(promptsCacheFile, 'utf8'))
+      version = extractSemver(cacheDoc?.app_version || cacheDoc?.appVersion || '')
+    } catch {}
+  }
+  if (!version && running && isRegularFile(debugFile)) {
+    try {
+      const dbgDoc = JSON.parse(fs.readFileSync(debugFile, 'utf8'))
+      version = extractSemver(dbgDoc?.client_version || dbgDoc?.clientVersion || '')
+    } catch {}
+  }
+
+  // 4. Windows PE ProductVersion/FileVersion 兜底；前三者皆失败时才回退 xtcli --version
+  if (!version && detectBins) {
+    if (paths?.launchPath) {
+      version = readWindowsExeVersionFast(paths.launchPath)
+    }
+    if (!version && binPath) {
+      const raw = readVersionFast(binPath)
+      version = extractSemver(raw) || raw
+    }
+  }
+
+  return { running, version }
 }
 
 /** 一键安装或升级轻量 CLI 工具（npm 全局安装 `<pkg>@latest`，自动复用镜像源并刷新版本缓存） */
@@ -1799,10 +1930,14 @@ export async function checkAppUpdate(store, { appId } = {}, opts = {}) {
   if (!binPath && paths.cliPath && isRegularFile(paths.cliPath)) {
     binPath = paths.cliPath
   }
-  const rawCurrent = opts.currentVersion !== undefined
-    ? String(opts.currentVersion || '')
-    : (binPath ? readVersionFast(binPath) : '')
-  const currentVersion = extractSemver(rawCurrent) || ''
+  if (binPath && isBrokenCliStub(id, binPath)) {
+    binPath = null
+  }
+  const currentVersion = opts.currentVersion !== undefined
+    ? extractSemver(String(opts.currentVersion || ''))
+    : (id === 'xintian-claw'
+      ? resolveXintianClientState(paths, binPath, true).version
+      : extractSemver(binPath ? readVersionFast(binPath) : ''))
 
   if (id === 'xintian-claw') {
     const downloadUrl = String(opts.downloadPageUrl || meta.downloadUrl || 'https://xtclaw.xtnet.cc/download').trim()

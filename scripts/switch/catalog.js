@@ -104,25 +104,9 @@ export function detectDesktopAppInstalled(appId, homeDir = os.homedir(), opts = 
       if (isMac) return hasMacApp(applicationsDir, 'Kimi Code.app')
       if (isWin) return hasWinSubpath(localAppData, ['Programs/Kimi Code'])
       return false
-    case 'zcode':
-      if (isMac) return hasMacApp(applicationsDir, 'ZCode.app')
-      if (isWin) return hasWinSubpath(localAppData, ['Programs/ZCode'])
-      return false
-    case 'qoder-cli':
-      if (isMac) return hasMacApp(applicationsDir, 'Qoder.app')
-      if (isWin) {
-        return hasWinSubpath(localAppData, ['Programs/Qoder'])
-          || hasWinSubpath(programFiles, ['Qoder IDE'])
-          || hasWinSubpath(programFilesX86, ['Qoder IDE'])
-      }
-      return false
     case 'opencode':
       if (isMac) return hasMacApp(applicationsDir, 'OpenCode.app')
       if (isWin) return hasWinSubpath(localAppData, ['Programs/@opencode-aidesktop', 'Programs/OpenCode'])
-      return false
-    case 'deepseek-harness':
-      if (isMac) return hasMacApp(applicationsDir, 'DeepSeek Harness.app', 'DSH Desktop.app')
-      if (isWin) return hasWinSubpath(localAppData, ['Programs/DeepSeek Harness', 'Programs/DSH Desktop'])
       return false
     case 'grok-build':
       if (isMac) return hasMacApp(applicationsDir, 'Grok Desktop.app', 'Grok.app')

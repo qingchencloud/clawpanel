@@ -20,6 +20,7 @@ import {
   detectAllApps,
   extractSemver,
   launchApp,
+  resolveXintianClientState,
 } from '../scripts/switch/adapters.js'
 import { detectProviderProtocol } from '../scripts/switch/presets-net.js'
 import { extractCleanSessionTitle, listSessions } from '../scripts/switch/sessions.js'
@@ -52,8 +53,9 @@ function startMockServer(handler) {
   })
 }
 
-test('心甜Claw (xintian-claw) 目录元数据、跨平台路径解析与运行态检测', async () => {
+test('心甜Claw (xintian-claw) 目录元数据、置顶索引 0、跨平台路径解析与运行态检测', async () => {
   assert.equal(APP_CATALOG.length, 29)
+  assert.equal(APP_CATALOG[0].id, 'xintian-claw', '心甜Claw 必须位于工具目录首位 (index 0)')
   const xt = findCatalogApp('xintian-claw')
   assert.ok(xt)
   assert.equal(xt.name, '心甜Claw')
@@ -87,18 +89,21 @@ test('心甜Claw (xintian-claw) 目录元数据、跨平台路径解析与运行
     fs.mkdirSync(path.join(fakeApps, '心甜Claw.app'), { recursive: true })
     assert.equal(detectDesktopAppInstalled('xintian-claw', homeDir, { platform: 'darwin', applicationsDir: fakeApps }), true)
 
-    // 模拟 ~/.xintian-claw/.claw-edition.json 与 runtime/debug-server.json
+    // 模拟 ~/.xintian-claw/.claw-edition.json、remote_prompts_cache.json 与 runtime/debug-server.json
     const xtDir = path.join(homeDir, '.xintian-claw')
     fs.mkdirSync(path.join(xtDir, 'runtime'), { recursive: true })
     fs.writeFileSync(path.join(xtDir, '.claw-edition.json'), '{"edition":"consumer"}\n', 'utf8')
+    fs.writeFileSync(path.join(xtDir, 'remote_prompts_cache.json'), JSON.stringify({ app_version: '1.2.103' }), 'utf8')
     fs.writeFileSync(path.join(xtDir, 'runtime', 'debug-server.json'), JSON.stringify({ port: 50974, pid: 1234, client_version: '1.2.103' }), 'utf8')
 
     const apps = detectAllApps(store, { homeDir, openclawDir, detectBinaries: false })
     assert.equal(apps.length, 29)
+    assert.equal(apps[0].id, 'xintian-claw', 'detectAllApps 首项应为心甜Claw')
     const xtApp = apps.find(a => a.id === 'xintian-claw')
     assert.equal(xtApp.installed, true)
     assert.equal(xtApp.configExists, true)
     assert.equal(xtApp.running, true)
+    assert.equal(xtApp.version, '1.2.103')
     assert.equal(xtApp.downloadUrl, 'https://xtclaw.xtnet.cc/download')
 
     const claudeApp = apps.find(a => a.id === 'claude-code')
@@ -178,6 +183,63 @@ test('SemVer 解析比较与 switch_app_check_update（npm CLI + 心甜Claw 下�
     assert.equal(xtUpd.hasUpdate, true)
     assert.equal(xtUpd.canAutoUpgrade, false)
     assert.equal(xtUpd.downloadUrl, 'https://xtclaw.xtnet.cc/download')
+
+    // 未传入 currentVersion 时，应通过 remote_prompts_cache.json 解析客户端真实版本 1.2.103（非 xtcli 1.2.80）并返回 hasUpdate=false
+    const xtDirUpd = path.join(homeDir, '.xintian-claw')
+    fs.mkdirSync(xtDirUpd, { recursive: true })
+    fs.writeFileSync(path.join(xtDirUpd, 'remote_prompts_cache.json'), JSON.stringify({ app_version: '1.2.103' }), 'utf8')
+    const fakeXtCli = path.join(homeDir, 'missing-xtcli.exe')
+    const xtSame = await checkAppUpdate(store, { appId: 'xintian-claw' }, {
+      homeDir,
+      openclawDir,
+      binaryPath: fakeXtCli,
+      downloadPageUrl: `${mock.baseUrl}/download`,
+    })
+    assert.equal(xtSame.currentVersion, '1.2.103')
+    assert.equal(xtSame.latestVersion, '1.2.103')
+    assert.equal(xtSame.hasUpdate, false)
+
+    // 验证 Windows 下 xtcli.cmd 优先级：1. health --json > 2. version --json > 3. remote_prompts_cache.json
+    if (process.platform === 'win32') {
+      const cliDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-xtcli-prio-'))
+      try {
+        const fakeXt = path.join(cliDir, 'xtcli.cmd')
+        const fakeCfg = path.join(cliDir, 'cfg')
+        fs.mkdirSync(fakeCfg, { recursive: true })
+        fs.writeFileSync(path.join(fakeCfg, 'remote_prompts_cache.json'), JSON.stringify({ app_version: '1.2.101' }), 'utf8')
+        // 1) health --json 成功返回 ok + client_version 1.2.103，压过 --version 1.2.80
+        fs.writeFileSync(fakeXt, [
+          '@echo off',
+          'if "%1"=="health" (echo {"ok":true,"client_version":"1.2.103"}& exit /b 0)',
+          'if "%1"=="version" (echo {"client_version":"1.2.102"}& exit /b 0)',
+          'echo xtcli 1.2.80',
+          'exit /b 0',
+        ].join('\r\n'), 'utf8')
+        assert.deepEqual(resolveXintianClientState({ configDir: fakeCfg }, fakeXt, true), { running: true, version: '1.2.103' })
+
+        // 2) health 无 client_version 时回退 version --json
+        fs.writeFileSync(fakeXt, [
+          '@echo off',
+          'if "%1"=="health" (exit /b 1)',
+          'if "%1"=="version" (echo {"client_version":"1.2.104"}& exit /b 0)',
+          'echo xtcli 1.2.80',
+          'exit /b 0',
+        ].join('\r\n'), 'utf8')
+        assert.deepEqual(resolveXintianClientState({ configDir: fakeCfg }, fakeXt, true), { running: false, version: '1.2.104' })
+
+        // 3) health 与 version 均未连接时回退 remote_prompts_cache.json app_version
+        fs.writeFileSync(fakeXt, [
+          '@echo off',
+          'if "%1"=="health" (exit /b 1)',
+          'if "%1"=="version" (exit /b 1)',
+          'echo xtcli 1.2.80',
+          'exit /b 0',
+        ].join('\r\n'), 'utf8')
+        assert.deepEqual(resolveXintianClientState({ configDir: fakeCfg }, fakeXt, true), { running: false, version: '1.2.101' })
+      } finally {
+        fs.rmSync(cliDir, { recursive: true, force: true })
+      }
+    }
   } finally {
     store.close()
     await mock.close()

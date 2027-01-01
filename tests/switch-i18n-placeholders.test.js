@@ -318,10 +318,11 @@ test('Switch UI 状态显示、直连模型优先级与智能开终端契约回�
   assert.match(appsJs, /app\.liveMode\s*===\s*'router'/)
   assert.match(appsJs, /app\.detectedModel\s*\|\|\s*matched\?\.defaultModel\s*\|\|\s*app\.binding\?\.activeModelId/)
 
-  // 3. 默认配置徽章与智能终端启动（空 binaryPath 时以 configDir 为 cwd 打开干净 Shell）
+  // 3. 默认配置徽章、严格已安装过滤、以及仅存在真实 binaryPath 且非桌面套件时才显示「开终端」
   assert.match(appsJs, /sw\.badgeReadyDefault/)
-  assert.match(appsJs, /sw\.btnTerminalOpenDirTitle/)
-  assert.match(appsJs, /switchOpenTerminal\(\{\s*command:\s*''\s*,\s*cwd\s*\}\)/)
+  assert.match(appsJs, /Boolean\(a\.installed\)/)
+  assert.match(appsJs, /canOpenTerminal\s*=\s*Boolean\(installed\s*&&\s*hasBinaryPath\s*&&\s*!isSuite\)/)
+  assert.match(appsJs, /class="sw-inline-pill/)
 
   // 4. 多账号采集按钮传入 service 占位符
   assert.match(routerJs, /t\(\s*'sw\.accountsCaptureBtn'\s*,\s*\{\s*service:\s*/)

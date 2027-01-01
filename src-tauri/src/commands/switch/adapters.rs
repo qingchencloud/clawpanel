@@ -269,6 +269,214 @@ fn build_version_cache_key(bin_path: &str) -> String {
     }
 }
 
+struct CommandProbeOutput {
+    ok: bool,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn probe_command_output(
+    bin_path: &str,
+    args: &[&str],
+    timeout: Duration,
+    extra_env: Option<(&str, &str)>,
+) -> CommandProbeOutput {
+    if bin_path.trim().is_empty() {
+        return CommandProbeOutput {
+            ok: false,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+    }
+    let mut cmd = {
+        #[cfg(windows)]
+        {
+            let lower = bin_path.to_ascii_lowercase();
+            if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/d", "/c", bin_path]);
+                c.args(args);
+                c
+            } else {
+                let mut c = Command::new(bin_path);
+                c.args(args);
+                c
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let mut c = Command::new(bin_path);
+            c.args(args);
+            c
+        }
+    };
+    cmd.env("PATH", crate::commands::enhanced_path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some((k, v)) = extra_env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return CommandProbeOutput {
+            ok: false,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+    };
+    let stdout_handle = child.stdout.take();
+    let stderr_handle = child.stderr.take();
+    let (tx_out, rx_out) = mpsc::channel();
+    let (tx_err, rx_err) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout_handle {
+            let _ = out.take(16384).read_to_end(&mut buf);
+        }
+        let _ = tx_out.send(buf);
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(err) = stderr_handle {
+            let _ = err.take(8192).read_to_end(&mut buf);
+        }
+        let _ = tx_err.send(buf);
+    });
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out_buf = rx_out
+                    .recv_timeout(Duration::from_millis(200))
+                    .unwrap_or_default();
+                let err_buf = rx_err
+                    .recv_timeout(Duration::from_millis(200))
+                    .unwrap_or_default();
+                return CommandProbeOutput {
+                    ok: status.success(),
+                    exit_code: status.code(),
+                    stdout: String::from_utf8_lossy(&out_buf).into_owned(),
+                    stderr: String::from_utf8_lossy(&err_buf).into_owned(),
+                };
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return CommandProbeOutput {
+                        ok: false,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return CommandProbeOutput {
+                    ok: false,
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                };
+            }
+        }
+    }
+}
+
+/// 拦截 Qoder IDE 附带的假 CLI 占位脚本（退出码 127 且输出包含 not installed）
+fn is_broken_cli_stub(app_id: &str, bin_path: &str) -> bool {
+    if app_id != "qoder-cli" || bin_path.trim().is_empty() {
+        return false;
+    }
+    let cache_key = format!("stub|{}", build_version_cache_key(bin_path));
+    let now = Instant::now();
+    let cache_lock = VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache_lock.lock() {
+        if let Some((expires_at, val)) = guard.get(&cache_key) {
+            if now < *expires_at {
+                return val == "1";
+            }
+        }
+    }
+    let res = probe_command_output(bin_path, &["--version"], VERSION_PROBE_TIMEOUT, None);
+    let combined = format!("{}\n{}", res.stdout, res.stderr).to_ascii_lowercase();
+    let is_stub = !res.ok && (res.exit_code == Some(127) || combined.contains("not installed"));
+    if let Ok(mut guard) = cache_lock.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(
+            cache_key,
+            (
+                Instant::now() + VERSION_CACHE_TTL,
+                if is_stub { "1" } else { "0" }.to_string(),
+            ),
+        );
+    }
+    is_stub
+}
+
+/// Windows PE ProductVersion/FileVersion 兜底读取（仅当 CLI 与缓存均不可用时触发，结果带缓存）
+fn read_windows_exe_version_fast(exe_path: &Path) -> String {
+    #[cfg(not(windows))]
+    {
+        let _ = exe_path;
+        String::new()
+    }
+    #[cfg(windows)]
+    {
+        if !exe_path.is_file() {
+            return String::new();
+        }
+        let exe_str = exe_path.to_string_lossy().into_owned();
+        let cache_key = format!("pever|{}", build_version_cache_key(&exe_str));
+        let now = Instant::now();
+        let cache_lock = VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache_lock.lock() {
+            if let Some((expires_at, cached_ver)) = guard.get(&cache_key) {
+                if now < *expires_at {
+                    return cached_ver.clone();
+                }
+            }
+        }
+        let ps_script = "$v=(Get-Item -LiteralPath $env:CLAWPANEL_PE_TARGET).VersionInfo; if($v.ProductVersion){$v.ProductVersion}elseif($v.FileVersion){$v.FileVersion}";
+        let res = probe_command_output(
+            "powershell.exe",
+            &["-NoProfile", "-NonInteractive", "-Command", ps_script],
+            Duration::from_millis(2000),
+            Some(("CLAWPANEL_PE_TARGET", &exe_str)),
+        );
+        let version = if res.ok {
+            extract_semver(res.stdout.trim(), false)
+        } else {
+            String::new()
+        };
+        if let Ok(mut guard) = cache_lock.lock() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(
+                cache_key,
+                (Instant::now() + VERSION_CACHE_TTL, version.clone()),
+            );
+        }
+        version
+    }
+}
+
 fn read_version_fast(bin_path: &str) -> String {
     if bin_path.trim().is_empty() {
         return String::new();
@@ -284,87 +492,20 @@ fn read_version_fast(bin_path: &str) -> String {
         }
     }
 
-    let mut cmd = {
-        #[cfg(windows)]
-        {
-            let lower = bin_path.to_ascii_lowercase();
-            if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-                let mut c = Command::new("cmd.exe");
-                c.args(["/d", "/c", bin_path, "--version"]);
-                c
-            } else {
-                let mut c = Command::new(bin_path);
-                c.arg("--version");
-                c
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let mut c = Command::new(bin_path);
-            c.arg("--version");
-            c
-        }
+    let res = probe_command_output(bin_path, &["--version"], VERSION_PROBE_TIMEOUT, None);
+    // 严格仅接受退出码为 0 的输出，拒绝诸如 qoder.cmd exit 127 或损坏 shim exit 103 的错误信息
+    let version = if res.ok {
+        let first = res
+            .stdout
+            .trim()
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        first.chars().take(64).collect()
+    } else {
+        String::new()
     };
-    cmd.env("PATH", crate::commands::enhanced_path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-
-    let version = (|| -> String {
-        let Ok(mut child) = cmd.spawn() else {
-            return String::new();
-        };
-        let stdout_handle = child.stdout.take();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(out) = stdout_handle {
-                let _ = out.take(8192).read_to_end(&mut buf);
-            }
-            let _ = tx.send(buf);
-        });
-
-        let start = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    // 严格仅接受退出码为 0 的输出，拒绝诸如 qoder.cmd exit 127 或损坏 shim exit 103 的错误信息
-                    if !status.success() {
-                        return String::new();
-                    }
-                    let buf = rx
-                        .recv_timeout(Duration::from_millis(200))
-                        .unwrap_or_default();
-                    let text = String::from_utf8_lossy(&buf);
-                    let first = text
-                        .trim()
-                        .lines()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                        .unwrap_or("");
-                    return first.chars().take(64).collect();
-                }
-                Ok(None) => {
-                    if start.elapsed() >= VERSION_PROBE_TIMEOUT {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return String::new();
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return String::new();
-                }
-            }
-        }
-    })();
 
     if let Ok(mut guard) = cache_lock.lock() {
         if guard.len() > 256 {
@@ -1477,8 +1618,22 @@ pub fn detect_all_apps_in(
                 bin_path = Some(cli_p.to_string_lossy().into_owned());
             }
         }
+        if detect_binaries {
+            if let Some(bp) = bin_path.as_deref() {
+                if is_broken_cli_stub(&meta.id, bp) {
+                    bin_path = None;
+                }
+            }
+        }
+        // CLI 工具默认要求真实可执行命令，仅对存在对应桌面端形态的入口（kimi-code / codebuddy）与非 CLI 工具开放桌面目录回退
+        let allow_desktop_fallback =
+            meta.kind != "cli" || meta.id == "kimi-code" || meta.id == "codebuddy";
         let mut installed = bin_path.is_some();
-        if !installed && detect_binaries && detect_desktop_app_installed(&meta.id, home_dir) {
+        if !installed
+            && detect_binaries
+            && allow_desktop_fallback
+            && detect_desktop_app_installed(&meta.id, home_dir)
+        {
             installed = true;
         }
         let mut config_exists = false;
@@ -1486,6 +1641,7 @@ pub fn detect_all_apps_in(
         let mut detected_model = String::new();
         let mut running = false;
         let mut launch_path = String::new();
+        let mut resolved_version = String::new();
 
         match meta.id.as_str() {
             "claude-code" => {
@@ -1609,6 +1765,10 @@ pub fn detect_all_apps_in(
                             .into();
                     }
                 }
+                // Kimi Code 允许在用户确实已配置有效 default_model 或端点时视为已就绪
+                if !detected_model.is_empty() || !detected_base_url.is_empty() {
+                    installed = true;
+                }
             }
             "minimax-code" => {
                 let p = paths.primary_config.as_ref().unwrap();
@@ -1627,8 +1787,9 @@ pub fn detect_all_apps_in(
                 }
             }
             "qoder-cli" | "zcode" | "step-code" => {
+                // 严禁仅因 ~/.qoder 或 ~/.zcode 残留目录就把 CLI 工具标为已安装，必须有真实可用可执行文件
                 let p = paths.primary_config.as_ref().unwrap();
-                config_exists = p.is_file() || paths.config_dir.exists();
+                config_exists = p.is_file();
                 let cfg = read_json_object_best_effort(p);
                 detected_base_url = cfg
                     .get("baseUrl")
@@ -1650,14 +1811,19 @@ pub fn detect_all_apps_in(
                     installed = true;
                 }
             }
-            "cursor" | "claude-desktop" | "copilot-cli" | "windsurf" | "cline" | "roo-code"
-            | "kiro" | "codebuddy" | "factory-droid" | "grok-build" => {
+            "cursor" | "claude-desktop" | "windsurf" | "cline" | "roo-code" | "kiro" => {
                 config_exists = paths.mcp_file.as_ref().is_some_and(|m| m.is_file())
                     || paths.prompt_file.as_ref().is_some_and(|f| f.is_file())
-                    || paths.config_dir.exists();
+                    || ((meta.id == "cursor" || meta.id == "claude-desktop")
+                        && paths.config_dir.exists());
                 if config_exists {
                     installed = true;
                 }
+            }
+            "copilot-cli" | "codebuddy" | "factory-droid" | "grok-build" => {
+                // 纯 CLI 工具严禁因 ~/.copilot、~/.factory 等目录存在而误判为已安装
+                config_exists = paths.mcp_file.as_ref().is_some_and(|m| m.is_file())
+                    || paths.prompt_file.as_ref().is_some_and(|f| f.is_file());
             }
             "aider" => {
                 let p = paths.primary_config.as_ref().unwrap();
@@ -1778,17 +1944,24 @@ pub fn detect_all_apps_in(
             }
             "deepseek-harness" => {
                 let p = paths.primary_config.as_ref().unwrap();
-                let runtime_exists = paths.managed_root.as_ref().is_some_and(|r| {
-                    r.join("runtime").exists()
-                        || r.join("node_modules")
+                // 要求真实 dsh 命令或包含可执行 @deepseek-ai/dsh/lib/bin.js 的受管目录，拒绝因残留 package.json 或桌面空壳误报
+                let runtime_dsh_exists = paths.managed_root.as_ref().is_some_and(|r| {
+                    r.join("node_modules")
+                        .join("@deepseek-ai")
+                        .join("dsh")
+                        .join("lib")
+                        .join("bin.js")
+                        .is_file()
+                        || r.join("runtime")
+                            .join("node_modules")
                             .join("@deepseek-ai")
                             .join("dsh")
-                            .exists()
+                            .join("lib")
+                            .join("bin.js")
+                            .is_file()
                 });
-                config_exists = p.is_file() || runtime_exists;
-                if runtime_exists || p.is_file() {
-                    installed = true;
-                }
+                config_exists = p.is_file() || runtime_dsh_exists;
+                installed = bin_path.is_some() || runtime_dsh_exists;
                 let cfg = read_json_object_best_effort(p);
                 detected_base_url = cfg
                     .get("baseURL")
@@ -1803,18 +1976,54 @@ pub fn detect_all_apps_in(
                     .unwrap_or("")
                     .into();
             }
-            "pi" | "oh-my-pi" => {
+            "pi" => {
                 let models_p = paths.primary_config.as_ref().unwrap();
                 let settings_p = paths.config_dir.join("settings.json");
-                let runtime_exists = paths
-                    .managed_root
-                    .as_ref()
-                    .is_some_and(|r| r.join("runtime").exists());
-                config_exists =
-                    models_p.is_file() || settings_p.is_file() || paths.config_dir.exists();
-                if runtime_exists || config_exists {
-                    installed = true;
+                // Pi 仅在存在 PATH 可执行命令，或 ClawPanel Pi 运行时已完整初始化（含 pi-coding-agent 包与 config.json）时判为已安装
+                let pi_runtime_exists = paths.managed_root.as_ref().is_some_and(|r| {
+                    r.join("runtime")
+                        .join("node_modules")
+                        .join("@earendil-works")
+                        .join("pi-coding-agent")
+                        .exists()
+                        && r.join("config.json").is_file()
+                });
+                config_exists = models_p.is_file() || settings_p.is_file();
+                installed = bin_path.is_some() || pi_runtime_exists;
+                let models_doc = read_json_object_best_effort(models_p);
+                let settings_doc = read_json_object_best_effort(&settings_p);
+                let def_prov = settings_doc
+                    .get("defaultProvider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                detected_model = settings_doc
+                    .get("defaultModel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .into();
+                let provs = models_doc.get("providers").and_then(Value::as_object);
+                let target_prov =
+                    if !def_prov.is_empty() && provs.is_some_and(|m| m.contains_key(def_prov)) {
+                        def_prov
+                    } else if provs.is_some_and(|m| m.contains_key("clawpanel-router")) {
+                        "clawpanel-router"
+                    } else {
+                        provs
+                            .and_then(|m| m.keys().next().map(String::as_str))
+                            .unwrap_or("")
+                    };
+                if !target_prov.is_empty() {
+                    detected_base_url = models_doc
+                        .pointer(&format!("/providers/{target_prov}/baseUrl"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into();
                 }
+            }
+            "oh-my-pi" => {
+                let models_p = paths.primary_config.as_ref().unwrap();
+                let settings_p = paths.config_dir.join("settings.json");
+                config_exists = models_p.is_file() || settings_p.is_file();
                 let models_doc = read_json_object_best_effort(models_p);
                 let settings_doc = read_json_object_best_effort(&settings_p);
                 let def_prov = settings_doc
@@ -1847,17 +2056,20 @@ pub fn detect_all_apps_in(
             }
             "xintian-claw" => {
                 let debug_file = paths.config_dir.join("runtime").join("debug-server.json");
+                let prompts_cache_file = paths.config_dir.join("remote_prompts_cache.json");
                 config_exists = paths.primary_config.as_ref().is_some_and(|p| p.is_file())
                     || debug_file.is_file()
-                    || paths.config_dir.exists();
-                if config_exists {
-                    installed = true;
-                }
+                    || prompts_cache_file.is_file();
                 if let Some(lp) = paths.launch_path.as_ref().filter(|p| p.exists()) {
                     launch_path = lp.to_string_lossy().into_owned();
                 }
-                running =
-                    detect_xintian_running(&paths.config_dir, bin_path.as_deref(), detect_binaries);
+                if config_exists || !launch_path.is_empty() {
+                    installed = true;
+                }
+                let (xt_running, xt_ver) =
+                    resolve_xintian_client_state(&paths, bin_path.as_deref(), detect_binaries);
+                running = xt_running;
+                resolved_version = xt_ver;
             }
             _ => {}
         }
@@ -1876,19 +2088,13 @@ pub fn detect_all_apps_in(
             "unmanaged"
         };
 
-        let raw_version = bin_path
-            .as_deref()
-            .map(read_version_fast)
-            .unwrap_or_default();
         let version = if meta.id == "xintian-claw" {
-            let parsed = extract_semver(&raw_version, false);
-            if parsed.is_empty() {
-                raw_version
-            } else {
-                parsed
-            }
+            resolved_version
         } else {
-            raw_version
+            bin_path
+                .as_deref()
+                .map(read_version_fast)
+                .unwrap_or_default()
         };
         let binding = bindings
             .get(&meta.id)
@@ -3116,101 +3322,108 @@ pub(crate) fn extract_semver(raw: &str, require_v_prefix: bool) -> String {
         .unwrap_or_default()
 }
 
-fn detect_xintian_running(config_dir: &Path, bin_path: Option<&str>, detect_bins: bool) -> bool {
-    let debug_file = config_dir.join("runtime").join("debug-server.json");
+/// 解析 心甜Claw 运行态与真实客户端版本（与 xtcli 辅助工具版本严格区分）
+/// 优先级：1. xtcli health --json -> 2. xtcli version --json -> 3. remote_prompts_cache.json -> 4. Windows PE / xtcli --version 兜底
+pub(crate) fn resolve_xintian_client_state(
+    paths: &ResolvedAppPaths,
+    bin_path: Option<&str>,
+    detect_bins: bool,
+) -> (bool, String) {
+    let debug_file = paths.config_dir.join("runtime").join("debug-server.json");
+    let prompts_cache_file = paths.config_dir.join("remote_prompts_cache.json");
+    let mut running = false;
+    let mut version = String::new();
+
     if detect_bins {
         if let Some(bin) = bin_path.filter(|s| !s.trim().is_empty()) {
-            let mut cmd = {
-                #[cfg(windows)]
-                {
-                    let lower = bin.to_ascii_lowercase();
-                    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-                        let mut c = Command::new("cmd.exe");
-                        c.args(["/d", "/c", bin, "health", "--json"]);
-                        c
-                    } else {
-                        let mut c = Command::new(bin);
-                        c.args(["health", "--json"]);
-                        c
-                    }
+            // 1. 单次 1200ms 快速调用 xtcli health --json 同时拿到 running 与 client_version
+            let h = probe_command_output(
+                bin,
+                &["health", "--json"],
+                Duration::from_millis(1200),
+                None,
+            );
+            if h.ok {
+                if let Ok(doc) = serde_json::from_str::<Value>(h.stdout.trim()) {
+                    running = doc.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    let cv = doc
+                        .get("client_version")
+                        .or_else(|| doc.get("clientVersion"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    version = extract_semver(cv, false);
                 }
-                #[cfg(not(windows))]
-                {
-                    let mut c = Command::new(bin);
-                    c.args(["health", "--json"]);
-                    c
-                }
-            };
-            cmd.env("PATH", crate::commands::enhanced_path())
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
             }
-            if let Ok(mut child) = cmd.spawn() {
-                let stdout_handle = child.stdout.take();
-                let (tx, rx) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    if let Some(out) = stdout_handle {
-                        let _ = out.take(8192).read_to_end(&mut buf);
-                    }
-                    let _ = tx.send(buf);
-                });
-                let start = Instant::now();
-                let timeout = Duration::from_millis(1200);
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            if !status.success() {
-                                return false;
-                            }
-                            let buf = rx
-                                .recv_timeout(Duration::from_millis(150))
-                                .unwrap_or_default();
-                            if let Ok(doc) = serde_json::from_slice::<Value>(&buf) {
-                                return doc.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                            }
-                            return false;
-                        }
-                        Ok(None) => {
-                            if start.elapsed() >= timeout {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                return false;
-                            }
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(_) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return false;
-                        }
+            // 2. 若 health 未返回 client_version，尝试 xtcli version --json
+            if version.is_empty() {
+                let v = probe_command_output(
+                    bin,
+                    &["version", "--json"],
+                    Duration::from_millis(1200),
+                    None,
+                );
+                if v.ok {
+                    if let Ok(doc) = serde_json::from_str::<Value>(v.stdout.trim()) {
+                        let cv = doc
+                            .get("client_version")
+                            .or_else(|| doc.get("clientVersion"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        version = extract_semver(cv, false);
                     }
                 }
             }
-            return false;
+        }
+    } else if let Ok(raw) = std::fs::read_to_string(&debug_file) {
+        if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+            let port = doc.get("port").and_then(Value::as_u64).unwrap_or(0);
+            if port > 0 && port <= 65535 && doc.get("ok").and_then(Value::as_bool) != Some(false) {
+                running = true;
+            }
         }
     }
 
-    let Ok(raw) = std::fs::read_to_string(&debug_file) else {
-        return false;
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
-    let port = doc.get("port").and_then(Value::as_u64).unwrap_or(0);
-    if port == 0 || port > 65535 || doc.get("ok").and_then(Value::as_bool) == Some(false) {
-        return false;
+    // 3. 未运行或调试服务未响应时，从 ~/.xintian-claw/remote_prompts_cache.json 读取 app_version
+    if version.is_empty() && prompts_cache_file.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&prompts_cache_file) {
+            if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+                let av = doc
+                    .get("app_version")
+                    .or_else(|| doc.get("appVersion"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                version = extract_semver(av, false);
+            }
+        }
     }
-    if !detect_bins {
-        return true;
+    if version.is_empty() && running && debug_file.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&debug_file) {
+            if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+                let cv = doc
+                    .get("client_version")
+                    .or_else(|| doc.get("clientVersion"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                version = extract_semver(cv, false);
+            }
+        }
     }
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port as u16));
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+
+    // 4. Windows PE ProductVersion/FileVersion 兜底；前三者皆失败时才回退 xtcli --version
+    if version.is_empty() && detect_bins {
+        if let Some(lp) = paths.launch_path.as_deref() {
+            version = read_windows_exe_version_fast(lp);
+        }
+        if version.is_empty() {
+            if let Some(bin) = bin_path.filter(|s| !s.trim().is_empty()) {
+                let raw = read_version_fast(bin);
+                let parsed = extract_semver(&raw, false);
+                version = if parsed.is_empty() { raw } else { parsed };
+            }
+        }
+    }
+
+    (running, version)
 }
 
 pub async fn install_cli_app(app_id: String) -> Result<Value, String> {
@@ -3319,11 +3532,25 @@ pub async fn check_app_update_in(
                     bin_path = Some(cli_p.to_string_lossy().into_owned());
                 }
             }
-            let raw = bin_path
-                .as_deref()
-                .map(read_version_fast)
-                .unwrap_or_default();
-            extract_semver(&raw, false)
+            if let Some(bp) = bin_path.as_deref() {
+                if is_broken_cli_stub(&id_for_ver, bp) {
+                    bin_path = None;
+                }
+            }
+            if id_for_ver == "xintian-claw" {
+                if let Some(p) = paths.as_ref() {
+                    let (_, ver) = resolve_xintian_client_state(p, bin_path.as_deref(), true);
+                    ver
+                } else {
+                    String::new()
+                }
+            } else {
+                let raw = bin_path
+                    .as_deref()
+                    .map(read_version_fast)
+                    .unwrap_or_default();
+                extract_semver(&raw, false)
+            }
         })
         .await
         .map_err(|e| format!("读取本地版本失败: {e}"))?
@@ -4573,6 +4800,11 @@ NODE_ENV = "prod"
         )
         .unwrap();
         std::fs::write(
+            home.join(".xintian-claw").join("remote_prompts_cache.json"),
+            "{\"app_version\":\"1.2.103\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
             xt_dir.join("debug-server.json"),
             "{\"port\":50974,\"pid\":999}\n",
         )
@@ -4599,10 +4831,40 @@ NODE_ENV = "prod"
         .unwrap();
 
         let apps = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
+        assert_eq!(apps[0]["id"], "xintian-claw");
         let xt = apps.iter().find(|a| a["id"] == "xintian-claw").unwrap();
         assert_eq!(xt["installed"], true);
         assert_eq!(xt["running"], true);
+        assert_eq!(xt["version"], "1.2.103");
         assert_eq!(xt["downloadUrl"], "https://xtclaw.xtnet.cc/download");
+
+        // 严格安装态：空目录 ~/.copilot / ~/.zcode / ~/.qoder / ~/.pi 与空壳 package.json 均不得误判为已安装
+        std::fs::create_dir_all(home.join(".copilot")).unwrap();
+        std::fs::write(
+            home.join(".copilot").join("mcp-config.json"),
+            "{\"mcpServers\":{}}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".zcode")).unwrap();
+        std::fs::create_dir_all(home.join(".qoder")).unwrap();
+        std::fs::create_dir_all(home.join(".pi").join("agent")).unwrap();
+        let dsh_root = openclaw_dir.join("clawpanel").join("deepseek-harness");
+        std::fs::create_dir_all(&dsh_root).unwrap();
+        std::fs::write(dsh_root.join("package.json"), "{}\n").unwrap();
+        let strict_apps = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
+        for id in [
+            "copilot-cli",
+            "zcode",
+            "qoder-cli",
+            "pi",
+            "deepseek-harness",
+        ] {
+            assert_eq!(
+                strict_apps.iter().find(|a| a["id"] == id).unwrap()["installed"],
+                false,
+                "{id} 不应误报 installed=true"
+            );
+        }
         drop(conn);
 
         assert_eq!(extract_semver("xtcli 1.2.80", false), "1.2.80");
@@ -4658,6 +4920,43 @@ NODE_ENV = "prod"
             checks.iter().find(|c| c["id"] == "stream").unwrap()["status"],
             "pass"
         );
+
+        #[cfg(windows)]
+        {
+            let stub_cmd = home.join("qoder-stub.cmd");
+            std::fs::write(
+                &stub_cmd,
+                "@echo off\r\necho Qoder CLI is not installed\r\nexit /b 127\r\n",
+            )
+            .unwrap();
+            assert!(is_broken_cli_stub("qoder-cli", &stub_cmd.to_string_lossy()));
+
+            let ok_cmd = home.join("qoder-ok.cmd");
+            std::fs::write(&ok_cmd, "@echo off\r\necho 1.5.0\r\nexit /b 0\r\n").unwrap();
+            assert!(!is_broken_cli_stub("qoder-cli", &ok_cmd.to_string_lossy()));
+
+            let xt_cmd = home.join("xtcli-mock.cmd");
+            let xt_cfg = home.join("xt-cfg");
+            std::fs::create_dir_all(&xt_cfg).unwrap();
+            std::fs::write(
+                xt_cfg.join("remote_prompts_cache.json"),
+                "{\"app_version\":\"1.2.101\"}\n",
+            )
+            .unwrap();
+            std::fs::write(
+                &xt_cmd,
+                "@echo off\r\nif \"%1\"==\"health\" (echo {\"ok\":true,\"client_version\":\"1.2.103\"}& exit /b 0)\r\nif \"%1\"==\"version\" (echo {\"client_version\":\"1.2.102\"}& exit /b 0)\r\necho xtcli 1.2.80\r\nexit /b 0\r\n",
+            )
+            .unwrap();
+            let xt_paths = ResolvedAppPaths {
+                config_dir: xt_cfg,
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_xintian_client_state(&xt_paths, Some(&xt_cmd.to_string_lossy()), true),
+                (true, "1.2.103".to_string())
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&home);
     }

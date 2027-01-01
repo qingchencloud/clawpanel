@@ -173,14 +173,6 @@ fn has_win_local_app(subpaths: &[&str]) -> bool {
     env_path("LOCALAPPDATA").is_some_and(|base| subpaths.iter().any(|rel| base.join(rel).exists()))
 }
 
-#[cfg(target_os = "windows")]
-fn has_win_program_files_app(subpaths: &[&str]) -> bool {
-    ["ProgramFiles", "ProgramFiles(x86)"]
-        .into_iter()
-        .filter_map(env_path)
-        .any(|base| subpaths.iter().any(|rel| base.join(rel).exists()))
-}
-
 pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
     match app_id {
         "claude-desktop" => {
@@ -287,34 +279,6 @@ pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
                 false
             }
         }
-        "zcode" => {
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&["ZCode.app"])
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[r"Programs\ZCode"])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
-        }
-        "qoder-cli" => {
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&["Qoder.app"])
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[r"Programs\Qoder"]) || has_win_program_files_app(&["Qoder IDE"])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
-        }
         "opencode" => {
             #[cfg(target_os = "macos")]
             {
@@ -323,20 +287,6 @@ pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
             #[cfg(target_os = "windows")]
             {
                 has_win_local_app(&[r"Programs\@opencode-aidesktop", r"Programs\OpenCode"])
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
-        }
-        "deepseek-harness" => {
-            #[cfg(target_os = "macos")]
-            {
-                has_mac_app(&["DeepSeek Harness.app", "DSH Desktop.app"])
-            }
-            #[cfg(target_os = "windows")]
-            {
-                has_win_local_app(&[r"Programs\DeepSeek Harness", r"Programs\DSH Desktop"])
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
