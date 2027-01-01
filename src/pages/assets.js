@@ -255,6 +255,9 @@ export async function render() {
     mcpTemplates: [],
     mcpDirty: false,
     editingMcp: null,
+    mcpEditorShowAllApps: false,
+    expandedMcpApps: new Set(),
+    expandedSkillApps: new Set(),
     prompts: [],
     promptLiveApps: [],
     promptTemplates: [],
@@ -358,7 +361,11 @@ function orderedMatrixApps(allCatalogApps, stateApps) {
 function renderMcpEditor(draft, state) {
   const isStdio = (draft.transport || 'stdio') === 'stdio'
   const matrixApps = orderedMatrixApps(state.mcpApps, state.apps)
+  const installedSet = new Set(state.apps.filter(a => Boolean(a.installed)).map(a => a.id))
   const enabledSet = new Set(draft.enabledApps || [])
+  const primaryApps = matrixApps.filter(a => installedSet.has(a.id) || enabledSet.has(a.id))
+  const hiddenApps = matrixApps.filter(a => !installedSet.has(a.id) && !enabledSet.has(a.id))
+  const visibleApps = (primaryApps.length === 0 || state.mcpEditorShowAllApps) ? matrixApps : primaryApps
   return `
     <div class="sw-panel" id="sw-mcp-editor">
       <div class="sw-panel-head">
@@ -423,12 +430,23 @@ function renderMcpEditor(draft, state) {
         <div class="wide">
           <label class="sw-field-label">${esc(t('sw.mcpEnableApps'))}</label>
           <div class="sw-chip-row">
-            ${matrixApps.map(a => `
-              <button type="button" class="sw-chip-toggle ${enabledSet.has(a.id) ? 'is-on' : ''}" data-ed-mcp-app="${esc(a.id)}">
-                ${renderAppIcon(a.id, a.glyph, 14)}
-                <span>${esc(a.name)}</span>
+            ${visibleApps.map(a => {
+              const isOn = enabledSet.has(a.id)
+              const isInstalled = installedSet.has(a.id)
+              return `
+                <button type="button" class="sw-chip-toggle ${isOn ? 'is-on' : ''}" style="${!isInstalled && !isOn ? 'opacity:0.65' : ''}" data-ed-mcp-app="${esc(a.id)}">
+                  ${renderAppIcon(a.id, a.glyph, 14)}
+                  <span>${esc(a.name)}</span>
+                </button>
+              `
+            }).join('')}
+            ${primaryApps.length > 0 && hiddenApps.length > 0 ? `
+              <button type="button" class="sw-chip-more" id="btn-mcp-ed-toggle-apps">
+                ${esc(state.mcpEditorShowAllApps
+                  ? t('sw.matrixCollapseUninstalled')
+                  : t('sw.matrixMoreUninstalled', { count: hiddenApps.length }))}
               </button>
-            `).join('')}
+            ` : ''}
           </div>
         </div>
       </div>
@@ -443,7 +461,7 @@ function renderMcpEditor(draft, state) {
 
 function renderMcpTab(state) {
   const matrixApps = orderedMatrixApps(state.mcpApps, state.apps)
-  const readySet = new Set(state.apps.filter(a => a.installed || a.configExists).map(a => a.id))
+  const installedSet = new Set(state.apps.filter(a => Boolean(a.installed)).map(a => a.id))
 
   return `
     <div style="display:flex;flex-direction:column;gap:14px">
@@ -498,19 +516,31 @@ function renderMcpTab(state) {
                   </div>
                 </div>
                 <div class="sw-chip-row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border-secondary)">
-                  ${matrixApps.map(a => {
-                    const isOn = enabledSet.has(a.id)
-                    const isReady = readySet.has(a.id)
-                    return `
-                      <button type="button" class="sw-chip-toggle ${isOn ? 'is-on' : ''}"
-                        style="${!isReady && !isOn ? 'opacity:0.65' : ''}"
-                        title="${esc(a.name)} (${esc(a.mcpFormat)})"
-                        data-mcp-toggle-srv="${esc(srv.id)}" data-mcp-toggle-app="${esc(a.id)}">
-                        ${renderAppIcon(a.id, a.glyph, 14)}
-                        <span>${esc(a.name)}</span>
+                  ${(() => {
+                    const primaryApps = matrixApps.filter(a => installedSet.has(a.id) || enabledSet.has(a.id))
+                    const hiddenApps = matrixApps.filter(a => !installedSet.has(a.id) && !enabledSet.has(a.id))
+                    const isExpanded = state.expandedMcpApps.has(srv.id)
+                    const visibleApps = (primaryApps.length === 0 || isExpanded) ? matrixApps : primaryApps
+                    return visibleApps.map(a => {
+                      const isOn = enabledSet.has(a.id)
+                      const isInstalled = installedSet.has(a.id)
+                      return `
+                        <button type="button" class="sw-chip-toggle ${isOn ? 'is-on' : ''}"
+                          style="${!isInstalled && !isOn ? 'opacity:0.65' : ''}"
+                          title="${esc(a.name)} (${esc(a.mcpFormat)})"
+                          data-mcp-toggle-srv="${esc(srv.id)}" data-mcp-toggle-app="${esc(a.id)}">
+                          ${renderAppIcon(a.id, a.glyph, 14)}
+                          <span>${esc(a.name)}</span>
+                        </button>
+                      `
+                    }).join('') + (primaryApps.length > 0 && hiddenApps.length > 0 ? `
+                      <button type="button" class="sw-chip-more" data-mcp-expand-apps="${esc(srv.id)}">
+                        ${esc(isExpanded
+                          ? t('sw.matrixCollapseUninstalled')
+                          : t('sw.matrixMoreUninstalled', { count: hiddenApps.length }))}
                       </button>
-                    `
-                  }).join('')}
+                    ` : '')
+                  })()}
                 </div>
               </div>
             `
@@ -1021,7 +1051,7 @@ function renderDiscoveredSkillsHtml(state) {
 
 function renderSkillsTab(state) {
   const matrixApps = orderedMatrixApps(state.skillApps, state.apps)
-  const readySet = new Set(state.apps.filter(a => a.installed || a.configExists).map(a => a.id))
+  const installedSet = new Set(state.apps.filter(a => Boolean(a.installed)).map(a => a.id))
   const discoveredView = state.discoveredSkills.length ? renderDiscoveredSkillsHtml(state) : null
 
   return `
@@ -1181,18 +1211,30 @@ function renderSkillsTab(state) {
                   <button type="button" class="btn btn-ghost btn-sm" style="color:var(--error)" data-skill-del="${esc(sk.slug)}">${esc(t('common.delete'))}</button>
                 </div>
                 <div class="sw-chip-row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border-secondary)">
-                  ${matrixApps.map(a => {
-                    const isOn = enabledSet.has(a.id)
-                    const isReady = readySet.has(a.id)
-                    return `
-                      <button type="button" class="sw-chip-toggle ${isOn ? 'is-on' : ''}"
-                        style="${!isReady && !isOn ? 'opacity:0.65' : ''}"
-                        data-skill-toggle-slug="${esc(sk.slug)}" data-skill-toggle-app="${esc(a.id)}">
-                        ${renderAppIcon(a.id, a.glyph, 14)}
-                        <span>${esc(a.name)}</span>
+                  ${(() => {
+                    const primaryApps = matrixApps.filter(a => installedSet.has(a.id) || enabledSet.has(a.id))
+                    const hiddenApps = matrixApps.filter(a => !installedSet.has(a.id) && !enabledSet.has(a.id))
+                    const isExpanded = state.expandedSkillApps.has(sk.slug)
+                    const visibleApps = (primaryApps.length === 0 || isExpanded) ? matrixApps : primaryApps
+                    return visibleApps.map(a => {
+                      const isOn = enabledSet.has(a.id)
+                      const isInstalled = installedSet.has(a.id)
+                      return `
+                        <button type="button" class="sw-chip-toggle ${isOn ? 'is-on' : ''}"
+                          style="${!isInstalled && !isOn ? 'opacity:0.65' : ''}"
+                          data-skill-toggle-slug="${esc(sk.slug)}" data-skill-toggle-app="${esc(a.id)}">
+                          ${renderAppIcon(a.id, a.glyph, 14)}
+                          <span>${esc(a.name)}</span>
+                        </button>
+                      `
+                    }).join('') + (primaryApps.length > 0 && hiddenApps.length > 0 ? `
+                      <button type="button" class="sw-chip-more" data-skill-expand-apps="${esc(sk.slug)}">
+                        ${esc(isExpanded
+                          ? t('sw.matrixCollapseUninstalled')
+                          : t('sw.matrixMoreUninstalled', { count: hiddenApps.length }))}
                       </button>
-                    `
-                  }).join('')}
+                    ` : '')
+                  })()}
                 </div>
               </div>
             `
@@ -1448,6 +1490,27 @@ function bindEvents(page, state) {
     }
     if (e.target.closest('#btn-mcp-cancel') || e.target.closest('#btn-mcp-cancel-2')) {
       state.editingMcp = null
+      renderBody(page, state)
+      return
+    }
+    if (e.target.closest('#btn-mcp-ed-toggle-apps')) {
+      state.mcpEditorShowAllApps = !state.mcpEditorShowAllApps
+      renderBody(page, state)
+      return
+    }
+    const expandMcpBtn = e.target.closest('[data-mcp-expand-apps]')
+    if (expandMcpBtn) {
+      const srvId = expandMcpBtn.dataset.mcpExpandApps
+      if (state.expandedMcpApps.has(srvId)) state.expandedMcpApps.delete(srvId)
+      else state.expandedMcpApps.add(srvId)
+      renderBody(page, state)
+      return
+    }
+    const expandSkillBtn = e.target.closest('[data-skill-expand-apps]')
+    if (expandSkillBtn) {
+      const slug = expandSkillBtn.dataset.skillExpandApps
+      if (state.expandedSkillApps.has(slug)) state.expandedSkillApps.delete(slug)
+      else state.expandedSkillApps.add(slug)
       renderBody(page, state)
       return
     }
