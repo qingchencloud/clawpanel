@@ -5,8 +5,36 @@ import { navigate, getCurrentRoute, reloadCurrentRoute } from '../router.js'
 import { toggleTheme, getTheme } from '../lib/theme.js'
 import { isOpenclawReady } from '../lib/app-state.js'
 import { api, isTauriRuntime } from '../lib/tauri-api.js'
-import { getPlatformAccount } from '../lib/platform-account.js'
+import { getPlatformAccount, formatCredits, onPlatformAccountChange, restorePlatformAccount, installPlatformAccountReturnRefresh } from '../lib/platform-account.js'
 import { showInvitationDialog } from './engagement.js'
+
+let _sidebarAccountEl = null
+let _offSidebarAccount = null
+
+function _sidebarPlatformCopy(account = getPlatformAccount()) {
+  if (account?.phase === 'bound' && account?.member) {
+    const rawMicro = account.wallet?.summary?.available_micro_cny ?? account.wallet?.available_micro_cny
+    const credits = formatCredits(rawMicro)
+    return {
+      title: account.member.email_masked || t('platform.title'),
+      subtitle: credits !== '—' ? t('platform.sidebarBoundBalance', { credits }) : t('platform.phase.bound'),
+      bound: true,
+    }
+  }
+  if (account?.member?.email_masked) {
+    const phaseKey = `platform.phase.${account.phase}`
+    return {
+      title: account.member.email_masked,
+      subtitle: t(phaseKey) !== phaseKey ? t(phaseKey) : t('platform.bind'),
+      bound: false,
+    }
+  }
+  return {
+    title: t('platform.sidebarLoginTitle'),
+    subtitle: t('platform.sidebarLoginSubtitle'),
+    bound: false,
+  }
+}
 import { toast } from './toast.js'
 const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0'
 import { t, getLang, setLang, getAvailableLangs } from '../lib/i18n.js'
@@ -262,8 +290,15 @@ function _setDesktopSidebarCollapsed(collapsed) {
 
 // 账户通知只影响已有账户文案，避免后台刷新打断菜单、搜索与滚动。
 export function updateSidebarAccount(el) {
-  const label = el?.querySelector('[data-platform-account] .sidebar-platform-copy small')
-  if (label) label.textContent = getPlatformAccount().member?.email_masked || t('platform.guest')
+  const btn = el?.querySelector('[data-platform-account]')
+  if (!btn) return
+  const copy = _sidebarPlatformCopy(getPlatformAccount())
+  const titleEl = btn.querySelector('.sidebar-platform-copy strong')
+  const labelEl = btn.querySelector('.sidebar-platform-copy small')
+  if (titleEl) titleEl.textContent = copy.title
+  if (labelEl) labelEl.textContent = copy.subtitle
+  btn.classList.toggle('is-bound', copy.bound)
+  btn.classList.toggle('is-guest', !copy.bound)
 }
 
 export function renderSidebar(el) {
@@ -335,10 +370,11 @@ export function renderSidebar(el) {
   // 内核可升级卡片（仅 openclaw 引擎、已连接、低于推荐版时显示）
   html += _renderKernelUpgradeHint()
 
+  const platformCopy = _sidebarPlatformCopy(getPlatformAccount())
   html += `
     <div class="sidebar-footer">
-      ${isTauriRuntime() ? `<button class="sidebar-platform-account sidebar-invitation-entry" type="button" data-invitation-entry title="${_escSidebar(t('platform.invite'))}" aria-label="${_escSidebar(t('platform.invite'))}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 12v9H4v-9M2 7h20v5H2zM12 7v14"/><path d="M12 7H7.5a2.5 2.5 0 112.45-3C10.6 5.2 12 7 12 7zm0 0h4.5a2.5 2.5 0 10-2.45-3C13.4 5.2 12 7 12 7z"/></svg><span>${_escSidebar(t('platform.invite'))}</span></button>` : ''}
-      ${isTauriRuntime() ? `<button type="button" class="sidebar-platform-account" data-platform-account title="${_escSidebar(t('platform.title'))}" aria-label="${_escSidebar(t('platform.title'))}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0116 0v2"/></svg><span class="sidebar-platform-copy"><strong>${_escSidebar(t('platform.title'))}</strong><small>${_escSidebar(getPlatformAccount().member?.email_masked || t('platform.guest'))}</small></span></button>` : ''}
+      <button class="sidebar-platform-account sidebar-invitation-entry" type="button" data-invitation-entry title="${_escSidebar(t('platform.invite'))}" aria-label="${_escSidebar(t('platform.invite'))}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 12v9H4v-9M2 7h20v5H2zM12 7v14"/><path d="M12 7H7.5a2.5 2.5 0 112.45-3C10.6 5.2 12 7 12 7zm0 0h4.5a2.5 2.5 0 10-2.45-3C13.4 5.2 12 7 12 7z"/></svg><span>${_escSidebar(t('platform.invite'))}</span></button>
+      <button type="button" class="sidebar-platform-account ${platformCopy.bound ? 'is-bound' : 'is-guest'}" data-platform-account title="${_escSidebar(t('platform.title'))}" aria-label="${_escSidebar(t('platform.title'))}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21v-2a8 8 0 0116 0v2"/></svg><span class="sidebar-platform-copy"><strong>${_escSidebar(platformCopy.title)}</strong><small>${_escSidebar(platformCopy.subtitle)}</small></span></button>
       <div class="sidebar-tools" aria-label="ClawPanel tools">
         <button class="sidebar-tool-btn site-message-trigger" type="button" title="${t('siteMessages.title')}" aria-label="${t('siteMessages.title')}">
           ${bellIcon}
@@ -365,6 +401,14 @@ export function renderSidebar(el) {
   `
 
   el.innerHTML = html
+  _sidebarAccountEl = el
+  if (typeof window !== 'undefined' && !_offSidebarAccount) {
+    _offSidebarAccount = onPlatformAccountChange(() => {
+      if (_sidebarAccountEl) updateSidebarAccount(_sidebarAccountEl)
+    })
+    installPlatformAccountReturnRefresh()
+    void restorePlatformAccount().catch(() => {})
+  }
   window.dispatchEvent(new CustomEvent('clawpanel:site-message-launcher-mounted'))
   _ensureKernelPolicyInfo(el)
   _ensurePortableStatusLoaded(() => {

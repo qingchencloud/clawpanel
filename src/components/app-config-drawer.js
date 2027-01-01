@@ -7,8 +7,8 @@
  * 3. L3 桌面套件如心甜Claw（展示运行态、主程序/CLI/数据路径、实时检查更新、启动与产品页）；
  * 4. 未安装工具（展示安装概览、预期路径、自定义/WSL 目录配置及一键安装/下载入口）。
  */
-import { api, getActiveSwitchNode, isTauriRuntime, openExternalUrl } from '../lib/tauri-api.js'
-import { getPlatformAccount } from '../lib/platform-account.js'
+import { api, getActiveSwitchNode, openExternalUrl } from '../lib/tauri-api.js'
+import { getPlatformAccount, onPlatformAccountChange, restorePlatformAccount } from '../lib/platform-account.js'
 import { renderAppBrandBadge, renderOfficialBrandIcon } from '../lib/switch-app-icons.js'
 import { switchEngine } from '../lib/engine-manager.js'
 import { enhanceSwSelects } from './sw-select.js'
@@ -231,6 +231,7 @@ export function openAppConfigDrawer({
     }
     let closed = false
     let modelPicker = null
+    let offPlatform = null
 
     const backdrop = document.createElement('div')
     backdrop.className = 'sw-drawer-backdrop'
@@ -243,6 +244,8 @@ export function openAppConfigDrawer({
     const close = result => {
       if (closed) return
       closed = true
+      offPlatform?.()
+      offPlatform = null
       modelPicker?.destroy?.()
       modelPicker = null
       backdrop.classList.remove('is-open')
@@ -587,17 +590,13 @@ export function openAppConfigDrawer({
                 </div>
               </div>
               <div class="sw-choice-card-side">
-                ${isTauriRuntime() ? (
-                  !officialBound ? `<button type="button" class="btn btn-secondary btn-sm sw-choice-inline-btn" id="dr-go-account">${esc(t('sw.goLoginBtn'))} →</button>` : ''
-                ) : `
-                  <a class="btn btn-ghost btn-sm sw-choice-inline-btn" href="https://claw.qt.cool" target="_blank" rel="noopener">${esc(t('sw.officialWebsiteBtn'))} →</a>
-                `}
+                ${!officialBound ? `<button type="button" class="btn btn-secondary btn-sm sw-choice-inline-btn" id="dr-go-account">${esc(t('sw.loginBindOfficialArrow'))}</button>` : ''}
                 <span class="sw-choice-status ${isOfficialSelected ? 'is-selected' : ''}">
                   ${esc(isOfficialSelected ? t('sw.selectedCheck') : t('sw.selectAction'))}
                 </span>
               </div>
             </div>
-            ${isTauriRuntime() && officialBound && !isOfficialSelected ? `
+            ${officialBound && !isOfficialSelected ? `
               <label class="sw-choice-subcheck">
                 <input type="checkbox" id="dr-official-fb" ${state.officialFallback ? 'checked' : ''}>
                 <span>${esc(t('sw.officialFallbackToggle'))}</span>
@@ -788,7 +787,7 @@ export function openAppConfigDrawer({
       const canCheckUpdate = Boolean(currentApp.installed && (isSuite || currentApp.installPkg))
       const showQuickActions = currentApp.installed && (isSuite || canCheckUpdate || canOpenTerminal || Boolean(currentApp.deepRoute))
 
-      const account = isTauriRuntime() ? getPlatformAccount() : null
+      const account = getPlatformAccount()
       const officialBound = account?.phase === 'bound'
       const officialModels = getOfficialModels(account)
       const isOfficialSelected = state.providerId === 'clawpanel-official'
@@ -1217,7 +1216,7 @@ export function openAppConfigDrawer({
         }
         if (pid !== prevPid) {
           if (pid === 'clawpanel-official') {
-            const account = isTauriRuntime() ? getPlatformAccount() : null
+            const account = getPlatformAccount()
             const officialModels = getOfficialModels(account)
             if (!state.modelId || !officialModels.includes(state.modelId)) {
               state.modelId = officialModels[0] || ''
@@ -1318,6 +1317,12 @@ export function openAppConfigDrawer({
     })
 
     renderDrawer()
+    offPlatform = onPlatformAccountChange(() => {
+      if (closed) return
+      syncInputsFromDom()
+      renderDrawer()
+    })
+    void restorePlatformAccount().catch(() => {})
     Promise.all([
       api.switchSnapshotsList(app.id, 6).catch(() => null),
       app.capabilities?.provider ? api.switchGetCommonConfig(app.id).catch(() => null) : Promise.resolve(null),

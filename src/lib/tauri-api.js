@@ -153,11 +153,13 @@ function invalidate(...cmds) {
 // 导出 invalidate 供外部使用
 export { invalidate }
 
-// 官网账户与模型只走原生命令；正文及账户状态不进入通用请求日志。
+// 官网账户与模型在桌面端走原生 platform_call，在 Web 端走受保护的 /__api/platform_*；正文及账户状态不进入通用请求日志。
 async function platformInvoke(command, args = {}) {
-  if (!isTauriRuntime()) throw new Error('desktop_required')
-  const nativeInvoke = await getTauriInvoke()
-  return nativeInvoke('platform_call', { command, args })
+  if (isTauriRuntime()) {
+    const nativeInvoke = await getTauriInvoke()
+    return nativeInvoke('platform_call', { command, args })
+  }
+  return webInvoke(`platform_${command}`, args)
 }
 
 // === 桌面/Web 通用远程 Headless 节点切换（Switch Hub 多机管控） ===

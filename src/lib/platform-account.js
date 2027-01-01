@@ -1,9 +1,8 @@
-/** 官网账户的非秘密视图。凭据、授权交易和恢复日志均由原生层持有。 */
+/** 官网账户的非秘密视图。桌面端由原生层持有凭据，Web 端由本机 Node 保险库持有凭据。 */
 import { api, isTauriRuntime, safeTauriListen } from './tauri-api.js'
 import { getLang, t } from './i18n.js'
-export { getPlatformPublicOffer, loadPlatformPublicOffer, onPlatformPublicOfferChange } from './platform-public-offer.js'
 
-let snapshot = { epoch: 0, phase: 'guest', member: null, pendingRequests: [], models: [] }
+let snapshot = { epoch: 0, phase: 'guest', supported: undefined, member: null, pendingRequests: [], models: [] }
 let initializing = null
 let refreshing = null
 let mutation = 0
@@ -13,9 +12,112 @@ let lastRefresh = 0
 const refreshInterval = 5000
 let returnRefreshInstallation = null
 let returnActivation = 0
+let webPollTimer = null
+let webPollingActive = false
 const listeners = new Set()
 const eventListeners = new Set()
 const terminal = state => ['settled', 'released'].includes(state)
+
+let publicOffer = null
+let publicOfferLoading = null
+const publicOfferListeners = new Set()
+const unavailableOffer = () => ({ status: 'unavailable', registration_rewards_enabled: false, simulation: false, offer: null, server_time: null })
+
+function normalizePublicOffer(value) {
+  if (!value || !['offered', 'not_open', 'unavailable'].includes(value.status)
+    || typeof value.registration_rewards_enabled !== 'boolean' || typeof value.simulation !== 'boolean') return unavailableOffer()
+  const result = { status: value.status, registration_rewards_enabled: value.registration_rewards_enabled, simulation: value.simulation, offer: null, server_time: typeof value.server_time === 'string' ? value.server_time : null }
+  if (result.status !== 'offered' || !result.registration_rewards_enabled && !result.simulation) {
+    if (result.status === 'offered') result.status = 'not_open'
+    return result
+  }
+  const entry = value.offer
+  const hasHours = entry && Object.hasOwn(entry, 'valid_hours')
+  const duration = hasHours ? entry.valid_hours : entry?.valid_days
+  if (!entry || typeof entry.amount_micro_cny !== 'string' || !/^\d{1,32}$/.test(entry.amount_micro_cny)
+    || BigInt(entry.amount_micro_cny) > 1000000000000n
+    || !Number.isSafeInteger(duration) || duration < 1 || duration > (hasHours ? 720 : 30)
+    || !Array.isArray(entry.models) || entry.models.length < 1 || entry.models.length > 64
+    || entry.models.some(model => !model || typeof model.id !== 'string' || !/^official\/[a-z0-9][a-z0-9_-]{0,63}$/.test(model.id)
+      || typeof model.display_name !== 'string' || !model.display_name.trim() || [...model.display_name].length > 128 || /\p{Cc}/u.test(model.display_name))
+    || new Set(entry.models.map(model => model.id)).size !== entry.models.length) return unavailableOffer()
+  result.offer = { amount_micro_cny: BigInt(entry.amount_micro_cny).toString(), valid_days: hasHours ? Math.ceil(duration / 24) : duration, ...(hasHours ? { valid_hours: duration } : {}), models: entry.models.map(model => ({ id: model.id, display_name: model.display_name || model.id })) }
+  return result
+}
+
+export function getPlatformPublicOffer() { return publicOffer }
+export function onPlatformPublicOfferChange(listener) { publicOfferListeners.add(listener); return () => publicOfferListeners.delete(listener) }
+function notifyPublicOffer() { for (const listener of publicOfferListeners) { try { listener(publicOffer) } catch {} } }
+
+export function loadPlatformPublicOffer() {
+  if (publicOfferLoading) return publicOfferLoading
+  publicOffer = null
+  publicOfferLoading = Promise.resolve()
+    .then(() => initPlatformAccount())
+    .then(() => isPlatformSupported() ? api.platformPublicBenefits() : null)
+    .then(value => normalizePublicOffer(value?.registrationOffer), () => unavailableOffer())
+    .then(value => { publicOffer = value; notifyPublicOffer(); return value })
+    .finally(() => { publicOfferLoading = null })
+  notifyPublicOffer()
+  return publicOfferLoading
+}
+
+export function isPlatformSupported() {
+  return isTauriRuntime() || snapshot.supported === true
+}
+
+function stopWebPolling() {
+  webPollingActive = false
+  if (webPollTimer) {
+    clearTimeout(webPollTimer)
+    webPollTimer = null
+  }
+}
+
+function syncWebPolling(state = snapshot) {
+  if (isTauriRuntime() || state?.supported !== true) {
+    stopWebPolling()
+    return
+  }
+  if (['authorizing', 'binding', 'reauthorizing'].includes(state.phase)) {
+    if (webPollingActive) return
+    webPollingActive = true
+    const scheduleNext = () => {
+      if (!webPollingActive) return
+      webPollTimer = setTimeout(async () => {
+        webPollTimer = null
+        if (!webPollingActive) return
+        try {
+          const version = mutation
+          const eventVersion = snapshotEventRevision
+          const latest = await api.platformSnapshot()
+          if (version === mutation && eventVersion === snapshotEventRevision && latest?.supported === true) {
+            applySnapshot(latest)
+          }
+        } catch {}
+        if (webPollingActive && ['authorizing', 'binding', 'reauthorizing'].includes(snapshot.phase)) {
+          scheduleNext()
+        } else {
+          stopWebPolling()
+        }
+      }, 1500)
+    }
+    scheduleNext()
+  } else {
+    stopWebPolling()
+  }
+}
+
+function safeAuthorizeUrl(rawUrl, phase) {
+  if (!['authorizing', 'binding', 'reauthorizing'].includes(phase) || typeof rawUrl !== 'string' || !rawUrl) return null
+  try {
+    const parsed = new URL(rawUrl)
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return null
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
 
 export function formatCredits(value) {
   if (!/^-?\d+$/.test(String(value ?? ''))) return '—'
@@ -60,6 +162,10 @@ function applySnapshot(value) {
   for (const key of ['epoch', 'phase', 'supported', 'debugLocalOnly', 'origin', 'member', 'entitlements', 'trial', 'wallet', 'grants', 'usage', 'models', 'binding', 'platformStatus', 'benefits', 'revocationPending', 'error', 'updatedAt', 'pendingRequests']) {
     if (key in value) next[key] = value[key]
   }
+  if (!isTauriRuntime() && !Object.hasOwn(next, 'supported')) {
+    next.supported = snapshot.supported === true
+  }
+  next.authorizeUrl = safeAuthorizeUrl(value.authorizeUrl, next.phase || snapshot.phase)
   if (value.connection && typeof value.connection === 'object') {
     const connection = {}
     for (const key of ['connection_id', 'status', 'expires_at', 'poll_interval_seconds']) {
@@ -87,11 +193,29 @@ function applySnapshot(value) {
     return request
   })
   snapshot = { phase: 'guest', member: null, pendingRequests: [], models: [], ...next }
+  syncWebPolling(snapshot)
   for (const listener of listeners) { try { listener(snapshot) } catch {} }
 }
 
 export async function initPlatformAccount() {
-  if (!isTauriRuntime()) return snapshot
+  if (!isTauriRuntime()) {
+    if (!initializing) initializing = (async () => {
+      try {
+        const value = await api.platformSnapshot()
+        if (value && value.supported === true) {
+          applySnapshot(value)
+        } else {
+          snapshot = { ...snapshot, supported: false }
+          for (const listener of listeners) { try { listener(snapshot) } catch {} }
+        }
+      } catch {
+        snapshot = { ...snapshot, supported: false }
+        for (const listener of listeners) { try { listener(snapshot) } catch {} }
+      }
+      return snapshot
+    })()
+    return initializing
+  }
   if (!initializing) initializing = (async () => {
     await safeTauriListen('platform-event', event => {
       const payload = event.payload || event
@@ -112,7 +236,7 @@ export async function initPlatformAccount() {
 
 export async function restorePlatformAccount() {
   await initPlatformAccount()
-  if (!isTauriRuntime()) return snapshot
+  if (!isPlatformSupported()) return snapshot
   const version = mutation
   const eventVersion = snapshotEventRevision
   const value = await api.platformRestore()
@@ -122,7 +246,7 @@ export async function restorePlatformAccount() {
 
 export async function refreshPlatformAccount({ force = false } = {}) {
   await initPlatformAccount()
-  if (!isTauriRuntime() || !['logged_in', 'binding', 'bound'].includes(snapshot.phase)) return snapshot
+  if (!isPlatformSupported() || !['logged_in', 'binding', 'bound'].includes(snapshot.phase)) return snapshot
   if (refreshing?.epoch === snapshot.epoch) return refreshing.promise
   if (!force && Date.now() - lastRefresh < refreshInterval) return snapshot
   const version = mutation
@@ -139,7 +263,7 @@ export async function refreshPlatformAccount({ force = false } = {}) {
 
 /** 合并 DOM 与当前原生窗口的返回通知；冷却中的返回保留一次补刷。 */
 export function installPlatformAccountReturnRefresh() {
-  if (!isTauriRuntime()) return () => {}
+  if (!isTauriRuntime() && snapshot.supported === false) return () => {}
   if (returnRefreshInstallation) return returnRefreshInstallation
   let disposed = false
   let timer = null
@@ -149,6 +273,7 @@ export function installPlatformAccountReturnRefresh() {
   let away = false
   let waitingFlight = null
   const canRefresh = () => !disposed && !document.hidden && nativeFocused !== false
+    && isPlatformSupported()
     && ['logged_in', 'binding', 'bound'].includes(snapshot.phase)
   const clearPending = () => {
     clearTimeout(timer)
@@ -199,14 +324,16 @@ export function installPlatformAccountReturnRefresh() {
   window.addEventListener('blur', onAway)
   document.addEventListener('visibilitychange', onVisibility)
   // SDK 在 Window target 上监听 focus/blur；不使用 app 全局监听冒充窗口事件。
-  void import('@tauri-apps/api/window').then(({ getCurrentWindow }) => getCurrentWindow().onFocusChanged(event => {
-    if (disposed) return
-    nativeFocused = event.payload === true
-    nativeFocused ? onReturn() : onAway()
-  })).then(unlisten => {
-    if (disposed) unlisten()
-    else unlistenNative = unlisten
-  }).catch(() => {})
+  if (isTauriRuntime()) {
+    void import('@tauri-apps/api/window').then(({ getCurrentWindow }) => getCurrentWindow().onFocusChanged(event => {
+      if (disposed) return
+      nativeFocused = event.payload === true
+      nativeFocused ? onReturn() : onAway()
+    })).then(unlisten => {
+      if (disposed) unlisten()
+      else unlistenNative = unlisten
+    }).catch(() => {})
+  }
   const dispose = () => {
     if (disposed) return
     disposed = true
@@ -230,7 +357,7 @@ export async function platformAccountAction(action, options = {}) {
   const actions = {
     login: () => api.platformLogin({ language, ...(options.deviceName ? { deviceName: options.deviceName } : {}) }),
     'login-cancel': () => api.platformLoginCancel(),
-    bind: () => api.platformBind(options.deviceName || 'ClawPanel Desktop', { language }),
+    bind: () => api.platformBind(options.deviceName || (isTauriRuntime() ? 'ClawPanel Desktop' : 'ClawPanel Web'), { language }),
     logout: () => api.platformLogout(options.localOnly === true),
     unlink: () => api.platformUnbind(),
   }
@@ -241,8 +368,13 @@ export async function platformAccountAction(action, options = {}) {
 }
 
 export async function openPlatformMember(section = 'account') {
-  if (!isTauriRuntime()) throw new Error('desktop_required')
-  return api.platformOpenMember(section === 'referrals' ? 'referrals' : 'account')
+  await initPlatformAccount()
+  if (!isPlatformSupported()) throw new Error('desktop_required')
+  const result = await api.platformOpenMember(section === 'referrals' ? 'referrals' : 'account')
+  if (!isTauriRuntime() && result?.url && typeof window !== 'undefined') {
+    window.open(result.url, '_blank', 'noopener,noreferrer')
+  }
+  return result
 }
 
 export function pendingPlatformRequests() {

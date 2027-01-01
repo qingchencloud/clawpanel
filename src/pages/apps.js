@@ -8,8 +8,8 @@
  * - 中文输入法（IME）安全搜索：仅局部刷新网格区，绝不重建搜索框打断拼音组合；
  * - 远程节点离线逃生舱：无论加载成功或失败，始终保留「切回本机」按钮。
  */
-import { api, getActiveSwitchNode, isTauriRuntime, openExternalUrl, setActiveSwitchNode } from '../lib/tauri-api.js'
-import { getPlatformAccount } from '../lib/platform-account.js'
+import { api, getActiveSwitchNode, openExternalUrl, setActiveSwitchNode } from '../lib/tauri-api.js'
+import { getPlatformAccount, onPlatformAccountChange, restorePlatformAccount } from '../lib/platform-account.js'
 import { renderAppBrandBadge } from '../lib/switch-app-icons.js'
 import { navigate } from '../router.js'
 import { switchEngine } from '../lib/engine-manager.js'
@@ -30,6 +30,13 @@ function esc(s) {
 
 const SEARCH_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>'
 const TERM_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>'
+
+let disposeAccountSub = null
+
+export function cleanup() {
+  disposeAccountSub?.()
+  disposeAccountSub = null
+}
 
 export async function render() {
   const page = document.createElement('div')
@@ -75,6 +82,11 @@ export async function render() {
     </div>
   `
 
+  disposeAccountSub?.()
+  disposeAccountSub = onPlatformAccountChange(() => {
+    if (page.isConnected) renderBody(page, state)
+  })
+  void restorePlatformAccount().catch(() => {})
   bindEvents(page, state)
   loadData(page, state)
   return page
@@ -585,6 +597,8 @@ function renderBody(page, state) {
   const catBtn = page.querySelector('#btn-sw-catalog')
   if (catBtn) catBtn.textContent = t('sw.catalogBtnCount', { count: state.apps.length })
 
+  const account = getPlatformAccount()
+  const officialBound = account?.phase === 'bound'
   const showZeroProviderCta = state.providers.length === 0
 
   root.innerHTML = `
@@ -592,7 +606,15 @@ function renderBody(page, state) {
       ${renderRemoteNodeBar(activeNode)}
       ${renderCommandBar(state)}
       ${renderEnvConflictBanner(state)}
-      ${showZeroProviderCta ? `
+      ${!officialBound ? `
+        <div class="sw-official-hero" id="sw-apps-official-cta" style="padding:14px 16px">
+          <div style="font-size:12.5px;color:var(--text-secondary)">${esc(t(showZeroProviderCta ? 'sw.noProviderBannerTitle' : 'sw.appsOfficialBannerTitle'))}</div>
+          <div class="sw-head-actions">
+            ${showZeroProviderCta ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-apps-zero-paste">${esc(t('sw.ctaSmartPaste'))}</button>` : ''}
+            <button type="button" class="btn btn-primary btn-sm" id="btn-apps-official-login">${esc(t('sw.loginBindOfficialArrow'))}</button>
+          </div>
+        </div>
+      ` : (showZeroProviderCta ? `
         <div class="sw-official-hero" style="padding:14px 16px">
           <div style="font-size:12.5px;color:var(--text-secondary)">${esc(t('sw.noProviderBannerTitle'))}</div>
           <div class="sw-head-actions">
@@ -600,7 +622,7 @@ function renderBody(page, state) {
             <button type="button" class="btn btn-secondary btn-sm" id="btn-apps-zero-official">${esc(t('sw.ctaUseOfficial'))}</button>
           </div>
         </div>
-      ` : ''}
+      ` : '')}
       ${renderCatalogDrawer(state)}
 
       <div class="sw-filter-bar">
@@ -711,7 +733,15 @@ function bindEvents(page, state) {
       navigate('/router')
       return
     }
+    if (e.target.closest('#btn-apps-official-login')) {
+      navigate('/account')
+      return
+    }
     if (e.target.closest('#btn-apps-zero-official')) {
+      if (getPlatformAccount()?.phase !== 'bound') {
+        navigate('/account')
+        return
+      }
       const firstProviderApp = state.apps.find(a => Boolean(a.installed) && a.capabilities?.provider)
       if (firstProviderApp) {
         await openCardDrawer(firstProviderApp, {
@@ -852,7 +882,7 @@ function bindEvents(page, state) {
       let provName = t('sw.providerOfficialName')
       let modelId = ''
       if (providerId === 'clawpanel-official') {
-        const account = isTauriRuntime() ? getPlatformAccount() : null
+        const account = getPlatformAccount()
         modelId = account?.member?.eligible_model_ids?.[0] || ''
       } else {
         const prov = state.providers.find(p => p.id === providerId)

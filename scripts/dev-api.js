@@ -19,6 +19,7 @@ import { once } from 'events'
 import * as YAML from 'yaml'
 import { PiRuntime } from './pi-runtime.js'
 import { createSwitchRuntime } from './switch/index.js'
+import { createPlatformWebRuntime } from './platform-web.js'
 import { createDshAuth, redactDshOutput } from './deepseek-harness-auth.js'
 import { channelPluginStatusAt, channelPluginStatusFromInventory, installChannelPluginAt, redactPluginOutput } from './channel-plugin-install.js'
 import { buildWeixinCompatibilityStatus, resolveWeixinInstallVersion } from './weixin-compat.js'
@@ -10045,8 +10046,17 @@ const _switchRuntime = createSwitchRuntime({
   },
 })
 
+const _platformWeb = createPlatformWebRuntime({
+  getOpenclawDir: () => OPENCLAW_DIR,
+})
+
+export async function _disposePlatformWeb() {
+  _platformWeb.dispose()
+}
+
 export async function _disposeSwitchRuntime() {
   await _switchRuntime.dispose()
+  _platformWeb.dispose()
 }
 function getPiRuntime() {
   const root = path.join(OPENCLAW_DIR, 'clawpanel', 'pi')
@@ -13313,6 +13323,8 @@ export function _handleOpenCodeUpgrade(req, socket, head) {
 }
 
 const handlers = {
+  // 官网账户与官方模型通道（Node Web 端与桌面端对等）
+  ..._platformWeb.handlers,
   // Switch-First 统一路由、工具适配与快照回滚（模块化于 scripts/switch/）
   ..._switchRuntime.handlers,
 
@@ -20340,7 +20352,12 @@ function _initApi() {
   console.log('[api] API 已启动，配置目录:', OPENCLAW_DIR)
   console.log('[api] 平台:', isMac ? 'macOS' : process.platform)
   console.log('[api] 访问密码:', pw ? '已设置' : (cfg.ignoreRisk ? '无视风险模式（无密码）' : '未设置'))
-  void _switchRuntime.init()
+  void _switchRuntime.init().then(() => {
+    void _switchRuntime.ensureReady().then(({ router }) => {
+      router?.setPlatformWeb?.(_platformWeb)
+    }).catch(() => {})
+  })
+  void _platformWeb.restore().catch(() => {})
 
   // 定时清理过期 session 和登录限速记录（每 10 分钟）
   setInterval(() => {

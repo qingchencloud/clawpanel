@@ -6,8 +6,8 @@
  * - 无限制第三方自由对接：仅内置通用协议模板 + 智能粘贴识别 + 一键拉取模型 + 多端点并行测速 + 1-Token 真实流式测活；
  * - 完整表单防丢状态同步、模型元数据无损保存、克隆/启停/费率倍率、可视化 Failover 排序与严格校验。
  */
-import { api, getActiveSwitchNode, isTauriRuntime, setActiveSwitchNode } from '../lib/tauri-api.js'
-import { getPlatformAccount, formatCredits } from '../lib/platform-account.js'
+import { api, getActiveSwitchNode, setActiveSwitchNode } from '../lib/tauri-api.js'
+import { getPlatformAccount, formatCredits, onPlatformAccountChange, restorePlatformAccount } from '../lib/platform-account.js'
 import { API_TYPES, modelApiTypeOptions } from '../lib/model-presets.js'
 import { parseSmartProviderPaste } from '../lib/switch-smart-paste.js'
 import { renderOfficialBrandIcon, renderAppIcon } from '../lib/switch-app-icons.js'
@@ -123,6 +123,13 @@ function formatSnippetText(val) {
   }
 }
 
+let disposeAccountSub = null
+
+export function cleanup() {
+  disposeAccountSub?.()
+  disposeAccountSub = null
+}
+
 export async function render() {
   const page = document.createElement('div')
   page.className = 'page sw-page'
@@ -181,6 +188,13 @@ export async function render() {
     </div>
   `
 
+  disposeAccountSub?.()
+  disposeAccountSub = onPlatformAccountChange(() => {
+    if (!page.isConnected) return
+    const heroSlot = page.querySelector('[data-sw-official-hero-slot]')
+    if (heroSlot) heroSlot.innerHTML = renderOfficialHero()
+  })
+  void restorePlatformAccount().catch(() => {})
   bindEvents(page, state)
   loadAll(page, state)
   return page
@@ -250,7 +264,7 @@ function renderHealthBadge(p, probe, streamRes) {
 }
 
 function renderOfficialHero() {
-  const account = isTauriRuntime() ? getPlatformAccount() : null
+  const account = getPlatformAccount()
   const bound = account?.phase === 'bound'
   const rawMicro = account?.wallet?.summary?.available_micro_cny ?? account?.wallet?.available_micro_cny
   const balanceText = bound && rawMicro !== undefined && rawMicro !== null
@@ -279,9 +293,7 @@ function renderOfficialHero() {
         </div>
       </div>
       <div class="sw-head-actions">
-        ${isTauriRuntime()
-          ? `<button type="button" class="btn btn-primary btn-sm" id="btn-open-account">${esc(bound ? t('sw.manageOfficialAccount') : t('sw.loginOfficialAccount'))}</button>`
-          : `<a class="btn btn-primary btn-sm" href="https://claw.qt.cool" target="_blank" rel="noopener">${esc(t('sw.visitOfficialSite'))}</a>`}
+        <button type="button" class="btn btn-primary btn-sm" id="btn-open-account">${esc(bound ? t('sw.manageOfficialAccount') : t('sw.loginAndBindOfficial'))}</button>
       </div>
     </div>
   `
@@ -626,7 +638,7 @@ function renderProvidersTab(state) {
   return `
     <div style="display:flex;flex-direction:column;gap:14px">
       ${state.editing ? renderEditor(state.editing, state) : ''}
-      ${renderOfficialHero()}
+      <div data-sw-official-hero-slot>${renderOfficialHero()}</div>
 
       <div class="sw-panel">
         <div class="sw-panel-head">
@@ -1104,8 +1116,7 @@ function bindEvents(page, state) {
     }
 
     if (e.target.closest('#btn-open-account') || e.target.closest('#btn-zero-official')) {
-      if (isTauriRuntime()) navigate('/account')
-      else window.open('https://claw.qt.cool', '_blank', 'noopener')
+      navigate('/account')
       return
     }
 

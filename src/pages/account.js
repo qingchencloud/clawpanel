@@ -7,7 +7,7 @@ import { showInvitationDialog } from '../components/engagement.js'
 import { renderPlatformOnboarding, renderPlatformOnboardingCompact } from '../lib/platform-onboarding.js'
 import { createPlatformEngineAccessCard } from '../components/platform-engine-access.js'
 import { createOfficialProviderCard } from '../components/official-provider-card.js'
-import { getPlatformAccount, initPlatformAccount, restorePlatformAccount, refreshPlatformAccount, onPlatformAccountChange, platformAccountAction, openPlatformMember, formatCredits, displayPlanName, trialPresentation, platformErrorText, recoverPlatformRequest, getPlatformPublicOffer, loadPlatformPublicOffer, onPlatformPublicOfferChange } from '../lib/platform-account.js'
+import { getPlatformAccount, isPlatformSupported, initPlatformAccount, restorePlatformAccount, refreshPlatformAccount, onPlatformAccountChange, platformAccountAction, openPlatformMember, formatCredits, displayPlanName, trialPresentation, platformErrorText, recoverPlatformRequest, getPlatformPublicOffer, loadPlatformPublicOffer, onPlatformPublicOfferChange } from '../lib/platform-account.js'
 import '../style/platform-onboarding.css'
 
 let dispose = null
@@ -24,6 +24,12 @@ const pointsText = value => {
 const button = (action, key, primary = false, extra = '') => `<button type="button" class="btn btn-${primary ? 'primary' : 'secondary'} btn-sm" data-platform-action="${action}" ${extra}>${escape(t(`platform.${key}`))}</button>`
 const textButton = (action, key) => `<button type="button" class="platform-text-button" data-platform-action="${action}">${escape(t(`platform.${key}`))}</button>`
 const assistantLink = (primary = true, guest = false) => `<a class="btn btn-${primary ? 'primary' : 'secondary'}" href="#/assistant" data-platform-open-assistant ${guest ? 'data-platform-guest-primary' : ''}>${icon('message-square', 16)}${t('platform.openAssistant')}</a>`
+const appsHubLink = () => `<a class="btn btn-secondary btn-sm" href="#/apps" data-platform-open-apps>${escape(t('platform.openAppsHub'))}</a>`
+
+function authorizeFallbackView(state) {
+  if (!['authorizing', 'binding', 'reauthorizing'].includes(state.phase) || !state.authorizeUrl) return ''
+  return `<div class="platform-actions platform-section" data-platform-authorize-fallback><a class="btn btn-primary btn-sm" href="${escape(state.authorizeUrl)}" target="_blank" rel="noopener noreferrer" data-platform-authorize-link>${escape(t('platform.connection.openBrowserFallback'))}</a><p class="form-hint">${escape(t('platform.connection.openBrowserHint'))}</p></div>`
+}
 
 // 活动积分与钱包金额使用不同单位；缺失或不安全的数值不猜默认赠额。
 const offerCredits = value => (typeof value === 'string' || typeof value === 'number' && Number.isSafeInteger(value)) && /^\d+$/.test(String(value)) ? BigInt(value).toString() : null
@@ -127,13 +133,14 @@ function guestView(state, phase) {
 
 function bindingView(state) {
   if (!state.binding || !['binding', 'reauthorizing'].includes(state.phase)) return ''
-  return `<section class="card platform-binding"><h3>${t('platform.verifyDevice')}</h3><p>${t('platform.verifyDeviceHint')}</p><strong class="platform-display-code">${escape(state.binding.display_code)}</strong><dl><dt>${t('platform.installation')}</dt><dd>${escape(state.binding.device_name)}</dd><dt>${t('platform.fingerprint')}</dt><dd>${escape(state.binding.jwk_thumbprint)}</dd><dt>${t('platform.expires')}</dt><dd>${escape(date(state.binding.expires_at))}</dd></dl></section>`
+  return `<section class="card platform-binding"><h3>${t('platform.verifyDevice')}</h3><p>${t('platform.verifyDeviceHint')}</p><strong class="platform-display-code">${escape(state.binding.display_code)}</strong><dl><dt>${t('platform.installation')}</dt><dd>${escape(state.binding.device_name)}</dd><dt>${t('platform.fingerprint')}</dt><dd>${escape(state.binding.jwk_thumbprint)}</dd><dt>${t('platform.expires')}</dt><dd>${escape(date(state.binding.expires_at))}</dd></dl>${authorizeFallbackView(state)}</section>`
 }
 
 function connectionView(state) {
-  if (!state.connection || state.phase !== 'authorizing') return ''
-  const approved = ['approved', 'redeemed'].includes(state.connection.status)
-  return `<section class="platform-feedback platform-connection" data-platform-connection="${approved ? 'finishing' : 'pending'}" role="status" aria-live="polite">${icon(approved ? 'refresh-cw' : 'external-link', 16)}<div><strong>${t(approved ? 'platform.connection.finishing' : 'platform.connection.waiting')}</strong><p>${t(approved ? 'platform.connection.finishingHint' : 'platform.connection.waitingHint')}</p><p class="form-hint">${t('platform.expires')}: ${escape(date(state.connection.expires_at))}</p></div></section>`
+  const waiting = ['authorizing', 'binding', 'reauthorizing'].includes(state.phase)
+  if ((!state.connection || state.phase !== 'authorizing') && !(waiting && state.authorizeUrl && !state.binding)) return ''
+  const approved = ['approved', 'redeemed'].includes(state.connection?.status)
+  return `<section class="platform-feedback platform-connection" data-platform-connection="${approved ? 'finishing' : 'pending'}" role="status" aria-live="polite">${icon(approved ? 'refresh-cw' : 'external-link', 16)}<div><strong>${t(approved ? 'platform.connection.finishing' : 'platform.connection.waiting')}</strong><p>${t(approved ? 'platform.connection.finishingHint' : 'platform.connection.waitingHint')}</p>${state.connection?.expires_at ? `<p class="form-hint">${t('platform.expires')}: ${escape(date(state.connection.expires_at))}</p>` : ''}${state.phase === 'authorizing' ? authorizeFallbackView(state) : ''}</div></section>`
 }
 
 function memberView(state, phase) {
@@ -156,7 +163,7 @@ function memberView(state, phase) {
     <div class="platform-member-head">
       <span class="platform-avatar" aria-hidden="true">${escape(avatar)}</span>
       <div class="platform-member-meta"><h2>${escape(member.email_masked)}</h2><div class="platform-pills"><span class="platform-pill platform-pill-ok" data-platform-account-status data-state="${escape(state.phase)}"><span class="platform-pill-dot" aria-hidden="true"></span>${escape(phase)}</span>${wallet?.simulated ? `<span class="platform-pill">${t('platform.simulated')}</span>` : ''}</div></div>
-      <div class="platform-member-actions">${mainAction}${state.phase === 'logged_in' || needsLogin ? assistantLink(false) : ''}${waiting ? button('login-cancel', 'cancel') : ''}${button('refresh', 'refresh')}${button('invite', 'invite')}</div>
+      <div class="platform-member-actions">${mainAction}${state.phase === 'logged_in' || needsLogin ? assistantLink(false) : ''}${state.phase === 'bound' ? appsHubLink() : ''}${waiting ? button('login-cancel', 'cancel') : ''}${button('refresh', 'refresh')}${button('invite', 'invite')}</div>
     </div>
     <div class="platform-metrics">
       <div class="platform-metric"><span class="platform-metric-label">${t('platform.available')}</span><strong class="platform-metric-value" data-platform-balance>${pointsText(wallet?.summary?.available_micro_cny)}<small>${t('platform.credits')}</small></strong><span class="platform-metric-sub">${t('platform.creditUnit')}</span></div>
@@ -207,8 +214,9 @@ export function render() {
     const visibleError = error || (state.error && errorCode !== 'platform_revocation_pending' ? platformErrorText(state.error) : '')
     page.dataset.platformAccountState = state.phase
     page.setAttribute('aria-busy', String(loading || busy))
+    const showDesktopOnly = !isTauriRuntime() && state.supported === false
     page.innerHTML = `<div class="page-header"><h1 class="page-title">${t('platform.title')}</h1><p class="page-desc">${t('platform.description')}</p></div>
-      ${!isTauriRuntime() ? `<section class="card"><p>${t('platform.desktopOnly')}</p><div class="platform-actions platform-section">${assistantLink()}</div></section>` : (state.member ? memberView(state, phase) : guestView(state, phase) + bindingView(state)) + connectionView(state)}
+      ${showDesktopOnly ? `<section class="card"><p>${t('platform.desktopOnly')}</p><div class="platform-actions platform-section">${assistantLink()}</div></section>` : (state.member ? memberView(state, phase) : guestView(state, phase) + bindingView(state)) + connectionView(state)}
       ${visibleError ? `<div class="platform-feedback platform-error" role="alert">${icon('alert-triangle', 16)}<p>${escape(visibleError)}</p><button type="button" class="btn btn-secondary btn-sm" data-platform-action="retry" ${busy ? 'disabled' : ''}>${t('common.retry')}</button></div>` : ''}
       ${state.revocationPending ? `<div class="platform-feedback platform-feedback-warning" role="status">${icon('info', 16)}<p>${t('platform.revocationPending')}</p></div>` : ''}
       ${notice ? `<div class="platform-feedback" role="status">${icon('info', 16)}<p>${escape(notice)}</p></div>` : ''}
@@ -253,6 +261,10 @@ export function render() {
         if (version === actionVersion) notice = t('platform.browserAccountHint')
       } else {
         await platformAccountAction(action === 'logout-local' ? 'logout' : action, { localOnly: action === 'logout-local' })
+        const latest = getPlatformAccount()
+        if (version === actionVersion && !isTauriRuntime() && ['login', 'bind'].includes(action) && latest.authorizeUrl && ['authorizing', 'binding', 'reauthorizing'].includes(latest.phase)) {
+          try { window.open(latest.authorizeUrl, '_blank', 'noopener,noreferrer') } catch {}
+        }
         if (version === actionVersion && action === 'logout-local') notice = t('platform.localLogoutNotice')
       }
     } catch (failure) { if (version === actionVersion) error = platformErrorText(failure) }
@@ -281,8 +293,12 @@ export function render() {
   const offPublicOffer = onPlatformPublicOfferChange(() => { if (page.isConnected) draw() })
   dispose = () => { offState(); offLang(); offPublicOffer(); engineAccess.destroy(); officialProvider.destroy() }
   draw()
-  if (isTauriRuntime() && !getPlatformAccount().member) void loadPlatformPublicOffer()
-  initPlatformAccount().then(() => refreshPlatformAccount()).catch(failure => { error = platformErrorText(failure) }).finally(() => { loading = false; if (page.isConnected) draw() })
+  initPlatformAccount().then(async () => {
+    if (isPlatformSupported() && !getPlatformAccount().member) void loadPlatformPublicOffer()
+    const current = getPlatformAccount()
+    if (current.phase === 'guest') await restorePlatformAccount()
+    else await refreshPlatformAccount()
+  }).catch(failure => { error = platformErrorText(failure) }).finally(() => { loading = false; if (page.isConnected) draw() })
   return page
 }
 

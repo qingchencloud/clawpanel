@@ -21,6 +21,7 @@ import {
   estimateCostWithCache,
 } from './rectifier.js'
 import { proxyAwareFetch, resolveOfficialProvider, resolveProviderApiKey } from './presets-net.js'
+import { ensurePlatformWebForDir, getPlatformWebForDir } from '../platform-web.js'
 import {
   resolveMappedModel,
   decodeRequestToIr,
@@ -245,8 +246,9 @@ async function readChunkWithTimeout(reader, timeoutMs) {
 }
 
 export class LocalRouter {
-  constructor(store) {
+  constructor(store, { platformWeb = null } = {}) {
     this.store = store
+    this.platformWeb = platformWeb
     this.server = null
     this.port = 0
     this.running = false
@@ -255,6 +257,17 @@ export class LocalRouter {
       threshold: settings.failoverThreshold,
       cooldownSecs: settings.cooldownSecs,
     })
+  }
+
+  setPlatformWeb(platformWeb) {
+    this.platformWeb = platformWeb || null
+  }
+
+  _resolveOfficialFromVault() {
+    const pw = this.platformWeb
+      || getPlatformWebForDir(this.store?.openclawDir)
+      || ensurePlatformWebForDir(this.store?.openclawDir)
+    return pw?.getOfficialRouterProvider?.() || null
   }
 
   getStatus() {
@@ -328,7 +341,9 @@ export class LocalRouter {
       || binding?.routeMode === 'aggregate'
       || !allProviders.length
     )
-    const officialProv = needOfficial ? resolveOfficialProvider(this.store) : null
+    const officialProv = needOfficial
+      ? (resolveOfficialProvider(this.store) || this._resolveOfficialFromVault())
+      : null
     if (officialProv) byId.set(OFFICIAL_PROVIDER_ID, officialProv)
 
     const ordered = []
@@ -486,17 +501,20 @@ export class LocalRouter {
 
       let settled = allOpenForced
       try {
+        const usePlatformDpop = isOfficial && provider.authMode === 'platform_dpop' && provider._platformWeb
         let resolvedKey = ''
-        try {
-          resolvedKey = resolveProviderApiKey(provider, this.store?.openclawDir || '')
-        } catch (err) {
-          lastStatus = 502
-          lastErrorCode = 'secret_ref_unresolved'
-          lastErrorMsg = String(err?.message || err).slice(0, 240)
-          this.breakers.recordFailure(provider.id, { error: lastErrorMsg })
-          settled = true
-          if (canFailoverNext) continue
-          break
+        if (!usePlatformDpop) {
+          try {
+            resolvedKey = resolveProviderApiKey(provider, this.store?.openclawDir || '')
+          } catch (err) {
+            lastStatus = 502
+            lastErrorCode = 'secret_ref_unresolved'
+            lastErrorMsg = String(err?.message || err).slice(0, 240)
+            this.breakers.recordFailure(provider.id, { error: lastErrorMsg })
+            settled = true
+            if (canFailoverNext) continue
+            break
+          }
         }
 
         const passthrough = inboundProto === upstreamProto
@@ -518,16 +536,6 @@ export class LocalRouter {
           upstreamPayload = rectifyRequest(upstreamProto, encoded, rectifierCfg).body
         }
 
-        const upstreamReq = buildUpstreamRequest(
-          provider,
-          rawProto,
-          upstreamProto,
-          resolvedKey,
-          req.headers,
-          upstreamPayload,
-          { stream: isStream }
-        )
-
         const attemptStart = Date.now()
         const fetchAbort = new AbortController()
         const firstByteTimer = setTimeout(() => fetchAbort.abort(), firstByteMs)
@@ -536,13 +544,33 @@ export class LocalRouter {
 
         let upstreamResp
         try {
-          upstreamResp = await proxyAwareFetch(this.store, upstreamReq.url, {
-            method: 'POST',
-            headers: upstreamReq.headers,
-            body: upstreamReq.body,
-            signal: fetchAbort.signal,
-            connectTimeoutMs: Math.min(firstByteMs, 15000),
-          })
+          if (usePlatformDpop) {
+            upstreamResp = await provider._platformWeb.dispatchOfficialChat(upstreamPayload, {
+              runtime: route.appId || 'openclaw',
+              signal: fetchAbort.signal,
+              fetchFn: (url, init) => proxyAwareFetch(this.store, url, {
+                ...init,
+                connectTimeoutMs: Math.min(firstByteMs, 15000),
+              }),
+            })
+          } else {
+            const upstreamReq = buildUpstreamRequest(
+              provider,
+              rawProto,
+              upstreamProto,
+              resolvedKey,
+              req.headers,
+              upstreamPayload,
+              { stream: isStream }
+            )
+            upstreamResp = await proxyAwareFetch(this.store, upstreamReq.url, {
+              method: 'POST',
+              headers: upstreamReq.headers,
+              body: upstreamReq.body,
+              signal: fetchAbort.signal,
+              connectTimeoutMs: Math.min(firstByteMs, 15000),
+            })
+          }
         } catch (err) {
           clearTimeout(firstByteTimer)
           res.off('close', onPreDisconnect)
