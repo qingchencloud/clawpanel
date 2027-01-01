@@ -146,8 +146,15 @@ async function main() {
   _initApi()
 
   const server = http.createServer(async (req, res) => {
-    // CORS 头（方便开发调试）
-    res.setHeader('Access-Control-Allow-Origin', '*')
+    // CORS 头：非内嵌路由且带 Origin 时回显精确来源并允许 Credentials + Authorization，兼容远程节点 Bearer 鉴权
+    const reqOrigin = String(req.headers?.origin || '').trim()
+    if (reqOrigin && !isOpenCodeEmbedRequest(req.url) && !isDshEmbedRequest(req.url)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin)
+      res.setHeader('Vary', 'Origin')
+      res.setHeader('Access-Control-Allow-Credentials', 'true')
+    } else {
+      res.setHeader('Access-Control-Allow-Origin', '*')
+    }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
     // 嵌入 UI 的预检也必须经过能力令牌校验和自己的请求头契约。

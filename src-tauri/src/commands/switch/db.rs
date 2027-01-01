@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+/// 已完成建表与迁移的 `switch.db` 路径缓存，避免热路径每次打开连接都重跑 15 张表 DDL。
+static INITIALIZED_DB_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 const DB_FILE: &str = "switch.db";
 const LEGACY_CHANNELS_FILE: &str = "model-channels.json";
@@ -48,6 +52,7 @@ CREATE TABLE IF NOT EXISTS providers (
   priority INTEGER NOT NULL DEFAULT 100,
   enabled INTEGER NOT NULL DEFAULT 1,
   credential_version INTEGER NOT NULL DEFAULT 0,
+  cost_multiplier REAL NOT NULL DEFAULT 1.0,
   updated_at TEXT NOT NULL DEFAULT ''
 );
 
@@ -84,6 +89,7 @@ CREATE TABLE IF NOT EXISTS config_snapshots (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_snapshots_app_created ON config_snapshots(app_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_snapshots_app_file_created ON config_snapshots(app_id, file_path, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS request_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -99,6 +105,8 @@ CREATE TABLE IF NOT EXISTS request_logs (
   total_ms INTEGER NOT NULL DEFAULT 0,
   input_tokens INTEGER NOT NULL DEFAULT 0,
   output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
   estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
   is_failover INTEGER NOT NULL DEFAULT 0,
   is_official_fallback INTEGER NOT NULL DEFAULT 0,
@@ -187,7 +195,7 @@ CREATE INDEX IF NOT EXISTS idx_official_accounts_service ON official_accounts(se
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ProviderRecord {
     pub id: String,
     pub name: String,
@@ -203,11 +211,35 @@ pub struct ProviderRecord {
     pub priority: i64,
     pub enabled: bool,
     pub credential_version: u64,
+    pub cost_multiplier: f64,
     pub updated_at: String,
 }
 
+impl Default for ProviderRecord {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            preset_key: String::new(),
+            protocol: "openai-completions".into(),
+            base_url: String::new(),
+            auth_mode: "api_key".into(),
+            api_key: String::new(),
+            api_key_ref: None,
+            provider_config: json!({}),
+            models: Vec::new(),
+            default_model: String::new(),
+            priority: 100,
+            enabled: true,
+            credential_version: 0,
+            cost_multiplier: 1.0,
+            updated_at: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppBindingRecord {
     pub app_id: String,
     pub route_mode: String,
@@ -239,7 +271,7 @@ impl Default for AppBindingRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct RouterSettings {
     pub port: u16,
     pub token: String,
@@ -249,8 +281,21 @@ pub struct RouterSettings {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl Default for RouterSettings {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_ROUTER_PORT,
+            token: String::new(),
+            auto_start: true,
+            failover_threshold: 3,
+            cooldown_secs: 30,
+            updated_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct SnapshotRecord {
     pub id: String,
     pub app_id: String,
@@ -262,7 +307,7 @@ pub struct SnapshotRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct TrafficLogEntry {
     pub id: i64,
     pub created_at: String,
@@ -277,6 +322,8 @@ pub struct TrafficLogEntry {
     pub total_ms: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
     pub estimated_cost_usd: f64,
     pub is_failover: bool,
     pub is_official_fallback: bool,
@@ -284,8 +331,35 @@ pub struct TrafficLogEntry {
     pub error_summary: String,
 }
 
+impl Default for TrafficLogEntry {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            created_at: String::new(),
+            app_id: String::new(),
+            provider_id: String::new(),
+            provider_name: String::new(),
+            model_id: String::new(),
+            inbound_proto: String::new(),
+            upstream_proto: String::new(),
+            status_code: 0,
+            ttfb_ms: 0,
+            total_ms: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            estimated_cost_usd: 0.0,
+            is_failover: false,
+            is_official_fallback: false,
+            error_code: String::new(),
+            error_summary: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppPreferenceRecord {
     pub app_id: String,
     pub visible: bool,
@@ -311,7 +385,7 @@ impl Default for AppPreferenceRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct McpServerRecord {
     pub id: String,
     pub name: String,
@@ -327,8 +401,27 @@ pub struct McpServerRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl Default for McpServerRecord {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            transport: "stdio".into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            url: String::new(),
+            headers: std::collections::BTreeMap::new(),
+            enabled_apps: Vec::new(),
+            description: String::new(),
+            tags: Vec::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PromptPresetRecord {
     pub id: String,
     pub name: String,
@@ -340,7 +433,7 @@ pub struct PromptPresetRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct SkillRegistryRecord {
     pub id: String,
     pub slug: String,
@@ -352,6 +445,23 @@ pub struct SkillRegistryRecord {
     pub enabled_apps: Vec<String>,
     pub install_mode: String,
     pub updated_at: String,
+}
+
+impl Default for SkillRegistryRecord {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            slug: String::new(),
+            name: String::new(),
+            description: String::new(),
+            source_type: "local".into(),
+            source_url: String::new(),
+            store_rel_path: String::new(),
+            enabled_apps: Vec::new(),
+            install_mode: "symlink".into(),
+            updated_at: String::new(),
+        }
+    }
 }
 
 pub fn switch_dir_in(base_openclaw_dir: &Path) -> PathBuf {
@@ -373,7 +483,7 @@ pub fn is_keep_sentinel(key: &str) -> bool {
     k.is_empty() || k == "__KEEP__" || k == "••••••••" || k == "********"
 }
 
-/// 生成 API Key 脱敏摘要，永不回传明文
+/// 生成 API Key 脱敏摘要，永不回传明文（与 Node 端 `apiKeyMask` 及 `media.rs` 统一格式）
 pub fn api_key_mask(api_key: &str) -> String {
     let trimmed = api_key.trim();
     if trimmed.is_empty() {
@@ -381,11 +491,11 @@ pub fn api_key_mask(api_key: &str) -> String {
     }
     let chars: Vec<char> = trimmed.chars().collect();
     if chars.len() <= 8 {
-        return "••••••••".to_string();
+        return "已保存".to_string();
     }
-    let head: String = chars[..4].iter().collect();
+    let head: String = chars[..3].iter().collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();
-    format!("{head}••••{tail}")
+    format!("{head}***{tail}")
 }
 
 pub fn normalize_protocol(raw: &str) -> String {
@@ -453,12 +563,73 @@ fn normalize_api_key_ref(value: Option<&Value>) -> Option<Value> {
     Some(wrapped)
 }
 
-/// 打开并初始化 SQLite（若需要则执行建表和 `model-channels.json` 幂等迁移）
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("检查表 {table} 结构失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| format!("读取表 {table} 字段列表失败: {e}"))?;
+    for col in rows {
+        if col.map_err(|e| format!("解析表 {table} 字段失败: {e}"))? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 幂等补齐新增列（兼容已存在的旧版 switch.db）
+fn ensure_schema_migrations(conn: &Connection) -> Result<(), String> {
+    if !table_has_column(conn, "providers", "cost_multiplier")? {
+        conn.execute(
+            "ALTER TABLE providers ADD COLUMN cost_multiplier REAL NOT NULL DEFAULT 1.0",
+            [],
+        )
+        .map_err(|e| format!("迁移 providers.cost_multiplier 失败: {e}"))?;
+    }
+    if !table_has_column(conn, "request_logs", "cache_read_tokens")? {
+        conn.execute(
+            "ALTER TABLE request_logs ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("迁移 request_logs.cache_read_tokens 失败: {e}"))?;
+    }
+    if !table_has_column(conn, "request_logs", "cache_write_tokens")? {
+        conn.execute(
+            "ALTER TABLE request_logs ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| format!("迁移 request_logs.cache_write_tokens 失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// 打开并初始化 SQLite（利用路径缓存避免高频请求重复执行建表 DDL 与迁移）
 pub fn open_db_at(base_openclaw_dir: &Path) -> Result<Connection, String> {
     let dir = switch_dir_in(base_openclaw_dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 switch 数据目录失败: {e}"))?;
     let path = dir.join(DB_FILE);
+    let existed_non_empty = path.is_file()
+        && std::fs::metadata(&path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+    let cache_key = path.canonicalize().unwrap_or_else(|_| path.clone());
+
     let conn = Connection::open(&path).map_err(|e| format!("打开 switch.db 失败: {e}"))?;
+    if existed_non_empty {
+        let already_init = INITIALIZED_DB_PATHS
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .map(|set| set.contains(&cache_key))
+            .unwrap_or(false);
+        if already_init {
+            conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
+                .map_err(|e| format!("设置 switch.db 连接参数失败: {e}"))?;
+            return Ok(conn);
+        }
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -466,9 +637,17 @@ pub fn open_db_at(base_openclaw_dir: &Path) -> Result<Connection, String> {
     }
     conn.execute_batch(SCHEMA_SQL)
         .map_err(|e| format!("初始化 switch.db 表结构失败: {e}"))?;
-
+    ensure_schema_migrations(&conn)?;
     ensure_router_settings_row(&conn)?;
     migrate_legacy_model_channels_if_needed(&conn, &dir)?;
+
+    let final_key = path.canonicalize().unwrap_or(cache_key);
+    if let Ok(mut set) = INITIALIZED_DB_PATHS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+    {
+        set.insert(final_key);
+    }
     Ok(conn)
 }
 
@@ -663,6 +842,11 @@ pub fn normalize_provider_input(
         .get("enabled")
         .and_then(Value::as_bool)
         .unwrap_or_else(|| current.map(|c| c.enabled).unwrap_or(true));
+    let cost_multiplier = entry
+        .get("costMultiplier")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1000.0)
+        .unwrap_or_else(|| current.map(|c| c.cost_multiplier).unwrap_or(1.0));
     let updated_at = {
         let u = str_of(entry, "updatedAt");
         if u.is_empty() {
@@ -687,6 +871,7 @@ pub fn normalize_provider_input(
         priority,
         enabled,
         credential_version,
+        cost_multiplier,
         updated_at,
     })
 }
@@ -702,6 +887,12 @@ fn row_to_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderRecord> 
     let provider_config = serde_json::from_str(&provider_config_raw).unwrap_or_else(|_| json!({}));
     let models_raw: String = row.get(9)?;
     let models: Vec<Value> = serde_json::from_str(&models_raw).unwrap_or_default();
+    let mult_raw: f64 = row.get(15)?;
+    let cost_multiplier = if mult_raw.is_finite() && mult_raw >= 0.0 {
+        mult_raw
+    } else {
+        1.0
+    };
     Ok(ProviderRecord {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -718,6 +909,7 @@ fn row_to_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderRecord> 
         enabled: row.get::<_, i64>(12)? != 0,
         credential_version: row.get::<_, i64>(13)?.max(0) as u64,
         updated_at: row.get(14)?,
+        cost_multiplier,
     })
 }
 
@@ -726,7 +918,7 @@ pub fn list_providers_private_conn(conn: &Connection) -> Result<Vec<ProviderReco
         .prepare(
             "SELECT id, name, preset_key, protocol, base_url, auth_mode, api_key,
                     api_key_ref_json, provider_config_json, models_json, default_model,
-                    priority, enabled, credential_version, updated_at
+                    priority, enabled, credential_version, updated_at, cost_multiplier
              FROM providers
              ORDER BY priority ASC, updated_at DESC, id ASC",
         )
@@ -748,7 +940,7 @@ pub fn get_provider_private_conn(
     conn.query_row(
         "SELECT id, name, preset_key, protocol, base_url, auth_mode, api_key,
                 api_key_ref_json, provider_config_json, models_json, default_model,
-                priority, enabled, credential_version, updated_at
+                priority, enabled, credential_version, updated_at, cost_multiplier
          FROM providers WHERE id = ?1",
         params![id.trim()],
         row_to_provider,
@@ -765,12 +957,17 @@ pub fn upsert_provider_conn(conn: &Connection, p: &ProviderRecord) -> Result<(),
         .unwrap_or_default();
     let provider_config_json = p.provider_config.to_string();
     let models_json = serde_json::to_string(&p.models).unwrap_or_else(|_| "[]".into());
+    let cost_multiplier = if p.cost_multiplier.is_finite() && p.cost_multiplier >= 0.0 {
+        p.cost_multiplier
+    } else {
+        1.0
+    };
     conn.execute(
         "INSERT INTO providers (
             id, name, preset_key, protocol, base_url, auth_mode, api_key,
             api_key_ref_json, provider_config_json, models_json, default_model,
-            priority, enabled, credential_version, updated_at
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+            priority, enabled, credential_version, cost_multiplier, updated_at
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
          ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             preset_key = excluded.preset_key,
@@ -785,6 +982,7 @@ pub fn upsert_provider_conn(conn: &Connection, p: &ProviderRecord) -> Result<(),
             priority = excluded.priority,
             enabled = excluded.enabled,
             credential_version = excluded.credential_version,
+            cost_multiplier = excluded.cost_multiplier,
             updated_at = excluded.updated_at",
         params![
             p.id,
@@ -801,11 +999,46 @@ pub fn upsert_provider_conn(conn: &Connection, p: &ProviderRecord) -> Result<(),
             p.priority,
             i64::from(p.enabled),
             p.credential_version as i64,
+            cost_multiplier,
             p.updated_at,
         ],
     )
     .map_err(|e| format!("保存渠道失败: {e}"))?;
     Ok(())
+}
+
+/// 原子仅更新渠道的余额快照元数据（`provider_config_json.balanceSnapshot`），绝不覆盖并发编辑的名称/URL/模型等字段
+#[allow(dead_code)]
+pub fn update_provider_balance_only_conn(
+    conn: &Connection,
+    id: &str,
+    balance_json: &Value,
+) -> Result<bool, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let snap_str = serde_json::to_string(balance_json).map_err(|e| e.to_string())?;
+    let affected = conn
+        .execute(
+            "UPDATE providers
+             SET provider_config_json = json_set(
+                 CASE WHEN json_valid(provider_config_json) AND json_type(provider_config_json) = 'object'
+                      THEN provider_config_json ELSE '{}' END,
+                 '$.balanceSnapshot',
+                 json(?2)
+             )
+             WHERE id = ?1",
+            params![trimmed, snap_str],
+        )
+        .map_err(|e| format!("原子更新余额快照失败: {e}"))?;
+    Ok(affected > 0)
+}
+
+#[allow(dead_code)]
+pub fn update_provider_balance_only(id: &str, balance_json: &Value) -> Result<bool, String> {
+    let conn = open_default_db()?;
+    update_provider_balance_only_conn(&conn, id, balance_json)
 }
 
 pub fn delete_provider_conn(conn: &Connection, id: &str) -> Result<bool, String> {
@@ -827,7 +1060,7 @@ pub fn sanitize_provider_for_read(p: &ProviderRecord) -> Value {
     let key_mask = if has_ref {
         "SecretRef".to_string()
     } else {
-        crate::commands::media::api_key_mask(&p.api_key)
+        api_key_mask(&p.api_key)
     };
     let mut out = json!({
         "id": p.id,
@@ -841,6 +1074,7 @@ pub fn sanitize_provider_for_read(p: &ProviderRecord) -> Value {
         "apiKeySaved": key_saved,
         "apiKeyMask": key_mask,
         "credentialVersion": p.credential_version,
+        "costMultiplier": p.cost_multiplier,
         "providerConfig": p.provider_config,
         "models": p.models,
         "defaultModel": p.default_model,
@@ -1170,23 +1404,73 @@ pub fn get_snapshot_conn(conn: &Connection, id: &str) -> Result<Option<SnapshotR
     .map_err(|e| format!("查询快照失败: {e}"))
 }
 
+/// 按 `(app_id, file_path)` 分组裁剪旧快照：
+/// - 永久保留每个文件最早一次写入前的原始基线快照（绝不淘汰）；
+/// - `before-restore:` 快照与常规快照配额隔离（各文件最多保留最新 10 条 `before-restore:`）；
+/// - 常规快照每个文件最多保留 `MAX_SNAPSHOTS_PER_APP` 条（含基线）。
 pub fn prune_old_snapshots_conn(conn: &Connection, app_id: &str) -> Result<Vec<String>, String> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, backup_rel_path FROM config_snapshots
-             WHERE app_id = ?1 ORDER BY created_at DESC LIMIT -1 OFFSET ?2",
-        )
-        .map_err(|e| format!("清理旧快照查询失败: {e}"))?;
-    let rows = stmt
-        .query_map(params![app_id, MAX_SNAPSHOTS_PER_APP as i64], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(|e| format!("读取旧快照失败: {e}"))?;
+    let mut file_stmt = conn
+        .prepare("SELECT DISTINCT file_path FROM config_snapshots WHERE app_id = ?1")
+        .map_err(|e| format!("查询快照文件路径失败: {e}"))?;
+    let file_paths: Vec<String> = file_stmt
+        .query_map(params![app_id], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("读取快照文件路径失败: {e}"))?
+        .filter_map(Result::ok)
+        .collect();
+
     let mut removed_paths = Vec::new();
-    for item in rows {
-        let (id, rel) = item.map_err(|e| format!("解析旧快照失败: {e}"))?;
-        let _ = conn.execute("DELETE FROM config_snapshots WHERE id = ?1", params![id]);
-        removed_paths.push(rel);
+    let regular_non_baseline_cap = MAX_SNAPSHOTS_PER_APP.saturating_sub(1);
+    const MAX_RESTORE_SNAPSHOTS_PER_FILE: usize = 10;
+
+    for file_path in file_paths {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, backup_rel_path, reason FROM config_snapshots
+                 WHERE app_id = ?1 AND file_path = ?2
+                 ORDER BY created_at ASC, rowid ASC",
+            )
+            .map_err(|e| format!("清理旧快照查询失败: {e}"))?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map(params![app_id, &file_path], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("读取旧快照失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析旧快照失败: {e}"))?;
+
+        if rows.is_empty() {
+            continue;
+        }
+        // 最早一条非 before-restore 的快照作为永久基线（若全是 before-restore 则取最早一条）
+        let baseline_id = rows
+            .iter()
+            .find(|(_, _, reason)| !reason.starts_with("before-restore:"))
+            .or_else(|| rows.first())
+            .map(|(id, _, _)| id.clone())
+            .unwrap_or_default();
+
+        let mut regular_kept = 0usize;
+        let mut restore_kept = 0usize;
+        for (id, rel, reason) in rows.into_iter().rev() {
+            if id == baseline_id {
+                continue;
+            }
+            if reason.starts_with("before-restore:") {
+                if restore_kept < MAX_RESTORE_SNAPSHOTS_PER_FILE {
+                    restore_kept += 1;
+                    continue;
+                }
+            } else if regular_kept < regular_non_baseline_cap {
+                regular_kept += 1;
+                continue;
+            }
+            let _ = conn.execute("DELETE FROM config_snapshots WHERE id = ?1", params![id]);
+            removed_paths.push(rel);
+        }
     }
     Ok(removed_paths)
 }
@@ -1201,9 +1485,9 @@ pub fn insert_traffic_log_conn(conn: &Connection, entry: &TrafficLogEntry) -> Re
         "INSERT INTO request_logs (
             created_at, app_id, provider_id, provider_name, model_id,
             inbound_proto, upstream_proto, status_code, ttfb_ms, total_ms,
-            input_tokens, output_tokens, estimated_cost_usd,
-            is_failover, is_official_fallback, error_code, error_summary
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+            estimated_cost_usd, is_failover, is_official_fallback, error_code, error_summary
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         params![
             created,
             entry.app_id,
@@ -1217,6 +1501,8 @@ pub fn insert_traffic_log_conn(conn: &Connection, entry: &TrafficLogEntry) -> Re
             entry.total_ms,
             entry.input_tokens,
             entry.output_tokens,
+            entry.cache_read_tokens,
+            entry.cache_write_tokens,
             entry.estimated_cost_usd,
             i64::from(entry.is_failover),
             i64::from(entry.is_official_fallback),
@@ -1255,8 +1541,8 @@ pub fn query_traffic_conn(
         bind_vals.push(p.to_string());
     }
     match status_filter.map(str::trim) {
-        Some("error") => clauses.push("status_code >= 400 OR status_code = 0".into()),
-        Some("ok") => clauses.push("status_code >= 200 AND status_code < 400".into()),
+        Some("error") => clauses.push("(status_code >= 400 OR status_code = 0)".into()),
+        Some("ok") => clauses.push("(status_code >= 200 AND status_code < 400)".into()),
         Some("failover") => clauses.push("is_failover = 1".into()),
         _ => {}
     }
@@ -1268,8 +1554,8 @@ pub fn query_traffic_conn(
     let sql = format!(
         "SELECT id, created_at, app_id, provider_id, provider_name, model_id,
                 inbound_proto, upstream_proto, status_code, ttfb_ms, total_ms,
-                input_tokens, output_tokens, estimated_cost_usd,
-                is_failover, is_official_fallback, error_code, error_summary
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                estimated_cost_usd, is_failover, is_official_fallback, error_code, error_summary
          FROM request_logs {where_sql}
          ORDER BY id DESC LIMIT {} OFFSET {}",
         limit.clamp(1, 200),
@@ -1298,11 +1584,13 @@ pub fn query_traffic_conn(
                 total_ms: r.get(10)?,
                 input_tokens: r.get(11)?,
                 output_tokens: r.get(12)?,
-                estimated_cost_usd: r.get(13)?,
-                is_failover: r.get::<_, i64>(14)? != 0,
-                is_official_fallback: r.get::<_, i64>(15)? != 0,
-                error_code: r.get(16)?,
-                error_summary: r.get(17)?,
+                cache_read_tokens: r.get(13)?,
+                cache_write_tokens: r.get(14)?,
+                estimated_cost_usd: r.get(15)?,
+                is_failover: r.get::<_, i64>(16)? != 0,
+                is_official_fallback: r.get::<_, i64>(17)? != 0,
+                error_code: r.get(18)?,
+                error_summary: r.get(19)?,
             })
         })
         .map_err(|e| format!("读取流量日志失败: {e}"))?;
@@ -1328,6 +1616,8 @@ pub fn query_today_summary_conn(conn: &Connection, day_prefix: &str) -> Result<V
             COALESCE(AVG(CASE WHEN ttfb_ms > 0 THEN ttfb_ms END), 0),
             COALESCE(SUM(input_tokens), 0),
             COALESCE(SUM(output_tokens), 0),
+            COALESCE(SUM(cache_read_tokens), 0),
+            COALESCE(SUM(cache_write_tokens), 0),
             COALESCE(SUM(estimated_cost_usd), 0.0),
             COALESCE(SUM(is_failover), 0)
          FROM request_logs WHERE created_at LIKE ?1",
@@ -1338,8 +1628,10 @@ pub fn query_today_summary_conn(conn: &Connection, day_prefix: &str) -> Result<V
             let avg_ttfb: f64 = r.get(2)?;
             let input_tokens: i64 = r.get(3)?;
             let output_tokens: i64 = r.get(4)?;
-            let cost_usd: f64 = r.get(5)?;
-            let failovers: i64 = r.get(6)?;
+            let cache_read_tokens: i64 = r.get(5)?;
+            let cache_write_tokens: i64 = r.get(6)?;
+            let cost_usd: f64 = r.get(7)?;
+            let failovers: i64 = r.get(8)?;
             let success_rate = if total > 0 {
                 ((ok as f64 / total as f64) * 1000.0).round() / 10.0
             } else {
@@ -1352,6 +1644,8 @@ pub fn query_today_summary_conn(conn: &Connection, day_prefix: &str) -> Result<V
                 "avgTtfbMs": avg_ttfb.round() as i64,
                 "inputTokens": input_tokens,
                 "outputTokens": output_tokens,
+                "cacheReadTokens": cache_read_tokens,
+                "cacheWriteTokens": cache_write_tokens,
                 "estimatedCostUsd": (cost_usd * 10000.0).round() / 10000.0,
                 "failoverCount": failovers,
             }))
@@ -1885,6 +2179,8 @@ pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Valu
                     COALESCE(SUM(CASE WHEN status_code >= 400 OR status_code = 0 THEN 1 ELSE 0 END), 0) AS errs,
                     COALESCE(SUM(input_tokens), 0),
                     COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cache_read_tokens), 0),
+                    COALESCE(SUM(cache_write_tokens), 0),
                     COALESCE(SUM(estimated_cost_usd), 0.0)
              FROM request_logs
              WHERE substr(created_at, 1, 10) >= ?1
@@ -1899,7 +2195,9 @@ pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Valu
                 "errors": r.get::<_, i64>(2)?,
                 "inputTokens": r.get::<_, i64>(3)?,
                 "outputTokens": r.get::<_, i64>(4)?,
-                "costUsd": (r.get::<_, f64>(5)? * 10000.0).round() / 10000.0,
+                "cacheReadTokens": r.get::<_, i64>(5)?,
+                "cacheWriteTokens": r.get::<_, i64>(6)?,
+                "costUsd": (r.get::<_, f64>(7)? * 10000.0).round() / 10000.0,
             }))
         })
         .map_err(|e| e.to_string())?
@@ -1960,7 +2258,7 @@ pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Valu
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct OfficialAccountRecord {
     pub id: String,
     pub service: String,
@@ -1971,6 +2269,22 @@ pub struct OfficialAccountRecord {
     pub is_active: bool,
     pub notes: String,
     pub updated_at: String,
+}
+
+impl Default for OfficialAccountRecord {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            service: String::new(),
+            label: String::new(),
+            handle: String::new(),
+            credential_path: String::new(),
+            snapshot_json: json!({}),
+            is_active: false,
+            notes: String::new(),
+            updated_at: String::new(),
+        }
+    }
 }
 
 pub fn list_official_accounts_conn(
@@ -2246,6 +2560,8 @@ mod tests {
                 total_ms: 1500,
                 input_tokens: 1000,
                 output_tokens: 500,
+                cache_read_tokens: 200,
+                cache_write_tokens: 50,
                 estimated_cost_usd: 0.012,
                 is_failover: false,
                 is_official_fallback: false,
@@ -2254,10 +2570,99 @@ mod tests {
             },
         )
         .unwrap();
+        let res =
+            query_traffic_conn(&conn, Some("claude-code"), None, Some("error"), 20, 0).unwrap();
+        assert_eq!(res["items"].as_array().unwrap().len(), 0);
         let res = query_traffic_conn(&conn, Some("claude-code"), None, None, 20, 0).unwrap();
         assert_eq!(res["items"].as_array().unwrap().len(), 1);
         assert_eq!(res["today"]["requests"], 1);
+        assert_eq!(res["today"]["cacheReadTokens"], 200);
         assert_eq!(res["today"]["successRate"], 100.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updates_balance_without_clobbering_provider_fields_and_protects_baseline_snapshot() {
+        let dir = temp_openclaw_dir("balance-baseline");
+        let conn = open_db_at(&dir).unwrap();
+        let rec = normalize_provider_input(
+            &json!({
+                "id": "p-bal",
+                "name": "Initial Name",
+                "baseUrl": "https://api.example.com/v1",
+                "apiKey": "sk-test-12345678",
+                "costMultiplier": 0.5,
+                "providerConfig": { "headers": { "x-custom": "keep" } },
+                "models": [{ "id": "m1" }]
+            }),
+            None,
+            10,
+        )
+        .unwrap();
+        upsert_provider_conn(&conn, &rec).unwrap();
+
+        // 模拟并发修改了 name/baseUrl
+        let mut edited = get_provider_private_conn(&conn, "p-bal").unwrap().unwrap();
+        edited.name = "Concurrent User Edit".into();
+        upsert_provider_conn(&conn, &edited).unwrap();
+
+        // 仅更新余额快照，不得覆盖 name 和 headers
+        assert!(update_provider_balance_only_conn(
+            &conn,
+            "p-bal",
+            &json!({ "ok": true, "remaining": 42.5 })
+        )
+        .unwrap());
+        let after = get_provider_private_conn(&conn, "p-bal").unwrap().unwrap();
+        assert_eq!(after.name, "Concurrent User Edit");
+        assert_eq!(after.cost_multiplier, 0.5);
+        assert_eq!(after.provider_config["headers"]["x-custom"], "keep");
+        assert_eq!(after.provider_config["balanceSnapshot"]["remaining"], 42.5);
+
+        // 快照基线永久保护 + 按 (app_id, file_path) 独立配额
+        let base_snap = SnapshotRecord {
+            id: "snap-base".into(),
+            app_id: "claude-code".into(),
+            file_path: "/tmp/settings.json".into(),
+            sha256_before: "abc".into(),
+            backup_rel_path: "claude-code/snap-base.bak".into(),
+            reason: "apply:direct".into(),
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+        };
+        insert_snapshot_conn(&conn, &base_snap).unwrap();
+        for i in 1..=35 {
+            insert_snapshot_conn(
+                &conn,
+                &SnapshotRecord {
+                    id: format!("snap-{i:02}"),
+                    app_id: "claude-code".into(),
+                    file_path: "/tmp/settings.json".into(),
+                    sha256_before: "xyz".into(),
+                    backup_rel_path: format!("claude-code/snap-{i:02}.bak"),
+                    reason: "apply:router".into(),
+                    created_at: format!("2026-01-02T00:00:{i:02}.000Z"),
+                },
+            )
+            .unwrap();
+        }
+        // 其他文件（如 MCP）不应挤掉主配置文件快照
+        insert_snapshot_conn(
+            &conn,
+            &SnapshotRecord {
+                id: "snap-mcp-1".into(),
+                app_id: "claude-code".into(),
+                file_path: "/tmp/.claude.json".into(),
+                sha256_before: "mcp".into(),
+                backup_rel_path: "claude-code/snap-mcp-1.bak".into(),
+                reason: "mcp:sync".into(),
+                created_at: "2026-01-03T00:00:00.000Z".into(),
+            },
+        )
+        .unwrap();
+        let pruned = prune_old_snapshots_conn(&conn, "claude-code").unwrap();
+        assert_eq!(pruned.len(), 6);
+        assert!(get_snapshot_conn(&conn, "snap-base").unwrap().is_some());
+        assert!(get_snapshot_conn(&conn, "snap-mcp-1").unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

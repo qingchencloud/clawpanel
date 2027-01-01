@@ -7,10 +7,11 @@ use super::catalog::{
     app_catalog, detect_desktop_app_installed, find_catalog_app, resolve_app_paths,
 };
 use super::db::{
-    get_app_binding_conn, get_app_preference_conn, get_provider_private_conn,
+    get_app_binding_conn, get_app_preference_conn, get_meta_json_conn, get_provider_private_conn,
     get_router_settings_conn, list_app_bindings_conn, list_app_preferences_conn,
     list_mcp_servers_conn, list_providers_private_conn, list_skill_registry_conn,
-    upsert_app_binding_conn, AppBindingRecord, AppPreferenceRecord, ProviderRecord,
+    set_meta_json_conn, upsert_app_binding_conn, AppBindingRecord, AppPreferenceRecord,
+    ProviderRecord,
 };
 use super::snapshot::{capture_snapshot, restore_snapshot, unified_diff, write_text_atomic};
 use rusqlite::Connection;
@@ -127,16 +128,472 @@ fn read_text_or_empty(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-fn read_json_or_empty(path: &Path) -> Value {
-    let raw = read_text_or_empty(path);
+/// 剥离 JSONC 注释（`//`、`/* */`）与尾随逗号（仅在字符串外部生效，无内存泄漏）
+pub(crate) fn strip_jsonc(raw: &str) -> String {
+    let input = raw.trim_start_matches('\u{feff}');
+    let mut no_comments = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while let Some(c) = chars.next() {
+        if in_string {
+            no_comments.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            no_comments.push(c);
+            continue;
+        }
+        if c == '/' {
+            match chars.peek().copied() {
+                Some('/') => {
+                    chars.next();
+                    while let Some(nc) = chars.next() {
+                        if nc == '\n' {
+                            no_comments.push('\n');
+                            break;
+                        }
+                        if nc == '\r' {
+                            no_comments.push('\r');
+                            if chars.peek().copied() == Some('\n') {
+                                no_comments.push(chars.next().unwrap());
+                            }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some('*') => {
+                    chars.next();
+                    while let Some(nc) = chars.next() {
+                        if nc == '\n' {
+                            no_comments.push('\n');
+                        } else if nc == '*' && chars.peek().copied() == Some('/') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        no_comments.push(c);
+    }
+
+    // 清除对象或数组闭合前的合法尾随逗号
+    let mut out = String::with_capacity(no_comments.len());
+    let vec_chars: Vec<char> = no_comments.chars().collect();
+    in_string = false;
+    escaped = false;
+    for i in 0..vec_chars.len() {
+        let c = vec_chars[i];
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            continue;
+        }
+        if c == ',' {
+            let mut j = i + 1;
+            while j < vec_chars.len() && vec_chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < vec_chars.len() && (vec_chars[j] == '}' || vec_chars[j] == ']') {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 严格解析 JSON/JSONC 对象，拒绝静默回退为空对象以免覆盖既有配置
+pub(crate) fn parse_jsonc_object(raw: &str, label: &str) -> Result<Value, String> {
     let trimmed = raw.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
-        return json!({});
+        return Ok(json!({}));
     }
-    serde_json::from_str::<Value>(trimmed)
-        .ok()
+    let cleaned = strip_jsonc(raw);
+    if cleaned.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let val: Value = serde_json::from_str(&cleaned).map_err(|e| {
+        format!("配置文件 {label} 不是合法的 JSON/JSONC（已中止写入以防覆盖原配置）: {e}")
+    })?;
+    if !val.is_object() {
+        return Err(format!(
+            "配置文件 {label} 根节点必须是 JSON 对象（已中止写入以防覆盖原配置）"
+        ));
+    }
+    Ok(val)
+}
+
+/// 严格读取配置文件为 JSON 对象（仅文件不存在或空白时返回 `{}`）
+pub(crate) fn read_json_object_strict(path: &Path) -> Result<Value, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => parse_jsonc_object(&raw, &path.to_string_lossy()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(e) => Err(format!("读取配置文件 {} 失败: {e}", path.display())),
+    }
+}
+
+/// 仅用于只读扫描探针的宽松 JSONC 读取
+fn read_json_object_best_effort(path: &Path) -> Value {
+    read_json_object_strict(path).unwrap_or_else(|_| json!({}))
+}
+
+/// 严格校验非空 YAML 文档必须可解析且顶层为 Mapping 或空文档（注释）
+fn validate_yaml_mapping_strict(raw: &str, label: &str) -> Result<(), String> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let val: serde_yaml::Value = serde_yaml::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("YAML 配置 {label} 解析失败（已中止写入以防覆盖原配置）: {e}"))?;
+    match val {
+        serde_yaml::Value::Null | serde_yaml::Value::Mapping(_) => Ok(()),
+        _ => Err(format!(
+            "YAML 配置 {label} 根节点必须是键值映射（已中止写入以防覆盖原配置）"
+        )),
+    }
+}
+
+fn patch_aider_yaml_preserving_comments(
+    source: &str,
+    entries: &[(&str, &str)],
+) -> Result<String, String> {
+    let eol = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = if source.is_empty() {
+        Vec::new()
+    } else {
+        source
+            .split('\n')
+            .map(|l| l.trim_end_matches('\r').to_string())
+            .collect()
+    };
+    if lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    let mut remaining: Vec<(&str, &str)> = entries
+        .iter()
+        .copied()
+        .filter(|(_, v)| !v.is_empty())
+        .collect();
+    for line in &mut lines {
+        if line.starts_with(' ') || line.starts_with('\t') || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let Some((k_part, _)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k_part.trim();
+        if let Some(pos) = remaining.iter().position(|(k, _)| *k == key) {
+            let (_, val) = remaining.remove(pos);
+            let encoded = serde_json::to_string(val).map_err(|e| e.to_string())?;
+            *line = format!("{key}: {encoded}");
+        }
+    }
+    for (k, v) in remaining {
+        let encoded = serde_json::to_string(v).map_err(|e| e.to_string())?;
+        lines.push(format!("{k}: {encoded}"));
+    }
+    let joined = lines.join(eol);
+    if joined.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!("{joined}{eol}"))
+    }
+}
+
+const COMMON_CONFIG_META_KEY: &str = "common_config_snippets";
+
+fn default_common_config_doc() -> Value {
+    json!({
+        "global": {},
+        "apps": {},
+    })
+}
+
+fn validate_common_snippet_value(app_id: Option<&str>, val: &Value) -> Result<Value, String> {
+    if val.is_null() {
+        return Ok(Value::Null);
+    }
+    if val.is_object() {
+        return Ok(val.clone());
+    }
+    if let Some(raw) = val.as_str() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Value::Null);
+        }
+        let is_toml_app = matches!(app_id, Some("codex" | "chatgpt" | "kimi-code"));
+        if is_toml_app && !trimmed.starts_with('{') {
+            trimmed
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|e| format!("通用配置 TOML 片段语法无效: {e}"))?;
+            return Ok(Value::String(raw.to_string()));
+        }
+        let parsed = parse_jsonc_object(raw, "通用配置片段")?;
+        return Ok(parsed);
+    }
+    Err("通用配置片段必须是 JSON 对象或合法的 JSONC/TOML 文本".into())
+}
+
+pub fn get_common_config_in(conn: &Connection, app_id: Option<&str>) -> Result<Value, String> {
+    let mut doc = get_meta_json_conn(conn, COMMON_CONFIG_META_KEY)?
         .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
+        .unwrap_or_else(default_common_config_doc);
+    if !doc.get("global").is_some_and(Value::is_object) {
+        doc["global"] = json!({});
+    }
+    if !doc.get("apps").is_some_and(Value::is_object) {
+        doc["apps"] = json!({});
+    }
+    let clean_app = app_id.map(str::trim).unwrap_or("");
+    let snippet = if clean_app.is_empty() {
+        doc.get("global").cloned().unwrap_or_else(|| json!({}))
+    } else {
+        doc.get("apps")
+            .and_then(|a| a.get(clean_app))
+            .cloned()
+            .unwrap_or_else(|| json!({}))
+    };
+    Ok(json!({
+        "global": doc["global"],
+        "apps": doc["apps"],
+        "appId": clean_app,
+        "snippet": snippet,
+    }))
+}
+
+pub fn save_common_config_in(
+    conn: &Connection,
+    app_id: Option<&str>,
+    snippet: Option<Value>,
+    global: Option<Value>,
+    apps: Option<Value>,
+) -> Result<Value, String> {
+    let mut doc = get_meta_json_conn(conn, COMMON_CONFIG_META_KEY)?
+        .filter(Value::is_object)
+        .unwrap_or_else(default_common_config_doc);
+    if !doc.get("global").is_some_and(Value::is_object) {
+        doc["global"] = json!({});
+    }
+    if !doc.get("apps").is_some_and(Value::is_object) {
+        doc["apps"] = json!({});
+    }
+    if let Some(g) = global {
+        let validated = validate_common_snippet_value(None, &g)?;
+        doc["global"] = if validated.is_null() {
+            json!({})
+        } else {
+            validated
+        };
+    }
+    if let Some(a) = apps {
+        let Some(map) = a.as_object() else {
+            return Err("apps 通用配置必须为对象".into());
+        };
+        let mut next_apps = serde_json::Map::new();
+        for (k, v) in map {
+            let clean_k = k.trim();
+            if clean_k.is_empty() {
+                continue;
+            }
+            let validated = validate_common_snippet_value(Some(clean_k), v)?;
+            if !validated.is_null() {
+                next_apps.insert(clean_k.to_string(), validated);
+            }
+        }
+        doc["apps"] = Value::Object(next_apps);
+    }
+    let clean_app = app_id.map(str::trim).unwrap_or("");
+    if let Some(s) = snippet {
+        if clean_app.is_empty() {
+            let validated = validate_common_snippet_value(None, &s)?;
+            doc["global"] = if validated.is_null() {
+                json!({})
+            } else {
+                validated
+            };
+        } else {
+            let validated = validate_common_snippet_value(Some(clean_app), &s)?;
+            if let Some(apps_obj) = doc.get_mut("apps").and_then(Value::as_object_mut) {
+                if validated.is_null() {
+                    apps_obj.remove(clean_app);
+                } else {
+                    apps_obj.insert(clean_app.to_string(), validated);
+                }
+            }
+        }
+    }
+    set_meta_json_conn(conn, COMMON_CONFIG_META_KEY, &doc)?;
+    get_common_config_in(
+        conn,
+        if clean_app.is_empty() {
+            None
+        } else {
+            Some(clean_app)
+        },
+    )
+}
+
+fn deep_merge_json_values(target: &mut Value, overlay: &Value) {
+    let (Some(t_map), Some(o_map)) = (target.as_object_mut(), overlay.as_object()) else {
+        return;
+    };
+    for (k, v) in o_map {
+        if let (Some(existing), true) = (t_map.get_mut(k), v.is_object()) {
+            if existing.is_object() {
+                deep_merge_json_values(existing, v);
+                continue;
+            }
+        }
+        t_map.insert(k.clone(), v.clone());
+    }
+}
+
+fn apply_common_json_snippets(doc: &mut Value, common_doc: &Value, app_id: &str) {
+    if let Some(g) = common_doc.get("global").filter(|v| v.is_object()) {
+        deep_merge_json_values(doc, g);
+    }
+    if let Some(a) = common_doc
+        .get("apps")
+        .and_then(|m| m.get(app_id))
+        .filter(|v| v.is_object())
+    {
+        deep_merge_json_values(doc, a);
+    }
+}
+
+fn collect_common_env_pairs(common_doc: &Value, app_id: &str) -> Vec<(String, String)> {
+    let mut merged = serde_json::Map::new();
+    for src in [
+        common_doc.get("global"),
+        common_doc.get("apps").and_then(|m| m.get(app_id)),
+    ] {
+        let Some(obj) = src.and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(env_obj) = obj.get("env").and_then(Value::as_object) {
+            for (k, v) in env_obj {
+                if let Some(s) = v.as_str() {
+                    merged.insert(k.clone(), Value::String(s.to_string()));
+                }
+            }
+        }
+    }
+    merged
+        .into_iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+        .collect()
+}
+
+fn merge_toml_item_from_json(tbl: &mut toml_edit::Table, val: &Value) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    for (k, v) in obj {
+        match v {
+            Value::String(s) => set_toml_str_preserving_decor(tbl, k, s),
+            Value::Bool(b) => {
+                tbl.insert(k, toml_edit::Item::Value(toml_edit::Value::from(*b)));
+            }
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    tbl.insert(k, toml_edit::Item::Value(toml_edit::Value::from(i)));
+                } else if let Some(f) = n.as_f64() {
+                    tbl.insert(k, toml_edit::Item::Value(toml_edit::Value::from(f)));
+                }
+            }
+            Value::Object(_) => {
+                if !tbl.contains_key(k) {
+                    tbl.insert(k, toml_edit::Item::Table(toml_edit::Table::new()));
+                }
+                if let Some(sub) = tbl.get_mut(k).and_then(|it| it.as_table_mut()) {
+                    merge_toml_item_from_json(sub, v);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn merge_toml_tables(dst: &mut toml_edit::Table, src: &toml_edit::Table) {
+    for (k, item) in src.iter() {
+        match item {
+            toml_edit::Item::Table(sub) => {
+                if !dst.contains_key(k) {
+                    dst.insert(k, toml_edit::Item::Table(toml_edit::Table::new()));
+                }
+                if let Some(dst_sub) = dst.get_mut(k).and_then(|it| it.as_table_mut()) {
+                    merge_toml_tables(dst_sub, sub);
+                }
+            }
+            _ => {
+                dst.insert(k, item.clone());
+            }
+        }
+    }
+}
+
+fn apply_common_toml_snippets(
+    source: &str,
+    common_doc: &Value,
+    app_id: &str,
+) -> Result<String, String> {
+    let app_snip = common_doc.get("apps").and_then(|m| m.get(app_id));
+    let Some(snip) = app_snip else {
+        return Ok(source.to_string());
+    };
+    if snip.as_object().is_some_and(|o| o.is_empty()) || snip.is_null() {
+        return Ok(source.to_string());
+    }
+    let mut doc: toml_edit::DocumentMut = if source.trim().is_empty() {
+        toml_edit::DocumentMut::new()
+    } else {
+        source
+            .parse()
+            .map_err(|e| format!("解析 TOML 失败（已中止写入）: {e}"))?
+    };
+    if let Some(raw) = snip.as_str() {
+        let overlay: toml_edit::DocumentMut = raw
+            .parse()
+            .map_err(|e| format!("通用 TOML 片段解析失败: {e}"))?;
+        merge_toml_tables(doc.as_table_mut(), overlay.as_table());
+    } else if snip.is_object() {
+        merge_toml_item_from_json(doc.as_table_mut(), snip);
+    }
+    Ok(doc.to_string())
+}
+
+fn is_wsl_unc_path(path_str: &str) -> bool {
+    let lower = path_str.trim().to_ascii_lowercase();
+    lower.starts_with(r"\\wsl.localhost\") || lower.starts_with(r"\\wsl$\")
 }
 
 fn slugify_provider(provider: &ProviderRecord) -> String {
@@ -414,6 +871,9 @@ fn patch_yaml_section(source: &str, section_name: &str, entries: &[(&str, &str)]
     let mut header_idx = None;
     let mut end_idx = lines.len();
     for (i, line) in lines.iter().enumerate() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
         let t = line.trim();
         if t == header_exact || t.starts_with(&header_comment) {
             header_idx = Some(i);
@@ -555,7 +1015,7 @@ pub fn detect_all_apps_in(
             "claude-code" => {
                 let p = paths.primary_config.as_ref().unwrap();
                 config_exists = p.is_file() || paths.mcp_file.as_ref().is_some_and(|m| m.is_file());
-                let cfg = read_json_or_empty(p);
+                let cfg = read_json_object_best_effort(p);
                 detected_base_url = cfg
                     .pointer("/env/ANTHROPIC_BASE_URL")
                     .and_then(Value::as_str)
@@ -663,7 +1123,7 @@ pub fn detect_all_apps_in(
             "qoder-cli" | "zcode" | "step-code" => {
                 let p = paths.primary_config.as_ref().unwrap();
                 config_exists = p.is_file() || paths.config_dir.exists();
-                let cfg = read_json_or_empty(p);
+                let cfg = read_json_object_best_effort(p);
                 detected_base_url = cfg
                     .get("baseUrl")
                     .or_else(|| cfg.pointer("/provider/baseUrl"))
@@ -677,8 +1137,18 @@ pub fn detect_all_apps_in(
                     .unwrap_or("")
                     .into();
             }
-            "antigravity" | "cursor" | "claude-desktop" | "copilot-cli" | "windsurf" | "cline"
-            | "roo-code" | "kiro" | "codebuddy" | "factory-droid" | "grok-build" => {
+            "antigravity" => {
+                config_exists = paths.mcp_file.as_ref().is_some_and(|m| m.is_file())
+                    || home_dir.join(".gemini").join("antigravity").exists();
+                if !installed && detect_binaries && find_binary("agy").is_some() {
+                    installed = true;
+                }
+                if config_exists {
+                    installed = true;
+                }
+            }
+            "cursor" | "claude-desktop" | "copilot-cli" | "windsurf" | "cline" | "roo-code"
+            | "kiro" | "codebuddy" | "factory-droid" | "grok-build" => {
                 config_exists = paths.mcp_file.as_ref().is_some_and(|m| m.is_file())
                     || paths.prompt_file.as_ref().is_some_and(|f| f.is_file())
                     || paths.config_dir.exists();
@@ -708,7 +1178,7 @@ pub fn detect_all_apps_in(
                 if config_exists {
                     installed = true;
                 }
-                let cfg = read_json_or_empty(p);
+                let cfg = read_json_object_best_effort(p);
                 let primary = cfg
                     .pointer("/agents/defaults/model/primary")
                     .and_then(Value::as_str)
@@ -725,12 +1195,43 @@ pub fn detect_all_apps_in(
             "hermes" => {
                 let yaml_p = paths.primary_config.as_ref().unwrap();
                 let env_p = paths.secondary_file.as_ref().unwrap();
-                config_exists = yaml_p.is_file();
+                config_exists = yaml_p.is_file() || env_p.is_file();
                 if config_exists {
                     installed = true;
                 }
+                let yaml_raw = read_text_or_empty(yaml_p);
+                let yaml_prov = serde_yaml::from_str::<Value>(&yaml_raw)
+                    .ok()
+                    .map(|v| {
+                        let p = v
+                            .pointer("/model/provider")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let m = v
+                            .pointer("/model/default")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        (p, m)
+                    })
+                    .unwrap_or_default();
+                detected_model = yaml_prov.1;
                 let env = read_simple_env(&read_text_or_empty(env_p));
-                detected_base_url = env.get("OPENAI_BASE_URL").cloned().unwrap_or_default();
+                detected_base_url =
+                    if let Some(u) = env.get("OPENAI_BASE_URL").filter(|s| !s.is_empty()) {
+                        u.clone()
+                    } else if yaml_prov.0 == "anthropic"
+                        && env.get("ANTHROPIC_API_KEY").is_some_and(|s| !s.is_empty())
+                    {
+                        "https://api.anthropic.com".into()
+                    } else if yaml_prov.0 == "gemini"
+                        && env.get("GOOGLE_API_KEY").is_some_and(|s| !s.is_empty())
+                    {
+                        "https://generativelanguage.googleapis.com".into()
+                    } else {
+                        String::new()
+                    };
             }
             "opencode" => {
                 let p = paths.primary_config.as_ref().unwrap();
@@ -742,50 +1243,121 @@ pub fn detect_all_apps_in(
                 if runtime_exists || config_exists {
                     installed = true;
                 }
-                let cfg = read_json_or_empty(p);
+                let cfg = read_json_object_best_effort(p);
                 detected_model = cfg
                     .get("model")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .into();
+                let model_prov = detected_model
+                    .split_once('/')
+                    .map(|(k, _)| k.to_string())
+                    .unwrap_or_default();
+                let prov_obj = cfg.get("provider").and_then(Value::as_object);
+                let active_prov_key = if !model_prov.is_empty()
+                    && prov_obj.is_some_and(|m| m.contains_key(&model_prov))
+                {
+                    model_prov
+                } else if prov_obj.is_some_and(|m| m.contains_key("clawpanel-router")) {
+                    "clawpanel-router".into()
+                } else {
+                    prov_obj
+                        .and_then(|m| m.keys().next().cloned())
+                        .unwrap_or_default()
+                };
+                if !active_prov_key.is_empty() {
+                    detected_base_url = cfg
+                        .pointer(&format!("/provider/{active_prov_key}/options/baseURL"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into();
+                }
+            }
+            "deepseek-harness" => {
+                let p = paths.primary_config.as_ref().unwrap();
+                let runtime_exists = paths.managed_root.as_ref().is_some_and(|r| {
+                    r.join("runtime").exists()
+                        || r.join("node_modules")
+                            .join("@deepseek-ai")
+                            .join("dsh")
+                            .exists()
+                });
+                config_exists = p.is_file() || runtime_exists;
+                if runtime_exists || p.is_file() {
+                    installed = true;
+                }
+                let cfg = read_json_object_best_effort(p);
                 detected_base_url = cfg
-                    .pointer("/provider/clawpanel-router/options/baseURL")
+                    .get("baseURL")
+                    .or_else(|| cfg.get("baseUrl"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .into();
+                detected_model = cfg
+                    .get("defaultModel")
+                    .or_else(|| cfg.get("model"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .into();
             }
-            "deepseek-harness" => {
-                if paths
-                    .managed_root
-                    .as_ref()
-                    .is_some_and(|r| r.join("runtime").exists())
-                {
-                    installed = true;
-                    config_exists = true;
-                }
-            }
             "pi" | "oh-my-pi" => {
                 let models_p = paths.primary_config.as_ref().unwrap();
+                let settings_p = paths.config_dir.join("settings.json");
                 let runtime_exists = paths
                     .managed_root
                     .as_ref()
                     .is_some_and(|r| r.join("runtime").exists());
-                config_exists = models_p.is_file() || paths.config_dir.exists();
+                config_exists =
+                    models_p.is_file() || settings_p.is_file() || paths.config_dir.exists();
                 if runtime_exists || config_exists {
                     installed = true;
+                }
+                let models_doc = read_json_object_best_effort(models_p);
+                let settings_doc = read_json_object_best_effort(&settings_p);
+                let def_prov = settings_doc
+                    .get("defaultProvider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                detected_model = settings_doc
+                    .get("defaultModel")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .into();
+                let provs = models_doc.get("providers").and_then(Value::as_object);
+                let target_prov =
+                    if !def_prov.is_empty() && provs.is_some_and(|m| m.contains_key(def_prov)) {
+                        def_prov
+                    } else if provs.is_some_and(|m| m.contains_key("clawpanel-router")) {
+                        "clawpanel-router"
+                    } else {
+                        provs
+                            .and_then(|m| m.keys().next().map(String::as_str))
+                            .unwrap_or("")
+                    };
+                if !target_prov.is_empty() {
+                    detected_base_url = models_doc
+                        .pointer(&format!("/providers/{target_prov}/baseUrl"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into();
                 }
             }
             _ => {}
         }
 
-        let live_mode =
-            if detected_base_url.contains(&format!("127.0.0.1:{}/app/{}", router.port, meta.id)) {
-                "router"
-            } else if !detected_base_url.is_empty() {
-                "direct"
-            } else {
-                "unmanaged"
-            };
+        let is_codex_sibling_router = (meta.id == "codex" || meta.id == "chatgpt")
+            && (detected_base_url.contains(&format!("127.0.0.1:{}/app/codex", router.port))
+                || detected_base_url.contains(&format!("127.0.0.1:{}/app/chatgpt", router.port)));
+        let live_mode = if detected_base_url
+            .contains(&format!("127.0.0.1:{}/app/{}", router.port, meta.id))
+            || is_codex_sibling_router
+        {
+            "router"
+        } else if !detected_base_url.is_empty() {
+            "direct"
+        } else {
+            "unmanaged"
+        };
 
         let version = bin_path
             .as_deref()
@@ -896,6 +1468,8 @@ pub fn plan_app_apply_in(
     };
 
     let pref = get_app_preference_conn(conn, app_id)?;
+    let common_doc = get_common_config_in(conn, Some(app_id))?;
+    let common_env_pairs = collect_common_env_pairs(&common_doc, app_id);
     let resolved_paths = resolve_app_paths(app_id, home_dir, openclaw_dir, pref.as_ref())?;
     let mut files = Vec::new();
     let mut warnings = Vec::new();
@@ -920,7 +1494,8 @@ pub fn plan_app_apply_in(
         "claude-code" => {
             let p = resolved_paths.primary_config.clone().unwrap();
             let before = read_text_or_empty(&p);
-            let mut doc = read_json_or_empty(&p);
+            let mut doc = read_json_object_strict(&p)?;
+            apply_common_json_snippets(&mut doc, &common_doc, app_id);
             let obj = doc.as_object_mut().expect("object");
             let env_val = obj.entry("env").or_insert_with(|| json!({}));
             if !env_val.is_object() {
@@ -933,9 +1508,39 @@ pub fn plan_app_apply_in(
                     json!(format!("http://127.0.0.1:{port}/app/claude-code")),
                 );
                 env.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(router.token));
+                env.remove("ANTHROPIC_API_KEY");
+                env.insert(
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
+                    json!("1"),
+                );
             } else if let Some(prov) = provider.as_ref() {
                 env.insert("ANTHROPIC_BASE_URL".into(), json!(prov.base_url));
-                env.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(prov.api_key));
+                let key_field = prov
+                    .provider_config
+                    .get("apiKeyField")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| *s == "ANTHROPIC_API_KEY" || *s == "ANTHROPIC_AUTH_TOKEN")
+                    .unwrap_or("ANTHROPIC_AUTH_TOKEN");
+                let other_field = if key_field == "ANTHROPIC_API_KEY" {
+                    "ANTHROPIC_AUTH_TOKEN"
+                } else {
+                    "ANTHROPIC_API_KEY"
+                };
+                env.insert(key_field.into(), json!(prov.api_key));
+                env.remove(other_field);
+                let disable_nonessential = prov
+                    .provider_config
+                    .get("disableNonessentialTraffic")
+                    .and_then(Value::as_bool);
+                if disable_nonessential == Some(false) {
+                    env.remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+                } else {
+                    env.insert(
+                        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
+                        json!("1"),
+                    );
+                }
                 if prov.protocol != "anthropic-messages" {
                     warnings.push(
                         "所选渠道协议非 Anthropic Messages，建议切换为「代理模式」启用自动协议互转"
@@ -945,20 +1550,24 @@ pub fn plan_app_apply_in(
             }
             if !model_id.is_empty() {
                 env.insert("ANTHROPIC_MODEL".into(), json!(model_id));
+            } else {
+                env.remove("ANTHROPIC_MODEL");
             }
-            if let Some(tiers) = intent.tier_models.as_object() {
-                for (k, env_k) in [
-                    ("haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
-                    ("sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"),
-                    ("opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
-                ] {
-                    if let Some(v) = tiers
-                        .get(k)
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        env.insert(env_k.into(), json!(v));
-                    }
+            let tiers_obj = intent.tier_models.as_object();
+            for (k, env_k) in [
+                ("haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+                ("sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"),
+                ("opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
+            ] {
+                if let Some(v) = tiers_obj
+                    .and_then(|t| t.get(k))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    env.insert(env_k.into(), json!(v));
+                } else if !common_env_pairs.iter().any(|(ck, _)| ck == env_k) {
+                    env.remove(env_k);
                 }
             }
             let after = format!(
@@ -978,10 +1587,29 @@ pub fn plan_app_apply_in(
                     }
                 ),
             );
+
+            if let Some(mcp_p) = resolved_paths.mcp_file.clone() {
+                let before_mcp = read_text_or_empty(&mcp_p);
+                let mut mcp_doc = read_json_object_strict(&mcp_p)?;
+                if mcp_doc.get("hasCompletedOnboarding") != Some(&json!(true)) {
+                    mcp_doc["hasCompletedOnboarding"] = json!(true);
+                    let after_mcp = format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&mcp_doc).map_err(|e| e.to_string())?
+                    );
+                    push_file(
+                        mcp_p,
+                        before_mcp,
+                        after_mcp,
+                        "写入 Claude Code hasCompletedOnboarding 跳过首次引导".into(),
+                    );
+                }
+            }
         }
         "codex" | "chatgpt" => {
             let toml_p = resolved_paths.primary_config.clone().unwrap();
             let before_toml = read_text_or_empty(&toml_p);
+            let pre_toml = apply_common_toml_snippets(&before_toml, &common_doc, app_id)?;
             let (prov_key, prov_name, base_url, wire_api, key_val) = if uses_router {
                 (
                     "clawpanel".to_string(),
@@ -1006,12 +1634,7 @@ pub fn plan_app_apply_in(
                 )
             };
             let after_toml = patch_codex_toml(
-                &before_toml,
-                &prov_key,
-                &prov_name,
-                &base_url,
-                wire_api,
-                &model_id,
+                &pre_toml, &prov_key, &prov_name, &base_url, wire_api, &model_id,
             )?;
             push_file(
                 toml_p,
@@ -1026,8 +1649,16 @@ pub fn plan_app_apply_in(
 
             let auth_p = resolved_paths.secondary_file.clone().unwrap();
             let before_auth = read_text_or_empty(&auth_p);
-            let mut auth_doc = read_json_or_empty(&auth_p);
-            auth_doc["OPENAI_API_KEY"] = json!(key_val);
+            let mut auth_doc = read_json_object_strict(&auth_p)?;
+            if let Some(obj) = auth_doc.as_object_mut() {
+                obj.insert("OPENAI_API_KEY".into(), json!(key_val));
+                // 清理 Codex ChatGPT OAuth 残留字段，避免优先使用过期 OAuth 令牌
+                obj.remove("tokens");
+                obj.remove("last_refresh");
+                if obj.get("auth_mode").and_then(Value::as_str) == Some("chatgpt") {
+                    obj.remove("auth_mode");
+                }
+            }
             let after_auth = format!(
                 "{}\n",
                 serde_json::to_string_pretty(&auth_doc).map_err(|e| e.to_string())?
@@ -1036,7 +1667,7 @@ pub fn plan_app_apply_in(
                 auth_p,
                 before_auth,
                 after_auth,
-                "更新 Codex auth.json 鉴权密钥（保留其他字段）".into(),
+                "更新 Codex auth.json 鉴权密钥（清理过期 OAuth 残留）".into(),
             );
         }
         "gemini-cli" => {
@@ -1051,10 +1682,12 @@ pub fn plan_app_apply_in(
                 let prov = provider.as_ref().unwrap();
                 (prov.base_url.clone(), prov.api_key.clone())
             };
-            let mut updates: Vec<(&str, Option<&str>)> = vec![
-                ("GOOGLE_GEMINI_BASE_URL", Some(base_url.as_str())),
-                ("GEMINI_API_KEY", Some(api_key.as_str())),
-            ];
+            let mut updates: Vec<(&str, Option<&str>)> = common_env_pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), Some(v.as_str())))
+                .collect();
+            updates.push(("GOOGLE_GEMINI_BASE_URL", Some(base_url.as_str())));
+            updates.push(("GEMINI_API_KEY", Some(api_key.as_str())));
             if !model_id.is_empty() {
                 updates.push(("GEMINI_MODEL", Some(model_id.as_str())));
             }
@@ -1068,7 +1701,8 @@ pub fn plan_app_apply_in(
 
             let set_p = resolved_paths.secondary_file.clone().unwrap();
             let before_set = read_text_or_empty(&set_p);
-            let mut set_doc = read_json_or_empty(&set_p);
+            let mut set_doc = read_json_object_strict(&set_p)?;
+            apply_common_json_snippets(&mut set_doc, &common_doc, app_id);
             if !set_doc.get("security").is_some_and(Value::is_object) {
                 set_doc["security"] = json!({});
             }
@@ -1102,10 +1736,12 @@ pub fn plan_app_apply_in(
                 let prov = provider.as_ref().unwrap();
                 (prov.base_url.clone(), prov.api_key.clone())
             };
-            let mut updates: Vec<(&str, Option<&str>)> = vec![
-                ("OPENAI_BASE_URL", Some(base_url.as_str())),
-                ("OPENAI_API_KEY", Some(api_key.as_str())),
-            ];
+            let mut updates: Vec<(&str, Option<&str>)> = common_env_pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), Some(v.as_str())))
+                .collect();
+            updates.push(("OPENAI_BASE_URL", Some(base_url.as_str())));
+            updates.push(("OPENAI_API_KEY", Some(api_key.as_str())));
             if !model_id.is_empty() {
                 updates.push(("OPENAI_MODEL", Some(model_id.as_str())));
             }
@@ -1119,7 +1755,8 @@ pub fn plan_app_apply_in(
 
             let set_p = resolved_paths.secondary_file.clone().unwrap();
             let before_set = read_text_or_empty(&set_p);
-            let mut set_doc = read_json_or_empty(&set_p);
+            let mut set_doc = read_json_object_strict(&set_p)?;
+            apply_common_json_snippets(&mut set_doc, &common_doc, app_id);
             if !set_doc.get("security").is_some_and(Value::is_object) {
                 set_doc["security"] = json!({});
             }
@@ -1150,6 +1787,7 @@ pub fn plan_app_apply_in(
         "kimi-code" => {
             let toml_p = resolved_paths.primary_config.clone().unwrap();
             let before_toml = read_text_or_empty(&toml_p);
+            let pre_toml = apply_common_toml_snippets(&before_toml, &common_doc, app_id)?;
             let (prov_key, base_url, api_key) = if uses_router {
                 (
                     "clawpanel".to_string(),
@@ -1164,8 +1802,7 @@ pub fn plan_app_apply_in(
                     prov.api_key.clone(),
                 )
             };
-            let after_toml =
-                patch_kimi_toml(&before_toml, &prov_key, &base_url, &api_key, &model_id)?;
+            let after_toml = patch_kimi_toml(&pre_toml, &prov_key, &base_url, &api_key, &model_id)?;
             push_file(
                 toml_p,
                 before_toml,
@@ -1176,6 +1813,7 @@ pub fn plan_app_apply_in(
         "minimax-code" => {
             let yaml_p = resolved_paths.primary_config.clone().unwrap();
             let before_yaml = read_text_or_empty(&yaml_p);
+            validate_yaml_mapping_strict(&before_yaml, &yaml_p.to_string_lossy())?;
             let (base_url, api_key, proto) = if uses_router {
                 (
                     format!("http://127.0.0.1:{port}/app/minimax-code"),
@@ -1215,7 +1853,8 @@ pub fn plan_app_apply_in(
         "qoder-cli" | "zcode" | "step-code" => {
             let set_p = resolved_paths.primary_config.clone().unwrap();
             let before = read_text_or_empty(&set_p);
-            let mut doc = read_json_or_empty(&set_p);
+            let mut doc = read_json_object_strict(&set_p)?;
+            apply_common_json_snippets(&mut doc, &common_doc, app_id);
             let (base_url, api_key, prov_name) = if uses_router {
                 (
                     format!("http://127.0.0.1:{port}/app/{app_id}/v1"),
@@ -1248,16 +1887,22 @@ pub fn plan_app_apply_in(
                 "{}\n",
                 serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
             );
+            let app_label = match app_id {
+                "zcode" => "ZCode",
+                "step-code" => "Step Code",
+                _ => "Qoder CLI",
+            };
             push_file(
                 set_p,
                 before,
                 after,
-                "更新 Qoder CLI settings.json 模型配置".into(),
+                format!("更新 {app_label} settings.json 模型配置"),
             );
         }
         "aider" => {
             let p = resolved_paths.primary_config.clone().unwrap();
             let before = read_text_or_empty(&p);
+            validate_yaml_mapping_strict(&before, &p.to_string_lossy())?;
             let (base_url, api_key) = if uses_router {
                 (
                     format!("http://127.0.0.1:{port}/app/aider/v1"),
@@ -1267,25 +1912,21 @@ pub fn plan_app_apply_in(
                 let pr = provider.as_ref().unwrap();
                 (pr.base_url.clone(), pr.api_key.clone())
             };
-            let mut doc: serde_yaml::Mapping = serde_yaml::from_str(&before).unwrap_or_default();
-            doc.insert(
-                serde_yaml::Value::String("openai-api-base".into()),
-                serde_yaml::Value::String(base_url),
-            );
-            doc.insert(
-                serde_yaml::Value::String("openai-api-key".into()),
-                serde_yaml::Value::String(api_key),
-            );
-            if !model_id.is_empty() {
-                doc.insert(
-                    serde_yaml::Value::String("model".into()),
-                    serde_yaml::Value::String(format!("openai/{model_id}")),
-                );
-            }
-            let mut after = serde_yaml::to_string(&doc).map_err(|e| e.to_string())?;
-            if !after.ends_with('\n') {
-                after.push('\n');
-            }
+            let formatted_model = if model_id.is_empty() {
+                String::new()
+            } else if model_id.starts_with("openai/") {
+                model_id.clone()
+            } else {
+                format!("openai/{model_id}")
+            };
+            let after = patch_aider_yaml_preserving_comments(
+                &before,
+                &[
+                    ("openai-api-base", base_url.as_str()),
+                    ("openai-api-key", api_key.as_str()),
+                    ("model", formatted_model.as_str()),
+                ],
+            )?;
             push_file(p, before, after, "更新 Aider .aider.conf.yml 配置".into());
         }
         "antigravity" | "cursor" | "claude-desktop" | "copilot-cli" | "windsurf" | "cline"
@@ -1298,7 +1939,8 @@ pub fn plan_app_apply_in(
         "openclaw" => {
             let p = resolved_paths.primary_config.clone().unwrap();
             let before = read_text_or_empty(&p);
-            let mut doc = read_json_or_empty(&p);
+            let mut doc = read_json_object_strict(&p)?;
+            apply_common_json_snippets(&mut doc, &common_doc, app_id);
             let prov_key = if uses_router {
                 "clawpanel-router".to_string()
             } else {
@@ -1393,41 +2035,40 @@ pub fn plan_app_apply_in(
         }
         "hermes" => {
             let yaml_p = resolved_paths.primary_config.clone().unwrap();
+            let before_yaml = read_text_or_empty(&yaml_p);
+            validate_yaml_mapping_strict(&before_yaml, &yaml_p.to_string_lossy())?;
+
             let env_p = resolved_paths.secondary_file.clone().unwrap();
             let before_env = read_text_or_empty(&env_p);
             let router_url = format!("http://127.0.0.1:{port}/app/hermes/v1");
+            let mut base_env_updates: Vec<(&str, Option<&str>)> = common_env_pairs
+                .iter()
+                .map(|(k, v)| (k.as_str(), Some(v.as_str())))
+                .collect();
             let (after_env, target_prov) = if uses_router {
-                (
-                    patch_env_file(
-                        &before_env,
-                        &[
-                            ("OPENAI_BASE_URL", Some(router_url.as_str())),
-                            ("OPENAI_API_KEY", Some(router.token.as_str())),
-                        ],
-                    ),
-                    "custom",
-                )
+                base_env_updates.push(("OPENAI_BASE_URL", Some(router_url.as_str())));
+                base_env_updates.push(("OPENAI_API_KEY", Some(router.token.as_str())));
+                (patch_env_file(&before_env, &base_env_updates), "custom")
             } else {
                 let pr = provider.as_ref().unwrap();
                 match pr.protocol.as_str() {
-                    "anthropic-messages" => (
-                        patch_env_file(&before_env, &[("ANTHROPIC_API_KEY", Some(&pr.api_key))]),
-                        "anthropic",
-                    ),
-                    "google-generative-ai" => (
-                        patch_env_file(&before_env, &[("GOOGLE_API_KEY", Some(&pr.api_key))]),
-                        "gemini",
-                    ),
-                    _ => (
-                        patch_env_file(
-                            &before_env,
-                            &[
-                                ("OPENAI_BASE_URL", Some(&pr.base_url)),
-                                ("OPENAI_API_KEY", Some(&pr.api_key)),
-                            ],
-                        ),
-                        "custom",
-                    ),
+                    "anthropic-messages" => {
+                        base_env_updates.push(("OPENAI_BASE_URL", None));
+                        base_env_updates.push(("OPENAI_API_KEY", None));
+                        base_env_updates.push(("ANTHROPIC_API_KEY", Some(&pr.api_key)));
+                        (patch_env_file(&before_env, &base_env_updates), "anthropic")
+                    }
+                    "google-generative-ai" => {
+                        base_env_updates.push(("OPENAI_BASE_URL", None));
+                        base_env_updates.push(("OPENAI_API_KEY", None));
+                        base_env_updates.push(("GOOGLE_API_KEY", Some(&pr.api_key)));
+                        (patch_env_file(&before_env, &base_env_updates), "gemini")
+                    }
+                    _ => {
+                        base_env_updates.push(("OPENAI_BASE_URL", Some(&pr.base_url)));
+                        base_env_updates.push(("OPENAI_API_KEY", Some(&pr.api_key)));
+                        (patch_env_file(&before_env, &base_env_updates), "custom")
+                    }
                 }
             };
             push_file(
@@ -1437,7 +2078,6 @@ pub fn plan_app_apply_in(
                 "更新 Hermes .env 凭据与地址".into(),
             );
 
-            let before_yaml = read_text_or_empty(&yaml_p);
             let after_yaml = patch_hermes_model_yaml(&before_yaml, target_prov, &model_id);
             push_file(
                 yaml_p,
@@ -1449,7 +2089,8 @@ pub fn plan_app_apply_in(
         "opencode" => {
             let p = resolved_paths.primary_config.clone().unwrap();
             let before = read_text_or_empty(&p);
-            let mut doc = read_json_or_empty(&p);
+            let mut doc = read_json_object_strict(&p)?;
+            apply_common_json_snippets(&mut doc, &common_doc, app_id);
             let prov_key = if uses_router {
                 "clawpanel-router".to_string()
             } else {
@@ -1470,18 +2111,30 @@ pub fn plan_app_apply_in(
             if !doc.get("provider").is_some_and(Value::is_object) {
                 doc["provider"] = json!({});
             }
-            let (name, base_url, api_key) = if uses_router {
+            let (name, base_url, api_key, npm_pkg) = if uses_router {
                 (
                     "ClawPanel Router".to_string(),
                     format!("http://127.0.0.1:{port}/app/opencode/v1"),
                     router.token.clone(),
+                    "@ai-sdk/openai-compatible",
                 )
             } else {
                 let pr = provider.as_ref().unwrap();
-                (pr.name.clone(), pr.base_url.clone(), pr.api_key.clone())
+                let npm = match pr.protocol.as_str() {
+                    "anthropic-messages" => "@ai-sdk/anthropic",
+                    "openai-completions" | "openai-responses" => "@ai-sdk/openai",
+                    "google-generative-ai" => "@ai-sdk/google",
+                    _ => "@ai-sdk/openai-compatible",
+                };
+                (
+                    pr.name.clone(),
+                    pr.base_url.clone(),
+                    pr.api_key.clone(),
+                    npm,
+                )
             };
             doc["provider"][&prov_key] = json!({
-                "npm": "@ai-sdk/openai-compatible",
+                "npm": npm_pkg,
                 "name": name,
                 "options": { "baseURL": base_url, "apiKey": api_key },
                 "models": Value::Object(model_map),
@@ -1503,7 +2156,8 @@ pub fn plan_app_apply_in(
         "pi" | "oh-my-pi" => {
             let p = resolved_paths.primary_config.clone().unwrap();
             let before = read_text_or_empty(&p);
-            let mut doc = read_json_or_empty(&p);
+            let mut doc = read_json_object_strict(&p)?;
+            apply_common_json_snippets(&mut doc, &common_doc, app_id);
             let prov_key = if uses_router {
                 "clawpanel-router".to_string()
             } else {
@@ -1522,7 +2176,7 @@ pub fn plan_app_apply_in(
                 let pr = provider.as_ref().unwrap();
                 (pr.base_url.clone(), pr.protocol.clone(), pr.api_key.clone())
             };
-            let models: Vec<Value> = provider
+            let mut models: Vec<Value> = provider
                 .as_ref()
                 .map(|pr| {
                     pr.models
@@ -1535,6 +2189,9 @@ pub fn plan_app_apply_in(
                         .collect()
                 })
                 .unwrap_or_default();
+            if models.is_empty() && !model_id.is_empty() {
+                models.push(json!({"id": model_id, "name": model_id}));
+            }
             doc["providers"][&prov_key] = json!({
                 "baseUrl": base_url,
                 "api": api,
@@ -1545,20 +2202,106 @@ pub fn plan_app_apply_in(
                 "{}\n",
                 serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
             );
+            let app_label = if app_id == "oh-my-pi" {
+                "Oh My Pi"
+            } else {
+                "Pi"
+            };
             push_file(
                 p,
                 before,
                 after,
-                format!("更新 Pi models.json「{prov_key}」"),
+                format!("更新 {app_label} models.json「{prov_key}」"),
+            );
+
+            let settings_p = resolved_paths.config_dir.join("settings.json");
+            let before_set = read_text_or_empty(&settings_p);
+            let mut set_doc = read_json_object_strict(&settings_p)?;
+            set_doc["defaultProvider"] = json!(prov_key);
+            if !model_id.is_empty() {
+                set_doc["defaultModel"] = json!(model_id);
+            }
+            let after_set = format!(
+                "{}\n",
+                serde_json::to_string_pretty(&set_doc).map_err(|e| e.to_string())?
+            );
+            push_file(
+                settings_p,
+                before_set,
+                after_set,
+                format!("更新 {app_label} settings.json 默认模型"),
             );
         }
         "deepseek-harness" => {
-            warnings.push(
-                "DeepSeek Harness 将记录路由绑定；直连同步请在其工作台或路由页完成回环 RPC 同步"
-                    .into(),
+            let p = resolved_paths.primary_config.clone().unwrap();
+            let before = read_text_or_empty(&p);
+            let mut doc = read_json_object_strict(&p)?;
+            apply_common_json_snippets(&mut doc, &common_doc, app_id);
+            let prov_key = if uses_router {
+                "clawpanel-router".to_string()
+            } else {
+                slugify_provider(provider.as_ref().unwrap())
+            };
+            let (prov_name, api_proto, base_url, api_key) = if uses_router {
+                (
+                    "ClawPanel Smart Router".to_string(),
+                    "openai-completions".to_string(),
+                    format!("http://127.0.0.1:{port}/app/deepseek-harness/v1"),
+                    router.token.clone(),
+                )
+            } else {
+                let pr = provider.as_ref().unwrap();
+                (
+                    pr.name.clone(),
+                    pr.protocol.clone(),
+                    pr.base_url.clone(),
+                    pr.api_key.clone(),
+                )
+            };
+            let mut models: Vec<Value> = provider
+                .as_ref()
+                .map(|pr| {
+                    pr.models
+                        .iter()
+                        .filter_map(|m| {
+                            let id = m.get("id").and_then(Value::as_str)?;
+                            let name = m.get("name").and_then(Value::as_str).unwrap_or(id);
+                            Some(json!({"id": id, "name": name}))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if models.is_empty() && !model_id.is_empty() {
+                models.push(json!({"id": model_id, "name": model_id}));
+            }
+            doc["providerId"] = json!(prov_key);
+            doc["name"] = json!(prov_name);
+            doc["api"] = json!(api_proto);
+            doc["baseURL"] = json!(base_url);
+            doc["apiKey"] = json!(api_key);
+            doc["models"] = Value::Array(models);
+            if !model_id.is_empty() {
+                doc["defaultModel"] = json!(model_id);
+            }
+            let after = format!(
+                "{}\n",
+                serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+            );
+            push_file(
+                p,
+                before,
+                after,
+                format!("更新 DeepSeek Harness switch-provider.json「{prov_key}」"),
             );
         }
         _ => return Err(format!("未知工具: {app_id}")),
+    }
+
+    if uses_router && files.iter().any(|f| is_wsl_unc_path(&f.path)) {
+        warnings.push(
+            "检测到目标配置位于 WSL 路径（\\\\wsl.localhost 或 \\\\wsl$），WSL2 默认网络下 127.0.0.1 指向子系统内部；如需代理请开启 WSL mirrored 网络模式或 localhostForwarding"
+                .into(),
+        );
     }
 
     Ok(ApplyPlan {
@@ -1835,6 +2578,250 @@ mod tests {
 
         let apps = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
         assert_eq!(apps.len(), 28);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn jsonc_strict_guard_common_config_and_multi_app_adapters_work() {
+        let home = std::env::temp_dir().join(format!(
+            "clawpanel-rs-adp2-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let openclaw_dir = home.join(".openclaw");
+        std::fs::create_dir_all(&openclaw_dir).unwrap();
+        let conn = open_db_at(&openclaw_dir).unwrap();
+        upsert_provider_conn(
+            &conn,
+            &normalize_provider_input(
+                &json!({
+                    "id":"p-anth","name":"Anthropic","presetKey":"anthropic",
+                    "protocol":"anthropic-messages","baseUrl":"https://api.anthropic.com",
+                    "apiKey":"sk-ant-key-1234","models":[{"id":"claude-sonnet-4-5"}],
+                    "defaultModel":"claude-sonnet-4-5",
+                    "providerConfig":{"apiKeyField":"ANTHROPIC_API_KEY","disableNonessentialTraffic":true}
+                }),
+                None,
+                10,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. JSONC 合法注释+尾逗号无损解析；恶意损坏 JSON 必须拒绝写入防清零
+        let cc_dir = home.join(".claude");
+        std::fs::create_dir_all(&cc_dir).unwrap();
+        std::fs::write(
+            cc_dir.join("settings.json"),
+            "// user comment\n{\n  \"permissions\": { \"allow\": [\"Read\",], },\n  /* block */\n  \"env\": { \"ANTHROPIC_AUTH_TOKEN\": \"stale-token\", \"ANTHROPIC_MODEL\": \"stale-model\", \"ANTHROPIC_DEFAULT_OPUS_MODEL\": \"old-opus\", },\n}\n",
+        )
+        .unwrap();
+        save_common_config_in(
+            &conn,
+            Some("claude-code"),
+            Some(json!({ "includeCoAuthoredBy": false, "env": { "COMMON_ENV": "yes" } })),
+            None,
+            None,
+        )
+        .unwrap();
+        // 先以 router 无默认模型模式验证清除过期 ANTHROPIC_MODEL / ANTHROPIC_DEFAULT_OPUS_MODEL
+        apply_app_plan_in(
+            &conn,
+            &ApplyIntent {
+                app_id: "claude-code".into(),
+                route_mode: "router".into(),
+                provider_id: String::new(),
+                model_id: String::new(),
+                tier_models: json!({}),
+                failover_chain: None,
+                failover_enabled: None,
+                official_fallback: None,
+            },
+            &home,
+            &openclaw_dir,
+            Some(18799),
+        )
+        .unwrap();
+        let cc_router: Value =
+            serde_json::from_str(&std::fs::read_to_string(cc_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert!(cc_router["env"].get("ANTHROPIC_MODEL").is_none());
+        assert!(cc_router["env"]
+            .get("ANTHROPIC_DEFAULT_OPUS_MODEL")
+            .is_none());
+
+        let receipt = apply_app_plan_in(
+            &conn,
+            &ApplyIntent {
+                app_id: "claude-code".into(),
+                route_mode: "direct".into(),
+                provider_id: "p-anth".into(),
+                model_id: String::new(),
+                tier_models: json!({}),
+                failover_chain: None,
+                failover_enabled: None,
+                official_fallback: None,
+            },
+            &home,
+            &openclaw_dir,
+            Some(18799),
+        )
+        .unwrap();
+        assert_eq!(receipt["ok"], true);
+        let cc_after: Value =
+            serde_json::from_str(&std::fs::read_to_string(cc_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(cc_after["includeCoAuthoredBy"], false);
+        assert_eq!(cc_after["env"]["COMMON_ENV"], "yes");
+        assert_eq!(cc_after["env"]["ANTHROPIC_API_KEY"], "sk-ant-key-1234");
+        assert!(cc_after["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+        assert_eq!(cc_after["env"]["ANTHROPIC_MODEL"], "claude-sonnet-4-5");
+        assert!(cc_after["env"]
+            .get("ANTHROPIC_DEFAULT_OPUS_MODEL")
+            .is_none());
+        assert_eq!(
+            cc_after["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"],
+            "1"
+        );
+        let onboarding_doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap())
+                .unwrap();
+        assert_eq!(onboarding_doc["hasCompletedOnboarding"], true);
+
+        // 损坏的 settings.json 必须报显式错误，绝不回落 `{}` 覆盖
+        std::fs::write(cc_dir.join("settings.json"), "{ broken json !!!").unwrap();
+        assert!(plan_app_apply_in(
+            &conn,
+            &ApplyIntent {
+                app_id: "claude-code".into(),
+                route_mode: "direct".into(),
+                provider_id: "p-anth".into(),
+                model_id: "m1".into(),
+                tier_models: json!({}),
+                failover_chain: None,
+                failover_enabled: None,
+                official_fallback: None,
+            },
+            &home,
+            &openclaw_dir,
+            Some(18799),
+        )
+        .is_err());
+
+        // 2. Aider 保留注释 + 避免 openai/openai/ 双前缀 + 坏 YAML 拒写
+        let aider_cfg = home.join(".aider.conf.yml");
+        std::fs::write(&aider_cfg, "# keep aider comment\nauto-commits: false\n").unwrap();
+        apply_app_plan_in(
+            &conn,
+            &ApplyIntent {
+                app_id: "aider".into(),
+                route_mode: "direct".into(),
+                provider_id: "p-anth".into(),
+                model_id: "openai/gpt-4o".into(),
+                tier_models: json!({}),
+                failover_chain: None,
+                failover_enabled: None,
+                official_fallback: None,
+            },
+            &home,
+            &openclaw_dir,
+            Some(18799),
+        )
+        .unwrap();
+        let aider_text = std::fs::read_to_string(&aider_cfg).unwrap();
+        assert!(aider_text.contains("# keep aider comment"));
+        assert!(aider_text.contains("model: \"openai/gpt-4o\""));
+        assert!(!aider_text.contains("openai/openai/"));
+
+        std::fs::write(&aider_cfg, "key: [unclosed").unwrap();
+        assert!(plan_app_apply_in(
+            &conn,
+            &ApplyIntent {
+                app_id: "aider".into(),
+                route_mode: "direct".into(),
+                provider_id: "p-anth".into(),
+                model_id: "gpt-4o".into(),
+                tier_models: json!({}),
+                failover_chain: None,
+                failover_enabled: None,
+                official_fallback: None,
+            },
+            &home,
+            &openclaw_dir,
+            Some(18799),
+        )
+        .is_err());
+
+        // 3. Hermes 切 Anthropic 时清理过期 OPENAI_BASE_URL；DeepSeek Harness 落盘 switch-provider.json
+        let hermes_dir = home.join(".hermes");
+        std::fs::create_dir_all(&hermes_dir).unwrap();
+        std::fs::write(
+            hermes_dir.join(".env"),
+            "OPENAI_BASE_URL=https://old.example/v1\nOPENAI_API_KEY=old-k\n",
+        )
+        .unwrap();
+        apply_app_plan_in(
+            &conn,
+            &ApplyIntent {
+                app_id: "hermes".into(),
+                route_mode: "direct".into(),
+                provider_id: "p-anth".into(),
+                model_id: "claude-sonnet-4-5".into(),
+                tier_models: json!({}),
+                failover_chain: None,
+                failover_enabled: None,
+                official_fallback: None,
+            },
+            &home,
+            &openclaw_dir,
+            Some(18799),
+        )
+        .unwrap();
+        let hermes_env = std::fs::read_to_string(hermes_dir.join(".env")).unwrap();
+        assert!(!hermes_env.contains("OPENAI_BASE_URL="));
+        assert!(hermes_env.contains("ANTHROPIC_API_KEY=sk-ant-key-1234"));
+
+        apply_app_plan_in(
+            &conn,
+            &ApplyIntent {
+                app_id: "deepseek-harness".into(),
+                route_mode: "router".into(),
+                provider_id: "p-anth".into(),
+                model_id: "deepseek-chat".into(),
+                tier_models: json!({}),
+                failover_chain: None,
+                failover_enabled: None,
+                official_fallback: None,
+            },
+            &home,
+            &openclaw_dir,
+            Some(18799),
+        )
+        .unwrap();
+        let dsh_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                openclaw_dir
+                    .join("clawpanel")
+                    .join("deepseek-harness")
+                    .join("switch-provider.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            dsh_json["baseURL"],
+            "http://127.0.0.1:18799/app/deepseek-harness/v1"
+        );
+
+        // 4. Gemini CLI 存在 `~/.gemini/.env` 时不应误判 antigravity 已安装
+        std::fs::create_dir_all(home.join(".gemini")).unwrap();
+        std::fs::write(home.join(".gemini").join(".env"), "GEMINI_API_KEY=test\n").unwrap();
+        let apps = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
+        let ag = apps.iter().find(|a| a["id"] == "antigravity").unwrap();
+        assert_eq!(ag["installed"], false);
+        let dsh = apps.iter().find(|a| a["id"] == "deepseek-harness").unwrap();
+        assert_eq!(dsh["liveMode"], "router");
 
         let _ = std::fs::remove_dir_all(&home);
     }

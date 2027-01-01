@@ -8,6 +8,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { apiKeyMask } from './db.js'
 import { captureSnapshot, writeTextAtomic } from './snapshot.js'
 
@@ -21,8 +22,18 @@ export const SUPPORTED_ACCOUNT_SERVICES = [
 
 export function serviceCredentialPath(service, homeDir = os.homedir()) {
   switch (service) {
-    case 'claude':
-      return path.join(homeDir, '.claude', '.credentials.json')
+    case 'claude': {
+      const customClaude = (process.env.CLAUDE_CONFIG_DIR || '').trim()
+      let dir = path.join(homeDir, '.claude')
+      if (customClaude) {
+        dir = customClaude === '~'
+          ? homeDir
+          : ((customClaude.startsWith('~/') || customClaude.startsWith('~\\'))
+            ? path.join(homeDir, customClaude.slice(2))
+            : customClaude)
+      }
+      return path.join(dir, '.credentials.json')
+    }
     case 'codex':
       return path.join((process.env.CODEX_HOME || '').trim() || path.join(homeDir, '.codex'), 'auth.json')
     case 'gemini':
@@ -39,12 +50,51 @@ export function serviceCredentialPath(service, homeDir = os.homedir()) {
   }
 }
 
+function readClaudeKeychainMacos() {
+  if (process.platform !== 'darwin') return null
+  for (const serviceName of ['Claude Code-credentials', 'Claude Code']) {
+    try {
+      const raw = execFileSync('security', ['find-generic-password', '-s', serviceName, '-w'], {
+        encoding: 'utf8',
+        timeout: 2500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+      const parsed = JSON.parse(String(raw || '').trim())
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+    } catch {}
+  }
+  return null
+}
+
+function readLiveCredentialDoc(service, credPath) {
+  if (credPath && fs.existsSync(credPath)) {
+    try {
+      const raw = fs.readFileSync(credPath, 'utf8').replace(/^\uFEFF/, '')
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+    } catch {
+      return null
+    }
+  }
+  if (service === 'claude') return readClaudeKeychainMacos()
+  return null
+}
+
+function stableJsonString(val) {
+  if (Array.isArray(val)) return `[${val.map(stableJsonString).join(',')}]`
+  if (val && typeof val === 'object') {
+    return `{${Object.keys(val).sort().map(k => `${JSON.stringify(k)}:${stableJsonString(val[k])}`).join(',')}}`
+  }
+  return JSON.stringify(val)
+}
+
 function summarizeCredentialDoc(doc) {
   const obj = doc && typeof doc === 'object' ? doc : {}
   const handle = String(
     obj.email
     || obj?.tokens?.account_id
     || obj?.account?.email
+    || obj?.claudeAiOauth?.email
     || obj.user
     || ''
   ).trim()
@@ -53,6 +103,7 @@ function summarizeCredentialDoc(doc) {
     || obj?.tokens?.access_token
     || obj?.claudeAiOauth?.accessToken
     || obj.access_token
+    || obj.oauth_token
     || obj.token
     || obj.apiKey
     || ''
@@ -83,18 +134,16 @@ export function listAccounts(store, { service = '', homeDir = os.homedir() } = {
   const live = {}
   for (const svc of SUPPORTED_ACCOUNT_SERVICES) {
     const p = serviceCredentialPath(svc.id, homeDir)
-    const exists = fs.existsSync(p)
+    const liveDoc = readLiveCredentialDoc(svc.id, p)
+    const exists = fs.existsSync(p) || Boolean(liveDoc)
     let handle = ''
     let mask = ''
-    if (exists) {
-      try {
-        const doc = JSON.parse(fs.readFileSync(p, 'utf8'))
-        const s = summarizeCredentialDoc(doc)
-        handle = s.handle
-        mask = s.mask
-      } catch {
-        mask = '已存在（非 JSON）'
-      }
+    if (liveDoc) {
+      const s = summarizeCredentialDoc(liveDoc)
+      handle = s.handle
+      mask = s.mask
+    } else if (exists) {
+      mask = '已存在（非 JSON）'
     }
     live[svc.id] = { exists, path: p, handle, mask }
   }
@@ -107,18 +156,28 @@ export function listAccounts(store, { service = '', homeDir = os.homedir() } = {
 
 export function captureCurrentAccount(store, { service, label = '', notes = '', homeDir = os.homedir() } = {}) {
   const credPath = serviceCredentialPath(service, homeDir)
-  if (!fs.existsSync(credPath)) {
+  let doc = null
+  if (fs.existsSync(credPath)) {
+    try {
+      doc = JSON.parse(fs.readFileSync(credPath, 'utf8').replace(/^\uFEFF/, ''))
+    } catch (err) {
+      throw new Error(`凭证文件不是合法 JSON: ${err.message}`)
+    }
+  } else if (service === 'claude') {
+    doc = readClaudeKeychainMacos()
+    if (!doc) throw new Error(`未检测到 ${service} 当前登录凭证文件或 macOS Keychain 凭证：${credPath}`)
+  } else {
     throw new Error(`未检测到 ${service} 当前登录凭证文件：${credPath}`)
   }
-  let doc
-  try {
-    doc = JSON.parse(fs.readFileSync(credPath, 'utf8'))
-  } catch (err) {
-    throw new Error(`凭证文件不是合法 JSON: ${err.message}`)
-  }
   const { handle } = summarizeCredentialDoc(doc)
-  const cleanLabel = String(label || '').trim() || handle || `${service}-${new Date().toISOString().slice(5, 16)}`
-  const id = `acc-${service}-${Date.now()}`
+  const docCanonical = stableJsonString(doc)
+  const existingRows = store.listOfficialAccounts(service)
+  const matched = existingRows.find(r => (handle && r.handle === handle) || stableJsonString(r.snapshotJson) === docCanonical)
+  const cleanLabel = String(label || '').trim()
+    || matched?.label?.trim()
+    || handle
+    || `${service}-${new Date().toISOString().slice(5, 16)}`
+  const id = matched?.id || `acc-${service}-${Date.now()}`
   const rec = {
     id,
     service,
@@ -127,7 +186,7 @@ export function captureCurrentAccount(store, { service, label = '', notes = '', 
     credentialPath: credPath,
     snapshotJson: doc,
     isActive: true,
-    notes: String(notes || '').trim(),
+    notes: String(notes || '').trim() || matched?.notes || '',
     updatedAt: new Date().toISOString(),
   }
   store.upsertOfficialAccount(rec)
@@ -154,6 +213,9 @@ export function saveAccount(store, payload = {}, { homeDir = os.homedir() } = {}
   } else if (token) {
     if (service === 'codex') snapshotJson = { OPENAI_API_KEY: token }
     else if (service === 'xai') snapshotJson = { apiKey: token }
+    else if (service === 'claude') snapshotJson = { claudeAiOauth: { accessToken: token } }
+    else if (service === 'gemini') snapshotJson = { access_token: token, token_type: 'Bearer' }
+    else if (service === 'copilot') snapshotJson = { oauth_token: token }
     else snapshotJson = { token }
   } else if (existing) {
     snapshotJson = existing.snapshotJson
@@ -180,7 +242,21 @@ export function saveAccount(store, payload = {}, { homeDir = os.homedir() } = {}
 export function activateAccount(store, { id, homeDir = os.homedir() } = {}) {
   const rec = store.getOfficialAccount(id)
   if (!rec) throw new Error(`未找到官方账号槽位: ${id}`)
-  const target = rec.credentialPath || serviceCredentialPath(rec.service, homeDir)
+  const target = serviceCredentialPath(rec.service, homeDir)
+  // 切换覆盖磁盘凭据前，将磁盘最新轮换的 OAuth refresh_token 等字段回写至当前激活槽位
+  const activeSlot = store.listOfficialAccounts(rec.service).find(r => r.isActive && r.id !== rec.id)
+  if (activeSlot) {
+    const liveDoc = readLiveCredentialDoc(rec.service, target)
+    if (liveDoc && Object.keys(liveDoc).length > 0 && stableJsonString(liveDoc) !== stableJsonString(activeSlot.snapshotJson)) {
+      const { handle: newHandle } = summarizeCredentialDoc(liveDoc)
+      store.upsertOfficialAccount({
+        ...activeSlot,
+        handle: newHandle || activeSlot.handle,
+        credentialPath: target,
+        snapshotJson: liveDoc,
+      })
+    }
+  }
   const snap = captureSnapshot(store, `account-${rec.service}`, target, `切换官方账号至「${rec.label}」前自动快照`)
   writeTextAtomic(target, JSON.stringify(rec.snapshotJson, null, 2) + '\n', { sensitive: true })
   store.setActiveOfficialAccount(rec.service, rec.id)
@@ -188,7 +264,7 @@ export function activateAccount(store, { id, homeDir = os.homedir() } = {}) {
     ok: true,
     snapshotId: snap.id,
     targetPath: target,
-    account: sanitizeAccount({ ...rec, isActive: true }),
+    account: sanitizeAccount({ ...rec, credentialPath: target, isActive: true }),
   }
 }
 

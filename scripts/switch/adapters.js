@@ -8,8 +8,21 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { captureSnapshot, restoreSnapshot, unifiedDiff, writeTextAtomic } from './snapshot.js'
 import { patchTomlDocument, readSimpleToml } from './toml-patch.js'
+
+const _require = createRequire(import.meta.url)
+let _yamlMod
+function getYamlLib() {
+  if (_yamlMod !== undefined) return _yamlMod
+  try {
+    _yamlMod = _require('yaml')
+  } catch {
+    _yamlMod = null
+  }
+  return _yamlMod
+}
 import {
   APP_CATALOG,
   detectDesktopAppInstalled,
@@ -56,15 +69,353 @@ function readTextOrEmpty(filePath) {
   try { return fs.readFileSync(filePath, 'utf8') } catch { return '' }
 }
 
-function readJsonOrEmpty(filePath) {
-  const raw = readTextOrEmpty(filePath).replace(/^\uFEFF/, '').trim()
-  if (!raw) return {}
+/** 剥离 JSONC 注释与尾随逗号（仅在字符串外生效） */
+export function stripJsonc(raw) {
+  const input = String(raw || '').replace(/^\uFEFF/, '')
+  let noComments = ''
+  let inString = false
+  let escaped = false
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]
+    if (inString) {
+      noComments += ch
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      noComments += ch
+      continue
+    }
+    if (ch === '/' && input[i + 1] === '/') {
+      i += 1
+      while (i + 1 < input.length && input[i + 1] !== '\n') {
+        i += 1
+      }
+      continue
+    }
+    if (ch === '/' && input[i + 1] === '*') {
+      i += 1
+      while (i + 1 < input.length) {
+        if (input[i + 1] === '\n') noComments += '\n'
+        if (input[i + 1] === '*' && input[i + 2] === '/') {
+          i += 2
+          break
+        }
+        i += 1
+      }
+      continue
+    }
+    noComments += ch
+  }
+
+  let out = ''
+  inString = false
+  escaped = false
+  for (let i = 0; i < noComments.length; i++) {
+    const ch = noComments[i]
+    if (inString) {
+      out += ch
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      out += ch
+      continue
+    }
+    if (ch === ',') {
+      let j = i + 1
+      while (j < noComments.length && /\s/.test(noComments[j])) j += 1
+      if (j < noComments.length && (noComments[j] === '}' || noComments[j] === ']')) {
+        continue
+      }
+    }
+    out += ch
+  }
+  return out
+}
+
+/** 严格解析 JSON/JSONC 对象，语法损坏时直接中止写入防止清零 */
+export function parseJsoncObject(raw, label = 'config') {
+  const trimmed = String(raw || '').replace(/^\uFEFF/, '').trim()
+  if (!trimmed) return {}
+  const cleaned = stripJsonc(raw)
+  if (!cleaned.trim()) return {}
+  let parsed
   try {
-    const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+    parsed = JSON.parse(cleaned)
+  } catch (err) {
+    throw new Error(`配置文件 ${label} 不是合法的 JSON/JSONC（已中止写入以防覆盖原配置）: ${err.message}`)
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`配置文件 ${label} 根节点必须是 JSON 对象（已中止写入以防覆盖原配置）`)
+  }
+  return parsed
+}
+
+function readJsonObjectStrict(filePath) {
+  let raw = ''
+  try {
+    raw = fs.readFileSync(filePath, 'utf8')
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return {}
+    throw new Error(`读取配置文件 ${filePath} 失败: ${err.message}`)
+  }
+  return parseJsoncObject(raw, filePath)
+}
+
+function readJsonObjectBestEffort(filePath) {
+  try {
+    return readJsonObjectStrict(filePath)
   } catch {
     return {}
   }
+}
+
+/** 纯 JS 轻量 YAML Mapping 语法检查兜底（用于无 node_modules 的独立脚本/测试环境） */
+function fallbackValidateYamlMapping(raw, label) {
+  const lines = String(raw || '').split(/\r?\n/)
+  let hasMappingKey = false
+  let inBlockScalarIndent = null
+  let bracketDepth = 0
+  let braceDepth = 0
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#') || trimmed === '---' || trimmed === '...') continue
+    const indent = line.length - line.trimStart().length
+    if (inBlockScalarIndent !== null) {
+      if (indent > inBlockScalarIndent) continue
+      inBlockScalarIndent = null
+    }
+    if (line.includes('\t') && /^\s*\t/.test(line)) {
+      throw new Error(`YAML 配置 ${label} 第 ${i + 1} 行包含非法 Tab 缩进（已中止写入以防覆盖原配置）`)
+    }
+    // 跳过处于多行 flow 容器内部的行，仅跟踪括号配对
+    if (bracketDepth > 0 || braceDepth > 0) {
+      for (const ch of trimmed) {
+        if (ch === '[') bracketDepth++
+        else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1)
+        else if (ch === '{') braceDepth++
+        else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1)
+      }
+      continue
+    }
+    if (indent === 0 && trimmed.startsWith('-')) {
+      throw new Error(`YAML 配置 ${label} 根节点必须是键值映射，不能是列表（已中止写入以防覆盖原配置）`)
+    }
+    if (trimmed.startsWith('[')) {
+      if (!trimmed.endsWith(']')) {
+        throw new Error(`YAML 配置 ${label} 第 ${i + 1} 行存在未闭合方括号（已中止写入以防覆盖原配置）`)
+      }
+      if (indent === 0) {
+        throw new Error(`YAML 配置 ${label} 根节点必须是键值映射（已中止写入以防覆盖原配置）`)
+      }
+      continue
+    }
+    if (trimmed.startsWith('{')) {
+      if (!trimmed.endsWith('}')) {
+        throw new Error(`YAML 配置 ${label} 第 ${i + 1} 行存在未闭合花括号（已中止写入以防覆盖原配置）`)
+      }
+      hasMappingKey = true
+      continue
+    }
+    if (trimmed.startsWith('- ') || trimmed === '-') continue
+    const colonIdx = trimmed.indexOf(':')
+    if (colonIdx <= 0) {
+      throw new Error(`YAML 配置 ${label} 第 ${i + 1} 行缺少有效键值分隔符 ':'（已中止写入以防覆盖原配置）`)
+    }
+    const rest = trimmed.slice(colonIdx + 1).trim()
+    if ((rest.startsWith('"') && !/^"([^"\\]|\\.)*"(\s+#.*)?$/.test(rest))
+      || (rest.startsWith("'") && !/^'([^']|'')*'(\s+#.*)?$/.test(rest))) {
+      throw new Error(`YAML 配置 ${label} 第 ${i + 1} 行存在未闭合引号（已中止写入以防覆盖原配置）`)
+    }
+    if (rest.startsWith('[') || rest.startsWith('{')) {
+      let inQ = ''
+      for (let j = 0; j < rest.length; j++) {
+        const ch = rest[j]
+        if (inQ) {
+          if (ch === '\\' && inQ === '"') { j++; continue }
+          if (ch === inQ) inQ = ''
+          continue
+        }
+        if (ch === '"' || ch === "'") inQ = ch
+        else if (ch === '#') break
+        else if (ch === '[') bracketDepth++
+        else if (ch === ']') bracketDepth--
+        else if (ch === '{') braceDepth++
+        else if (ch === '}') braceDepth--
+      }
+      if (bracketDepth < 0 || braceDepth < 0) {
+        throw new Error(`YAML 配置 ${label} 第 ${i + 1} 行括号不匹配（已中止写入以防覆盖原配置）`)
+      }
+    }
+    if (rest.startsWith('|') || rest.startsWith('>')) inBlockScalarIndent = indent
+    hasMappingKey = true
+  }
+  if (bracketDepth !== 0 || braceDepth !== 0) {
+    throw new Error(`YAML 配置 ${label} 存在未闭合的流式括号（已中止写入以防覆盖原配置）`)
+  }
+  if (!hasMappingKey) {
+    throw new Error(`YAML 配置 ${label} 根节点必须是键值映射（已中止写入以防覆盖原配置）`)
+  }
+}
+
+function validateYamlMappingStrict(raw, label = 'config.yaml') {
+  const cleaned = String(raw || '').replace(/^\uFEFF/, '')
+  if (!cleaned.trim()) return
+  const yamlLib = getYamlLib()
+  if (yamlLib) {
+    let parsed
+    try {
+      parsed = yamlLib.parse(cleaned)
+    } catch (err) {
+      throw new Error(`YAML 配置 ${label} 解析失败（已中止写入以防覆盖原配置）: ${err.message}`)
+    }
+    if (parsed !== null && parsed !== undefined && (typeof parsed !== 'object' || Array.isArray(parsed))) {
+      throw new Error(`YAML 配置 ${label} 根节点必须是键值映射（已中止写入以防覆盖原配置）`)
+    }
+    return
+  }
+  // 只有注释行时视为空文档放行
+  const nonComment = cleaned.split(/\r?\n/).some(l => {
+    const t = l.trim()
+    return t && !t.startsWith('#') && t !== '---' && t !== '...'
+  })
+  if (!nonComment) return
+  fallbackValidateYamlMapping(cleaned, label)
+}
+
+const COMMON_CONFIG_META_KEY = 'common_config_snippets'
+
+function validateCommonSnippetValue(appId, value) {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'object' && !Array.isArray(value)) return value
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return null
+    const isTomlApp = appId === 'codex' || appId === 'chatgpt' || appId === 'kimi-code'
+    if (isTomlApp && !trimmed.startsWith('{')) {
+      readSimpleToml(trimmed)
+      return value
+    }
+    return parseJsoncObject(value, '通用配置片段')
+  }
+  throw new Error('通用配置片段必须是 JSON 对象或合法的 JSONC/TOML 文本')
+}
+
+export function getCommonConfig(store, appId = '') {
+  const raw = store.getMetaJson(COMMON_CONFIG_META_KEY)
+  const doc = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const globalCfg = doc.global && typeof doc.global === 'object' && !Array.isArray(doc.global) ? doc.global : {}
+  const appsCfg = doc.apps && typeof doc.apps === 'object' && !Array.isArray(doc.apps) ? doc.apps : {}
+  const cleanApp = String(appId || '').trim()
+  const snippet = cleanApp ? (appsCfg[cleanApp] ?? {}) : globalCfg
+  return { global: globalCfg, apps: appsCfg, appId: cleanApp, snippet }
+}
+
+export function saveCommonConfig(store, { appId = '', snippet, global, apps } = {}) {
+  const current = getCommonConfig(store, appId)
+  let nextGlobal = current.global
+  let nextApps = { ...current.apps }
+
+  if (global !== undefined) {
+    const v = validateCommonSnippetValue('', global)
+    nextGlobal = v === null ? {} : v
+  }
+  if (apps !== undefined) {
+    if (!apps || typeof apps !== 'object' || Array.isArray(apps)) {
+      throw new Error('apps 通用配置必须为对象')
+    }
+    const cleaned = {}
+    for (const [k, val] of Object.entries(apps)) {
+      const ck = String(k || '').trim()
+      if (!ck) continue
+      const v = validateCommonSnippetValue(ck, val)
+      if (v !== null) cleaned[ck] = v
+    }
+    nextApps = cleaned
+  }
+  const cleanApp = String(appId || '').trim()
+  if (snippet !== undefined) {
+    if (!cleanApp) {
+      const v = validateCommonSnippetValue('', snippet)
+      nextGlobal = v === null ? {} : v
+    } else {
+      const v = validateCommonSnippetValue(cleanApp, snippet)
+      if (v === null) delete nextApps[cleanApp]
+      else nextApps[cleanApp] = v
+    }
+  }
+  store.setMetaJson(COMMON_CONFIG_META_KEY, { global: nextGlobal, apps: nextApps })
+  return getCommonConfig(store, cleanApp)
+}
+
+function deepMergeJsonObjects(base, overlay) {
+  if (!overlay || typeof overlay !== 'object' || Array.isArray(overlay)) return base
+  const out = { ...(base && typeof base === 'object' && !Array.isArray(base) ? base : {}) }
+  for (const [k, v] of Object.entries(overlay)) {
+    if (v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k])) {
+      out[k] = deepMergeJsonObjects(out[k], v)
+    } else {
+      out[k] = v
+    }
+  }
+  return out
+}
+
+function applyCommonJsonSnippets(doc, commonDoc, appId) {
+  let out = doc
+  if (commonDoc?.global && typeof commonDoc.global === 'object' && !Array.isArray(commonDoc.global)) {
+    out = deepMergeJsonObjects(out, commonDoc.global)
+  }
+  const appSnip = commonDoc?.apps?.[appId]
+  if (appSnip && typeof appSnip === 'object' && !Array.isArray(appSnip)) {
+    out = deepMergeJsonObjects(out, appSnip)
+  }
+  return out
+}
+
+function collectCommonEnvPairs(commonDoc, appId) {
+  const out = {}
+  for (const src of [commonDoc?.global, commonDoc?.apps?.[appId]]) {
+    if (src?.env && typeof src.env === 'object' && !Array.isArray(src.env)) {
+      for (const [k, v] of Object.entries(src.env)) {
+        if (typeof v === 'string') out[k] = v
+      }
+    }
+  }
+  return out
+}
+
+function applyCommonTomlSnippets(beforeToml, commonDoc, appId) {
+  const appSnip = commonDoc?.apps?.[appId]
+  if (!appSnip) return beforeToml
+  if (typeof appSnip === 'string') {
+    const parsed = readSimpleToml(appSnip)
+    return patchTomlDocument(beforeToml, { root: parsed.root || {}, sections: parsed.sections || {} })
+  }
+  if (typeof appSnip === 'object' && !Array.isArray(appSnip) && Object.keys(appSnip).length > 0) {
+    const root = {}
+    const sections = {}
+    for (const [k, v] of Object.entries(appSnip)) {
+      if (v && typeof v === 'object' && !Array.isArray(v)) sections[k] = v
+      else if (v !== undefined && v !== null) root[k] = v
+    }
+    return patchTomlDocument(beforeToml, { root, sections })
+  }
+  return beforeToml
+}
+
+function isWslUncPath(filePath) {
+  const lower = String(filePath || '').trim().toLowerCase()
+  return lower.startsWith('\\\\wsl.localhost\\') || lower.startsWith('\\\\wsl$\\')
 }
 
 /** 保留注释与无关行的 .env 精准补丁 */
@@ -221,7 +572,7 @@ export function detectAllApps(store, opts = {}) {
 
     if (meta.id === 'claude-code') {
       configExists = fs.existsSync(paths.settings) || (paths.mcpFile && fs.existsSync(paths.mcpFile))
-      const cfg = readJsonOrEmpty(paths.settings)
+      const cfg = readJsonObjectBestEffort(paths.settings)
       detectedBaseUrl = String(cfg?.env?.ANTHROPIC_BASE_URL || '')
       detectedModel = String(cfg?.env?.ANTHROPIC_MODEL || '')
     } else if (meta.id === 'codex' || meta.id === 'chatgpt') {
@@ -254,11 +605,18 @@ export function detectAllApps(store, opts = {}) {
       detectedModel = readYamlSimpleValue(yaml, 'custom_provider', 'model')
     } else if (['qoder-cli', 'zcode', 'step-code'].includes(meta.id)) {
       configExists = fs.existsSync(paths.settings) || fs.existsSync(paths.configDir)
-      const cfg = readJsonOrEmpty(paths.settings)
+      const cfg = readJsonObjectBestEffort(paths.settings)
       detectedBaseUrl = String(cfg?.baseUrl || cfg?.provider?.baseUrl || '')
       detectedModel = String(cfg?.model || cfg?.provider?.model || '')
+    } else if (meta.id === 'antigravity') {
+      configExists = Boolean(
+        (paths.mcpFile && fs.existsSync(paths.mcpFile))
+        || fs.existsSync(path.join(homeDir, '.gemini', 'antigravity'))
+      )
+      if (!installed && detectBins && findBinaryInPath('agy')) installed = true
+      if (configExists) installed = true
     } else if ([
-      'antigravity', 'cursor', 'claude-desktop', 'copilot-cli',
+      'cursor', 'claude-desktop', 'copilot-cli',
       'windsurf', 'cline', 'roo-code', 'kiro', 'codebuddy', 'factory-droid', 'grok-build',
     ].includes(meta.id)) {
       configExists = Boolean(
@@ -277,32 +635,73 @@ export function detectAllApps(store, opts = {}) {
     } else if (meta.id === 'openclaw') {
       configExists = fs.existsSync(paths.config)
       if (configExists) installed = true
-      const cfg = readJsonOrEmpty(paths.config)
+      const cfg = readJsonObjectBestEffort(paths.config)
       const primary = String(cfg?.agents?.defaults?.model?.primary || '')
       detectedModel = primary
       const [provKey] = primary.split('/')
       detectedBaseUrl = String(cfg?.models?.providers?.[provKey]?.baseUrl || '')
     } else if (meta.id === 'hermes') {
-      configExists = fs.existsSync(paths.configYaml)
+      configExists = fs.existsSync(paths.configYaml) || fs.existsSync(paths.envFile)
       if (configExists) installed = true
+      const yamlRaw = readTextOrEmpty(paths.configYaml)
+      let yamlProv = ''
+      const yamlLib = getYamlLib()
+      if (yamlLib && yamlRaw.trim()) {
+        try {
+          const doc = yamlLib.parse(yamlRaw)
+          yamlProv = String(doc?.model?.provider || '')
+          detectedModel = String(doc?.model?.default || '')
+        } catch {}
+      } else {
+        yamlProv = readYamlSimpleValue(yamlRaw, 'model', 'provider')
+        detectedModel = readYamlSimpleValue(yamlRaw, 'model', 'default')
+      }
       const env = readSimpleEnv(readTextOrEmpty(paths.envFile))
-      detectedBaseUrl = String(env.OPENAI_BASE_URL || '')
+      if (env.OPENAI_BASE_URL) {
+        detectedBaseUrl = String(env.OPENAI_BASE_URL)
+      } else if (yamlProv === 'anthropic' && env.ANTHROPIC_API_KEY) {
+        detectedBaseUrl = 'https://api.anthropic.com'
+      } else if (yamlProv === 'gemini' && env.GOOGLE_API_KEY) {
+        detectedBaseUrl = 'https://generativelanguage.googleapis.com'
+      }
     } else if (meta.id === 'opencode') {
       configExists = fs.existsSync(paths.config)
       if (fs.existsSync(path.join(paths.managedRoot, 'runtime')) || configExists) installed = true
-      const cfg = readJsonOrEmpty(paths.config)
+      const cfg = readJsonObjectBestEffort(paths.config)
       detectedModel = String(cfg?.model || '')
-      const routerProv = cfg?.provider?.['clawpanel-router']
-      detectedBaseUrl = String(routerProv?.options?.baseURL || '')
+      const modelProv = detectedModel.includes('/') ? detectedModel.split('/')[0] : ''
+      const provObj = cfg?.provider && typeof cfg.provider === 'object' ? cfg.provider : {}
+      const activeProvKey = (modelProv && provObj[modelProv])
+        ? modelProv
+        : (provObj['clawpanel-router'] ? 'clawpanel-router' : (Object.keys(provObj)[0] || ''))
+      detectedBaseUrl = activeProvKey ? String(provObj[activeProvKey]?.options?.baseURL || '') : ''
     } else if (meta.id === 'deepseek-harness') {
-      if (fs.existsSync(path.join(paths.managedRoot, 'runtime'))) installed = true
-      configExists = installed
+      const runtimeExists = fs.existsSync(path.join(paths.managedRoot, 'runtime'))
+        || fs.existsSync(path.join(paths.managedRoot, 'node_modules', '@deepseek-ai', 'dsh'))
+      configExists = Boolean(paths.primaryConfig && fs.existsSync(paths.primaryConfig)) || runtimeExists
+      if (runtimeExists || (paths.primaryConfig && fs.existsSync(paths.primaryConfig))) installed = true
+      const cfg = paths.primaryConfig ? readJsonObjectBestEffort(paths.primaryConfig) : {}
+      detectedBaseUrl = String(cfg?.baseURL || cfg?.baseUrl || '')
+      detectedModel = String(cfg?.defaultModel || cfg?.model || '')
     } else if (meta.id === 'pi' || meta.id === 'oh-my-pi') {
-      configExists = fs.existsSync(paths.modelsJson) || fs.existsSync(paths.configDir)
+      const settingsPath = path.join(paths.configDir, 'settings.json')
+      configExists = fs.existsSync(paths.modelsJson) || fs.existsSync(settingsPath) || fs.existsSync(paths.configDir)
       if ((paths.managedRoot && fs.existsSync(path.join(paths.managedRoot, 'runtime'))) || configExists) installed = true
+      const modelsDoc = readJsonObjectBestEffort(paths.modelsJson)
+      const settingsDoc = readJsonObjectBestEffort(settingsPath)
+      const defProv = String(settingsDoc?.defaultProvider || '')
+      detectedModel = String(settingsDoc?.defaultModel || '')
+      const provs = modelsDoc?.providers && typeof modelsDoc.providers === 'object' ? modelsDoc.providers : {}
+      const targetProv = (defProv && provs[defProv])
+        ? defProv
+        : (provs['clawpanel-router'] ? 'clawpanel-router' : (Object.keys(provs)[0] || ''))
+      if (targetProv) detectedBaseUrl = String(provs[targetProv]?.baseUrl || '')
     }
 
-    if (detectedBaseUrl.includes(`127.0.0.1:${routerSettings.port}/app/${meta.id}`)) {
+    const isCodexSiblingRouter = (meta.id === 'codex' || meta.id === 'chatgpt')
+      && (detectedBaseUrl.includes(`127.0.0.1:${routerSettings.port}/app/codex`)
+        || detectedBaseUrl.includes(`127.0.0.1:${routerSettings.port}/app/chatgpt`))
+    if (detectedBaseUrl.includes(`127.0.0.1:${routerSettings.port}/app/${meta.id}`) || isCodexSiblingRouter) {
       liveMode = 'router'
     } else if (detectedBaseUrl) {
       liveMode = 'direct'
@@ -367,6 +766,8 @@ export function planAppApply(store, intent, opts = {}) {
   const activePort = Number(opts.activeRouterPort) || router.port
   const modelId = String(intent?.modelId || provider?.defaultModel || '').trim()
   const pref = store.getAppPreference(appId)
+  const commonDoc = getCommonConfig(store, appId)
+  const commonEnvPairs = collectCommonEnvPairs(commonDoc, appId)
   const paths = resolveAppPaths(appId, { homeDir, openclawDir, pref })
 
   const plannedFiles = []
@@ -386,32 +787,60 @@ export function planAppApply(store, intent, opts = {}) {
 
   if (appId === 'claude-code') {
     const before = readTextOrEmpty(paths.settings)
-    const doc = readJsonOrEmpty(paths.settings)
+    const doc = applyCommonJsonSnippets(readJsonObjectStrict(paths.settings), commonDoc, appId)
     const env = doc.env && typeof doc.env === 'object' && !Array.isArray(doc.env) ? { ...doc.env } : {}
     if (usesRouter) {
       env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${activePort}/app/claude-code`
       env.ANTHROPIC_AUTH_TOKEN = router.token
+      delete env.ANTHROPIC_API_KEY
+      env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
     } else {
       env.ANTHROPIC_BASE_URL = provider.baseUrl
-      env.ANTHROPIC_AUTH_TOKEN = provider.apiKey
+      const rawKeyField = String(provider?.providerConfig?.apiKeyField || '').trim()
+      const keyField = rawKeyField === 'ANTHROPIC_API_KEY' ? 'ANTHROPIC_API_KEY' : 'ANTHROPIC_AUTH_TOKEN'
+      const otherField = keyField === 'ANTHROPIC_API_KEY' ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY'
+      env[keyField] = provider.apiKey
+      delete env[otherField]
+      if (provider?.providerConfig?.disableNonessentialTraffic === false) {
+        delete env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+      } else {
+        env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
+      }
       if (provider.protocol !== 'anthropic-messages') {
         warnings.push('所选渠道协议非 Anthropic Messages，建议切换为「代理模式」启用自动协议互转')
       }
     }
     if (modelId) env.ANTHROPIC_MODEL = modelId
-    if (tierModels.haiku) env.ANTHROPIC_DEFAULT_HAIKU_MODEL = String(tierModels.haiku)
-    if (tierModels.sonnet) env.ANTHROPIC_DEFAULT_SONNET_MODEL = String(tierModels.sonnet)
-    if (tierModels.opus) env.ANTHROPIC_DEFAULT_OPUS_MODEL = String(tierModels.opus)
+    else delete env.ANTHROPIC_MODEL
+    for (const [k, envK] of [
+      ['haiku', 'ANTHROPIC_DEFAULT_HAIKU_MODEL'],
+      ['sonnet', 'ANTHROPIC_DEFAULT_SONNET_MODEL'],
+      ['opus', 'ANTHROPIC_DEFAULT_OPUS_MODEL'],
+    ]) {
+      const val = String(tierModels[k] || '').trim()
+      if (val) env[envK] = val
+      else if (!Object.hasOwn(commonEnvPairs, envK)) delete env[envK]
+    }
     const nextDoc = { ...doc, env }
     pushFile(paths.settings, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 Claude Code ${usesRouter ? '本地路由' : '直连'}配置`)
+
+    if (paths.mcpFile) {
+      const beforeMcp = readTextOrEmpty(paths.mcpFile)
+      const mcpDoc = readJsonObjectStrict(paths.mcpFile)
+      if (mcpDoc.hasCompletedOnboarding !== true) {
+        const nextMcp = { ...mcpDoc, hasCompletedOnboarding: true }
+        pushFile(paths.mcpFile, beforeMcp, JSON.stringify(nextMcp, null, 2) + '\n', '写入 Claude Code hasCompletedOnboarding 跳过首次引导')
+      }
+    }
   } else if (appId === 'codex' || appId === 'chatgpt') {
     const beforeToml = readTextOrEmpty(paths.configToml)
+    const preToml = applyCommonTomlSnippets(beforeToml, commonDoc, appId)
     const providerKey = usesRouter ? 'clawpanel' : slugifyProvider(provider)
     const baseUrl = usesRouter
       ? `http://127.0.0.1:${activePort}/app/${appId}/v1`
       : provider.baseUrl
     const wireApi = usesRouter || provider.protocol === 'openai-responses' ? 'responses' : 'chat'
-    const nextToml = patchTomlDocument(beforeToml, {
+    const nextToml = patchTomlDocument(preToml, {
       root: {
         model_provider: providerKey,
         ...(modelId ? { model: modelId } : {}),
@@ -435,15 +864,19 @@ export function planAppApply(store, intent, opts = {}) {
     )
 
     const beforeAuth = readTextOrEmpty(paths.authJson)
-    const authDoc = readJsonOrEmpty(paths.authJson)
+    const authDoc = readJsonObjectStrict(paths.authJson)
     const nextAuth = {
       ...authDoc,
       OPENAI_API_KEY: usesRouter ? router.token : provider.apiKey,
     }
-    pushFile(paths.authJson, beforeAuth, JSON.stringify(nextAuth, null, 2) + '\n', '更新 Codex auth.json 鉴权密钥（保留其他字段）')
+    delete nextAuth.tokens
+    delete nextAuth.last_refresh
+    if (nextAuth.auth_mode === 'chatgpt') delete nextAuth.auth_mode
+    pushFile(paths.authJson, beforeAuth, JSON.stringify(nextAuth, null, 2) + '\n', '更新 Codex auth.json 鉴权密钥（清理过期 OAuth 残留）')
   } else if (appId === 'gemini-cli') {
     const beforeEnv = readTextOrEmpty(paths.envFile)
     const nextEnv = patchEnvFile(beforeEnv, {
+      ...commonEnvPairs,
       GOOGLE_GEMINI_BASE_URL: usesRouter
         ? `http://127.0.0.1:${activePort}/app/gemini-cli`
         : provider.baseUrl,
@@ -453,7 +886,7 @@ export function planAppApply(store, intent, opts = {}) {
     pushFile(paths.envFile, beforeEnv, nextEnv, '精准更新 Gemini CLI .env')
 
     const beforeSettings = readTextOrEmpty(paths.settings)
-    const settingsDoc = readJsonOrEmpty(paths.settings)
+    const settingsDoc = applyCommonJsonSnippets(readJsonObjectStrict(paths.settings), commonDoc, appId)
     const nextSettings = {
       ...settingsDoc,
       security: {
@@ -468,6 +901,7 @@ export function planAppApply(store, intent, opts = {}) {
   } else if (appId === 'qwen-code') {
     const beforeEnv = readTextOrEmpty(paths.envFile)
     const nextEnv = patchEnvFile(beforeEnv, {
+      ...commonEnvPairs,
       OPENAI_BASE_URL: usesRouter
         ? `http://127.0.0.1:${activePort}/app/qwen-code/v1`
         : provider.baseUrl,
@@ -477,7 +911,7 @@ export function planAppApply(store, intent, opts = {}) {
     pushFile(paths.envFile, beforeEnv, nextEnv, '精准更新 Qwen Code .env')
 
     const beforeSettings = readTextOrEmpty(paths.settings)
-    const settingsDoc = readJsonOrEmpty(paths.settings)
+    const settingsDoc = applyCommonJsonSnippets(readJsonObjectStrict(paths.settings), commonDoc, appId)
     const nextSettings = {
       ...settingsDoc,
       security: {
@@ -492,13 +926,14 @@ export function planAppApply(store, intent, opts = {}) {
     pushFile(paths.settings, beforeSettings, JSON.stringify(nextSettings, null, 2) + '\n', '更新 Qwen Code settings.json 认证与默认模型')
   } else if (appId === 'kimi-code') {
     const beforeToml = readTextOrEmpty(paths.configToml)
+    const preToml = applyCommonTomlSnippets(beforeToml, commonDoc, appId)
     const providerKey = usesRouter ? 'clawpanel' : slugifyProvider(provider)
     const baseUrl = usesRouter
       ? `http://127.0.0.1:${activePort}/app/kimi-code/v1`
       : provider.baseUrl
     const apiKey = usesRouter ? router.token : provider.apiKey
     const effectiveModel = modelId || 'kimi-k2'
-    const nextToml = patchTomlDocument(beforeToml, {
+    const nextToml = patchTomlDocument(preToml, {
       root: { default_model: effectiveModel },
       sections: {
         [`providers.${providerKey}`]: {
@@ -515,6 +950,7 @@ export function planAppApply(store, intent, opts = {}) {
     pushFile(paths.configToml, beforeToml, nextToml, '无损更新 Kimi Code config.toml（保留原有注释与模型表）')
   } else if (appId === 'minimax-code') {
     const beforeYaml = readTextOrEmpty(paths.configYaml)
+    validateYamlMappingStrict(beforeYaml, paths.configYaml)
     const baseUrl = usesRouter
       ? `http://127.0.0.1:${activePort}/app/minimax-code`
       : provider.baseUrl
@@ -529,7 +965,7 @@ export function planAppApply(store, intent, opts = {}) {
     pushFile(paths.configYaml, beforeYaml, nextYaml, '更新 MiniMax Code config.yaml 自定义渠道')
   } else if (['qoder-cli', 'zcode', 'step-code'].includes(appId)) {
     const before = readTextOrEmpty(paths.settings)
-    const doc = readJsonOrEmpty(paths.settings)
+    const doc = applyCommonJsonSnippets(readJsonObjectStrict(paths.settings), commonDoc, appId)
     const baseUrl = usesRouter
       ? `http://127.0.0.1:${activePort}/app/${appId}/v1`
       : provider.baseUrl
@@ -548,18 +984,24 @@ export function planAppApply(store, intent, opts = {}) {
         ...(modelId ? { model: modelId } : {}),
       },
     }
-    pushFile(paths.settings, before, JSON.stringify(nextDoc, null, 2) + '\n', '更新 Qoder CLI settings.json 模型配置')
+    const appLabel = appId === 'zcode' ? 'ZCode' : (appId === 'step-code' ? 'Step Code' : 'Qoder CLI')
+    pushFile(paths.settings, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 ${appLabel} settings.json 模型配置`)
   } else if (appId === 'aider') {
     const before = readTextOrEmpty(paths.primaryConfig)
+    validateYamlMappingStrict(before, paths.primaryConfig)
     const baseUrl = usesRouter
       ? `http://127.0.0.1:${activePort}/app/aider/v1`
       : provider.baseUrl
     const apiKey = usesRouter ? router.token : provider.apiKey
+    const formattedModel = modelId
+      ? (modelId.startsWith('openai/') ? modelId : `openai/${modelId}`)
+      : ''
     const lines = before ? before.split(/\r?\n/) : []
+    if (lines.length && lines[lines.length - 1] === '') lines.pop()
     const kv = new Map([
       ['openai-api-base', baseUrl],
       ['openai-api-key', apiKey],
-      ...(modelId ? [['model', `openai/${modelId}`]] : []),
+      ...(formattedModel ? [['model', formattedModel]] : []),
     ])
     for (let i = 0; i < lines.length; i++) {
       const m = lines[i].match(/^([a-zA-Z0-9_-]+):\s*(.*)$/)
@@ -569,7 +1011,7 @@ export function planAppApply(store, intent, opts = {}) {
       }
     }
     for (const [k, v] of kv.entries()) lines.push(`${k}: ${JSON.stringify(v)}`)
-    const after = lines.filter((l, idx) => idx < lines.length - 1 || l !== '').join('\n') + '\n'
+    const after = lines.length ? lines.join('\n') + '\n' : ''
     pushFile(paths.primaryConfig, before, after, '更新 Aider .aider.conf.yml 配置')
   } else if ([
     'antigravity', 'cursor', 'claude-desktop', 'copilot-cli',
@@ -578,7 +1020,7 @@ export function planAppApply(store, intent, opts = {}) {
     warnings.push('该应用的模型账号由客户端自身安全管理，ClawPanel 不篡改其登录态；请前往「共享资产」统一管理其 MCP、规则与 Skills')
   } else if (appId === 'openclaw') {
     const before = readTextOrEmpty(paths.config)
-    const doc = readJsonOrEmpty(paths.config)
+    const doc = applyCommonJsonSnippets(readJsonObjectStrict(paths.config), commonDoc, appId)
     const providerKey = usesRouter ? 'clawpanel-router' : slugifyProvider(provider)
     const models = (provider?.models?.length ? provider.models : (modelId ? [{ id: modelId, name: modelId }] : []))
       .map(m => ({ ...m, id: m.id, name: m.name || m.id }))
@@ -619,39 +1061,48 @@ export function planAppApply(store, intent, opts = {}) {
     }
     pushFile(paths.config, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 OpenClaw provider「${providerKey}」`)
   } else if (appId === 'hermes') {
+    const beforeYaml = readTextOrEmpty(paths.configYaml)
+    validateYamlMappingStrict(beforeYaml, paths.configYaml)
     const beforeEnv = readTextOrEmpty(paths.envFile)
     const envUpdates = usesRouter
       ? {
+          ...commonEnvPairs,
           OPENAI_BASE_URL: `http://127.0.0.1:${activePort}/app/hermes/v1`,
           OPENAI_API_KEY: router.token,
         }
       : (provider.protocol === 'anthropic-messages'
-        ? { ANTHROPIC_API_KEY: provider.apiKey }
+        ? { ...commonEnvPairs, OPENAI_BASE_URL: null, OPENAI_API_KEY: null, ANTHROPIC_API_KEY: provider.apiKey }
         : (provider.protocol === 'google-generative-ai'
-          ? { GOOGLE_API_KEY: provider.apiKey }
-          : { OPENAI_BASE_URL: provider.baseUrl, OPENAI_API_KEY: provider.apiKey }))
+          ? { ...commonEnvPairs, OPENAI_BASE_URL: null, OPENAI_API_KEY: null, GOOGLE_API_KEY: provider.apiKey }
+          : { ...commonEnvPairs, OPENAI_BASE_URL: provider.baseUrl, OPENAI_API_KEY: provider.apiKey }))
     pushFile(paths.envFile, beforeEnv, patchEnvFile(beforeEnv, envUpdates), '更新 Hermes .env 凭据与地址')
 
-    const beforeYaml = readTextOrEmpty(paths.configYaml)
     const targetProvider = usesRouter
       ? 'custom'
       : (provider.protocol === 'anthropic-messages' ? 'anthropic' : (provider.protocol === 'google-generative-ai' ? 'gemini' : 'custom'))
     pushFile(paths.configYaml, beforeYaml, patchHermesModelYaml(beforeYaml, { provider: targetProvider, model: modelId }), '更新 Hermes config.yaml 默认模型')
   } else if (appId === 'opencode') {
     const before = readTextOrEmpty(paths.config)
-    const doc = readJsonOrEmpty(paths.config)
+    const doc = applyCommonJsonSnippets(readJsonObjectStrict(paths.config), commonDoc, appId)
     const providerKey = usesRouter ? 'clawpanel-router' : slugifyProvider(provider)
     const modelMap = {}
     for (const m of provider?.models || []) {
       if (m?.id) modelMap[m.id] = { name: m.name || m.id }
     }
     if (modelId && !modelMap[modelId]) modelMap[modelId] = { name: modelId }
+    const npmPkg = usesRouter
+      ? '@ai-sdk/openai-compatible'
+      : (provider.protocol === 'anthropic-messages'
+        ? '@ai-sdk/anthropic'
+        : ((provider.protocol === 'openai-completions' || provider.protocol === 'openai-responses')
+          ? '@ai-sdk/openai'
+          : (provider.protocol === 'google-generative-ai' ? '@ai-sdk/google' : '@ai-sdk/openai-compatible')))
     const nextDoc = {
       ...doc,
       provider: {
         ...(doc.provider || {}),
         [providerKey]: {
-          npm: '@ai-sdk/openai-compatible',
+          npm: npmPkg,
           name: usesRouter ? 'ClawPanel Router' : provider.name,
           options: {
             baseURL: usesRouter
@@ -667,8 +1118,11 @@ export function planAppApply(store, intent, opts = {}) {
     pushFile(paths.config, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 OpenCode 配置「${providerKey}」`)
   } else if (appId === 'pi' || appId === 'oh-my-pi') {
     const before = readTextOrEmpty(paths.modelsJson)
-    const doc = readJsonOrEmpty(paths.modelsJson)
+    const doc = applyCommonJsonSnippets(readJsonObjectStrict(paths.modelsJson), commonDoc, appId)
     const providerKey = usesRouter ? 'clawpanel-router' : slugifyProvider(provider)
+    const appLabel = appId === 'oh-my-pi' ? 'Oh My Pi' : 'Pi'
+    const models = (provider?.models?.length ? provider.models : (modelId ? [{ id: modelId, name: modelId }] : []))
+      .map(m => ({ id: m.id, name: m.name || m.id }))
     const nextDoc = {
       ...doc,
       providers: {
@@ -679,13 +1133,44 @@ export function planAppApply(store, intent, opts = {}) {
             : provider.baseUrl,
           api: usesRouter ? 'openai-completions' : provider.protocol,
           apiKey: usesRouter ? router.token : provider.apiKey,
-          models: (provider?.models || []).map(m => ({ id: m.id, name: m.name || m.id })),
+          models,
         },
       },
     }
-    pushFile(paths.modelsJson, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 ${appId === 'oh-my-pi' ? 'Oh My Pi' : 'Pi'} models.json「${providerKey}」`)
+    pushFile(paths.modelsJson, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 ${appLabel} models.json「${providerKey}」`)
+
+    const settingsPath = path.join(paths.configDir, 'settings.json')
+    const beforeSet = readTextOrEmpty(settingsPath)
+    const setDoc = readJsonObjectStrict(settingsPath)
+    const nextSet = {
+      ...setDoc,
+      defaultProvider: providerKey,
+      ...(modelId ? { defaultModel: modelId } : {}),
+    }
+    pushFile(settingsPath, beforeSet, JSON.stringify(nextSet, null, 2) + '\n', `更新 ${appLabel} settings.json 默认模型`)
   } else if (appId === 'deepseek-harness') {
-    warnings.push('DeepSeek Harness 将记录路由绑定；直连同步请在其工作台或路由页完成回环 RPC 同步')
+    const before = readTextOrEmpty(paths.primaryConfig)
+    const doc = applyCommonJsonSnippets(readJsonObjectStrict(paths.primaryConfig), commonDoc, appId)
+    const providerKey = usesRouter ? 'clawpanel-router' : slugifyProvider(provider)
+    const models = (provider?.models?.length ? provider.models : (modelId ? [{ id: modelId, name: modelId }] : []))
+      .map(m => ({ id: m.id, name: m.name || m.id }))
+    const nextDoc = {
+      ...doc,
+      providerId: providerKey,
+      name: usesRouter ? 'ClawPanel Smart Router' : provider.name,
+      api: usesRouter ? 'openai-completions' : provider.protocol,
+      baseURL: usesRouter
+        ? `http://127.0.0.1:${activePort}/app/deepseek-harness/v1`
+        : provider.baseUrl,
+      apiKey: usesRouter ? router.token : provider.apiKey,
+      models,
+      ...(modelId ? { defaultModel: modelId } : {}),
+    }
+    pushFile(paths.primaryConfig, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 DeepSeek Harness switch-provider.json「${providerKey}」`)
+  }
+
+  if (usesRouter && plannedFiles.some(f => isWslUncPath(f.path))) {
+    warnings.push('检测到目标配置位于 WSL 路径（\\\\wsl.localhost 或 \\\\wsl$），WSL2 默认网络下 127.0.0.1 指向子系统内部；如需代理请开启 WSL mirrored 网络模式或 localhostForwarding')
   }
 
   return {

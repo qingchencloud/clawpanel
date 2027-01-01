@@ -16,7 +16,7 @@ import {
   getOutboundProxy,
   saveOutboundProxy,
 } from '../scripts/switch/presets-net.js'
-import { listTerminals } from '../scripts/switch/terminal.js'
+import { listTerminals, savePreferredTerminal } from '../scripts/switch/terminal.js'
 import {
   listSkillRepos,
   saveSkillRepos,
@@ -340,7 +340,7 @@ test('M5 Rectifier 图片降级黄金用例 + Skills ZIP 导入与 Zip-Slip 拦�
     const codexDir = path.join(home, '.codex')
     fs.mkdirSync(codexDir, { recursive: true })
     const authPath = path.join(codexDir, 'auth.json')
-    fs.writeFileSync(authPath, JSON.stringify({ OPENAI_API_KEY: 'sk-account-one-1111' }, null, 2))
+    fs.writeFileSync(authPath, JSON.stringify({ OPENAI_API_KEY: 'sk-account-one-1111', email: 'acc-a@example.com' }, null, 2))
     const prevCodexHome = process.env.CODEX_HOME
     delete process.env.CODEX_HOME
     try {
@@ -348,6 +348,13 @@ test('M5 Rectifier 图片降级黄金用例 + Skills ZIP 导入与 Zip-Slip 拦�
       assert.equal(cap.ok, true)
       const saved2 = saveAccount(store, { service: 'codex', label: '备用账号 B', token: 'sk-account-two-2222' }, { homeDir: home })
       assert.equal(saved2.ok, true)
+
+      // 同 handle 重复 capture 去重；且硬盘轮换 refresh_token -> activateAccount 切走前写回原激活槽位
+      fs.writeFileSync(authPath, JSON.stringify({ OPENAI_API_KEY: 'sk-account-one-1111', email: 'acc-a@example.com', tokens: { refresh_token: 'rt-fresh' } }, null, 2))
+      const capDup = captureCurrentAccount(store, { service: 'codex', homeDir: home })
+      assert.equal(capDup.account.id, cap.account.id)
+      fs.writeFileSync(authPath, JSON.stringify({ OPENAI_API_KEY: 'sk-account-one-1111', email: 'acc-a@example.com', tokens: { refresh_token: 'rt-fresh-2' } }, null, 2))
+
       const list = listAccounts(store, { service: 'codex', homeDir: home })
       assert.equal(list.accounts.length, 2)
       assert.ok(!JSON.stringify(list).includes('sk-account-one-1111'), '账号列表严禁泄露明文 Token')
@@ -355,18 +362,42 @@ test('M5 Rectifier 图片降级黄金用例 + Skills ZIP 导入与 Zip-Slip 拦�
       const act = activateAccount(store, { id: saved2.account.id, homeDir: home })
       assert.equal(act.ok, true)
       assert.ok(fs.readFileSync(authPath, 'utf8').includes('sk-account-two-2222'))
+      assert.equal(store.getOfficialAccount(cap.account.id).snapshotJson.tokens.refresh_token, 'rt-fresh-2')
       // 自动快照可回滚回主账号 A
       restoreSnapshot(store, act.snapshotId)
       assert.ok(fs.readFileSync(authPath, 'utf8').includes('sk-account-one-1111'))
+
+      // 验证 Claude / Gemini 手动 Token 写入格式
+      const ccManual = saveAccount(store, { service: 'claude', label: 'Claude 手动', token: 'sk-ant-manual' }, { homeDir: home })
+      assert.equal(store.getOfficialAccount(ccManual.account.id).snapshotJson.claudeAiOauth.accessToken, 'sk-ant-manual')
+      const gmManual = saveAccount(store, { service: 'gemini', label: 'Gemini 手动', token: 'ya29-manual' }, { homeDir: home })
+      assert.equal(store.getOfficialAccount(gmManual.account.id).snapshotJson.access_token, 'ya29-manual')
 
       assert.equal(deleteAccount(store, { id: saved2.account.id }).deleted, true)
     } finally {
       if (prevCodexHome !== undefined) process.env.CODEX_HOME = prevCodexHome
     }
 
-    // 4. 终端检测 + 28 款应用（含 Oh My Pi / ZCode / Step Code）+ aggregate 模式 Dry-Run
+    // 4. 终端检测 + savePreferredTerminal 持久化 + 28 款应用 + aggregate 模式 Dry-Run
     const terms = listTerminals(store)
     assert.ok(Array.isArray(terms.terminals))
+    if (terms.terminals.length > 0) {
+      const savedTerm = savePreferredTerminal(store, { terminalId: terms.terminals[0].id })
+      assert.equal(savedTerm.ok, true)
+      assert.equal(savedTerm.preferred, terms.terminals[0].id)
+    }
+    assert.throws(() => savePreferredTerminal(store, { terminalId: 'invalid-term-id' }), /无效/)
+
+    // 验证新增 4 个 Stage 1 命令在 Rust lib.rs 与 Node index.js 中均有对等注册，且 serve.js/dev-api.js 支持 Bearer 与 Origin 回显
+    const root = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..')
+    const libRs = fs.readFileSync(path.join(root, 'src-tauri', 'src', 'lib.rs'), 'utf8')
+    const switchIdx = fs.readFileSync(path.join(root, 'scripts', 'switch', 'index.js'), 'utf8')
+    for (const cmd of ['switch_save_preferred_terminal', 'switch_get_common_config', 'switch_save_common_config', 'switch_test_webdav']) {
+      assert.ok(libRs.includes(`switch::${cmd}`), `lib.rs 缺少命令 ${cmd}`)
+      assert.ok(switchIdx.includes(`async ${cmd}(`), `scripts/switch/index.js 缺少命令 ${cmd}`)
+    }
+    const linuxDeploy = fs.readFileSync(path.join(root, 'scripts', 'linux-deploy.sh'), 'utf8')
+    assert.match(linuxDeploy, /PANEL_NODE_MIN_VERSION="22\.13\.0"/)
 
     const apps = detectAllApps(store, { homeDir: home, openclawDir, detectBinaries: false })
     assert.equal(apps.length, 28)

@@ -24,9 +24,19 @@ function envPath(varName) {
   return v || null
 }
 
-function customDirOf(pref) {
+function expandTildePath(raw, homeDir) {
+  const v = String(raw || '').trim()
+  if (!v) return ''
+  if (v === '~') return homeDir
+  if (v.startsWith('~/') || v.startsWith('~\\')) {
+    return path.join(homeDir, v.slice(2))
+  }
+  return v
+}
+
+function customDirOf(pref, homeDir) {
   const v = String(pref?.customConfigDir || '').trim()
-  return v || null
+  return v ? expandTildePath(v, homeDir) : null
 }
 
 function claudeDesktopBaseDir(homeDir) {
@@ -59,8 +69,18 @@ export function detectDesktopAppInstalled(appId, homeDir = os.homedir()) {
     return false
   }
   if (appId === 'antigravity') {
-    return fs.existsSync(path.join(homeDir, '.gemini', 'antigravity'))
+    if (
+      fs.existsSync(path.join(homeDir, '.gemini', 'antigravity'))
       || fs.existsSync(path.join(homeDir, '.gemini', 'config', 'mcp_config.json'))
+    ) {
+      return true
+    }
+    if (process.platform === 'darwin') return fs.existsSync('/Applications/Antigravity.app')
+    if (process.platform === 'win32') {
+      const local = envPath('LOCALAPPDATA') || ''
+      return Boolean(local && fs.existsSync(path.join(local, 'Programs', 'Antigravity')))
+    }
+    return false
   }
   if (appId === 'cursor') {
     if (fs.existsSync(path.join(homeDir, '.cursor'))) return true
@@ -78,17 +98,19 @@ export function resolveAppPaths(
   appId,
   { homeDir = os.homedir(), openclawDir = path.join(os.homedir(), '.openclaw'), pref = null } = {}
 ) {
-  const custom = customDirOf(pref)
+  const custom = customDirOf(pref, homeDir)
   const edition = String(pref?.edition || '').trim()
 
   switch (appId) {
     case 'claude-code': {
-      const dir = custom || path.join(homeDir, '.claude')
+      const envClaudeDir = envPath('CLAUDE_CONFIG_DIR')
+      const dirOverride = custom || (envClaudeDir ? expandTildePath(envClaudeDir, homeDir) : null)
+      const dir = dirOverride || path.join(homeDir, '.claude')
       return {
         configDir: dir,
         settings: path.join(dir, 'settings.json'),
         primaryConfig: path.join(dir, 'settings.json'),
-        mcpFile: custom ? path.join(dir, 'claude.json') : path.join(homeDir, '.claude.json'),
+        mcpFile: dirOverride ? path.join(dir, '.claude.json') : path.join(homeDir, '.claude.json'),
         promptFile: path.join(dir, 'CLAUDE.md'),
         skillsDir: path.join(dir, 'skills'),
         extraSkillsDirs: [],
@@ -283,10 +305,11 @@ export function resolveAppPaths(
     }
     case 'deepseek-harness': {
       const managedRoot = path.join(openclawDir, 'clawpanel', 'deepseek-harness')
+      const dir = custom || managedRoot
       return {
-        configDir: custom || managedRoot,
+        configDir: dir,
         managedRoot,
-        primaryConfig: null,
+        primaryConfig: path.join(dir, 'switch-provider.json'),
         mcpFile: null,
         promptFile: null,
         skillsDir: null,

@@ -280,6 +280,23 @@ pub async fn switch_app_install(app: AppHandle, app_id: String) -> Result<Value,
 }
 
 #[tauri::command]
+pub async fn switch_get_common_config(app_id: Option<String>) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    adapters::get_common_config_in(&conn, app_id.as_deref())
+}
+
+#[tauri::command]
+pub async fn switch_save_common_config(
+    app_id: Option<String>,
+    snippet: Option<Value>,
+    global: Option<Value>,
+    apps: Option<Value>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    adapters::save_common_config_in(&conn, app_id.as_deref(), snippet, global, apps)
+}
+
+#[tauri::command]
 pub async fn switch_traffic_query(
     app_id: Option<String>,
     provider_id: Option<String>,
@@ -590,11 +607,23 @@ pub async fn switch_deeplink_parse(url: String) -> Result<Value, String> {
     deeplink::parse_deeplink(&url)
 }
 
+fn default_home_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(up) = std::env::var("USERPROFILE") {
+            let trimmed = up.trim();
+            if !trimmed.is_empty() {
+                return std::path::PathBuf::from(trimmed);
+            }
+        }
+    }
+    dirs::home_dir().unwrap_or_default()
+}
+
 #[tauri::command]
 pub async fn switch_deeplink_apply(app: AppHandle, url: String) -> Result<Value, String> {
-    let conn = db::open_default_db()?;
-    let home = dirs::home_dir().unwrap_or_default();
-    let res = deeplink::apply_deeplink_in(&conn, &url, &home, &crate::commands::openclaw_dir())?;
+    let home = default_home_dir();
+    let res = deeplink::apply_deeplink_async(&url, &home, &crate::commands::openclaw_dir()).await?;
     refresh_tray_best_effort(&app);
     Ok(res)
 }
@@ -655,6 +684,11 @@ pub async fn switch_webdav_pull(app: AppHandle) -> Result<Value, String> {
     Ok(res)
 }
 
+#[tauri::command]
+pub async fn switch_test_webdav(config: Option<Value>) -> Result<Value, String> {
+    sync::test_webdav_connection(config.as_ref()).await
+}
+
 // === Milestone 5: 厂商预设 / 模型拉取 / 多端点测速 / 余额查询 / 出站代理 / 终端 / Skills 仓库与 ZIP / 官方多账号中心 ===
 
 #[tauri::command]
@@ -713,6 +747,12 @@ pub async fn switch_open_terminal(
         command.as_deref(),
         cwd.as_deref(),
     )
+}
+
+#[tauri::command]
+pub async fn switch_save_preferred_terminal(terminal_id: String) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    terminal::save_preferred_terminal(&conn, &terminal_id)
 }
 
 #[tauri::command]

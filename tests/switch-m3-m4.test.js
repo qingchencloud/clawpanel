@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,7 +11,16 @@ import { rectifyRequest, detectFake200Error, estimateCostWithCache } from '../sc
 import { scanEnvConflicts, commentShellEnvLine } from '../scripts/switch/env-check.js'
 import { listSessions, readSessionDetail, deleteSession } from '../scripts/switch/sessions.js'
 import { parseDeeplink, applyDeeplink } from '../scripts/switch/deeplink.js'
-import { exportBundle, importBundle, encryptJsonPayload, decryptJsonPayload } from '../scripts/switch/sync.js'
+import {
+  exportBundle,
+  importBundle,
+  encryptJsonPayload,
+  decryptJsonPayload,
+  saveWebdavConfig,
+  getWebdavConfigPublic,
+  webdavPush,
+  testWebdavConnection,
+} from '../scripts/switch/sync.js'
 import { restoreSnapshot } from '../scripts/switch/snapshot.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -180,5 +190,121 @@ test('M4 DeepLink 黄金夹具 + AES-256-GCM 加密备份往返与跨表恢复',
     store2.close()
     fs.rmSync(dir1, { recursive: true, force: true })
     fs.rmSync(dir2, { recursive: true, force: true })
+  }
+})
+
+test('M3/M4 加固：Env PowerShell/Proxy 扫描、Sessions real-cwd/response_item/多工具、DeepLink appHint/URLSafeB64、BOM/WebDAV MKCOL', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-m34-hard-'))
+  const openclaw = path.join(home, '.openclaw')
+  fs.mkdirSync(openclaw, { recursive: true })
+  const store = await openSwitchStore(openclaw)
+
+  const methodsSeen = []
+  const srv = http.createServer((req, res) => {
+    methodsSeen.push(`${req.method} ${req.url}`)
+    if (req.method === 'PROPFIND') {
+      res.writeHead(207)
+      res.end()
+      return
+    }
+    if (req.method === 'MKCOL') {
+      res.writeHead(201)
+      res.end()
+      return
+    }
+    if (req.method === 'PUT') {
+      res.writeHead(201)
+      res.end()
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  try {
+    // 1. PowerShell $PROFILE 与 Proxy 凭证脱敏
+    const psDir = path.join(home, 'Documents', 'PowerShell')
+    fs.mkdirSync(psDir, { recursive: true })
+    const psPath = path.join(psDir, 'Microsoft.PowerShell_profile.ps1')
+    fs.writeFileSync(
+      psPath,
+      "$env:anthropic_default_opus_model = 'opus-1'\n$env:HTTPS_PROXY = 'http://u:secretpass@127.0.0.1:7890'\n[Environment]::SetEnvironmentVariable('CLAUDE_CODE_OAUTH_TOKEN', 'oauth-secret-1234', 'User')\n",
+      'utf8'
+    )
+    const scan = scanEnvConflicts({ homeDir: home, includeProcessEnv: false })
+    assert.equal(scan.conflicts.length, 3)
+    const proxy = scan.conflicts.find(c => c.varName === 'HTTPS_PROXY')
+    assert.ok(!proxy.maskedValue.includes('secretpass'))
+    assert.ok(proxy.maskedValue.includes('http://***@127.0.0.1:7890'))
+    commentShellEnvLine(store, { homeDir: home, filePath: psPath, lineNumber: 1, varName: 'ANTHROPIC_DEFAULT_OPUS_MODEL' })
+    assert.ok(fs.readFileSync(psPath, 'utf8').startsWith('# [disabled by ClawPanel]'))
+
+    // 2. Sessions: real cwd, Codex response_item, >300 行尾消息, Pi/OpenCode 发现与 .db 防误删
+    const codexDay = path.join(home, '.codex', 'sessions', '2026', '12')
+    const piDir = path.join(home, '.pi', 'agent', 'sessions', 'proj')
+    fs.mkdirSync(codexDay, { recursive: true })
+    fs.mkdirSync(piDir, { recursive: true })
+    const lines = [JSON.stringify({ type: 'session_meta', payload: { id: 'cx-long', cwd: '/repo/real-proj' } })]
+    for (let i = 0; i < 320; i++) {
+      lines.push(JSON.stringify({ type: 'response_item', payload: { role: 'user', content: [{ type: 'input_text', text: `turn-${i}` }] } }))
+    }
+    const oldCodexPath = path.join(codexDay, 'cx.jsonl')
+    fs.writeFileSync(oldCodexPath, lines.join('\n'), 'utf8')
+    const oldTime = new Date(Date.now() - 60000)
+    fs.utimesSync(oldCodexPath, oldTime, oldTime)
+    // 创建 5 个更新的无关会话，验证 limit=1 时不会因旧先裁后过滤漏掉 turn-0
+    for (let j = 0; j < 5; j++) {
+      fs.writeFileSync(path.join(codexDay, `newer-${j}.jsonl`), JSON.stringify({ type: 'message', message: { role: 'user', content: `other-${j}` } }), 'utf8')
+    }
+    fs.writeFileSync(path.join(piDir, 'pi.jsonl'), `${JSON.stringify({ type: 'session', id: 'pi-1', cwd: '/repo/pi' })}\n${JSON.stringify({ type: 'message', message: { role: 'user', content: 'hi pi' } })}`, 'utf8')
+
+    const sRes = listSessions({ homeDir: home, appId: 'codex', query: 'turn-0', limit: 1 })
+    assert.equal(sRes.sessions.length, 1)
+    assert.equal(sRes.sessions[0].cwd, '/repo/real-proj')
+    assert.equal(sRes.sessions[0].project, 'real-proj')
+    const detail = readSessionDetail({ homeDir: home, filePath: sRes.sessions[0].filePath })
+    assert.equal(detail.messages.length, 200)
+    assert.equal(detail.messages[detail.messages.length - 1].text, 'turn-319')
+    assert.equal(listSessions({ homeDir: home, appId: 'pi' }).sessions.length, 1)
+    assert.throws(() => deleteSession({ homeDir: home, filePath: 'sqlite:///tmp/state.db#1' }), /安全限制/)
+
+    // 3. DeepLink URL-safe B64 + #fragment + mcp env + appHint apply
+    const b64u = Buffer.from('你好+?/世界', 'utf8').toString('base64url')
+    const parsedPrompt = parseDeeplink(`ccswitch://v1/import?resource=prompt&name=P1&contentB64=${b64u}#hash`)
+    assert.equal(parsedPrompt.payload.content, '你好+?/世界')
+
+    const dlRes = applyDeeplink(store, 'ccswitch://v1/import?resource=provider&name=HintP&endpoint=https://api.example.com/v1&apiKey=sk-h&model=claude-sonnet-4-5&app=claude&apply=true#done', {
+      homeDir: home,
+      openclawDir: openclaw,
+    })
+    assert.equal(dlRes.ok, true)
+    assert.equal(store.getAppBinding('claude-code').activeModelId, 'claude-sonnet-4-5')
+    assert.ok(fs.existsSync(path.join(home, '.claude', 'settings.json')))
+
+    // 4. Sync BOM 剥离 + warnings + WebDAV MKCOL + testWebdavConnection
+    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve))
+    const { port } = srv.address()
+    saveWebdavConfig(store, { url: `http://127.0.0.1:${port}/dav`, remotePath: 'nested/sub/bak.json', username: 'u', password: 'p' })
+    const testConn = await testWebdavConnection(store)
+    assert.equal(testConn.ok, true)
+    const pushed = await webdavPush(store)
+    assert.equal(pushed.ok, true)
+    assert.ok(methodsSeen.some(m => m.startsWith('MKCOL ')), 'WebDAV push 应先自动创建父目录')
+    assert.ok(methodsSeen.some(m => m.startsWith('PUT ')))
+    saveWebdavConfig(store, { clearPassword: true })
+    const clearedCfg = getWebdavConfigPublic(store)
+    assert.equal(clearedCfg.passwordSaved, false)
+    assert.equal(clearedCfg.url, `http://127.0.0.1:${port}/dav`)
+
+    const exported = exportBundle(store, { passphrase: '' })
+    exported.data.providers.push({ id: 'bad-row', name: '' })
+    const bomText = '\uFEFF' + JSON.stringify(exported)
+    const imp = importBundle(store, { bundleText: bomText })
+    assert.equal(imp.ok, true)
+    assert.ok(imp.warnings.length > 0)
+  } finally {
+    await new Promise(resolve => srv.close(resolve))
+    store.close()
+    fs.rmSync(home, { recursive: true, force: true })
   }
 })

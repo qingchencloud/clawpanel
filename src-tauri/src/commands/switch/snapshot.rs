@@ -130,7 +130,15 @@ pub fn unified_diff(path_label: &str, before: &str, after: &str) -> String {
     out.join("\n")
 }
 
-/// 原子写入文本文件（同目录临时文件 + rename，Unix 保留或设置 0600 权限）
+fn is_wsl_unc_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.starts_with(r"\\wsl.localhost\")
+        || lower.starts_with(r"\\wsl$\")
+        || lower.starts_with("//wsl.localhost/")
+        || lower.starts_with("//wsl$/")
+}
+
+/// 原子写入文本文件（同目录临时文件 + 安全备份替换，兼容 WSL UNC 原地回退，Unix 保留或设置 0600 权限）
 pub fn write_text_atomic(path: &Path, content: &str, sensitive: bool) -> Result<(), String> {
     let parent = path
         .parent()
@@ -157,29 +165,37 @@ pub fn write_text_atomic(path: &Path, content: &str, sensitive: bool) -> Result<
     #[cfg(not(unix))]
     let _ = sensitive;
 
-    // Windows 上 rename 不能直接覆盖已存在文件，先移除再重命名或使用 replace
-    #[cfg(windows)]
-    {
-        if path.exists() {
-            // 先写入完毕后再替换
-            if let Err(err) = std::fs::rename(&tmp, path) {
-                let _ = std::fs::remove_file(path);
-                if let Err(err2) = std::fs::rename(&tmp, path) {
+    // 先尝试原子 rename；失败时在 WSL UNC 下回退原地写，Windows 普通盘采用可回滚 .bak-tmp 两段替换
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        if is_wsl_unc_path(path) {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(path, content.as_bytes())
+                .map_err(|e2| format!("WSL UNC 路径原地写入失败: {err} / {e2}"))?;
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let bak_tmp = parent.join(format!(
+                    ".{file_name}.{}.{suffix}.bak-tmp",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_file(&bak_tmp);
+                if let Err(bak_err) = std::fs::rename(path, &bak_tmp) {
                     let _ = std::fs::remove_file(&tmp);
-                    return Err(format!("替换目标文件失败: {err} / {err2}"));
+                    return Err(format!("备份原文件失败（原文件未受损）: {err} / {bak_err}"));
                 }
+                if let Err(rep_err) = std::fs::rename(&tmp, path) {
+                    let _ = std::fs::rename(&bak_tmp, path);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("替换目标文件失败（已回滚原文件）: {rep_err}"));
+                }
+                let _ = std::fs::remove_file(&bak_tmp);
+                return Ok(());
             }
-        } else if let Err(err) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("重命名目标文件失败: {err}"));
         }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("原子替换目标文件失败: {err}"));
-        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("原子替换目标文件失败: {err}"));
     }
     Ok(())
 }
@@ -309,6 +325,31 @@ mod tests {
         restore_snapshot(&conn, &root, &snap.id).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_replace_overwrites_safely_and_detects_wsl_unc() {
+        let root = std::env::temp_dir().join(format!(
+            "clawpanel-snap-replace-{}-{}",
+            std::process::id(),
+            new_snapshot_id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("config.json");
+        write_text_atomic(&target, "{\"a\":1}\n", true).unwrap();
+        write_text_atomic(&target, "{\"a\":2}\n", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"a\":2}\n");
+        assert!(!root.join("config.json.bak-tmp").exists());
+        assert!(is_wsl_unc_path(Path::new(
+            r"\\wsl.localhost\Ubuntu\home\user\.claude\settings.json"
+        )));
+        assert!(is_wsl_unc_path(Path::new(
+            r"\\wsl$\Ubuntu\root\.codex\config.toml"
+        )));
+        assert!(!is_wsl_unc_path(Path::new(
+            r"C:\Users\test\.claude\settings.json"
+        )));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

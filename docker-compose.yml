@@ -42,6 +42,7 @@ services:
     # -------------------------------------------------------------------------
     # ports:
     #   - "1420:1420"      # ClawPanel Web 界面
+    #   - "18799:18799"    # Switch Hub 本地智能路由代理（bridge 模式下供外部/宿主机 CLI 访问）
 
     # -------------------------------------------------------------------------
     # 卷挂载 - 数据持久化
@@ -50,6 +51,11 @@ services:
       # OpenClaw 配置目录 - 关键！
       # 包含 openclaw.json, mcp.json, agents/, devices/ 等
       - ~/.openclaw:/root/.openclaw
+      # Switch Hub 托管的宿主机 Coding CLI 配置目录（按需取消注释以在容器内管理配置/MCP/Skills）
+      # - ~/.claude:/root/.claude
+      # - ~/.claude.json:/root/.claude.json
+      # - ~/.codex:/root/.codex
+      # - ~/.gemini:/root/.gemini
       # ClawPanel 数据目录（可选，用于存储临时文件）
       - ./data:/app/data
 

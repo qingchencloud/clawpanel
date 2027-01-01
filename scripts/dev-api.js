@@ -3047,9 +3047,30 @@ function parseCookies(req) {
   return obj
 }
 
+function safeTimingEqual(a, b) {
+  const strA = String(a || '')
+  const strB = String(b || '')
+  if (!strA || !strB) return false
+  const ha = crypto.createHash('sha256').update(strA, 'utf8').digest()
+  const hb = crypto.createHash('sha256').update(strB, 'utf8').digest()
+  return crypto.timingSafeEqual(ha, hb)
+}
+
 function isAuthenticated(req) {
   const pw = getAccessPassword()
   if (!pw) return true // 未设密码，放行
+  const authHeader = String(req?.headers?.authorization || '').trim()
+  if (/^bearer\s+/i.test(authHeader)) {
+    const bearer = authHeader.replace(/^bearer\s+/i, '').trim()
+    if (bearer) {
+      const session = _sessions.get(bearer)
+      if (session && Date.now() <= session.expires) return true
+      if (session) _sessions.delete(bearer)
+      if (safeTimingEqual(bearer, pw)) return true
+      const routerToken = _switchRuntime.getRouterTokenSync?.() || ''
+      if (routerToken && safeTimingEqual(bearer, routerToken)) return true
+    }
+  }
   const cookies = parseCookies(req)
   const token = cookies.clawpanel_session
   if (!token) return false
@@ -10037,8 +10058,9 @@ function getPiRuntime() {
   if (!_piRuntime) _piRuntime = new PiRuntime({
     root,
     registry: getConfiguredNpmRegistry,
-    readChannel: id => {
-      const channel = readModelChannelsPrivate().channels.find(item => item.id === id)
+    readChannel: async id => {
+      const doc = await readModelChannelsPrivateAsync()
+      const channel = doc.channels.find(item => item.id === id)
       if (!channel) return null
       return { ...channel, apiKey: resolveModelApiKey(channel.apiKey) }
     },
@@ -10841,6 +10863,39 @@ function readModelChannelsPrivate() {
     readJsonOrDefault(modelChannelsPath(), { version: 2, channels: [], syncState: {} }),
     null,
   )
+}
+
+function providerToLegacyChannel(p) {
+  return {
+    id: p.id,
+    name: p.name,
+    presetKey: p.presetKey || '',
+    baseUrl: p.baseUrl || '',
+    apiType: p.protocol || 'openai-completions',
+    apiKey: p.apiKey || '',
+    ...(p.apiKeyRef ? { apiKeyRef: p.apiKeyRef } : {}),
+    credentialVersion: p.credentialVersion ?? 0,
+    providerConfig: p.providerConfig || {},
+    models: Array.isArray(p.models) ? p.models : [],
+    defaultModel: p.defaultModel || '',
+    enabled: p.enabled !== false,
+    updatedAt: p.updatedAt || '',
+  }
+}
+
+async function readModelChannelsPrivateAsync() {
+  try {
+    const { store } = await _switchRuntime.ensureReady()
+    const providers = store.listProvidersPrivate()
+    const syncState = store.readSyncStateMap()
+    return {
+      version: 2,
+      channels: providers.map(providerToLegacyChannel),
+      syncState,
+    }
+  } catch {
+    return readModelChannelsPrivate()
+  }
 }
 
 function sanitizeModelChannelsForRead(doc) {
@@ -16335,23 +16390,29 @@ const handlers = {
     return null
   },
 
-  // 统一模型渠道
-  read_model_channels() {
-    return sanitizeModelChannelsForRead(readModelChannelsPrivate())
+  // 统一模型渠道（与桌面端对齐，直接读写 switch.db 单一事实源并防止抹除 Switch 新增线路）
+  async read_model_channels() {
+    return sanitizeModelChannelsForRead(await readModelChannelsPrivateAsync())
   },
 
-  // 统一模型渠道（同步镜像到 switch.db 保持双源一致）
-  write_model_channels({ config }) {
-    const normalized = normalizeModelChannelsDoc(config, readModelChannelsPrivate())
+  // 统一模型渠道（安全合并写入 switch.db，绝不误删 Switch Hub 新建渠道）
+  async write_model_channels({ config }) {
+    const legacyBefore = readModelChannelsPrivate()
+    const removableIds = new Set(legacyBefore.channels.map(ch => ch.id))
+    const current = await readModelChannelsPrivateAsync()
+    const normalized = normalizeModelChannelsDoc(config, current)
     writeJsonAtomic(modelChannelsPath(), normalized, { backup: true })
-    _switchRuntime.ensureReady().then(({ store }) => {
-      try { store.syncLegacyChannelsDoc(normalized) } catch {}
-    }).catch(() => {})
-    return sanitizeModelChannelsForRead(normalized)
+    try {
+      const { store } = await _switchRuntime.ensureReady()
+      store.syncLegacyChannelsDoc(normalized, { removableIds })
+      return sanitizeModelChannelsForRead(await readModelChannelsPrivateAsync())
+    } catch {
+      return sanitizeModelChannelsForRead(normalized)
+    }
   },
 
-  reveal_model_channel_key({ channelId }) {
-    const doc = readModelChannelsPrivate()
+  async reveal_model_channel_key({ channelId }) {
+    const doc = await readModelChannelsPrivateAsync()
     const channel = doc.channels.find(ch => ch.id === String(channelId || '').trim())
     if (!channel) throw new Error(`模型渠道不存在: ${channelId}`)
     if (channel.apiKeyRef) throw new Error('该渠道使用 OpenClaw SecretRef，只能原样同步到 OpenClaw')
@@ -16384,7 +16445,8 @@ const handlers = {
   },
 
   async dsh_sync_provider({ channelId, setDefault = false, port = DSH_DEFAULT_PORT } = {}) {
-    const channel = readModelChannelsPrivate().channels.find(item => item.id === String(channelId || '').trim())
+    const doc = await readModelChannelsPrivateAsync()
+    const channel = doc.channels.find(item => item.id === String(channelId || '').trim())
     if (!channel) throw new Error(`模型渠道不存在: ${channelId}`)
     if (channel.apiKeyRef) throw new Error('该渠道使用 OpenClaw SecretRef，只能原样同步到 OpenClaw')
     return syncDshProvider({
@@ -16434,8 +16496,9 @@ const handlers = {
     return stopOpenCode(port)
   },
 
-  opencode_sync_provider({ channelId, setDefault = false } = {}) {
-    const channel = readModelChannelsPrivate().channels.find(item => item.id === String(channelId || '').trim())
+  async opencode_sync_provider({ channelId, setDefault = false } = {}) {
+    const doc = await readModelChannelsPrivateAsync()
+    const channel = doc.channels.find(item => item.id === String(channelId || '').trim())
     if (!channel) throw new Error(`模型渠道不存在: ${channelId}`)
     return syncOpenCodeProvider(
       channel,
@@ -20583,6 +20646,21 @@ async function _apiMiddleware(req, res, next) {
     return
   }
   if (!req.url?.startsWith('/__api/')) return next()
+
+  // 远程跨域（含 credentials + Bearer Token）需回显精确 Origin 并声明 Vary: Origin
+  const reqOrigin = String(req.headers?.origin || '').trim()
+  if (reqOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', reqOrigin)
+    res.setHeader('Vary', 'Origin')
+    res.setHeader('Access-Control-Allow-Credentials', 'true')
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+  }
+  if (req.method === 'OPTIONS') {
+    res.statusCode = 204
+    res.end()
+    return
+  }
 
   const cmd = req.url.slice(7).split('?')[0]
 

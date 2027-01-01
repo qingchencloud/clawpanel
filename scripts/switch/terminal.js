@@ -4,6 +4,7 @@
 
 import fs from 'node:fs'
 import os from 'node:os'
+import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 
 function hasCommand(bin) {
@@ -54,12 +55,38 @@ export function listTerminals(store) {
   }
 
   const saved = store.getMetaJson('preferred_terminal', '')
-  const preferred = (typeof saved === 'string' && saved) ? saved : (terminals[0]?.id || '')
+  const savedStr = typeof saved === 'string' ? saved.trim() : ''
+  const preferred = (savedStr && terminals.some(t => t.id === savedStr))
+    ? savedStr
+    : (terminals[0]?.id || '')
   return { terminals, preferred }
+}
+
+export function savePreferredTerminal(store, { terminalId = '' } = {}) {
+  const tid = String(terminalId || '').trim()
+  if (!tid) throw new Error('首选终端 ID 不能为空')
+  const info = listTerminals(store)
+  if (!info.terminals.some(t => t.id === tid)) {
+    throw new Error(`无效或未安装的终端标识: ${tid}`)
+  }
+  store.setMetaJson('preferred_terminal', tid)
+  return { ok: true, ...listTerminals(store) }
 }
 
 function shellQuote(s) {
   return `'${String(s || '').replace(/'/g, "'\\''")}'`
+}
+
+function encodePwshCommand(script) {
+  return Buffer.from(String(script || ''), 'utf16le').toString('base64')
+}
+
+function escapeWtArg(s) {
+  return String(s || '').replace(/;/g, '\\;')
+}
+
+function escapeCmdArg(s) {
+  return String(s || '').replace(/([&|<>^])/g, '^$1')
 }
 
 export function openTerminal(store, { terminalId = '', command = '', cwd = '' } = {}) {
@@ -72,24 +99,26 @@ export function openTerminal(store, { terminalId = '', command = '', cwd = '' } 
 
   const runCmd = String(command || '').trim()
   const workDir = (String(cwd || '').trim() && fs.existsSync(cwd)) ? String(cwd).trim() : os.homedir()
-  const opts = { cwd: workDir, detached: true, stdio: 'ignore' }
+  const opts = { cwd: workDir, detached: true, stdio: 'ignore', windowsHide: true }
 
   if (process.platform === 'win32') {
     let child
     if (chosen === 'wt') {
-      const args = ['-d', workDir]
+      const args = ['-d', escapeWtArg(workDir)]
       if (runCmd) {
         const sh = hasCommand('pwsh.exe') ? 'pwsh.exe' : 'powershell.exe'
-        args.push(sh, '-NoExit', '-Command', runCmd)
+        args.push(sh, '-NoExit', '-EncodedCommand', encodePwshCommand(runCmd))
       }
       child = spawn('wt.exe', args, opts)
     } else if (chosen === 'pwsh' || chosen === 'powershell') {
       const exe = chosen === 'pwsh' ? 'pwsh.exe' : 'powershell.exe'
-      const args = ['/C', 'start', exe, exe, '-NoExit']
-      if (runCmd) args.push('-Command', runCmd)
+      const args = ['/C', 'start', '', '/D', workDir, exe, '-NoExit']
+      if (runCmd) args.push('-EncodedCommand', encodePwshCommand(runCmd))
       child = spawn('cmd.exe', args, opts)
     } else {
-      const args = runCmd ? ['/C', 'start', 'cmd.exe', '/K', runCmd] : ['/C', 'start', 'cmd.exe']
+      const args = runCmd
+        ? ['/C', 'start', '', '/D', workDir, 'cmd.exe', '/K', escapeCmdArg(runCmd)]
+        : ['/C', 'start', '', '/D', workDir, 'cmd.exe']
       child = spawn('cmd.exe', args, opts)
     }
     child.unref()
@@ -103,8 +132,28 @@ export function openTerminal(store, { terminalId = '', command = '', cwd = '' } 
       const args = ['-a', 'WezTerm', '--args', 'start', '--cwd', workDir]
       if (runCmd) args.push('--', '/bin/sh', '-lc', runCmd)
       child = spawn('open', args, opts)
+    } else if (chosen === 'alacritty') {
+      const args = ['-a', 'Alacritty', '--args', '--working-directory', workDir]
+      if (runCmd) args.push('-e', '/bin/sh', '-lc', `${runCmd}; exec $SHELL`)
+      child = spawn('open', args, opts)
+    } else if (chosen === 'kitty') {
+      const args = ['-a', 'kitty', '--args', '--directory', workDir]
+      if (runCmd) args.push('/bin/sh', '-lc', `${runCmd}; exec $SHELL`)
+      child = spawn('open', args, opts)
     } else if (chosen === 'warp') {
-      child = spawn('open', ['-a', 'Warp', workDir], opts)
+      if (runCmd) {
+        try {
+          const launchDir = path.join(os.homedir(), '.warp', 'launch_configurations')
+          fs.mkdirSync(launchDir, { recursive: true })
+          const yaml = `---\nname: ClawPanel Session\nwindows:\n  - tabs:\n      - layout:\n          cwd: ${JSON.stringify(workDir)}\n          commands:\n            - exec: ${JSON.stringify(runCmd)}\n`
+          fs.writeFileSync(path.join(launchDir, 'clawpanel_session.yaml'), yaml, 'utf8')
+          child = spawn('open', ['warp://launch/clawpanel_session'], opts)
+        } catch {
+          child = spawn('open', ['-a', 'Warp', workDir], opts)
+        }
+      } else {
+        child = spawn('open', ['-a', 'Warp', workDir], opts)
+      }
     } else {
       const script = `tell application "Terminal" to do script "${full.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
       child = spawn('osascript', ['-e', script], opts)
@@ -120,6 +169,22 @@ export function openTerminal(store, { terminalId = '', command = '', cwd = '' } 
       const args = ['--workdir', workDir]
       if (runCmd) args.push('-e', 'sh', '-lc', `${runCmd}; exec $SHELL`)
       child = spawn('konsole', args, opts)
+    } else if (chosen === 'wezterm') {
+      const args = ['start', '--cwd', workDir]
+      if (runCmd) args.push('--', 'sh', '-lc', `${runCmd}; exec $SHELL`)
+      child = spawn('wezterm', args, opts)
+    } else if (chosen === 'xfce4-terminal') {
+      const args = [`--working-directory=${workDir}`]
+      if (runCmd) args.push('-x', 'sh', '-lc', `${runCmd}; exec $SHELL`)
+      child = spawn('xfce4-terminal', args, opts)
+    } else if (chosen === 'alacritty') {
+      const args = ['--working-directory', workDir]
+      if (runCmd) args.push('-e', 'sh', '-lc', `${runCmd}; exec $SHELL`)
+      child = spawn('alacritty', args, opts)
+    } else if (chosen === 'kitty') {
+      const args = ['--directory', workDir]
+      if (runCmd) args.push('sh', '-lc', `${runCmd}; exec $SHELL`)
+      child = spawn('kitty', args, opts)
     } else {
       const args = runCmd ? ['-e', 'sh', '-lc', `${runCmd}; exec $SHELL`] : []
       child = spawn(chosen, args, opts)

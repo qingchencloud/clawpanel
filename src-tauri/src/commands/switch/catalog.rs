@@ -111,10 +111,24 @@ fn env_path(var: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn custom_dir_of(pref: Option<&AppPreferenceRecord>) -> Option<PathBuf> {
+fn expand_tilde_str(raw: &str, home_dir: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return home_dir.to_path_buf();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return home_dir.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn custom_dir_of(pref: Option<&AppPreferenceRecord>, home_dir: &Path) -> Option<PathBuf> {
     pref.map(|p| p.custom_config_dir.trim())
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+        .map(|s| expand_tilde_str(s, home_dir))
 }
 
 fn claude_desktop_base_dir(home_dir: &Path) -> PathBuf {
@@ -184,12 +198,29 @@ pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
             }
         }
         "antigravity" => {
-            home_dir.join(".gemini").join("antigravity").exists()
+            if home_dir.join(".gemini").join("antigravity").exists()
                 || home_dir
                     .join(".gemini")
                     .join("config")
                     .join("mcp_config.json")
                     .is_file()
+            {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                Path::new("/Applications/Antigravity.app").exists()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                env_path("LOCALAPPDATA")
+                    .map(|local| local.join("Programs").join("Antigravity").exists())
+                    .unwrap_or(false)
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                false
+            }
         }
         "cursor" => {
             if home_dir.join(".cursor").exists() {
@@ -220,14 +251,22 @@ pub fn resolve_app_paths(
     openclaw_dir: &Path,
     pref: Option<&AppPreferenceRecord>,
 ) -> Result<ResolvedAppPaths, String> {
-    let custom = custom_dir_of(pref);
+    let custom = custom_dir_of(pref, home_dir);
+    let has_custom = custom.is_some();
     let edition = pref.map(|p| p.edition.trim()).unwrap_or("");
 
     let resolved = match app_id {
         "claude-code" => {
-            let dir = custom.unwrap_or_else(|| home_dir.join(".claude"));
-            let mcp = if custom_dir_of(pref).is_some() {
-                dir.join("claude.json")
+            let env_claude_dir = std::env::var("CLAUDE_CONFIG_DIR")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|s| expand_tilde_str(&s, home_dir));
+            let dir_override = custom.or(env_claude_dir);
+            let has_override = dir_override.is_some();
+            let dir = dir_override.unwrap_or_else(|| home_dir.join(".claude"));
+            let mcp = if has_override {
+                dir.join(".claude.json")
             } else {
                 home_dir.join(".claude.json")
             };
@@ -420,8 +459,8 @@ pub fn resolve_app_paths(
                 .join("opencode.json");
             let global_dir = custom.unwrap_or_else(|| home_dir.join(".config").join("opencode"));
             let global_cfg = global_dir.join("opencode.json");
-            let use_managed = custom_dir_of(pref).is_none()
-                && (managed_cfg.is_file() || managed_root.join("runtime").exists());
+            let use_managed =
+                !has_custom && (managed_cfg.is_file() || managed_root.join("runtime").exists());
             let cfg = if use_managed { managed_cfg } else { global_cfg };
             let dir = cfg.parent().unwrap_or(&global_dir).to_path_buf();
             ResolvedAppPaths {
@@ -436,9 +475,11 @@ pub fn resolve_app_paths(
         }
         "deepseek-harness" => {
             let managed_root = openclaw_dir.join("clawpanel").join("deepseek-harness");
+            let dir = custom.unwrap_or_else(|| managed_root.clone());
             ResolvedAppPaths {
-                managed_root: Some(managed_root.clone()),
-                config_dir: custom.unwrap_or(managed_root),
+                primary_config: Some(dir.join("switch-provider.json")),
+                managed_root: Some(managed_root),
+                config_dir: dir,
                 ..Default::default()
             }
         }

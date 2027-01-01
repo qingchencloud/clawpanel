@@ -72,10 +72,22 @@ export function unifiedDiff(pathLabel, before = '', after = '') {
   return out.join('\n')
 }
 
+function isWslUncPath(filePath) {
+  const lower = String(filePath || '').toLowerCase()
+  return (
+    lower.startsWith('\\\\wsl.localhost\\')
+    || lower.startsWith('\\\\wsl$\\')
+    || lower.startsWith('//wsl.localhost/')
+    || lower.startsWith('//wsl$/')
+  )
+}
+
 export function writeTextAtomic(filePath, content, { sensitive = true } = {}) {
   const parent = path.dirname(filePath)
   fs.mkdirSync(parent, { recursive: true })
-  const tmp = path.join(parent, `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`)
+  const suffix = crypto.randomBytes(4).toString('hex')
+  const baseName = path.basename(filePath)
+  const tmp = path.join(parent, `.${baseName}.${process.pid}.${suffix}.tmp`)
   fs.writeFileSync(tmp, content, 'utf8')
   if (sensitive && process.platform !== 'win32') {
     try { fs.chmodSync(tmp, 0o600) } catch {}
@@ -83,13 +95,32 @@ export function writeTextAtomic(filePath, content, { sensitive = true } = {}) {
   try {
     fs.renameSync(tmp, filePath)
   } catch (err) {
-    try {
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
-      fs.renameSync(tmp, filePath)
-    } catch (err2) {
+    if (isWslUncPath(filePath)) {
       try { fs.unlinkSync(tmp) } catch {}
-      throw err2
+      fs.writeFileSync(filePath, content, 'utf8')
+      return
     }
+    if (process.platform === 'win32' && fs.existsSync(filePath)) {
+      const bakTmp = path.join(parent, `.${baseName}.${process.pid}.${suffix}.bak-tmp`)
+      try { if (fs.existsSync(bakTmp)) fs.unlinkSync(bakTmp) } catch {}
+      try {
+        fs.renameSync(filePath, bakTmp)
+      } catch (bakErr) {
+        try { fs.unlinkSync(tmp) } catch {}
+        throw new Error(`备份原文件失败（原文件未受损）: ${err.message} / ${bakErr.message}`)
+      }
+      try {
+        fs.renameSync(tmp, filePath)
+        try { fs.unlinkSync(bakTmp) } catch {}
+        return
+      } catch (repErr) {
+        try { fs.renameSync(bakTmp, filePath) } catch {}
+        try { fs.unlinkSync(tmp) } catch {}
+        throw new Error(`替换目标文件失败（已回滚原文件）: ${repErr.message}`)
+      }
+    }
+    try { fs.unlinkSync(tmp) } catch {}
+    throw err
   }
 }
 

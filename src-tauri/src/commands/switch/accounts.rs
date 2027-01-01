@@ -39,7 +39,24 @@ pub fn supported_services() -> Value {
 
 pub fn service_credential_path(service: &str, home_dir: &Path) -> Result<PathBuf, String> {
     match service {
-        "claude" => Ok(home_dir.join(".claude").join(".credentials.json")),
+        "claude" => {
+            if let Ok(cd) = std::env::var("CLAUDE_CONFIG_DIR") {
+                let t = cd.trim();
+                if !t.is_empty() {
+                    let dir = if t == "~" {
+                        home_dir.to_path_buf()
+                    } else if let Some(rest) =
+                        t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\"))
+                    {
+                        home_dir.join(rest)
+                    } else {
+                        PathBuf::from(t)
+                    };
+                    return Ok(dir.join(".credentials.json"));
+                }
+            }
+            Ok(home_dir.join(".claude").join(".credentials.json"))
+        }
         "codex" => {
             if let Ok(ch) = std::env::var("CODEX_HOME") {
                 let t = ch.trim();
@@ -67,11 +84,48 @@ pub fn service_credential_path(service: &str, home_dir: &Path) -> Result<PathBuf
     }
 }
 
+fn read_claude_keychain_macos() -> Option<Value> {
+    #[cfg(target_os = "macos")]
+    {
+        for service_name in ["Claude Code-credentials", "Claude Code"] {
+            if let Ok(out) = std::process::Command::new("security")
+                .args(["find-generic-password", "-s", service_name, "-w"])
+                .output()
+            {
+                if out.status.success() {
+                    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if val.is_object() {
+                            return Some(val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_live_credential_doc(service: &str, cred_path: &Path) -> Option<Value> {
+    if cred_path.is_file() {
+        let raw = std::fs::read_to_string(cred_path).ok()?;
+        let parsed: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+        if parsed.is_object() {
+            return Some(parsed);
+        }
+    }
+    if service == "claude" {
+        return read_claude_keychain_macos();
+    }
+    None
+}
+
 fn summarize_credential_json(doc: &Value) -> (String, String) {
     let handle = doc
         .get("email")
         .or_else(|| doc.pointer("/tokens/account_id"))
         .or_else(|| doc.pointer("/account/email"))
+        .or_else(|| doc.pointer("/claudeAiOauth/email"))
         .or_else(|| doc.get("user"))
         .and_then(Value::as_str)
         .unwrap_or("")
@@ -82,6 +136,7 @@ fn summarize_credential_json(doc: &Value) -> (String, String) {
         .or_else(|| doc.pointer("/tokens/access_token"))
         .or_else(|| doc.pointer("/claudeAiOauth/accessToken"))
         .or_else(|| doc.get("access_token"))
+        .or_else(|| doc.get("oauth_token"))
         .or_else(|| doc.get("token"))
         .or_else(|| doc.get("apiKey"))
         .and_then(Value::as_str)
@@ -121,10 +176,9 @@ pub fn list_accounts_in(
     let mut live_status = serde_json::Map::new();
     for svc in ["claude", "codex", "gemini", "copilot", "xai"] {
         if let Ok(p) = service_credential_path(svc, home_dir) {
-            let exists = p.is_file();
-            let (handle, mask) = if exists {
-                let raw = std::fs::read_to_string(&p).unwrap_or_default();
-                let doc: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+            let live_doc = read_live_credential_doc(svc, &p);
+            let exists = p.is_file() || live_doc.is_some();
+            let (handle, mask) = if let Some(doc) = live_doc {
                 summarize_credential_json(&doc)
             } else {
                 (String::new(), String::new())
@@ -155,27 +209,51 @@ pub fn capture_current_account_in(
     notes: &str,
 ) -> Result<Value, String> {
     let cred_path = service_credential_path(service, home_dir)?;
-    if !cred_path.is_file() {
+    let doc = if cred_path.is_file() {
+        let raw =
+            std::fs::read_to_string(&cred_path).map_err(|e| format!("读取凭证文件失败: {e}"))?;
+        serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("凭证文件不是合法 JSON: {e}"))?
+    } else if service == "claude" {
+        read_claude_keychain_macos().ok_or_else(|| {
+            format!(
+                "未检测到 {} 当前登录凭证文件或 macOS Keychain 凭证：{}",
+                service,
+                cred_path.display()
+            )
+        })?
+    } else {
         return Err(format!(
             "未检测到 {} 当前登录凭证文件：{}",
             service,
             cred_path.display()
         ));
-    }
-    let raw = std::fs::read_to_string(&cred_path).map_err(|e| format!("读取凭证文件失败: {e}"))?;
-    let doc: Value =
-        serde_json::from_str(&raw).map_err(|e| format!("凭证文件不是合法 JSON: {e}"))?;
-    let (detected_handle, _) = summarize_credential_json(&doc);
-    let clean_label = if label.trim().is_empty() {
-        if !detected_handle.is_empty() {
-            detected_handle.clone()
-        } else {
-            format!("{service}-{}", chrono::Utc::now().format("%m%d-%H%M"))
-        }
-    } else {
-        label.trim().to_string()
     };
-    let id = format!("acc-{}-{}", service, chrono::Utc::now().timestamp_millis());
+
+    let (detected_handle, _) = summarize_credential_json(&doc);
+    // 按 (service, 非空 handle | 凭证内容相等) 对既有槽位去重覆盖，避免重复捕获堆积相同账号
+    let existing_rows = list_official_accounts_conn(conn, Some(service)).unwrap_or_default();
+    let matched = existing_rows.into_iter().find(|r| {
+        (!detected_handle.is_empty() && r.handle == detected_handle) || r.snapshot_json == doc
+    });
+    let clean_label = if !label.trim().is_empty() {
+        label.trim().to_string()
+    } else if let Some(prev) = matched.as_ref().filter(|p| !p.label.trim().is_empty()) {
+        prev.label.clone()
+    } else if !detected_handle.is_empty() {
+        detected_handle.clone()
+    } else {
+        format!("{service}-{}", chrono::Utc::now().format("%m%d-%H%M"))
+    };
+    let id = matched
+        .as_ref()
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| format!("acc-{}-{}", service, chrono::Utc::now().timestamp_millis()));
+    let clean_notes = if !notes.trim().is_empty() {
+        notes.trim().to_string()
+    } else {
+        matched.map(|m| m.notes).unwrap_or_default()
+    };
     let rec = OfficialAccountRecord {
         id: id.clone(),
         service: service.to_string(),
@@ -184,7 +262,7 @@ pub fn capture_current_account_in(
         credential_path: cred_path.to_string_lossy().into_owned(),
         snapshot_json: doc,
         is_active: true,
-        notes: notes.trim().to_string(),
+        notes: clean_notes,
         updated_at: String::new(),
     };
     upsert_official_account_conn(conn, &rec)?;
@@ -245,6 +323,9 @@ pub fn save_account_in(
         match service {
             "codex" => json!({ "OPENAI_API_KEY": tok }),
             "xai" => json!({ "apiKey": tok }),
+            "claude" => json!({ "claudeAiOauth": { "accessToken": tok } }),
+            "gemini" => json!({ "access_token": tok, "token_type": "Bearer" }),
+            "copilot" => json!({ "oauth_token": tok }),
             _ => json!({ "token": tok }),
         }
     } else if let Some(ex) = existing.as_ref() {
@@ -285,11 +366,25 @@ pub fn activate_account_in(
 ) -> Result<Value, String> {
     let rec =
         get_official_account_conn(conn, id)?.ok_or_else(|| format!("未找到官方账号槽位: {id}"))?;
-    let target = if rec.credential_path.trim().is_empty() {
-        service_credential_path(&rec.service, home_dir)?
-    } else {
-        PathBuf::from(&rec.credential_path)
-    };
+    let target = service_credential_path(&rec.service, home_dir)?;
+    // 切换覆盖磁盘凭据前，将磁盘最新轮换的 OAuth refresh_token 等字段回写至当前激活槽位
+    if let Ok(rows) = list_official_accounts_conn(conn, Some(&rec.service)) {
+        if let Some(mut active_slot) = rows.into_iter().find(|r| r.is_active && r.id != rec.id) {
+            if let Some(live_doc) = read_live_credential_doc(&rec.service, &target) {
+                if live_doc.as_object().is_some_and(|o| !o.is_empty())
+                    && live_doc != active_slot.snapshot_json
+                {
+                    let (new_handle, _) = summarize_credential_json(&live_doc);
+                    if !new_handle.is_empty() {
+                        active_slot.handle = new_handle;
+                    }
+                    active_slot.credential_path = target.to_string_lossy().into_owned();
+                    active_slot.snapshot_json = live_doc;
+                    let _ = upsert_official_account_conn(conn, &active_slot);
+                }
+            }
+        }
+    }
     let snap = capture_snapshot(
         conn,
         openclaw_dir,
@@ -307,7 +402,11 @@ pub fn activate_account_in(
         "ok": true,
         "snapshotId": snap.id,
         "targetPath": target.to_string_lossy(),
-        "account": sanitize_account(&OfficialAccountRecord { is_active: true, ..rec }),
+        "account": sanitize_account(&OfficialAccountRecord {
+            credential_path: target.to_string_lossy().into_owned(),
+            is_active: true,
+            ..rec
+        }),
     }))
 }
 
@@ -340,4 +439,90 @@ pub fn activate_account(conn: &Connection, id: &str) -> Result<Value, String> {
         &crate::commands::openclaw_dir(),
         id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::switch::db::open_db_at;
+
+    #[test]
+    fn syncs_back_active_refresh_token_dedups_and_uses_correct_token_schemas() {
+        let home = std::env::temp_dir().join(format!(
+            "clawpanel-acc-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let openclaw = home.join(".openclaw");
+        let codex_dir = home.join(".codex");
+        std::fs::create_dir_all(&openclaw).unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let conn = open_db_at(&openclaw).unwrap();
+        let auth_path = codex_dir.join("auth.json");
+        std::fs::write(
+            &auth_path,
+            r#"{"tokens":{"access_token":"acc-1","refresh_token":"rt-v1","account_id":"user@a.com"}}"#,
+        )
+        .unwrap();
+
+        let cap1 = capture_current_account_in(&conn, &home, "codex", "Slot A", "").unwrap();
+        let id_a = cap1["account"]["id"].as_str().unwrap().to_string();
+        // 再次捕获相同账号应去重更新而非新建槽位
+        let cap2 = capture_current_account_in(&conn, &home, "codex", "", "").unwrap();
+        assert_eq!(cap2["account"]["id"], id_a);
+        assert_eq!(
+            list_official_accounts_conn(&conn, Some("codex"))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 模拟 CLI 在磁盘轮换了 refresh_token
+        std::fs::write(
+            &auth_path,
+            r#"{"tokens":{"access_token":"acc-2","refresh_token":"rt-rotated","account_id":"user@a.com"}}"#,
+        )
+        .unwrap();
+
+        let slot_b = save_account_in(
+            &conn,
+            &home,
+            &json!({"service":"codex","label":"Slot B","token":"sk-b"}),
+        )
+        .unwrap();
+        let id_b = slot_b["account"]["id"].as_str().unwrap().to_string();
+        activate_account_in(&conn, &home, &openclaw, &id_b).unwrap();
+
+        // Slot A 必须已同步写回最新轮换的 rt-rotated
+        let rec_a = get_official_account_conn(&conn, &id_a).unwrap().unwrap();
+        assert_eq!(rec_a.snapshot_json["tokens"]["refresh_token"], "rt-rotated");
+
+        // 验证手动 Token schema（claude / gemini / copilot）
+        let cc = save_account_in(
+            &conn,
+            &home,
+            &json!({"service":"claude","label":"Claude","token":"sk-claude"}),
+        )
+        .unwrap();
+        let cc_rec = get_official_account_conn(&conn, cc["account"]["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cc_rec.snapshot_json["claudeAiOauth"]["accessToken"],
+            "sk-claude"
+        );
+
+        let gm = save_account_in(
+            &conn,
+            &home,
+            &json!({"service":"gemini","label":"Gemini","token":"ya29.gem"}),
+        )
+        .unwrap();
+        let gm_rec = get_official_account_conn(&conn, gm["account"]["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(gm_rec.snapshot_json["access_token"], "ya29.gem");
+        assert_eq!(gm_rec.snapshot_json["token_type"], "Bearer");
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

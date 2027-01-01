@@ -499,6 +499,7 @@ impl LocalRouter {
                         priority: 9999,
                         enabled: true,
                         credential_version: 0,
+                        cost_multiplier: 1.0,
                         updated_at: String::new(),
                     });
                 }
@@ -715,6 +716,8 @@ impl LocalRouter {
                     total_ms: started_at.elapsed().as_millis() as i64,
                     input_tokens: 0,
                     output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
                     estimated_cost_usd: 0.0,
                     is_failover,
                     is_official_fallback: is_official,
@@ -788,6 +791,8 @@ impl LocalRouter {
                         total_ms: started_at.elapsed().as_millis() as i64,
                         input_tokens: usage.input_tokens,
                         output_tokens: usage.output_tokens,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
                         estimated_cost_usd: estimate_cost_usd(
                             &model_clone,
                             usage.input_tokens,
@@ -843,6 +848,8 @@ impl LocalRouter {
                         total_ms: started_at.elapsed().as_millis() as i64,
                         input_tokens: u.input_tokens,
                         output_tokens: u.output_tokens,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
                         estimated_cost_usd: estimate_cost_usd(
                             &model_clone,
                             u.input_tokens,
@@ -902,6 +909,8 @@ impl LocalRouter {
                     total_ms: started_at.elapsed().as_millis() as i64,
                     input_tokens: usage.input_tokens,
                     output_tokens: usage.output_tokens,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
                     estimated_cost_usd: estimate_cost_usd(
                         &mapped_model,
                         usage.input_tokens,
@@ -945,6 +954,8 @@ impl LocalRouter {
                 total_ms: started_at.elapsed().as_millis() as i64,
                 input_tokens: ir.usage.input_tokens,
                 output_tokens: ir.usage.output_tokens,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
                 estimated_cost_usd: estimate_cost_usd(
                     &mapped_model,
                     ir.usage.input_tokens,
@@ -993,6 +1004,8 @@ impl LocalRouter {
             total_ms: started_at.elapsed().as_millis() as i64,
             input_tokens: 0,
             output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
             estimated_cost_usd: 0.0,
             is_failover: attempt_list.len() > 1,
             is_official_fallback: false,

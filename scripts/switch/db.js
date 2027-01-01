@@ -1,9 +1,8 @@
 /**
  * Switch 核心存储层（Web / Headless 端）
  *
- * 使用 Node 22.13+ / 24.x 原生内置的 `node:sqlite`（零 C++ 编译依赖），
+ * 要求 Node.js >= 22.13（推荐 24.x），使用原生内置 `node:sqlite`（零 C++ 编译依赖），
  * 与 Rust 端 `rusqlite` 共享同一份 `openclaw_dir()/clawpanel/switch.db`（WAL 模式 + busy_timeout=5000）。
- * 若运行在更早的 Node 18/20 环境，自动降级至原子 JSON 存储并打印告警，保证不崩溃。
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -41,6 +40,7 @@ CREATE TABLE IF NOT EXISTS providers (
   priority INTEGER NOT NULL DEFAULT 100,
   enabled INTEGER NOT NULL DEFAULT 1,
   credential_version INTEGER NOT NULL DEFAULT 0,
+  cost_multiplier REAL NOT NULL DEFAULT 1.0,
   updated_at TEXT NOT NULL DEFAULT ''
 );
 
@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS config_snapshots (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_snapshots_app_created ON config_snapshots(app_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_snapshots_app_file_created ON config_snapshots(app_id, file_path, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS request_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -92,6 +93,8 @@ CREATE TABLE IF NOT EXISTS request_logs (
   total_ms INTEGER NOT NULL DEFAULT 0,
   input_tokens INTEGER NOT NULL DEFAULT 0,
   output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
   estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
   is_failover INTEGER NOT NULL DEFAULT 0,
   is_official_fallback INTEGER NOT NULL DEFAULT 0,
@@ -299,9 +302,25 @@ export function normalizeProviderInput(entry, current = null, defaultPriority = 
   for (const k of ['baseUrl', 'api', 'apiKey', 'models']) delete providerConfig[k]
 
   const authMode = apiKeyRef ? 'secret_ref' : (String(entry?.authMode || '').trim() || 'api_key')
-  const priority = Number.isInteger(Number(entry?.priority))
-    ? Number(entry.priority)
+  // 注意：不可将 priority: null / "" / boolean 误转为 0（Number(null) === 0）
+  const rawPriority = entry?.priority
+  const hasExplicitPriority = rawPriority !== null
+    && rawPriority !== undefined
+    && typeof rawPriority !== 'boolean'
+    && String(rawPriority).trim() !== ''
+  const parsedPriority = hasExplicitPriority ? Number(rawPriority) : NaN
+  const priority = Number.isInteger(parsedPriority)
+    ? parsedPriority
     : (current?.priority ?? defaultPriority)
+  const rawMult = entry?.costMultiplier
+  const hasExplicitMult = rawMult !== null
+    && rawMult !== undefined
+    && typeof rawMult !== 'boolean'
+    && String(rawMult).trim() !== ''
+  const parsedMult = hasExplicitMult ? Number(rawMult) : NaN
+  const costMultiplier = (Number.isFinite(parsedMult) && parsedMult >= 0 && parsedMult <= 1000)
+    ? parsedMult
+    : (Number.isFinite(Number(current?.costMultiplier)) ? Number(current.costMultiplier) : 1.0)
   const enabled = typeof entry?.enabled === 'boolean' ? entry.enabled : (current?.enabled ?? true)
   const updatedAt = String(entry?.updatedAt || '').trim() || new Date().toISOString()
 
@@ -320,6 +339,7 @@ export function normalizeProviderInput(entry, current = null, defaultPriority = 
     priority,
     enabled,
     credentialVersion,
+    costMultiplier,
     updatedAt,
   }
 }
@@ -339,6 +359,7 @@ export function sanitizeProviderForRead(p) {
     apiKeySaved: keySaved,
     apiKeyMask: hasRef ? 'SecretRef' : apiKeyMask(p.apiKey),
     credentialVersion: p.credentialVersion,
+    costMultiplier: Number.isFinite(Number(p.costMultiplier)) ? Number(p.costMultiplier) : 1.0,
     providerConfig: p.providerConfig || {},
     models: p.models || [],
     defaultModel: p.defaultModel || '',
@@ -361,8 +382,27 @@ export class SwitchStore {
       try { fs.chmodSync(this.dbPath, 0o600) } catch {}
     }
     this.db.exec(SCHEMA_SQL)
+    this._ensureSchemaMigrations()
     this._ensureRouterSettings()
     this._migrateLegacyIfNeeded()
+  }
+
+  _tableHasColumn(table, column) {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all()
+    return cols.some(c => c.name === column)
+  }
+
+  /** 幂等补齐新增列（兼容已存在的旧版 switch.db） */
+  _ensureSchemaMigrations() {
+    if (!this._tableHasColumn('providers', 'cost_multiplier')) {
+      this.db.exec('ALTER TABLE providers ADD COLUMN cost_multiplier REAL NOT NULL DEFAULT 1.0')
+    }
+    if (!this._tableHasColumn('request_logs', 'cache_read_tokens')) {
+      this.db.exec('ALTER TABLE request_logs ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0')
+    }
+    if (!this._tableHasColumn('request_logs', 'cache_write_tokens')) {
+      this.db.exec('ALTER TABLE request_logs ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0')
+    }
   }
 
   close() {
@@ -411,6 +451,7 @@ export class SwitchStore {
   }
 
   _rowToProvider(r) {
+    const mult = Number(r.cost_multiplier)
     return {
       id: r.id,
       name: r.name,
@@ -426,6 +467,7 @@ export class SwitchStore {
       priority: r.priority,
       enabled: Boolean(r.enabled),
       credentialVersion: r.credential_version,
+      costMultiplier: (Number.isFinite(mult) && mult >= 0) ? mult : 1.0,
       updatedAt: r.updated_at,
     }
   }
@@ -434,7 +476,7 @@ export class SwitchStore {
     const rows = this.db.prepare(
       `SELECT id, name, preset_key, protocol, base_url, auth_mode, api_key,
               api_key_ref_json, provider_config_json, models_json, default_model,
-              priority, enabled, credential_version, updated_at
+              priority, enabled, credential_version, cost_multiplier, updated_at
        FROM providers ORDER BY priority ASC, updated_at DESC, id ASC`
     ).all()
     return rows.map(r => this._rowToProvider(r))
@@ -444,19 +486,21 @@ export class SwitchStore {
     const row = this.db.prepare(
       `SELECT id, name, preset_key, protocol, base_url, auth_mode, api_key,
               api_key_ref_json, provider_config_json, models_json, default_model,
-              priority, enabled, credential_version, updated_at
+              priority, enabled, credential_version, cost_multiplier, updated_at
        FROM providers WHERE id = ?`
     ).get(String(id || '').trim())
     return row ? this._rowToProvider(row) : null
   }
 
   upsertProvider(p) {
+    const mult = Number(p.costMultiplier)
+    const costMultiplier = (Number.isFinite(mult) && mult >= 0) ? mult : 1.0
     this.db.prepare(
       `INSERT INTO providers (
         id, name, preset_key, protocol, base_url, auth_mode, api_key,
         api_key_ref_json, provider_config_json, models_json, default_model,
-        priority, enabled, credential_version, updated_at
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        priority, enabled, credential_version, cost_multiplier, updated_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name,
         preset_key = excluded.preset_key,
@@ -471,6 +515,7 @@ export class SwitchStore {
         priority = excluded.priority,
         enabled = excluded.enabled,
         credential_version = excluded.credential_version,
+        cost_multiplier = excluded.cost_multiplier,
         updated_at = excluded.updated_at`
     ).run(
       p.id,
@@ -487,8 +532,27 @@ export class SwitchStore {
       p.priority ?? 100,
       p.enabled ? 1 : 0,
       p.credentialVersion ?? 0,
+      costMultiplier,
       p.updatedAt || new Date().toISOString()
     )
+  }
+
+  /** 原子仅更新渠道余额快照元数据（绝不覆盖并发编辑的名称/URL/模型等字段） */
+  updateProviderBalanceOnly(id, balanceJson) {
+    const trimmed = String(id || '').trim()
+    if (!trimmed) return false
+    const snapStr = JSON.stringify(balanceJson ?? {})
+    const info = this.db.prepare(
+      `UPDATE providers
+       SET provider_config_json = json_set(
+           CASE WHEN json_valid(provider_config_json) AND json_type(provider_config_json) = 'object'
+                THEN provider_config_json ELSE '{}' END,
+           '$.balanceSnapshot',
+           json(?)
+       )
+       WHERE id = ?`
+    ).run(snapStr, trimmed)
+    return Number(info.changes || 0) > 0
   }
 
   deleteProvider(id) {
@@ -508,20 +572,32 @@ export class SwitchStore {
     return root
   }
 
-  syncLegacyChannelsDoc(doc) {
+  syncLegacyChannelsDoc(doc, { removableIds = null } = {}) {
     const existing = this.listProvidersPrivate()
     const incoming = Array.isArray(doc?.channels) ? doc.channels : []
     const keep = new Set()
     incoming.slice(0, MAX_PROVIDERS).forEach((item, idx) => {
       const prev = existing.find(p => p.id === String(item?.id || '').trim()) || null
       try {
-        const rec = normalizeProviderInput(item, prev, (idx + 1) * 10)
+        const rec = normalizeProviderInput(item, prev, prev?.priority ?? (idx + 1) * 10)
+        // 旧版 model_channels 文档不携带 Switch 专属字段（costMultiplier / priority / balanceSnapshot），合并时保留原值
+        if (prev) {
+          if (item?.priority === undefined) rec.priority = prev.priority
+          if (item?.costMultiplier === undefined) rec.costMultiplier = prev.costMultiplier
+          if (item?.providerConfig === undefined && prev.providerConfig) {
+            rec.providerConfig = { ...prev.providerConfig }
+          } else if (prev.providerConfig?.balanceSnapshot !== undefined && rec.providerConfig?.balanceSnapshot === undefined) {
+            rec.providerConfig = { ...rec.providerConfig, balanceSnapshot: prev.providerConfig.balanceSnapshot }
+          }
+        }
         keep.add(rec.id)
         this.upsertProvider(rec)
       } catch {}
     })
     for (const old of existing) {
-      if (!keep.has(old.id)) this.deleteProvider(old.id)
+      if (!keep.has(old.id) && (!removableIds || removableIds.has(old.id))) {
+        this.deleteProvider(old.id)
+      }
     }
     if (doc?.syncState && typeof doc.syncState === 'object') {
       this.db.prepare('DELETE FROM sync_state').run()
@@ -675,15 +751,40 @@ export class SwitchStore {
     }
   }
 
+  /** 按 (app_id, file_path) 分组裁剪旧快照：永久保留最早基线，隔离 before-restore 配额 */
   pruneOldSnapshots(appId) {
-    const rows = this.db.prepare(
-      `SELECT id, backup_rel_path FROM config_snapshots
-       WHERE app_id = ? ORDER BY created_at DESC LIMIT -1 OFFSET ?`
-    ).all(appId, MAX_SNAPSHOTS_PER_APP)
+    const filePaths = this.db.prepare(
+      'SELECT DISTINCT file_path FROM config_snapshots WHERE app_id = ?'
+    ).all(appId).map(r => r.file_path)
+
     const removed = []
-    for (const r of rows) {
-      this.db.prepare('DELETE FROM config_snapshots WHERE id = ?').run(r.id)
-      removed.push(r.backup_rel_path)
+    const regularCap = Math.max(0, MAX_SNAPSHOTS_PER_APP - 1)
+    const maxRestorePerFile = 10
+
+    for (const filePath of filePaths) {
+      const rows = this.db.prepare(
+        `SELECT id, backup_rel_path, reason FROM config_snapshots
+         WHERE app_id = ? AND file_path = ?
+         ORDER BY created_at ASC, rowid ASC`
+      ).all(appId, filePath)
+      if (!rows.length) continue
+      const baseline = rows.find(r => !String(r.reason || '').startsWith('before-restore:')) || rows[0]
+      let regularKept = 0
+      let restoreKept = 0
+      for (const r of [...rows].reverse()) {
+        if (r.id === baseline.id) continue
+        if (String(r.reason || '').startsWith('before-restore:')) {
+          if (restoreKept < maxRestorePerFile) {
+            restoreKept++
+            continue
+          }
+        } else if (regularKept < regularCap) {
+          regularKept++
+          continue
+        }
+        this.db.prepare('DELETE FROM config_snapshots WHERE id = ?').run(r.id)
+        removed.push(r.backup_rel_path)
+      }
     }
     return removed
   }
@@ -694,9 +795,9 @@ export class SwitchStore {
       `INSERT INTO request_logs (
         created_at, app_id, provider_id, provider_name, model_id,
         inbound_proto, upstream_proto, status_code, ttfb_ms, total_ms,
-        input_tokens, output_tokens, estimated_cost_usd,
-        is_failover, is_official_fallback, error_code, error_summary
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+        estimated_cost_usd, is_failover, is_official_fallback, error_code, error_summary
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     ).run(
       createdAt,
       entry.appId || 'default',
@@ -710,6 +811,8 @@ export class SwitchStore {
       Math.round(Number(entry.totalMs) || 0),
       Math.round(Number(entry.inputTokens) || 0),
       Math.round(Number(entry.outputTokens) || 0),
+      Math.round(Number(entry.cacheReadTokens) || 0),
+      Math.round(Number(entry.cacheWriteTokens) || 0),
       Number(entry.estimatedCostUsd) || 0,
       entry.isFailover ? 1 : 0,
       entry.isOfficialFallback ? 1 : 0,
@@ -740,8 +843,8 @@ export class SwitchStore {
     const rows = this.db.prepare(
       `SELECT id, created_at, app_id, provider_id, provider_name, model_id,
               inbound_proto, upstream_proto, status_code, ttfb_ms, total_ms,
-              input_tokens, output_tokens, estimated_cost_usd,
-              is_failover, is_official_fallback, error_code, error_summary
+              input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+              estimated_cost_usd, is_failover, is_official_fallback, error_code, error_summary
        FROM request_logs ${where}
        ORDER BY id DESC LIMIT ? OFFSET ?`
     ).all(...binds, cap, off)
@@ -760,6 +863,8 @@ export class SwitchStore {
       totalMs: r.total_ms,
       inputTokens: r.input_tokens,
       outputTokens: r.output_tokens,
+      cacheReadTokens: Number(r.cache_read_tokens || 0),
+      cacheWriteTokens: Number(r.cache_write_tokens || 0),
       estimatedCostUsd: r.estimated_cost_usd,
       isFailover: Boolean(r.is_failover),
       isOfficialFallback: Boolean(r.is_official_fallback),
@@ -777,6 +882,8 @@ export class SwitchStore {
         COALESCE(AVG(CASE WHEN ttfb_ms > 0 THEN ttfb_ms END), 0) AS avg_ttfb,
         COALESCE(SUM(input_tokens), 0) AS input_tokens,
         COALESCE(SUM(output_tokens), 0) AS output_tokens,
+        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+        COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
         COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd,
         COALESCE(SUM(is_failover), 0) AS failovers
        FROM request_logs WHERE created_at LIKE ?`
@@ -790,6 +897,8 @@ export class SwitchStore {
       avgTtfbMs: Math.round(Number(r?.avg_ttfb || 0)),
       inputTokens: Number(r?.input_tokens || 0),
       outputTokens: Number(r?.output_tokens || 0),
+      cacheReadTokens: Number(r?.cache_read_tokens || 0),
+      cacheWriteTokens: Number(r?.cache_write_tokens || 0),
       estimatedCostUsd: Math.round(Number(r?.cost_usd || 0) * 10000) / 10000,
       failoverCount: Number(r?.failovers || 0),
     }
@@ -1134,6 +1243,8 @@ export class SwitchStore {
               COALESCE(SUM(CASE WHEN status_code >= 400 OR status_code = 0 THEN 1 ELSE 0 END), 0) AS errs,
               COALESCE(SUM(input_tokens), 0) AS input_tokens,
               COALESCE(SUM(output_tokens), 0) AS output_tokens,
+              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+              COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
               COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
        FROM request_logs
        WHERE substr(created_at, 1, 10) >= ?
@@ -1144,6 +1255,8 @@ export class SwitchStore {
       errors: Number(r.errs || 0),
       inputTokens: Number(r.input_tokens || 0),
       outputTokens: Number(r.output_tokens || 0),
+      cacheReadTokens: Number(r.cache_read_tokens || 0),
+      cacheWriteTokens: Number(r.cache_write_tokens || 0),
       costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
     }))
 

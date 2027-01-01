@@ -7,12 +7,18 @@
 //!
 //! 安全不变量：所有详情读取与清理操作均严格校验 canonical 路径落在已知会话根目录下。
 
+use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+const MAX_SCAN_JSONL_LINES: usize = 5_000;
+const MAX_DETAIL_SCAN_LINES: usize = 20_000;
+const MAX_DETAIL_MESSAGES: usize = 200;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +27,7 @@ pub struct CliSessionSummary {
     pub app_id: String,
     pub app_name: String,
     pub project: String,
+    pub cwd: String,
     pub title: String,
     pub message_count: usize,
     pub updated_at: String,
@@ -43,26 +50,205 @@ fn default_home_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_default()
 }
 
-fn session_roots(home_dir: &Path) -> Vec<(&'static str, &'static str, PathBuf)> {
-    let codex_dir = std::env::var("CODEX_HOME")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir.join(".codex"));
+fn expand_env_dir(var: &str, home_dir: &Path) -> Option<PathBuf> {
+    let raw = std::env::var(var).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return Some(home_dir.to_path_buf());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return Some(home_dir.join(rest));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootKind {
+    Claude,
+    Codex,
+    Gemini,
+    OpenCodeJson,
+    HermesJsonl,
+    Pi,
+    OhMyPi,
+    QwenJsonl,
+    QwenGemini,
+    Kimi,
+}
+
+fn session_roots(home_dir: &Path) -> Vec<(&'static str, &'static str, RootKind, PathBuf)> {
+    let claude_dir =
+        expand_env_dir("CLAUDE_CONFIG_DIR", home_dir).unwrap_or_else(|| home_dir.join(".claude"));
+    let codex_dir =
+        expand_env_dir("CODEX_HOME", home_dir).unwrap_or_else(|| home_dir.join(".codex"));
+    let hermes_dir =
+        expand_env_dir("HERMES_HOME", home_dir).unwrap_or_else(|| home_dir.join(".hermes"));
+    let kimi_dir =
+        expand_env_dir("KIMI_CODE_HOME", home_dir).unwrap_or_else(|| home_dir.join(".kimi"));
     vec![
         (
             "claude-code",
             "Claude Code",
-            home_dir.join(".claude").join("projects"),
+            RootKind::Claude,
+            claude_dir.join("projects"),
         ),
-        ("codex", "Codex / ChatGPT", codex_dir.join("sessions")),
+        (
+            "codex",
+            "Codex / ChatGPT",
+            RootKind::Codex,
+            codex_dir.join("sessions"),
+        ),
         (
             "gemini-cli",
             "Gemini CLI",
+            RootKind::Gemini,
             home_dir.join(".gemini").join("tmp"),
         ),
+        (
+            "opencode",
+            "OpenCode",
+            RootKind::OpenCodeJson,
+            home_dir
+                .join(".local")
+                .join("share")
+                .join("opencode")
+                .join("storage")
+                .join("session"),
+        ),
+        (
+            "opencode",
+            "OpenCode",
+            RootKind::OpenCodeJson,
+            home_dir
+                .join(".openclaw")
+                .join("clawpanel")
+                .join("opencode")
+                .join("home")
+                .join("data")
+                .join("opencode")
+                .join("storage")
+                .join("session"),
+        ),
+        (
+            "hermes",
+            "Hermes Agent",
+            RootKind::HermesJsonl,
+            hermes_dir.join("sessions"),
+        ),
+        (
+            "pi",
+            "Pi",
+            RootKind::Pi,
+            home_dir.join(".pi").join("agent").join("sessions"),
+        ),
+        (
+            "pi",
+            "Pi",
+            RootKind::Pi,
+            home_dir
+                .join(".openclaw")
+                .join("clawpanel")
+                .join("pi")
+                .join("home")
+                .join("agent")
+                .join("sessions"),
+        ),
+        (
+            "oh-my-pi",
+            "Oh My Pi",
+            RootKind::OhMyPi,
+            home_dir.join(".omp").join("agent").join("sessions"),
+        ),
+        (
+            "qwen-code",
+            "Qwen Code",
+            RootKind::QwenJsonl,
+            home_dir.join(".qwen").join("projects"),
+        ),
+        (
+            "qwen-code",
+            "Qwen Code",
+            RootKind::QwenGemini,
+            home_dir.join(".qwen").join("tmp"),
+        ),
+        (
+            "kimi-code",
+            "Kimi Code",
+            RootKind::Kimi,
+            kimi_dir.join("sessions"),
+        ),
+        (
+            "kimi-code",
+            "Kimi Code",
+            RootKind::Kimi,
+            home_dir.join(".kimi-code").join("sessions"),
+        ),
     ]
+}
+
+fn sqlite_session_dbs(home_dir: &Path) -> Vec<(&'static str, &'static str, PathBuf)> {
+    let hermes_dir =
+        expand_env_dir("HERMES_HOME", home_dir).unwrap_or_else(|| home_dir.join(".hermes"));
+    vec![
+        (
+            "opencode",
+            "OpenCode",
+            home_dir
+                .join(".local")
+                .join("share")
+                .join("opencode")
+                .join("opencode.db"),
+        ),
+        (
+            "opencode",
+            "OpenCode",
+            home_dir
+                .join(".openclaw")
+                .join("clawpanel")
+                .join("opencode")
+                .join("home")
+                .join("data")
+                .join("opencode")
+                .join("opencode.db"),
+        ),
+        ("hermes", "Hermes Agent", hermes_dir.join("state.db")),
+    ]
+}
+
+fn project_label_from_cwd(cwd: &str, fallback: &str) -> String {
+    let clean = cwd.trim();
+    if !clean.is_empty() {
+        if let Some(name) = Path::new(clean)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+        {
+            return name.to_string();
+        }
+        return clean.to_string();
+    }
+    fallback.to_string()
+}
+
+fn resume_cmd_for(app_id: &str, session_id: &str, file_path: &Path) -> String {
+    match app_id {
+        "claude-code" => format!("claude --resume {session_id}"),
+        "codex" => format!("codex resume {session_id}"),
+        "gemini-cli" => format!("gemini --resume {session_id}"),
+        "opencode" => format!("opencode -s {session_id}"),
+        "hermes" => format!("hermes --resume {session_id}"),
+        "pi" => format!("pi --session \"{}\"", file_path.to_string_lossy()),
+        "oh-my-pi" => format!("omp --session \"{}\"", file_path.to_string_lossy()),
+        "qwen-code" => format!("qwen --resume {session_id}"),
+        "kimi-code" => format!("kimi --session {session_id}"),
+        _ => format!("{app_id} --resume {session_id}"),
+    }
 }
 
 fn collect_files(dir: &Path, ext: &str, max_depth: usize, out: &mut Vec<(PathBuf, u64, u64)>) {
@@ -110,6 +296,8 @@ fn extract_text_snippet(val: &Value) -> String {
             .filter_map(|b| {
                 b.get("text")
                     .or_else(|| b.get("content"))
+                    .or_else(|| b.get("input_text"))
+                    .or_else(|| b.get("output_text"))
                     .and_then(Value::as_str)
             })
             .collect::<Vec<_>>()
@@ -117,6 +305,81 @@ fn extract_text_snippet(val: &Value) -> String {
             .trim()
             .to_string(),
         _ => String::new(),
+    }
+}
+
+fn extract_jsonl_role_and_text(v: &Value) -> Option<(String, String)> {
+    let top_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+    // Codex event_msg（user_message / agent_message）
+    if top_type == "event_msg" {
+        let ev_type = v
+            .pointer("/payload/type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let msg = v
+            .pointer("/payload/message")
+            .map(extract_text_snippet)
+            .unwrap_or_default();
+        if !msg.is_empty() {
+            if ev_type == "user_message" {
+                return Some(("user".into(), msg));
+            }
+            if ev_type == "agent_message" {
+                return Some(("assistant".into(), msg));
+            }
+        }
+        return None;
+    }
+    // Codex response_item
+    if top_type == "response_item" {
+        let p_role = v
+            .pointer("/payload/role")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(p_role, "user" | "assistant") {
+            let txt = v
+                .pointer("/payload/content")
+                .map(extract_text_snippet)
+                .unwrap_or_default();
+            if !txt.is_empty() {
+                return Some((p_role.into(), txt));
+            }
+        }
+        return None;
+    }
+    // Kimi wire.jsonl TurnBegin
+    if top_type == "TurnBegin" {
+        let txt = v
+            .pointer("/payload/user_input")
+            .or_else(|| v.pointer("/message/content"))
+            .map(extract_text_snippet)
+            .unwrap_or_default();
+        if !txt.is_empty() {
+            return Some(("user".into(), txt));
+        }
+    }
+
+    let role = v
+        .pointer("/message/role")
+        .or_else(|| v.pointer("/payload/role"))
+        .or_else(|| v.get("role"))
+        .or_else(|| v.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(role, "user" | "assistant") {
+        return None;
+    }
+    let text = v
+        .pointer("/message/content")
+        .or_else(|| v.pointer("/payload/content"))
+        .or_else(|| v.get("content"))
+        .or_else(|| v.get("text"))
+        .map(extract_text_snippet)
+        .unwrap_or_default();
+    if text.is_empty() {
+        None
+    } else {
+        Some((role.to_string(), text))
     }
 }
 
@@ -130,17 +393,34 @@ fn summarize_jsonl_session(
     let file = File::open(file_path).ok()?;
     let reader = BufReader::new(file);
     let stem = file_path.file_stem()?.to_string_lossy().to_string();
-    let project = file_path
-        .parent()
-        .and_then(|p| p.file_name())
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
+    let dir_fallback = if app_id == "kimi-code" {
+        file_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    } else {
+        file_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
+    };
 
-    let mut session_id = stem.clone();
+    let mut session_id = if app_id == "kimi-code" {
+        file_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| stem.clone())
+    } else {
+        stem.clone()
+    };
+    let mut cwd = String::new();
     let mut title = String::new();
     let mut msg_count = 0usize;
 
-    for line in reader.lines().take(120).flatten() {
+    for line in reader.lines().take(MAX_SCAN_JSONL_LINES).flatten() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -150,32 +430,41 @@ fn summarize_jsonl_session(
         };
         if let Some(sid) = v
             .get("sessionId")
-            .or_else(|| v.pointer("/payload/id"))
+            .or_else(|| {
+                if v.get("type").and_then(Value::as_str) == Some("session") {
+                    v.get("id")
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if v.get("type").and_then(Value::as_str) == Some("session_meta") {
+                    v.pointer("/payload/id")
+                } else {
+                    None
+                }
+            })
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
             session_id = sid.to_string();
         }
-        let role = v
-            .get("type")
-            .or_else(|| v.pointer("/message/role"))
-            .or_else(|| v.pointer("/payload/role"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if matches!(role, "user" | "assistant" | "response_item") {
-            msg_count += 1;
+        if cwd.is_empty() {
+            if let Some(dir) = v
+                .get("cwd")
+                .or_else(|| v.pointer("/payload/cwd"))
+                .or_else(|| v.get("workingDirectory"))
+                .or_else(|| v.get("directory"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cwd = dir.to_string();
+            }
         }
-        if title.is_empty()
-            && (role == "user"
-                || v.pointer("/payload/role").and_then(Value::as_str) == Some("user"))
-        {
-            let txt = v
-                .pointer("/message/content")
-                .or_else(|| v.pointer("/payload/content"))
-                .or_else(|| v.get("content"))
-                .map(extract_text_snippet)
-                .unwrap_or_default();
-            if !txt.is_empty() {
+        if let Some((role, txt)) = extract_jsonl_role_and_text(&v) {
+            msg_count += 1;
+            if title.is_empty() && role == "user" {
                 title = txt.chars().take(120).collect();
             }
         }
@@ -184,16 +473,14 @@ fn summarize_jsonl_session(
     if title.is_empty() {
         title = stem;
     }
-    let resume_cmd = if app_id == "claude-code" {
-        format!("claude --resume {session_id}")
-    } else {
-        format!("codex resume {session_id}")
-    };
+    let project = project_label_from_cwd(&cwd, &dir_fallback);
+    let resume_cmd = resume_cmd_for(app_id, &session_id, file_path);
     Some(CliSessionSummary {
         id: session_id,
         app_id: app_id.into(),
         app_name: app_name.into(),
         project,
+        cwd,
         title,
         message_count: msg_count,
         updated_at: ms_to_iso(mtime),
@@ -204,45 +491,214 @@ fn summarize_jsonl_session(
     })
 }
 
-fn summarize_gemini_session(file_path: &Path, mtime: u64, bytes: u64) -> Option<CliSessionSummary> {
+fn summarize_chat_json_session(
+    app_id: &str,
+    app_name: &str,
+    file_path: &Path,
+    mtime: u64,
+    bytes: u64,
+) -> Option<CliSessionSummary> {
     let raw = std::fs::read_to_string(file_path).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let stem = file_path.file_stem()?.to_string_lossy().to_string();
     let session_id = v
         .get("sessionId")
+        .or_else(|| v.get("id"))
         .and_then(Value::as_str)
         .unwrap_or(&stem)
         .to_string();
+    let cwd = v
+        .get("cwd")
+        .or_else(|| v.get("workingDirectory"))
+        .or_else(|| v.get("workspacePath"))
+        .or_else(|| v.get("directory"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let fallback_proj = file_path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
     let msgs = v.get("messages").and_then(Value::as_array);
     let msg_count = msgs.map(|a| a.len()).unwrap_or(0);
     let title = msgs
         .and_then(|arr| {
             arr.iter()
-                .find(|m| m.get("type").and_then(Value::as_str) == Some("user"))
+                .find(|m| {
+                    matches!(
+                        m.get("type")
+                            .or_else(|| m.get("role"))
+                            .and_then(Value::as_str),
+                        Some("user")
+                    )
+                })
                 .and_then(|m| m.get("content"))
                 .map(extract_text_snippet)
         })
+        .or_else(|| v.get("title").and_then(Value::as_str).map(str::to_string))
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(120).collect())
         .unwrap_or(stem);
     Some(CliSessionSummary {
         id: session_id.clone(),
-        app_id: "gemini-cli".into(),
-        app_name: "Gemini CLI".into(),
-        project: file_path
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.file_name())
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default(),
+        app_id: app_id.into(),
+        app_name: app_name.into(),
+        project: project_label_from_cwd(&cwd, &fallback_proj),
+        cwd,
         title,
         message_count: msg_count,
         updated_at: ms_to_iso(mtime),
         updated_ms: mtime,
         file_path: file_path.to_string_lossy().into_owned(),
-        resume_cmd: format!("gemini --resume {session_id}"),
+        resume_cmd: resume_cmd_for(app_id, &session_id, file_path),
         bytes,
     })
+}
+
+fn summarize_opencode_json_session(
+    file_path: &Path,
+    mtime: u64,
+    bytes: u64,
+) -> Option<CliSessionSummary> {
+    let raw = std::fs::read_to_string(file_path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let stem = file_path.file_stem()?.to_string_lossy().to_string();
+    let session_id = v
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&stem)
+        .to_string();
+    let cwd = v
+        .get("directory")
+        .or_else(|| v.get("cwd"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let title = v
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(120).collect())
+        .unwrap_or_else(|| session_id.clone());
+    let updated_ms = v
+        .pointer("/time/updated")
+        .and_then(Value::as_u64)
+        .unwrap_or(mtime);
+    Some(CliSessionSummary {
+        id: session_id.clone(),
+        app_id: "opencode".into(),
+        app_name: "OpenCode".into(),
+        project: project_label_from_cwd(&cwd, "opencode"),
+        cwd,
+        title,
+        message_count: 0,
+        updated_at: ms_to_iso(updated_ms),
+        updated_ms,
+        file_path: file_path.to_string_lossy().into_owned(),
+        resume_cmd: format!("opencode -s {session_id}"),
+        bytes,
+    })
+}
+
+fn query_sqlite_sessions(
+    app_id: &str,
+    app_name: &str,
+    db_path: &Path,
+    out: &mut Vec<CliSessionSummary>,
+) {
+    if !db_path.is_file() {
+        return;
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return;
+    };
+    let db_str = db_path.to_string_lossy();
+    if app_id == "opencode" {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, COALESCE(title, ''), COALESCE(directory, ''), COALESCE(time_updated, 0) FROM session ORDER BY time_updated DESC LIMIT 200",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3).unwrap_or(0),
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let updated_ms = row.3.max(0) as u64;
+                    let title = if row.1.is_empty() {
+                        row.0.clone()
+                    } else {
+                        row.1.chars().take(120).collect()
+                    };
+                    out.push(CliSessionSummary {
+                        id: row.0.clone(),
+                        app_id: app_id.into(),
+                        app_name: app_name.into(),
+                        project: project_label_from_cwd(&row.2, "opencode"),
+                        cwd: row.2,
+                        title,
+                        message_count: 0,
+                        updated_at: ms_to_iso(updated_ms),
+                        updated_ms,
+                        file_path: format!("sqlite://{db_str}#{}", row.0),
+                        resume_cmd: format!("opencode -s {}", row.0),
+                        bytes: 0,
+                    });
+                }
+            }
+        }
+    } else if app_id == "hermes" {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, COALESCE(title, ''), COALESCE(started_at, 0), COALESCE(message_count, 0) FROM sessions ORDER BY started_at DESC LIMIT 200",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2).unwrap_or(0.0),
+                    r.get::<_, i64>(3).unwrap_or(0),
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let raw_ts = row.2.max(0.0);
+                    let updated_ms = if raw_ts > 1e12 {
+                        raw_ts as u64
+                    } else {
+                        (raw_ts * 1000.0) as u64
+                    };
+                    let title = if row.1.is_empty() {
+                        row.0.clone()
+                    } else {
+                        row.1.chars().take(120).collect()
+                    };
+                    out.push(CliSessionSummary {
+                        id: row.0.clone(),
+                        app_id: app_id.into(),
+                        app_name: app_name.into(),
+                        project: "hermes".into(),
+                        cwd: String::new(),
+                        title,
+                        message_count: row.3.max(0) as usize,
+                        updated_at: ms_to_iso(updated_ms),
+                        updated_ms,
+                        file_path: format!("sqlite://{db_str}#{}", row.0),
+                        resume_cmd: format!("hermes --resume {}", row.0),
+                        bytes: 0,
+                    });
+                }
+            }
+        }
+    }
 }
 
 pub fn list_sessions_in(
@@ -251,10 +707,11 @@ pub fn list_sessions_in(
     query: Option<&str>,
     limit: usize,
 ) -> Value {
-    let mut candidates: Vec<(&'static str, &'static str, PathBuf, u64, u64)> = Vec::new();
+    let mut candidates: Vec<(&'static str, &'static str, RootKind, PathBuf, u64, u64)> = Vec::new();
     let filter = app_filter.map(str::trim).filter(|s| !s.is_empty());
+    let mut visited_roots: HashSet<PathBuf> = HashSet::new();
 
-    for (app_id, app_name, root) in session_roots(home_dir) {
+    for (app_id, app_name, kind, root) in session_roots(home_dir) {
         if let Some(f) = filter {
             if f != app_id && !(f == "chatgpt" && app_id == "codex") {
                 continue;
@@ -263,15 +720,18 @@ pub fn list_sessions_in(
         if !root.is_dir() {
             continue;
         }
-        let ext = if app_id == "gemini-cli" {
-            "json"
-        } else {
-            "jsonl"
+        let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        if !visited_roots.insert(canon_root) {
+            continue;
+        }
+        let ext = match kind {
+            RootKind::Gemini | RootKind::QwenGemini | RootKind::OpenCodeJson => "json",
+            _ => "jsonl",
         };
         let mut files = Vec::new();
         collect_files(&root, ext, 5, &mut files);
         for (p, mtime, bytes) in files {
-            if app_id == "gemini-cli"
+            if matches!(kind, RootKind::Gemini | RootKind::QwenGemini)
                 && !p
                     .parent()
                     .and_then(|d| d.file_name())
@@ -279,38 +739,94 @@ pub fn list_sessions_in(
             {
                 continue;
             }
-            candidates.push((app_id, app_name, p, mtime, bytes));
+            if kind == RootKind::Kimi {
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if fname != "wire.jsonl" && fname != "context.jsonl" {
+                    continue;
+                }
+                if fname == "context.jsonl"
+                    && p.parent().is_some_and(|d| d.join("wire.jsonl").is_file())
+                {
+                    continue;
+                }
+            }
+            candidates.push((app_id, app_name, kind, p, mtime, bytes));
         }
     }
 
-    // 先按修改时间降序裁剪，再读取正文摘要，确保万级会话仍毫秒级返回
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.3));
+    // 先收集各只读 SQLite 索引（若存在）
+    let mut db_items: Vec<CliSessionSummary> = Vec::new();
+    let mut visited_dbs: HashSet<PathBuf> = HashSet::new();
+    for (app_id, app_name, db_path) in sqlite_session_dbs(home_dir) {
+        if let Some(f) = filter {
+            if f != app_id {
+                continue;
+            }
+        }
+        if !db_path.is_file() {
+            continue;
+        }
+        let canon_db = db_path.canonicalize().unwrap_or_else(|_| db_path.clone());
+        if visited_dbs.insert(canon_db) {
+            query_sqlite_sessions(app_id, app_name, &db_path, &mut db_items);
+        }
+    }
+
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.4));
     let cap = limit.clamp(1, 200);
     let q_low = query
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase());
 
+    // 先对全量有序候选流执行搜索过滤，再截断返回 cap 条，避免关键词匹配不到早期会话
     let mut sessions = Vec::new();
-    for (app_id, app_name, p, mtime, bytes) in candidates.into_iter().take(cap * 3) {
-        let item = if app_id == "gemini-cli" {
-            summarize_gemini_session(&p, mtime, bytes)
-        } else {
-            summarize_jsonl_session(app_id, app_name, &p, mtime, bytes)
+    let mut seen_ids: HashSet<(String, String)> = HashSet::new();
+    for (app_id, app_name, kind, p, mtime, bytes) in candidates {
+        let item = match kind {
+            RootKind::Gemini | RootKind::QwenGemini => {
+                summarize_chat_json_session(app_id, app_name, &p, mtime, bytes)
+            }
+            RootKind::OpenCodeJson => summarize_opencode_json_session(&p, mtime, bytes),
+            _ => summarize_jsonl_session(app_id, app_name, &p, mtime, bytes),
         };
         let Some(s) = item else { continue };
         if let Some(ref q) = q_low {
-            let hay =
-                format!("{} {} {} {}", s.title, s.project, s.id, s.app_name).to_ascii_lowercase();
+            let hay = format!(
+                "{} {} {} {} {}",
+                s.title, s.project, s.cwd, s.id, s.app_name
+            )
+            .to_ascii_lowercase();
+            if !hay.contains(q) {
+                continue;
+            }
+        }
+        seen_ids.insert((s.app_id.clone(), s.id.clone()));
+        sessions.push(s);
+        if sessions.len() >= cap && db_items.is_empty() {
+            break;
+        }
+    }
+
+    for s in db_items {
+        if !seen_ids.insert((s.app_id.clone(), s.id.clone())) {
+            continue;
+        }
+        if let Some(ref q) = q_low {
+            let hay = format!(
+                "{} {} {} {} {}",
+                s.title, s.project, s.cwd, s.id, s.app_name
+            )
+            .to_ascii_lowercase();
             if !hay.contains(q) {
                 continue;
             }
         }
         sessions.push(s);
-        if sessions.len() >= cap {
-            break;
-        }
     }
+
+    sessions.sort_by_key(|a| std::cmp::Reverse(a.updated_ms));
+    sessions.truncate(cap);
 
     json!({
         "sessions": sessions,
@@ -332,7 +848,7 @@ fn validate_session_file_in(home_dir: &Path, file_path: &str) -> Result<PathBuf,
     }
     let in_known_root = session_roots(home_dir)
         .into_iter()
-        .filter_map(|(_, _, r)| r.canonicalize().ok())
+        .filter_map(|(_, _, _, r)| r.canonicalize().ok())
         .any(|r| canon.starts_with(&r));
     if !in_known_root {
         return Err("安全限制：目标路径不在受支持的 CLI 会话目录内".into());
@@ -340,7 +856,73 @@ fn validate_session_file_in(home_dir: &Path, file_path: &str) -> Result<PathBuf,
     Ok(canon)
 }
 
+fn read_sqlite_session_detail(home_dir: &Path, uri: &str) -> Result<Value, String> {
+    let rest = uri.strip_prefix("sqlite://").unwrap_or("");
+    let (db_raw, sid) = rest
+        .split_once('#')
+        .ok_or_else(|| "无效的 SQLite 会话标识".to_string())?;
+    let db_canon = PathBuf::from(db_raw)
+        .canonicalize()
+        .map_err(|_| "会话数据库不存在".to_string())?;
+    let allowed = sqlite_session_dbs(home_dir)
+        .into_iter()
+        .filter_map(|(app_id, _, p)| p.canonicalize().ok().map(|cp| (app_id, cp)))
+        .find(|(_, cp)| *cp == db_canon)
+        .ok_or_else(|| "安全限制：SQLite 数据库不在受支持的会话白名单内".to_string())?;
+
+    let conn = Connection::open_with_flags(
+        &db_canon,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("只读打开会话库失败: {e}"))?;
+
+    let mut messages = Vec::new();
+    if allowed.0 == "hermes" {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT COALESCE(role, 'message'), COALESCE(content, '') FROM messages WHERE session_id = ?1 ORDER BY rowid ASC LIMIT 200",
+        ) {
+            if let Ok(rows) = stmt.query_map([sid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (role, text) in rows.flatten() {
+                    if !text.trim().is_empty() {
+                        messages.push(
+                            json!({ "role": role, "text": text.chars().take(1500).collect::<String>() }),
+                        );
+                    }
+                }
+            }
+        }
+    } else if allowed.0 == "opencode" {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT COALESCE(data, '') FROM message WHERE session_id = ?1 ORDER BY time_created ASC LIMIT 200",
+        ) {
+            if let Ok(rows) = stmt.query_map([sid], |r| r.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        let role = v.get("role").and_then(Value::as_str).unwrap_or("message");
+                        let text = v
+                            .get("content")
+                            .or_else(|| v.get("text"))
+                            .map(extract_text_snippet)
+                            .unwrap_or_default();
+                        if !text.is_empty() {
+                            messages.push(
+                                json!({ "role": role, "text": text.chars().take(1500).collect::<String>() }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(json!({ "filePath": uri, "messages": messages }))
+}
+
 pub fn read_session_detail_in(home_dir: &Path, file_path: &str) -> Result<Value, String> {
+    if file_path.starts_with("sqlite://") {
+        return read_sqlite_session_detail(home_dir, file_path);
+    }
     let canon = validate_session_file_in(home_dir, file_path)?;
     let mut messages = Vec::new();
     if canon
@@ -351,8 +933,13 @@ pub fn read_session_detail_in(home_dir: &Path, file_path: &str) -> Result<Value,
         let raw = std::fs::read_to_string(&canon).map_err(|e| e.to_string())?;
         let v: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         if let Some(arr) = v.get("messages").and_then(Value::as_array) {
-            for m in arr.iter().take(80) {
-                let role = m.get("type").and_then(Value::as_str).unwrap_or("message");
+            let start = arr.len().saturating_sub(MAX_DETAIL_MESSAGES);
+            for m in &arr[start..] {
+                let role = m
+                    .get("type")
+                    .or_else(|| m.get("role"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("message");
                 let text = m
                     .get("content")
                     .map(extract_text_snippet)
@@ -365,39 +952,29 @@ pub fn read_session_detail_in(home_dir: &Path, file_path: &str) -> Result<Value,
     } else {
         let file = File::open(&canon).map_err(|e| e.to_string())?;
         let reader = BufReader::new(file);
-        for line in reader.lines().take(300).flatten() {
+        for line in reader.lines().take(MAX_DETAIL_SCAN_LINES).flatten() {
             let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
-            let role = v
-                .pointer("/message/role")
-                .or_else(|| v.pointer("/payload/role"))
-                .or_else(|| v.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if !matches!(role, "user" | "assistant") {
+            let Some((role, text)) = extract_jsonl_role_and_text(&v) else {
                 continue;
-            }
-            let text = v
-                .pointer("/message/content")
-                .or_else(|| v.pointer("/payload/content"))
-                .or_else(|| v.get("content"))
-                .map(extract_text_snippet)
-                .unwrap_or_default();
-            if !text.is_empty() {
-                messages.push(
-                    json!({ "role": role, "text": text.chars().take(1500).collect::<String>() }),
-                );
-                if messages.len() >= 80 {
-                    break;
-                }
-            }
+            };
+            messages
+                .push(json!({ "role": role, "text": text.chars().take(1500).collect::<String>() }));
+        }
+        if messages.len() > MAX_DETAIL_MESSAGES {
+            messages = messages.split_off(messages.len() - MAX_DETAIL_MESSAGES);
         }
     }
     Ok(json!({ "filePath": canon.to_string_lossy(), "messages": messages }))
 }
 
 pub fn delete_session_in(home_dir: &Path, file_path: &str) -> Result<Value, String> {
+    if file_path.starts_with("sqlite://") || file_path.to_ascii_lowercase().ends_with(".db") {
+        return Err(
+            "安全限制：SQLite 数据库托管的会话请在对应 CLI 内清理，不支持直接删除库文件".into(),
+        );
+    }
     let canon = validate_session_file_in(home_dir, file_path)?;
     std::fs::remove_file(&canon).map_err(|e| format!("清理会话文件失败: {e}"))?;
     Ok(json!({ "ok": true, "deleted": true }))
@@ -413,4 +990,56 @@ pub fn read_session_detail(file_path: &str) -> Result<Value, String> {
 
 pub fn delete_session(file_path: &str) -> Result<Value, String> {
     delete_session_in(&default_home_dir(), file_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_cwd_parses_response_items_filters_before_limit_and_discovers_more_tools() {
+        let home = std::env::temp_dir().join(format!(
+            "clawpanel-sess-test-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let codex_day = home.join(".codex").join("sessions").join("2026").join("12");
+        let pi_dir = home.join(".pi").join("agent").join("sessions").join("proj");
+        std::fs::create_dir_all(&codex_day).unwrap();
+        std::fs::create_dir_all(&pi_dir).unwrap();
+
+        let mut lines = vec![
+            r#"{"type":"session_meta","payload":{"id":"codex-old-match","cwd":"/workspace/real-app"}}"#.to_string(),
+        ];
+        for i in 0..320 {
+            lines.push(format!(
+                r#"{{"type":"response_item","payload":{{"role":"user","content":[{{"type":"input_text","text":"needle-turn-{i}"}}]}}}}"#
+            ));
+        }
+        std::fs::write(codex_day.join("s1.jsonl"), lines.join("\n")).unwrap();
+        std::fs::write(
+            pi_dir.join("pi1.jsonl"),
+            r#"{"type":"session","id":"pi-1","cwd":"/workspace/pi-app"}
+{"type":"message","message":{"role":"user","content":"Hello Pi"}}"#,
+        )
+        .unwrap();
+
+        let res = list_sessions_in(&home, Some("codex"), Some("needle-turn"), 1);
+        let arr = res["sessions"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["cwd"], "/workspace/real-app");
+        assert_eq!(arr[0]["project"], "real-app");
+        assert_eq!(arr[0]["messageCount"], 320);
+
+        let detail = read_session_detail_in(&home, arr[0]["filePath"].as_str().unwrap()).unwrap();
+        let msgs = detail["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 200);
+        assert_eq!(msgs.last().unwrap()["text"], "needle-turn-319");
+
+        let pi_res = list_sessions_in(&home, Some("pi"), None, 10);
+        assert_eq!(pi_res["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(pi_res["sessions"][0]["cwd"], "/workspace/pi-app");
+
+        assert!(delete_session_in(&home, "sqlite:///tmp/state.db#abc").is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

@@ -4,7 +4,14 @@
 import { openSwitchStore, normalizeProviderInput, sanitizeProviderForRead } from './db.js'
 import { LocalRouter } from './router.js'
 import { probeProviders } from './probe.js'
-import { detectAllApps, planAppApply, applyAppPlan, installCliApp } from './adapters.js'
+import {
+  detectAllApps,
+  planAppApply,
+  applyAppPlan,
+  installCliApp,
+  getCommonConfig,
+  saveCommonConfig,
+} from './adapters.js'
 import { findCatalogApp } from './catalog.js'
 import {
   listMcpOverview,
@@ -34,7 +41,7 @@ import {
 import { normalizeRectifierConfig } from './rectifier.js'
 import { scanEnvConflicts, commentShellEnvLine } from './env-check.js'
 import { listSessions, readSessionDetail, deleteSession } from './sessions.js'
-import { parseDeeplink, applyDeeplink } from './deeplink.js'
+import { parseDeeplink, applyDeeplinkAsync } from './deeplink.js'
 import {
   exportBundle,
   importBundle,
@@ -42,6 +49,7 @@ import {
   saveWebdavConfig,
   webdavPush,
   webdavPull,
+  testWebdavConnection,
 } from './sync.js'
 import {
   providerPresetsDoc,
@@ -51,7 +59,7 @@ import {
   getOutboundProxy,
   saveOutboundProxy,
 } from './presets-net.js'
-import { listTerminals, openTerminal } from './terminal.js'
+import { listTerminals, openTerminal, savePreferredTerminal } from './terminal.js'
 import {
   listAccounts,
   captureCurrentAccount,
@@ -106,6 +114,14 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
     routerInstance = null
     storeInstance = null
     storePromise = null
+  }
+
+  function getRouterTokenSync() {
+    try {
+      return String(storeInstance?.getRouterSettings?.()?.token || '').trim()
+    } catch {
+      return ''
+    }
   }
 
   const handlers = {
@@ -253,6 +269,16 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
     async switch_app_install({ appId } = {}) {
       const registry = typeof getNpmRegistry === 'function' ? getNpmRegistry() : ''
       return installCliApp(appId, { npmRegistry: registry })
+    },
+
+    async switch_get_common_config({ appId = '' } = {}) {
+      const { store } = await ensureReady()
+      return getCommonConfig(store, appId)
+    },
+
+    async switch_save_common_config({ appId = '', snippet, global, apps } = {}) {
+      const { store } = await ensureReady()
+      return saveCommonConfig(store, { appId, snippet, global, apps })
     },
 
     async switch_traffic_query(args = {}) {
@@ -474,7 +500,7 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
 
     async switch_deeplink_apply({ url } = {}) {
       const { store } = await ensureReady()
-      return applyDeeplink(store, url)
+      return applyDeeplinkAsync(store, url)
     },
 
     async switch_bundle_export({ passphrase = '', includeSecrets = false } = {}) {
@@ -506,6 +532,11 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
     async switch_webdav_pull() {
       const { store } = await ensureReady()
       return webdavPull(store)
+    },
+
+    async switch_test_webdav({ config } = {}) {
+      const { store } = await ensureReady()
+      return testWebdavConnection(store, config || null)
     },
 
     // === Milestone 5 ===
@@ -546,6 +577,11 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
     async switch_open_terminal({ terminalId = '', command = '', cwd = '' } = {}) {
       const { store } = await ensureReady()
       return openTerminal(store, { terminalId, command, cwd })
+    },
+
+    async switch_save_preferred_terminal({ terminalId = '' } = {}) {
+      const { store } = await ensureReady()
+      return savePreferredTerminal(store, { terminalId })
     },
 
     async switch_skills_list_repos() {
@@ -599,5 +635,5 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
     },
   }
 
-  return { init, dispose, ensureReady, handlers }
+  return { init, dispose, ensureReady, getRouterTokenSync, handlers }
 }
