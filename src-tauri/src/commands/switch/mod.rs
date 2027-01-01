@@ -129,7 +129,7 @@ pub async fn switch_provider_save(app: AppHandle, provider: Value) -> Result<Val
     let next_priority = (db::list_providers_private_conn(&conn)?.len() as i64 + 1) * 10;
     let normalized = db::normalize_provider_input(&provider, existing.as_ref(), next_priority)?;
     db::upsert_provider_conn(&conn, &normalized)?;
-    // TODO(stage2-integrator): router::global_router().reset_breaker(&normalized.id).await;
+    router::global_router().reset_breaker(&normalized.id).await;
     refresh_tray_best_effort(&app);
     Ok(json!({ "provider": db::sanitize_provider_for_read(&normalized) }))
 }
@@ -138,7 +138,7 @@ pub async fn switch_provider_save(app: AppHandle, provider: Value) -> Result<Val
 pub async fn switch_provider_delete(app: AppHandle, id: String) -> Result<Value, String> {
     let conn = db::open_default_db()?;
     let deleted = db::delete_provider_conn(&conn, &id)?;
-    // TODO(stage2-integrator): router::global_router().reset_breaker(&id).await;
+    router::global_router().reset_breaker(&id).await;
     refresh_tray_best_effort(&app);
     Ok(json!({ "deleted": deleted }))
 }
@@ -155,6 +155,14 @@ pub async fn switch_providers_probe(ids: Option<Vec<String>>) -> Result<Value, S
     }
     let results = router::probe::probe_providers(providers).await;
     Ok(json!({ "results": results }))
+}
+
+#[tauri::command]
+pub async fn switch_stream_check_provider(
+    provider_id: String,
+    model_id: Option<String>,
+) -> Result<Value, String> {
+    router::probe::switch_stream_check_provider(provider_id, model_id).await
 }
 
 #[tauri::command]

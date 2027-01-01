@@ -42,6 +42,7 @@ test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等', (
     'switch_provider_save',
     'switch_provider_delete',
     'switch_providers_probe',
+    'switch_stream_check_provider',
     'switch_router_status',
     'switch_router_control',
     'switch_apps_status',
@@ -49,6 +50,8 @@ test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等', (
     'switch_app_apply',
     'switch_app_update_routing',
     'switch_app_install',
+    'switch_get_common_config',
+    'switch_save_common_config',
     'switch_traffic_query',
     'switch_snapshots_list',
     'switch_snapshot_restore',
@@ -88,6 +91,7 @@ test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等', (
     'switch_webdav_config_save',
     'switch_webdav_push',
     'switch_webdav_pull',
+    'switch_test_webdav',
     'switch_list_provider_presets',
     'switch_fetch_provider_models',
     'switch_test_provider_endpoints',
@@ -96,6 +100,7 @@ test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等', (
     'switch_save_outbound_proxy',
     'switch_list_terminals',
     'switch_open_terminal',
+    'switch_save_preferred_terminal',
     'switch_skills_list_repos',
     'switch_skills_save_repos',
     'switch_skills_browse_repo',
@@ -106,6 +111,8 @@ test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等', (
     'switch_accounts_save',
     'switch_accounts_activate',
     'switch_accounts_delete',
+    'switch_get_lightweight_mode',
+    'switch_set_lightweight_mode',
   ]
 
   for (const cmd of expectedCmds) {

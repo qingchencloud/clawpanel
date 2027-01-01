@@ -112,7 +112,6 @@ impl CircuitBreakerRegistry {
         }
     }
 
-    #[allow(dead_code)]
     pub fn reset(&mut self, provider_id: &str) {
         let trimmed = provider_id.trim();
         if trimmed.is_empty() {

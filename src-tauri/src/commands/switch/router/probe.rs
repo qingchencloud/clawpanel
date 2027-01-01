@@ -574,7 +574,6 @@ pub async fn stream_check_provider_in(
 }
 
 /// Tauri 命令入口：真实 1-Token 流式健康检查（供 `switch/mod.rs` & `lib.rs` 挂载）
-#[allow(dead_code)]
 pub async fn switch_stream_check_provider(
     provider_id: String,
     model_id: Option<String>,

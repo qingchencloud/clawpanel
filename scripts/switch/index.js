@@ -3,7 +3,7 @@
  */
 import { openSwitchStore, normalizeProviderInput, sanitizeProviderForRead } from './db.js'
 import { LocalRouter } from './router.js'
-import { probeProviders } from './probe.js'
+import { probeProviders, streamCheckProvider } from './probe.js'
 import {
   detectAllApps,
   planAppApply,
@@ -159,8 +159,13 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
         const set = new Set(ids)
         providers = providers.filter(p => set.has(p.id))
       }
-      const results = await probeProviders(providers)
+      const results = await probeProviders(providers, { store })
       return { results }
+    },
+
+    async switch_stream_check_provider({ providerId, modelId = '' } = {}) {
+      const { store } = await ensureReady()
+      return streamCheckProvider(store, { providerId, modelId })
     },
 
     async switch_router_status() {
@@ -627,6 +632,14 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
     async switch_accounts_delete({ id } = {}) {
       const { store } = await ensureReady()
       return deleteAccount(store, { id })
+    },
+
+    async switch_get_lightweight_mode() {
+      return { enabled: false, supported: false }
+    },
+
+    async switch_set_lightweight_mode() {
+      return { enabled: false, supported: false }
     },
   }
 

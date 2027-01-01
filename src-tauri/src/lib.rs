@@ -385,6 +385,7 @@ pub fn run() {
             switch::switch_provider_save,
             switch::switch_provider_delete,
             switch::switch_providers_probe,
+            switch::switch_stream_check_provider,
             switch::switch_router_status,
             switch::switch_router_control,
             switch::switch_apps_status,

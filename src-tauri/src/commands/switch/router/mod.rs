@@ -217,7 +217,6 @@ impl LocalRouter {
         open_db_at(&self.resolved_openclaw_dir())
     }
 
-    #[allow(dead_code)]
     pub async fn reset_breaker(&self, provider_id: &str) {
         let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
         cb.reset(provider_id);
@@ -544,6 +543,10 @@ impl LocalRouter {
                 );
             }
             let _ = insert_traffic_log_conn(&conn, &entry);
+            #[cfg(not(test))]
+            if self.base_openclaw_dir.is_none() {
+                crate::tray::notify_traffic_updated();
+            }
         }
     }
 

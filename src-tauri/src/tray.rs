@@ -503,7 +503,7 @@ pub fn refresh_tray_throttled(app: &AppHandle) {
 }
 
 /// 供路由记账钩子调用的免参节流刷新入口
-#[allow(dead_code)]
+#[cfg_attr(test, allow(dead_code))]
 pub fn notify_traffic_updated() {
     if let Some(app) = GLOBAL_APP_HANDLE.get() {
         refresh_tray_throttled(app);
