@@ -86,6 +86,12 @@ export async function render() {
       <div id="model-proxy-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
     </div>
 
+    <details class="config-section sw-advanced-details" id="engine-advanced-section">
+      <summary class="sw-advanced-summary">
+        <span class="config-section-title">${t('settings.engineAdvancedTitle')}</span>
+        <span class="sw-advanced-hint">${t('settings.engineAdvancedHint')}</span>
+      </summary>
+      <div class="sw-advanced-body">
     ${isHermes ? '' : `<div class="config-section" id="registry-section">
       <div class="config-section-title">${t('settings.npmRegistry')}</div>
       <div id="registry-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
@@ -125,6 +131,8 @@ export async function render() {
       <div class="config-section-title">${t('settings.hermesMirror')}</div>
       <div id="hermes-mirror-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
     </div>
+      </div>
+    </details>
 
     <div class="config-section" id="language-section">
       <div class="config-section-title">${t('settings.language')}</div>
@@ -141,7 +149,7 @@ export async function render() {
     </div>` : ''}
 
     <div class="config-section" id="switch-sync-section">
-      <div class="config-section-title">云同步、加密备份与远程节点</div>
+      <div class="config-section-title">${t('settings.syncBackupTitle')}</div>
       <div id="switch-sync-bar"><div class="stat-card loading-placeholder" style="height:64px"></div></div>
     </div>
 
@@ -164,20 +172,27 @@ export async function render() {
 }
 
 async function loadAll(page) {
-  const isHermes = getActiveEngineId() === 'hermes'
   const tasks = [
     loadProxyConfig(page),
     loadModelProxyConfig(page),
-    loadHermesMirror(page),
     mountSwitchSyncPanel(page.querySelector('#switch-sync-bar')),
   ]
-  if (!isHermes) {
-    tasks.push(loadOpenclawDir(page), loadOpenclawSearchPaths(page), loadDockerDefaults(page), loadGitPath(page), loadCliBinding(page), loadPortableMigration(page), loadRegistry(page))
-  }
   if (window.__TAURI_INTERNALS__) tasks.push(loadAutostart(page), loadLightweightMode(page))
   await Promise.all(tasks)
   loadLanguageSwitcher(page)
   enhanceSwSelects(page)
+  // 受管引擎高级设置默认折叠：首次展开时才探测 OpenClaw / Hermes 环境，避免每次进入设置页都扫描安装与目录
+  const advanced = page.querySelector('#engine-advanced-section')
+  advanced?.addEventListener('toggle', () => { if (advanced.open) loadEngineAdvanced(page, advanced) }, { once: true })
+}
+
+async function loadEngineAdvanced(page, container) {
+  const tasks = [loadHermesMirror(page)]
+  if (getActiveEngineId() !== 'hermes') {
+    tasks.push(loadOpenclawDir(page), loadOpenclawSearchPaths(page), loadDockerDefaults(page), loadGitPath(page), loadCliBinding(page), loadPortableMigration(page), loadRegistry(page))
+  }
+  await Promise.all(tasks)
+  enhanceSwSelects(container)
 }
 
 // ===== 统一网络代理（同时同步 clawpanel.json 与 switch.db outbound_proxy） =====

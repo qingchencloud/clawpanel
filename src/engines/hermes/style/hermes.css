@@ -1064,59 +1064,6 @@ body[data-active-engine="hermes"] .sidebar-close-btn:hover {
   color: #CA8A04;
 }
 
-/* Engine switcher — gold accent */
-body[data-active-engine="hermes"] .engine-switcher {
-  border-bottom: 1px solid rgba(28, 25, 23, 0.06);
-  padding: 14px 14px 16px;
-}
-body[data-active-engine="hermes"] .engine-switcher-label {
-  font-family: 'Playfair Display', 'Cormorant Garamond', Georgia, serif;
-  font-style: italic;
-  font-size: 11px;
-  font-weight: 400;
-  letter-spacing: 0.01em;
-  text-transform: none;
-  color: #78716C;
-  padding: 0 4px 8px;
-}
-body[data-active-engine="hermes"] .engine-current {
-  min-height: 44px;
-  padding: 10px 12px;
-  border: 1px solid rgba(202, 138, 4, 0.25);
-  border-radius: 6px;
-  background: rgba(202, 138, 4, 0.05);
-  color: #1C1917;
-  font-size: 13px;
-  font-weight: 500;
-  transition: border-color 180ms, background 180ms;
-}
-body[data-active-engine="hermes"] .engine-current:hover {
-  border-color: #CA8A04;
-  background: rgba(202, 138, 4, 0.10);
-}
-body[data-active-engine="hermes"] .engine-icon { color: #CA8A04; }
-body[data-active-engine="hermes"] .engine-dropdown {
-  background: #FFFFFF;
-  border: 1px solid rgba(28, 25, 23, 0.08);
-  box-shadow: 0 1px 2px rgba(28, 25, 23, 0.04), 0 8px 24px rgba(28, 25, 23, 0.08);
-  border-radius: 8px;
-  padding: 4px;
-}
-body[data-active-engine="hermes"] .engine-option {
-  padding: 8px 10px;
-  border-radius: 4px;
-  color: #44403C;
-}
-body[data-active-engine="hermes"] .engine-option:hover {
-  background: rgba(202, 138, 4, 0.08);
-  color: #1C1917;
-}
-body[data-active-engine="hermes"] .engine-option.active,
-body[data-active-engine="hermes"] .engine-active-check {
-  color: #CA8A04;
-  font-weight: 500;
-}
-
 /* Section titles — italic serif */
 body[data-active-engine="hermes"] .nav-section-title {
   font-family: 'Playfair Display', 'Cormorant Garamond', Georgia, serif;
@@ -1258,38 +1205,8 @@ body[data-active-engine="hermes"][data-theme="dark"] {
 [data-theme="dark"] body[data-active-engine="hermes"] .sidebar-title {
   color: #FAFAF9;
 }
-[data-theme="dark"] body[data-active-engine="hermes"] .engine-switcher {
-  border-bottom-color: rgba(250, 250, 249, 0.06);
-}
-[data-theme="dark"] body[data-active-engine="hermes"] .engine-switcher-label,
 [data-theme="dark"] body[data-active-engine="hermes"] .nav-section-title {
   color: #78716C;
-}
-[data-theme="dark"] body[data-active-engine="hermes"] .engine-current {
-  border-color: rgba(234, 179, 8, 0.35);
-  background: rgba(234, 179, 8, 0.08);
-  color: #FAFAF9;
-}
-[data-theme="dark"] body[data-active-engine="hermes"] .engine-current:hover {
-  border-color: #EAB308;
-  background: rgba(234, 179, 8, 0.14);
-}
-[data-theme="dark"] body[data-active-engine="hermes"] .engine-icon,
-[data-theme="dark"] body[data-active-engine="hermes"] .engine-option.active,
-[data-theme="dark"] body[data-active-engine="hermes"] .engine-active-check {
-  color: #EAB308;
-}
-[data-theme="dark"] body[data-active-engine="hermes"] .engine-dropdown {
-  background: #1C1917;
-  border-color: rgba(250, 250, 249, 0.08);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.6);
-}
-[data-theme="dark"] body[data-active-engine="hermes"] .engine-option {
-  color: #D6D3D1;
-}
-[data-theme="dark"] body[data-active-engine="hermes"] .engine-option:hover {
-  background: rgba(234, 179, 8, 0.10);
-  color: #FAFAF9;
 }
 [data-theme="dark"] body[data-active-engine="hermes"] .nav-item {
   color: #D6D3D1;

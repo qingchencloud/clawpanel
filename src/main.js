@@ -21,6 +21,7 @@ import { renderMarkdown } from './lib/markdown.js'
 import { initFeatureGates } from './lib/feature-gates.js'
 import { onKernelChange } from './lib/kernel.js'
 import { showFloorBlocker, hideFloorBlocker } from './components/floor-blocker.js'
+import { isSwitchHubRoute } from './lib/hub-routes.js'
 import { registerEngine, initEngineManager, getActiveEngine, getActiveEngineId, needsInitialEngineChoice, isEngineSetupDeferred, adoptActiveEngineSelection, onEngineChange } from './lib/engine-manager.js'
 import { initSiteMessageCenter, refreshSiteMessageCenter } from './components/site-message-center.js'
 import openclawEngine from './engines/openclaw/index.js'
@@ -675,25 +676,32 @@ async function boot() {
 
   // 订阅内核版本变化：低于硬地板时弹出全屏拦截，恢复后自动隐藏；
   // 同时刷新 sidebar 以反映 "内核可升级" 提示卡片状态。
-  // 触发时机：Gateway 握手成功 / 重连后版本变化 / 引擎切换
+  // 触发时机：Gateway 握手成功 / 重连后版本变化 / 引擎切换 / 路由变化
+  // 拦截层可见性是派生状态：低于地板 ∧ 未选择只读 ∧ 不在 Switch Hub 工作台（工作台与引擎内核无关）
   let _readonlyModeActive = false
-  onKernelChange((snap) => {
-    if (!snap?.version) {
-      // 还未拿到版本，保持当前状态不变
-      return
-    }
-    if (!snap.aboveFloor && !_readonlyModeActive) {
-      console.warn(`[kernel] 检测到内核版本 ${snap.version} 低于 ${snap.engine} 硬地板 ${snap.floor}`)
+  let _kernelSnap = null
+  const syncFloorBlocker = () => {
+    const snap = _kernelSnap
+    if (!snap?.version) return // 还未拿到版本，保持当前状态不变
+    if (snap.aboveFloor) _readonlyModeActive = false
+    if (!snap.aboveFloor && !_readonlyModeActive && !isSwitchHubRoute()) {
       showFloorBlocker({
         currentVersion: snap.version,
         floor: snap.floor,
         target: snap.target,
         onIgnore: () => { _readonlyModeActive = true },
       })
-    } else if (snap.aboveFloor) {
+    } else {
       hideFloorBlocker()
-      _readonlyModeActive = false
     }
+  }
+  window.addEventListener('hashchange', syncFloorBlocker)
+  onKernelChange((snap) => {
+    if (snap?.version && !snap.aboveFloor && snap.version !== _kernelSnap?.version) {
+      console.warn(`[kernel] 检测到内核版本 ${snap.version} 低于 ${snap.engine} 硬地板 ${snap.floor}`)
+    }
+    if (snap?.version) _kernelSnap = snap
+    syncFloorBlocker()
     // sidebar 卡片显隐依赖 snapshot，状态变化时刷新一次
     if (sidebar) {
       try { renderSidebar(sidebar) } catch (e) { console.warn('[main] kernel-change renderSidebar 失败', e) }
@@ -1072,19 +1080,14 @@ function setupGatewayBanner() {
     })
   }
 
-  const HUB_ROUTES_NO_GW_BANNER = new Set([
-    '/apps', '/router', '/assets', '/activity', '/settings',
-    '/about', '/assistant', '/account', '/model-channels', '/media', '/x/landing',
-  ])
   let _lastRunning = true
   let _lastForeign = false
 
   function update(running, foreign) {
     _lastRunning = running
     _lastForeign = foreign
-    const curRoute = (window.location.hash.replace('#', '') || '/apps').split('?')[0]
     // 非 OpenClaw 引擎或 Switch-First 主工作台视图下不展示 OpenClaw 外部 Gateway 横幅
-    if (getActiveEngineId() !== 'openclaw' || HUB_ROUTES_NO_GW_BANNER.has(curRoute)) {
+    if (!canShowGatewayBanner()) {
       banner.classList.add('gw-banner-hidden')
       return
     }
@@ -1190,9 +1193,14 @@ function setupGatewayBanner() {
   onEngineChange(() => update(isGatewayRunning(), isGatewayForeign()))
 }
 
+/** OpenClaw Gateway 横幅（含守护恢复）只属于 OpenClaw 深度页，绝不覆盖 Switch Hub 工作台 */
+function canShowGatewayBanner() {
+  return getActiveEngineId() === 'openclaw' && !isSwitchHubRoute()
+}
+
 function showGuardianRecovery() {
   const banner = document.getElementById('gw-banner')
-  if (!banner) return
+  if (!banner || !canShowGatewayBanner()) return
   banner.classList.remove('gw-banner-hidden')
   banner.innerHTML = `
     <div class="gw-banner-content" style="flex-wrap:wrap;gap:8px">

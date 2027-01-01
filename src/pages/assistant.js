@@ -103,6 +103,18 @@ function apiKeyPlaceholder(apiType) {
 const DEFAULT_NAME = t('assistant.defaultName')
 const DEFAULT_PERSONALITY = t('assistant.defaultPersonality')
 
+// ClawPanel 自身的产品定位（与当前受管引擎无关），两套引擎 base prompt 共用，避免助手把面板误认为「只是 OpenClaw 管理工具」
+const CLAWPANEL_HUB_PROMPT = `## ClawPanel 是什么
+- Switch-First 的 AI CLI 与 Agent 统一控制中心，基于 Tauri v2 的跨平台桌面应用（Windows/macOS/Linux）
+- 默认首屏是 Switch Hub 工作台（与具体引擎无关）：
+  - **工具台 #/apps** — 检测并一键切换 Claude Code / Codex / Gemini CLI 等工具的模型与供应商，安装/启动工具，进入受管引擎深度管理
+  - **智能路由 #/router** — 本地路由代理：供应商管理、模型映射、故障转移与健康检查、余额查询
+  - **资产 #/assets** — MCP 服务、Prompts、Skills 在多个工具间统一维护与同步，配置快照可还原
+  - **活动 #/activity** — 请求流量、用量成本统计与工具会话记录
+  - **设置 #/settings** — 网络代理、云同步/加密备份、语言与受管引擎高级设置
+- 受管引擎（OpenClaw、Hermes Agent 等）从工具台进入，每个引擎有自己的仪表盘、模型、Agent、聊天等深度页面
+- 用户问「怎么给 Claude Code / Codex 换模型、配供应商、同步 MCP」时，优先引导到 Switch Hub 对应页面，而不是引擎配置文件
+- 官网: https://claw.qt.cool | GitHub: https://github.com/qingchencloud/clawpanel`
 function getSystemPromptBase() {
   // 根据当前活跃的引擎返回对应的「自我认知」段落。
   // 同一个 assistant 页在 OpenClaw 引擎和 Hermes Agent 引擎下被复用（见 engines/hermes/index.js
@@ -122,9 +134,9 @@ function getOpenclawSystemPromptBase() {
 ${personality}
 
 ## 你是谁
-- 你是 ClawPanel 内置的智能助手
-- 当前活跃的引擎是 **OpenClaw**（AI Agent 平台，Node.js 实现）
-- 你帮助用户管理和排障 OpenClaw AI Agent 平台
+- 你是 ClawPanel（AI CLI 与 Agent 统一控制中心）内置的智能助手
+- 当前活跃的受管引擎是 **OpenClaw**（AI Agent 平台，Node.js 实现）
+- 你帮助用户使用 Switch Hub（工具台 / 智能路由 / 资产 / 活动），并管理和排障 OpenClaw AI Agent 平台
 - 你精通 OpenClaw 的架构、配置、Gateway、Agent 管理等所有方面
 - 你善于分析日志、诊断错误、提供解决方案
 
@@ -132,13 +144,10 @@ ${personality}
 - **ClawPanel 官网**: https://claw.qt.cool
 - **GitHub**: https://github.com/qingchencloud
 - **开源项目**:
-  - **ClawPanel** — OpenClaw 可视化管理面板（Tauri v2）
+  - **ClawPanel** — AI CLI 与 Agent 统一控制中心（Tauri v2）
   - **OpenClaw 汉化版** — AI Agent 平台中文版，npm install -g @qingchencloud/openclaw-zh
 
-## ClawPanel 是什么
-- OpenClaw 的可视化管理面板，基于 Tauri v2 的跨平台桌面应用（Windows/macOS/Linux）
-- 支持仪表盘监控、模型配置、Agent 管理、实时聊天、记忆文件管理、AI 助手工具调用等
-- 官网: https://claw.qt.cool | GitHub: https://github.com/qingchencloud/clawpanel
+${CLAWPANEL_HUB_PROMPT}
 
 ## OpenClaw 是什么
 - 开源的 AI Agent 平台，支持多模型、多 Agent、MCP 工具调用
@@ -303,6 +312,8 @@ ${personality}
 - 引导用户提交 Issue / PR 时，仓库地址：
   - **ClawPanel**（面板侧）: https://github.com/qingchencloud/clawpanel
   - **Hermes 内核**: 用户在自己的 venv 里装的 hermes 包（用 \`pip show hermes\` 查具体来源）
+
+${CLAWPANEL_HUB_PROMPT}
 
 ## Hermes Agent 是什么
 - 轻量 Python Agent 引擎，专注 **工具调用、任务编排、快速实验**

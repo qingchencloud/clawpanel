@@ -5,6 +5,7 @@
  */
 
 import { t } from '../lib/i18n.js'
+import { currentRoutePath, isSwitchHubRoute } from '../lib/hub-routes.js'
 
 const BOT_ICON = '<svg viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect x="5" y="8" width="14" height="12" rx="2"/><path d="M9 13h0"/><path d="M15 13h0"/><path d="M10 17h4"/></svg>'
 
@@ -186,11 +187,10 @@ function createFab() {
     window.location.hash = '#/assistant'
   }
 
-  // ── 路由变化时隐藏/显示（助手页、聊天页与 Switch-First 主工作台隐藏，侧边栏已有入口且避免遮挡卡片操作） ──
-  const HIDE_ROUTES = ['/assistant', '/chat', '/apps', '/router', '/assets', '/activity', '/settings']
+  // ── 路由变化时隐藏/显示（聊天页与所有 Switch Hub 页面隐藏：侧边栏已有入口，且避免遮挡卡片操作） ──
   function updateVisibility() {
     const route = getCurrentRoute()
-    fab.style.display = HIDE_ROUTES.includes(route) ? 'none' : 'flex'
+    fab.style.display = route === '/chat' || isSwitchHubRoute(route) ? 'none' : 'flex'
   }
 
   window.addEventListener('hashchange', updateVisibility)
@@ -199,9 +199,7 @@ function createFab() {
   return { el: fab }
 }
 
-function getCurrentRoute() {
-  return (window.location.hash.replace('#', '') || '/apps').split('?')[0]
-}
+const getCurrentRoute = () => currentRoutePath()
 
 function savePosition(side, top) {
   try {

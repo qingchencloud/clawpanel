@@ -2,6 +2,7 @@
 import { getLang, onLangChange, t } from '../lib/i18n.js'
 import { isTauriRuntime } from '../lib/tauri-api.js'
 import * as platformAccount from '../lib/platform-account.js'
+import { currentRoutePath, isSwitchHubRoute } from '../lib/hub-routes.js'
 import '../style/engagement.css'
 
 const KEYS = {
@@ -23,7 +24,8 @@ write(KEYS.openCount, String((parseInt(read(KEYS.openCount) || '0') || 0) + 1))
 function canShowAutomatically() {
   if (read(KEYS.never) === '1' || read(KEYS.todayDismiss) === today()) return false
   if (Number(read(KEYS.openCount)) < 2 || Date.now() - Number(read(KEYS.firstOpen)) < DAY) return false
-  if (/\/(chat|assistant)(?:[/?#]|$)/.test(location.hash)) return false
+  // 自动邀请只出现在受管引擎深度页；聊天页与 Switch Hub 工作台绝不被打断（手动入口不受影响）
+  if (isSwitchHubRoute(currentRoutePath()) || /\/(chat|assistant)(?:[/?#]|$)/.test(location.hash)) return false
   if (document.activeElement?.matches('input,textarea,select,[contenteditable]:not([contenteditable="false"])')) return false
   return !document.querySelector('.modal-overlay,[role="dialog"],.site-message-overlay,.engage-overlay')
 }
