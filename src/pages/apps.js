@@ -6,11 +6,12 @@
  * - 能力解耦：支持 Provider 切换的显示模型/模式热切控件；仅资产协同的 IDE/桌面端显示 MCP/Skills 快捷入口；
  * - 应用目录与显隐面板：支持按分类查看全部应用、一键显隐/置顶、自定义配置目录与切换国内/国际版。
  */
-import { api } from '../lib/tauri-api.js'
+import { api, getActiveSwitchNode, setActiveSwitchNode } from '../lib/tauri-api.js'
 import { navigate } from '../router.js'
 import { switchEngine } from '../lib/engine-manager.js'
 import { toast } from '../components/toast.js'
 import { showConfigDiffModal } from '../components/config-diff-modal.js'
+import { showDeeplinkImportModal } from '../components/deeplink-import-modal.js'
 import { t } from '../lib/i18n.js'
 
 function esc(s) {
@@ -35,6 +36,8 @@ export async function render() {
     showCatalog: false,
     showUninstalled: false,
     catalogKind: 'all',
+    envConflicts: [],
+    showEnvConflicts: false,
   }
 
   page.innerHTML = `
@@ -44,6 +47,7 @@ export async function render() {
         <p class="page-desc">${esc(t('sw.appsDesc'))}</p>
       </div>
       <div class="sw-head-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-sw-deeplink">深链接导入</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-sw-catalog">${esc(t('sw.appsCatalogBtn'))}</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-sw-refresh">${esc(t('common.refresh'))}</button>
         <button type="button" class="btn btn-primary btn-sm" id="btn-sw-go-router">${esc(t('sw.manageProviders'))}</button>
@@ -77,13 +81,15 @@ function matchProviderByBaseUrl(detectedBaseUrl, providers) {
 
 async function loadData(page, state) {
   try {
-    const [appsRes, provRes] = await Promise.all([
+    const [appsRes, provRes, envRes] = await Promise.all([
       api.switchAppsStatus(),
       api.switchProvidersList(),
+      api.switchEnvScan().catch(() => ({ conflicts: [] })),
     ])
     state.apps = Array.isArray(appsRes?.apps) ? appsRes.apps : []
     state.router = appsRes?.router || null
     state.providers = Array.isArray(provRes?.providers) ? provRes.providers : []
+    state.envConflicts = Array.isArray(envRes?.conflicts) ? envRes.conflicts : []
     for (const app of state.apps) {
       if (!state.drafts.has(app.id)) {
         const matchedId = app.binding?.activeProviderId
@@ -324,9 +330,47 @@ function renderBody(page, state) {
   const readyApps = visibleApps.filter(a => a.installed || a.configExists)
   const availApps = visibleApps.filter(a => !a.installed && !a.configExists)
   const hiddenCount = state.apps.length - visibleApps.length
+  const activeNode = getActiveSwitchNode()
 
   root.innerHTML = `
+    ${activeNode.id !== 'local' ? `
+      <div class="sw-dirty-bar" style="border-color:color-mix(in srgb,var(--accent) 45%,transparent);background:var(--accent-muted)">
+        <span>当前正在管控远程 Headless 节点：<strong>${esc(activeNode.name)}</strong>（<span class="sw-mono">${esc(activeNode.url)}</span>）</span>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-sw-back-local">切回本机</button>
+      </div>
+    ` : ''}
     ${renderRouterStrip(state)}
+    ${state.envConflicts.length ? `
+      <div class="sw-dirty-bar" style="flex-direction:column;align-items:stretch;gap:8px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <span><strong>Needs attention：</strong>检测到 <strong>${state.envConflicts.length}</strong> 项系统/Shell 环境变量可能会覆盖工具配置，导致切换渠道不生效。</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-env-conflicts">${state.showEnvConflicts ? '收起详情 ▲' : '查看并排查 ▼'}</button>
+        </div>
+        ${state.showEnvConflicts ? `
+          <div class="sw-catalog-list">
+            ${state.envConflicts.map((c, idx) => `
+              <div class="sw-catalog-row">
+                <div style="min-width:0;flex:1">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <strong class="sw-mono" style="font-size:12.5px">${esc(c.varName)}</strong>
+                    <span class="sw-pill sw-mono">${esc(c.maskedValue || '已设置')}</span>
+                    <span class="sw-pill">${esc(c.source === 'shell-rc' ? `${c.filePath}:${c.lineNumber}` : '系统/进程环境变量')}</span>
+                  </div>
+                  <div style="font-size:11.5px;color:var(--text-secondary);margin-top:3px">
+                    影响：${esc((c.affectedApps || []).join(', '))} · ${esc(c.suggestion)}
+                  </div>
+                </div>
+                ${c.canAutoComment ? `
+                  <button type="button" class="btn btn-secondary btn-sm" data-env-comment-idx="${idx}">快照并注释该行</button>
+                ` : `
+                  <button type="button" class="btn btn-ghost btn-sm" data-env-copy-idx="${idx}">复制清理命令</button>
+                `}
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+      </div>
+    ` : ''}
     ${state.showCatalog ? renderCatalogPanel(state) : ''}
     ${!state.providers.length ? `
       <div class="sw-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
@@ -413,6 +457,44 @@ function bindEvents(page, state) {
   page.addEventListener('click', async e => {
     if (e.target.closest('#btn-sw-refresh')) {
       loadData(page, state)
+      return
+    }
+    if (e.target.closest('#btn-sw-deeplink')) {
+      const res = await showDeeplinkImportModal()
+      if (res) await loadData(page, state)
+      return
+    }
+    if (e.target.closest('#btn-sw-back-local')) {
+      setActiveSwitchNode('local')
+      toast('已切换回本机管控', 'success')
+      await loadData(page, state)
+      return
+    }
+    if (e.target.closest('#btn-toggle-env-conflicts')) {
+      state.showEnvConflicts = !state.showEnvConflicts
+      renderBody(page, state)
+      return
+    }
+    const envCommentBtn = e.target.closest('[data-env-comment-idx]')
+    if (envCommentBtn) {
+      const item = state.envConflicts[Number(envCommentBtn.dataset.envCommentIdx)]
+      if (!item) return
+      try {
+        await api.switchEnvCommentLine({ filePath: item.filePath, lineNumber: item.lineNumber, varName: item.varName })
+        toast(`已备份快照并注释 ${item.varName}，重启终端后生效`, 'success')
+        await loadData(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+    const envCopyBtn = e.target.closest('[data-env-copy-idx]')
+    if (envCopyBtn) {
+      const item = state.envConflicts[Number(envCopyBtn.dataset.envCopyIdx)]
+      if (item?.suggestion) {
+        await navigator.clipboard?.writeText(item.suggestion).catch(() => {})
+        toast('已复制清理指引', 'success')
+      }
       return
     }
     if (e.target.closest('#btn-sw-go-router')) {

@@ -257,13 +257,23 @@ export function detectAllApps(store, opts = {}) {
       const cfg = readJsonOrEmpty(paths.settings)
       detectedBaseUrl = String(cfg?.baseUrl || cfg?.provider?.baseUrl || '')
       detectedModel = String(cfg?.model || cfg?.provider?.model || '')
-    } else if (['antigravity', 'cursor', 'claude-desktop', 'copilot-cli'].includes(meta.id)) {
+    } else if ([
+      'antigravity', 'cursor', 'claude-desktop', 'copilot-cli',
+      'windsurf', 'cline', 'roo-code', 'kiro', 'codebuddy', 'factory-droid', 'grok-build',
+    ].includes(meta.id)) {
       configExists = Boolean(
         (paths.mcpFile && fs.existsSync(paths.mcpFile))
         || (paths.promptFile && fs.existsSync(paths.promptFile))
         || fs.existsSync(paths.configDir)
       )
       if (configExists) installed = true
+    } else if (meta.id === 'aider') {
+      configExists = fs.existsSync(paths.primaryConfig)
+      const yaml = readTextOrEmpty(paths.primaryConfig)
+      const mBase = yaml.match(/^openai-api-base:\s*(.+)$/m)
+      const mModel = yaml.match(/^model:\s*(.+)$/m)
+      detectedBaseUrl = mBase ? mBase[1].trim().replace(/^['"]|['"]$/g, '') : ''
+      detectedModel = mModel ? mModel[1].trim().replace(/^['"]|['"]$/g, '') : ''
     } else if (meta.id === 'openclaw') {
       configExists = fs.existsSync(paths.config)
       if (configExists) installed = true
@@ -536,8 +546,33 @@ export function planAppApply(store, intent, opts = {}) {
       },
     }
     pushFile(paths.settings, before, JSON.stringify(nextDoc, null, 2) + '\n', '更新 Qoder CLI settings.json 模型配置')
-  } else if (['antigravity', 'cursor', 'claude-desktop', 'copilot-cli'].includes(appId)) {
-    warnings.push('该应用的模型账号由客户端自身安全管理，ClawPanel 不篡改其登录态；请前往「扩展资产」统一管理其 MCP、规则与 Skills')
+  } else if (appId === 'aider') {
+    const before = readTextOrEmpty(paths.primaryConfig)
+    const baseUrl = routeMode === 'router'
+      ? `http://127.0.0.1:${activePort}/app/aider/v1`
+      : provider.baseUrl
+    const apiKey = routeMode === 'router' ? router.token : provider.apiKey
+    const lines = before ? before.split(/\r?\n/) : []
+    const kv = new Map([
+      ['openai-api-base', baseUrl],
+      ['openai-api-key', apiKey],
+      ...(modelId ? [['model', `openai/${modelId}`]] : []),
+    ])
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^([a-zA-Z0-9_-]+):\s*(.*)$/)
+      if (m && kv.has(m[1])) {
+        lines[i] = `${m[1]}: ${JSON.stringify(kv.get(m[1]))}`
+        kv.delete(m[1])
+      }
+    }
+    for (const [k, v] of kv.entries()) lines.push(`${k}: ${JSON.stringify(v)}`)
+    const after = lines.filter((l, idx) => idx < lines.length - 1 || l !== '').join('\n') + '\n'
+    pushFile(paths.primaryConfig, before, after, '更新 Aider .aider.conf.yml 配置')
+  } else if ([
+    'antigravity', 'cursor', 'claude-desktop', 'copilot-cli',
+    'windsurf', 'cline', 'roo-code', 'kiro', 'codebuddy', 'factory-droid', 'grok-build',
+  ].includes(appId)) {
+    warnings.push('该应用的模型账号由客户端自身安全管理，ClawPanel 不篡改其登录态；请前往「共享资产」统一管理其 MCP、规则与 Skills')
   } else if (appId === 'openclaw') {
     const before = readTextOrEmpty(paths.config)
     const doc = readJsonOrEmpty(paths.config)

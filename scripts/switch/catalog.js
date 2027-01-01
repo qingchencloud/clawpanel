@@ -307,6 +307,51 @@ export function resolveAppPaths(
         extraSkillsDirs: [],
       }
     }
+    case 'windsurf': {
+      const dir = custom || path.join(homeDir, '.codeium', 'windsurf')
+      const mcpFile = path.join(dir, 'mcp_config.json')
+      return { configDir: dir, primaryConfig: mcpFile, mcpFile, promptFile: null, skillsDir: path.join(dir, 'skills'), extraSkillsDirs: [] }
+    }
+    case 'cline': {
+      const dir = custom || path.join(homeDir, '.cline')
+      const mcpFile = path.join(dir, 'data', 'settings', 'cline_mcp_settings.json')
+      return { configDir: dir, primaryConfig: mcpFile, mcpFile, promptFile: null, skillsDir: path.join(dir, 'skills'), extraSkillsDirs: [] }
+    }
+    case 'roo-code': {
+      const base = process.platform === 'darwin'
+        ? path.join(homeDir, 'Library', 'Application Support', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings')
+        : (process.platform === 'win32'
+          ? path.join(envPath('APPDATA') || path.join(homeDir, 'AppData', 'Roaming'), 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings')
+          : path.join(homeDir, '.config', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings'))
+      const dir = custom || base
+      const mcpFile = path.join(dir, 'mcp_settings.json')
+      return { configDir: dir, primaryConfig: mcpFile, mcpFile, promptFile: null, skillsDir: null, extraSkillsDirs: [] }
+    }
+    case 'kiro': {
+      const dir = custom || path.join(homeDir, '.kiro')
+      const mcpFile = path.join(dir, 'settings', 'mcp.json')
+      return { configDir: dir, primaryConfig: mcpFile, mcpFile, promptFile: path.join(dir, 'steering', 'clawpanel-global.md'), skillsDir: path.join(dir, 'skills'), extraSkillsDirs: [] }
+    }
+    case 'codebuddy': {
+      const dir = custom || path.join(homeDir, '.workbuddy')
+      const mcpFile = path.join(dir, 'mcp.json')
+      return { configDir: dir, primaryConfig: mcpFile, mcpFile, promptFile: path.join(dir, 'AGENTS.md'), skillsDir: path.join(dir, 'skills'), extraSkillsDirs: [] }
+    }
+    case 'factory-droid': {
+      const dir = custom || path.join(homeDir, '.factory')
+      const mcpFile = path.join(dir, 'mcp.json')
+      return { configDir: dir, primaryConfig: mcpFile, mcpFile, promptFile: null, skillsDir: path.join(dir, 'skills'), extraSkillsDirs: [] }
+    }
+    case 'aider': {
+      const dir = custom || homeDir
+      const cfg = path.join(dir, '.aider.conf.yml')
+      return { configDir: dir, primaryConfig: cfg, mcpFile: null, promptFile: null, skillsDir: null, extraSkillsDirs: [] }
+    }
+    case 'grok-build': {
+      const dir = custom || path.join(homeDir, '.grok')
+      const mcpFile = path.join(dir, 'mcp.json')
+      return { configDir: dir, primaryConfig: mcpFile, mcpFile, promptFile: path.join(dir, 'GROK.md'), skillsDir: null, extraSkillsDirs: [] }
+    }
     default:
       throw new Error(`未知工具: ${appId}`)
   }

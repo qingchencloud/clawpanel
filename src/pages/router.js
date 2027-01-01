@@ -9,6 +9,7 @@ import { PROVIDER_PRESETS, API_TYPES } from '../lib/model-presets.js'
 import { navigate } from '../router.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
+import { showDeeplinkImportModal } from '../components/deeplink-import-modal.js'
 import { t } from '../lib/i18n.js'
 
 function esc(s) {
@@ -31,6 +32,8 @@ export async function render() {
     probing: false,
     editing: null,
     selectedAppId: 'claude-code',
+    rectifier: null,
+    pricing: { rules: [], prefs: { currency: 'USD', cnyRate: 7.25 } },
   }
 
   page.innerHTML = `
@@ -40,6 +43,7 @@ export async function render() {
         <p class="page-desc">${esc(t('sw.routerDesc'))}</p>
       </div>
       <div class="sw-head-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-rt-deeplink">深链接导入</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-probe-all">${esc(t('sw.probeAll'))}</button>
         <button type="button" class="btn btn-primary btn-sm" id="btn-add-provider">+ ${esc(t('sw.addProvider'))}</button>
       </div>
@@ -56,13 +60,24 @@ export async function render() {
 
 async function loadAll(page, state) {
   try {
-    const [provRes, appsRes] = await Promise.all([
+    const [provRes, appsRes, rectRes, priceRes] = await Promise.all([
       api.switchProvidersList(),
       api.switchAppsStatus(),
+      api.switchRectifierGet().catch(() => null),
+      api.switchPricingList().catch(() => ({ rules: [], prefs: { currency: 'USD', cnyRate: 7.25 } })),
     ])
     state.providers = Array.isArray(provRes?.providers) ? provRes.providers : []
     state.apps = Array.isArray(appsRes?.apps) ? appsRes.apps : []
     state.router = appsRes?.router || null
+    state.rectifier = rectRes || {
+      enabled: true,
+      fixThinkingSignature: true,
+      mergeSystemMessages: true,
+      detectFake200Error: true,
+      normalizeRoleAlternation: true,
+      streamIdleTimeoutSecs: 90,
+    }
+    state.pricing = priceRes || { rules: [], prefs: { currency: 'USD', cnyRate: 7.25 } }
     renderBody(page, state)
   } catch (err) {
     const el = page.querySelector('#sw-router-body')
@@ -296,6 +311,98 @@ function renderBody(page, state) {
         </div>
       `
       })() : ''}
+
+      <div class="sw-panel">
+        <div class="sw-panel-head">
+          <div>
+            <span class="sw-panel-title">协议整流器（Rectifier · 专治第三方中转站兼容异常）</span>
+            <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
+              自动修复 Thinking 签名块、合并 system 消息、拦截中转站「伪 HTTP 200 错误体」并触发 Failover。
+            </div>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-rect-save">保存整流设置</button>
+        </div>
+        <div class="sw-form-grid">
+          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+            <input type="checkbox" id="rect-enabled" ${state.rectifier?.enabled !== false ? 'checked' : ''}>
+            启用协议整流中间件（总开关）
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+            <input type="checkbox" id="rect-thinking" ${state.rectifier?.fixThinkingSignature !== false ? 'checked' : ''}>
+            自动清洗缺失签名的 Thinking 块
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+            <input type="checkbox" id="rect-system" ${state.rectifier?.mergeSystemMessages !== false ? 'checked' : ''}>
+            合并 messages 内 system 角色至顶层 system
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+            <input type="checkbox" id="rect-fake200" ${state.rectifier?.detectFake200Error !== false ? 'checked' : ''}>
+            拦截伪 200 错误体并自动 Failover
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+            <input type="checkbox" id="rect-role" ${state.rectifier?.normalizeRoleAlternation !== false ? 'checked' : ''}>
+            合并连续同角色消息并清理空内容块
+          </label>
+          <div>
+            <label class="sw-field-label">流式空闲超时（秒）</label>
+            <input class="sw-input sw-mono" type="number" id="rect-idle" value="${esc(state.rectifier?.streamIdleTimeoutSecs || 90)}" min="10" max="600">
+          </div>
+        </div>
+      </div>
+
+      <div class="sw-panel">
+        <div class="sw-panel-head">
+          <div>
+            <span class="sw-panel-title">计费币种与模型自定义单价（含 Prompt Cache 折扣）</span>
+            <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
+              已内置 Claude / GPT / Gemini / DeepSeek / Qwen / Kimi / MiniMax 单价；可在此切换 USD / CNY 展示或覆盖指定模型价格。
+            </div>
+          </div>
+          <div class="sw-head-actions">
+            <select class="sw-select" id="pr-currency" style="width:110px">
+              <option value="USD" ${(state.pricing?.prefs?.currency || 'USD') === 'USD' ? 'selected' : ''}>USD ($)</option>
+              <option value="CNY" ${state.pricing?.prefs?.currency === 'CNY' ? 'selected' : ''}>CNY (¥)</option>
+            </select>
+            <input class="sw-input sw-mono" id="pr-cny-rate" type="number" step="0.05" style="width:90px" value="${esc(state.pricing?.prefs?.cnyRate || 7.25)}" title="USD -> CNY 汇率">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-pricing-prefs-save">保存币种</button>
+          </div>
+        </div>
+        <div class="sw-form-grid" style="grid-template-columns:2fr repeat(4, 1fr) auto">
+          <div>
+            <label class="sw-field-label">模型匹配关键词</label>
+            <input class="sw-input sw-mono" id="pr-pat" placeholder="如 deepseek-chat / claude-sonnet">
+          </div>
+          <div>
+            <label class="sw-field-label">输入 $/1M</label>
+            <input class="sw-input sw-mono" id="pr-in" type="number" step="0.01" value="1.0">
+          </div>
+          <div>
+            <label class="sw-field-label">输出 $/1M</label>
+            <input class="sw-input sw-mono" id="pr-out" type="number" step="0.01" value="3.0">
+          </div>
+          <div>
+            <label class="sw-field-label">缓存读 $/1M</label>
+            <input class="sw-input sw-mono" id="pr-cr" type="number" step="0.01" value="0.1">
+          </div>
+          <div>
+            <label class="sw-field-label">缓存写 $/1M</label>
+            <input class="sw-input sw-mono" id="pr-cw" type="number" step="0.01" value="1.0">
+          </div>
+          <div style="display:flex;align-items:flex-end">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-pricing-add">添加覆盖</button>
+          </div>
+        </div>
+        ${(state.pricing?.rules || []).length ? `
+          <div class="sw-chip-row" style="margin-top:10px">
+            ${state.pricing.rules.map(rule => `
+              <span class="sw-pill sw-mono">
+                ${esc(rule.modelPattern)}: $${rule.inputPerMtok}/$${rule.outputPerMtok} (cache $${rule.cacheReadPerMtok})
+                <button type="button" style="border:none;background:none;color:var(--error);cursor:pointer;padding:0 2px" data-pricing-del="${esc(rule.modelPattern)}">✕</button>
+              </span>
+            `).join('')}
+          </div>
+        ` : ''}
+      </div>
     </div>
   `
 }
@@ -322,6 +429,74 @@ function bindEvents(page, state) {
 
   page.addEventListener('click', async e => {
     if (e.target.closest('#btn-open-account')) { navigate('/account'); return }
+
+    if (e.target.closest('#btn-rt-deeplink')) {
+      const res = await showDeeplinkImportModal()
+      if (res) await loadAll(page, state)
+      return
+    }
+
+    if (e.target.closest('#btn-rect-save')) {
+      try {
+        state.rectifier = await api.switchRectifierSave({
+          enabled: Boolean(page.querySelector('#rect-enabled')?.checked),
+          fixThinkingSignature: Boolean(page.querySelector('#rect-thinking')?.checked),
+          mergeSystemMessages: Boolean(page.querySelector('#rect-system')?.checked),
+          detectFake200Error: Boolean(page.querySelector('#rect-fake200')?.checked),
+          normalizeRoleAlternation: Boolean(page.querySelector('#rect-role')?.checked),
+          streamIdleTimeoutSecs: parseInt(page.querySelector('#rect-idle')?.value, 10) || 90,
+        })
+        toast('协议整流器设置已生效', 'success')
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-pricing-prefs-save')) {
+      try {
+        state.pricing = await api.switchPricingSave({
+          currency: page.querySelector('#pr-currency')?.value || 'USD',
+          cnyRate: parseFloat(page.querySelector('#pr-cny-rate')?.value) || 7.25,
+        })
+        toast('计费币种与汇率已更新', 'success')
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-pricing-add')) {
+      const modelPattern = page.querySelector('#pr-pat')?.value?.trim() || ''
+      if (!modelPattern) { toast('请输入模型匹配关键词', 'warning'); return }
+      try {
+        state.pricing = await api.switchPricingSave({
+          modelPattern,
+          inputPerMtok: parseFloat(page.querySelector('#pr-in')?.value) || 0,
+          outputPerMtok: parseFloat(page.querySelector('#pr-out')?.value) || 0,
+          cacheReadPerMtok: parseFloat(page.querySelector('#pr-cr')?.value) || 0,
+          cacheWritePerMtok: parseFloat(page.querySelector('#pr-cw')?.value) || 0,
+        })
+        toast(`已保存 ${modelPattern} 单价覆盖`, 'success')
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    const delPriceBtn = e.target.closest('[data-pricing-del]')
+    if (delPriceBtn) {
+      try {
+        await api.switchPricingDelete(delPriceBtn.dataset.pricingDel)
+        state.pricing = await api.switchPricingList()
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
 
     if (e.target.closest('#btn-add-provider')) {
       state.editing = { id: '', name: '', presetKey: '', baseUrl: '', protocol: 'openai-completions', models: [], defaultModel: '' }

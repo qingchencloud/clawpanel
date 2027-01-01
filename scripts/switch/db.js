@@ -155,6 +155,15 @@ CREATE TABLE IF NOT EXISTS skill_registry (
   install_mode TEXT NOT NULL DEFAULT 'symlink',
   updated_at TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS model_pricing (
+  model_pattern TEXT PRIMARY KEY,
+  input_per_mtok REAL NOT NULL DEFAULT 1.0,
+  output_per_mtok REAL NOT NULL DEFAULT 3.0,
+  cache_read_per_mtok REAL NOT NULL DEFAULT 0.1,
+  cache_write_per_mtok REAL NOT NULL DEFAULT 1.0,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
 `
 
 let _sqliteModule = undefined
@@ -1049,6 +1058,113 @@ export class SwitchStore {
     const key = String(slugOrId || '').trim()
     const info = this.db.prepare('DELETE FROM skill_registry WHERE slug = ? OR id = ?').run(key, key)
     return Number(info.changes || 0) > 0
+  }
+
+  getMetaJson(key) {
+    const r = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(String(key || ''))
+    return r ? safeJsonParse(r.value, null) : null
+  }
+
+  setMetaJson(key, value) {
+    this.db.prepare(
+      'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+    ).run(String(key || ''), JSON.stringify(value))
+  }
+
+  listModelPricing() {
+    return this.db.prepare(
+      `SELECT model_pattern, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, updated_at
+       FROM model_pricing ORDER BY model_pattern ASC`
+    ).all().map(r => ({
+      modelPattern: r.model_pattern,
+      inputPerMtok: Number(r.input_per_mtok || 0),
+      outputPerMtok: Number(r.output_per_mtok || 0),
+      cacheReadPerMtok: Number(r.cache_read_per_mtok || 0),
+      cacheWritePerMtok: Number(r.cache_write_per_mtok || 0),
+      updatedAt: r.updated_at || '',
+    }))
+  }
+
+  upsertModelPricing({ modelPattern, inputPerMtok = 1, outputPerMtok = 3, cacheReadPerMtok = 0.1, cacheWritePerMtok = 1 } = {}) {
+    const pat = String(modelPattern || '').trim().toLowerCase()
+    if (!pat) throw new Error('模型匹配前缀不能为空')
+    this.db.prepare(
+      `INSERT INTO model_pricing (model_pattern, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, updated_at)
+       VALUES (?,?,?,?,?,?)
+       ON CONFLICT(model_pattern) DO UPDATE SET
+         input_per_mtok = excluded.input_per_mtok,
+         output_per_mtok = excluded.output_per_mtok,
+         cache_read_per_mtok = excluded.cache_read_per_mtok,
+         cache_write_per_mtok = excluded.cache_write_per_mtok,
+         updated_at = excluded.updated_at`
+    ).run(
+      pat,
+      Math.max(0, Number(inputPerMtok) || 0),
+      Math.max(0, Number(outputPerMtok) || 0),
+      Math.max(0, Number(cacheReadPerMtok) || 0),
+      Math.max(0, Number(cacheWritePerMtok) || 0),
+      new Date().toISOString()
+    )
+  }
+
+  deleteModelPricing(pattern) {
+    const info = this.db.prepare('DELETE FROM model_pricing WHERE model_pattern = ?').run(String(pattern || '').trim().toLowerCase())
+    return Number(info.changes || 0) > 0
+  }
+
+  queryTrafficAnalytics(days = 14) {
+    const span = Math.min(90, Math.max(1, Number(days) || 14))
+    const cutoff = new Date(Date.now() - (span - 1) * 86400_000).toISOString().slice(0, 10)
+    const daily = this.db.prepare(
+      `SELECT substr(created_at, 1, 10) AS day,
+              COUNT(*) AS reqs,
+              COALESCE(SUM(CASE WHEN status_code >= 400 OR status_code = 0 THEN 1 ELSE 0 END), 0) AS errs,
+              COALESCE(SUM(input_tokens), 0) AS input_tokens,
+              COALESCE(SUM(output_tokens), 0) AS output_tokens,
+              COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+       FROM request_logs
+       WHERE substr(created_at, 1, 10) >= ?
+       GROUP BY day ORDER BY day ASC`
+    ).all(cutoff).map(r => ({
+      day: r.day,
+      requests: Number(r.reqs || 0),
+      errors: Number(r.errs || 0),
+      inputTokens: Number(r.input_tokens || 0),
+      outputTokens: Number(r.output_tokens || 0),
+      costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
+    }))
+
+    const byApp = this.db.prepare(
+      `SELECT app_id, COUNT(*) AS reqs, COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens, COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+       FROM request_logs WHERE substr(created_at, 1, 10) >= ?
+       GROUP BY app_id ORDER BY cost_usd DESC, reqs DESC LIMIT 12`
+    ).all(cutoff).map(r => ({
+      appId: r.app_id,
+      requests: Number(r.reqs || 0),
+      tokens: Number(r.tokens || 0),
+      costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
+    }))
+
+    const byProvider = this.db.prepare(
+      `SELECT provider_id, MAX(provider_name) AS provider_name, COUNT(*) AS reqs, COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+       FROM request_logs WHERE substr(created_at, 1, 10) >= ?
+       GROUP BY provider_id ORDER BY cost_usd DESC, reqs DESC LIMIT 12`
+    ).all(cutoff).map(r => ({
+      providerId: r.provider_id,
+      providerName: r.provider_name || r.provider_id,
+      requests: Number(r.reqs || 0),
+      costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
+    }))
+
+    const prefs = this.getMetaJson('pricing_prefs') || { currency: 'USD', cnyRate: 7.25 }
+    return {
+      days: span,
+      daily,
+      byApp,
+      byProvider,
+      currency: prefs.currency || 'USD',
+      cnyRate: Number(prefs.cnyRate) || 7.25,
+    }
   }
 }
 

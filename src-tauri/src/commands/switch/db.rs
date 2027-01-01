@@ -162,6 +162,15 @@ CREATE TABLE IF NOT EXISTS skill_registry (
   install_mode TEXT NOT NULL DEFAULT 'symlink',
   updated_at TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS model_pricing (
+  model_pattern TEXT PRIMARY KEY,
+  input_per_mtok REAL NOT NULL DEFAULT 1.0,
+  output_per_mtok REAL NOT NULL DEFAULT 3.0,
+  cache_read_per_mtok REAL NOT NULL DEFAULT 0.1,
+  cache_write_per_mtok REAL NOT NULL DEFAULT 1.0,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -349,6 +358,21 @@ fn random_hex_token(bytes_len: usize) -> String {
 pub fn is_keep_sentinel(key: &str) -> bool {
     let k = key.trim();
     k.is_empty() || k == "__KEEP__" || k == "••••••••" || k == "********"
+}
+
+/// 生成 API Key 脱敏摘要，永不回传明文
+pub fn api_key_mask(api_key: &str) -> String {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".to_string();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}••••{tail}")
 }
 
 pub fn normalize_protocol(raw: &str) -> String {
@@ -1743,6 +1767,183 @@ pub fn delete_skill_registry_conn(conn: &Connection, slug_or_id: &str) -> Result
         )
         .map_err(|e| format!("删除 Skill 注册记录失败: {e}"))?;
     Ok(n > 0)
+}
+
+pub fn get_meta_json_conn(conn: &Connection, key: &str) -> Result<Option<Value>, String> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| format!("读取 meta({key}) 失败: {e}"))?;
+    Ok(raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()))
+}
+
+pub fn set_meta_json_conn(conn: &Connection, key: &str, value: &Value) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value.to_string()],
+    )
+    .map_err(|e| format!("写入 meta({key}) 失败: {e}"))?;
+    Ok(())
+}
+
+pub fn list_model_pricing_conn(conn: &Connection) -> Result<Vec<Value>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT model_pattern, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, updated_at
+             FROM model_pricing ORDER BY model_pattern ASC",
+        )
+        .map_err(|e| format!("查询模型定价失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(json!({
+                "modelPattern": r.get::<_, String>(0)?,
+                "inputPerMtok": r.get::<_, f64>(1)?,
+                "outputPerMtok": r.get::<_, f64>(2)?,
+                "cacheReadPerMtok": r.get::<_, f64>(3)?,
+                "cacheWritePerMtok": r.get::<_, f64>(4)?,
+                "updatedAt": r.get::<_, String>(5)?,
+            }))
+        })
+        .map_err(|e| format!("读取模型定价失败: {e}"))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("解析模型定价失败: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub fn upsert_model_pricing_conn(
+    conn: &Connection,
+    pattern: &str,
+    input_per_mtok: f64,
+    output_per_mtok: f64,
+    cache_read_per_mtok: f64,
+    cache_write_per_mtok: f64,
+) -> Result<(), String> {
+    let pat = pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return Err("模型匹配前缀不能为空".into());
+    }
+    conn.execute(
+        "INSERT INTO model_pricing (model_pattern, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(model_pattern) DO UPDATE SET
+           input_per_mtok = excluded.input_per_mtok,
+           output_per_mtok = excluded.output_per_mtok,
+           cache_read_per_mtok = excluded.cache_read_per_mtok,
+           cache_write_per_mtok = excluded.cache_write_per_mtok,
+           updated_at = excluded.updated_at",
+        params![
+            pat,
+            input_per_mtok.max(0.0),
+            output_per_mtok.max(0.0),
+            cache_read_per_mtok.max(0.0),
+            cache_write_per_mtok.max(0.0),
+            now_iso(),
+        ],
+    )
+    .map_err(|e| format!("保存模型定价失败: {e}"))?;
+    Ok(())
+}
+
+pub fn delete_model_pricing_conn(conn: &Connection, pattern: &str) -> Result<bool, String> {
+    let n = conn
+        .execute(
+            "DELETE FROM model_pricing WHERE model_pattern = ?1",
+            params![pattern.trim().to_ascii_lowercase()],
+        )
+        .map_err(|e| format!("删除模型定价失败: {e}"))?;
+    Ok(n > 0)
+}
+
+pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Value, String> {
+    let span = days.clamp(1, 90);
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(span - 1))
+        .format("%Y-%m-%d")
+        .to_string();
+
+    let mut daily_stmt = conn
+        .prepare(
+            "SELECT substr(created_at, 1, 10) AS day,
+                    COUNT(*) AS reqs,
+                    COALESCE(SUM(CASE WHEN status_code >= 400 OR status_code = 0 THEN 1 ELSE 0 END), 0) AS errs,
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM request_logs
+             WHERE substr(created_at, 1, 10) >= ?1
+             GROUP BY day ORDER BY day ASC",
+        )
+        .map_err(|e| format!("查询每日统计失败: {e}"))?;
+    let daily: Vec<Value> = daily_stmt
+        .query_map(params![cutoff], |r| {
+            Ok(json!({
+                "day": r.get::<_, String>(0)?,
+                "requests": r.get::<_, i64>(1)?,
+                "errors": r.get::<_, i64>(2)?,
+                "inputTokens": r.get::<_, i64>(3)?,
+                "outputTokens": r.get::<_, i64>(4)?,
+                "costUsd": (r.get::<_, f64>(5)? * 10000.0).round() / 10000.0,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut app_stmt = conn
+        .prepare(
+            "SELECT app_id, COUNT(*), COALESCE(SUM(input_tokens + output_tokens), 0), COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM request_logs WHERE substr(created_at, 1, 10) >= ?1
+             GROUP BY app_id ORDER BY SUM(estimated_cost_usd) DESC, COUNT(*) DESC LIMIT 12",
+        )
+        .map_err(|e| format!("按工具统计失败: {e}"))?;
+    let by_app: Vec<Value> = app_stmt
+        .query_map(params![cutoff], |r| {
+            Ok(json!({
+                "appId": r.get::<_, String>(0)?,
+                "requests": r.get::<_, i64>(1)?,
+                "tokens": r.get::<_, i64>(2)?,
+                "costUsd": (r.get::<_, f64>(3)? * 10000.0).round() / 10000.0,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut prov_stmt = conn
+        .prepare(
+            "SELECT provider_id, MAX(provider_name), COUNT(*), COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM request_logs WHERE substr(created_at, 1, 10) >= ?1
+             GROUP BY provider_id ORDER BY SUM(estimated_cost_usd) DESC, COUNT(*) DESC LIMIT 12",
+        )
+        .map_err(|e| format!("按线路统计失败: {e}"))?;
+    let by_provider: Vec<Value> = prov_stmt
+        .query_map(params![cutoff], |r| {
+            Ok(json!({
+                "providerId": r.get::<_, String>(0)?,
+                "providerName": r.get::<_, String>(1)?,
+                "requests": r.get::<_, i64>(2)?,
+                "costUsd": (r.get::<_, f64>(3)? * 10000.0).round() / 10000.0,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+
+    let prefs = get_meta_json_conn(conn, "pricing_prefs")?
+        .unwrap_or_else(|| json!({ "currency": "USD", "cnyRate": 7.25 }));
+
+    Ok(json!({
+        "days": span,
+        "daily": daily,
+        "byApp": by_app,
+        "byProvider": by_provider,
+        "currency": prefs.get("currency").and_then(Value::as_str).unwrap_or("USD"),
+        "cnyRate": prefs.get("cnyRate").and_then(Value::as_f64).unwrap_or(7.25),
+    }))
 }
 
 #[cfg(test)]

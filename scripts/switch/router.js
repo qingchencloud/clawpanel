@@ -11,6 +11,7 @@
  */
 import http from 'node:http'
 import { CircuitBreakerRegistry, isFailoverStatus, estimateCostUsd } from './circuit-breaker.js'
+import { normalizeRectifierConfig, rectifyRequest, detectFake200Error } from './rectifier.js'
 import {
   resolveMappedModel,
   decodeRequestToIr,
@@ -267,6 +268,8 @@ export class LocalRouter {
     }
 
     const inboundProto = route.protocol
+    const rectifierCfg = normalizeRectifierConfig(this.store.getMetaJson('router_rectifier'))
+    incomingBody = rectifyRequest(inboundProto, incomingBody, rectifierCfg).body
     const isStream = inboundProto === 'google-generative-ai'
       ? Boolean(route.streamFromPath)
       : Boolean(incomingBody.stream)
@@ -458,6 +461,16 @@ export class LocalRouter {
 
       // 非流式直通 或 跨协议非实时投影
       const respText = await upstreamResp.text()
+      if (rectifierCfg.enabled && rectifierCfg.detectFake200Error) {
+        const fakeErr = detectFake200Error(respText)
+        if (fakeErr) {
+          lastStatus = 502
+          lastErrorCode = 'fake_200_error'
+          lastErrorMsg = fakeErr
+          this.breakers.recordFailure(provider.id, { error: fakeErr })
+          if (binding?.failoverEnabled !== false && idx + 1 < attemptList.length) continue
+        }
+      }
       let respJson = null
       try { respJson = JSON.parse(respText) } catch {}
 

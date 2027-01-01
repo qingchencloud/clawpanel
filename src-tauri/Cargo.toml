@@ -45,6 +45,7 @@ toml_edit = "0.22"
 axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio"] }
 tokio-stream = "0.1"
 bytes = "1"
+ring = "0.17"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", features = ["windows-native"] }

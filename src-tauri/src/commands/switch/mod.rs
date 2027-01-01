@@ -11,11 +11,15 @@
 pub mod adapters;
 pub mod catalog;
 pub mod db;
+pub mod deeplink;
+pub mod env_check;
 pub mod mcp;
 pub mod prompts;
 pub mod router;
+pub mod sessions;
 pub mod skills_hub;
 pub mod snapshot;
+pub mod sync;
 
 use self::adapters::ApplyIntent;
 use serde_json::{json, Value};
@@ -453,4 +457,197 @@ pub async fn switch_skills_install(payload: Value) -> Result<Value, String> {
 pub async fn switch_skills_delete(slug: String) -> Result<Value, String> {
     let conn = db::open_default_db()?;
     skills_hub::delete_skill(&conn, &slug)
+}
+
+// === Milestone 3: Rectifier / 定价分析 / 环境变量体检 / 跨工具会话 ===
+
+#[tauri::command]
+pub async fn switch_rectifier_get() -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let cfg: router::rectifier::RectifierConfig =
+        db::get_meta_json_conn(&conn, "router_rectifier")?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+    serde_json::to_value(cfg).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn switch_rectifier_save(config: Value) -> Result<Value, String> {
+    let cfg: router::rectifier::RectifierConfig =
+        serde_json::from_value(config).map_err(|e| format!("Rectifier 配置无效: {e}"))?;
+    let val = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
+    let conn = db::open_default_db()?;
+    db::set_meta_json_conn(&conn, "router_rectifier", &val)?;
+    Ok(val)
+}
+
+#[tauri::command]
+pub async fn switch_pricing_list() -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let rules = db::list_model_pricing_conn(&conn)?;
+    let prefs = db::get_meta_json_conn(&conn, "pricing_prefs")?
+        .unwrap_or_else(|| json!({ "currency": "USD", "cnyRate": 7.25 }));
+    Ok(json!({ "rules": rules, "prefs": prefs }))
+}
+
+#[tauri::command]
+pub async fn switch_pricing_save(
+    model_pattern: Option<String>,
+    input_per_mtok: Option<f64>,
+    output_per_mtok: Option<f64>,
+    cache_read_per_mtok: Option<f64>,
+    cache_write_per_mtok: Option<f64>,
+    currency: Option<String>,
+    cny_rate: Option<f64>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    if let Some(pat) = model_pattern.filter(|s| !s.trim().is_empty()) {
+        db::upsert_model_pricing_conn(
+            &conn,
+            &pat,
+            input_per_mtok.unwrap_or(1.0),
+            output_per_mtok.unwrap_or(3.0),
+            cache_read_per_mtok.unwrap_or(0.1),
+            cache_write_per_mtok.unwrap_or(1.0),
+        )?;
+    }
+    if currency.is_some() || cny_rate.is_some() {
+        let prev = db::get_meta_json_conn(&conn, "pricing_prefs")?
+            .unwrap_or_else(|| json!({ "currency": "USD", "cnyRate": 7.25 }));
+        let next_cur = currency
+            .filter(|s| s == "USD" || s == "CNY")
+            .unwrap_or_else(|| prev["currency"].as_str().unwrap_or("USD").into());
+        let next_rate = cny_rate
+            .filter(|r| *r > 0.1 && *r < 100.0)
+            .unwrap_or_else(|| prev["cnyRate"].as_f64().unwrap_or(7.25));
+        db::set_meta_json_conn(
+            &conn,
+            "pricing_prefs",
+            &json!({ "currency": next_cur, "cnyRate": next_rate }),
+        )?;
+    }
+    switch_pricing_list().await
+}
+
+#[tauri::command]
+pub async fn switch_pricing_delete(model_pattern: String) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let deleted = db::delete_model_pricing_conn(&conn, &model_pattern)?;
+    Ok(json!({ "deleted": deleted }))
+}
+
+#[tauri::command]
+pub async fn switch_traffic_analytics(days: Option<i64>) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    db::query_traffic_analytics_conn(&conn, days.unwrap_or(14))
+}
+
+#[tauri::command]
+pub async fn switch_env_scan() -> Result<Value, String> {
+    Ok(env_check::scan_env_conflicts())
+}
+
+#[tauri::command]
+pub async fn switch_env_comment_line(
+    file_path: String,
+    line_number: usize,
+    var_name: String,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    env_check::comment_shell_env_line(&conn, &file_path, line_number, &var_name)
+}
+
+#[tauri::command]
+pub async fn switch_sessions_list(
+    app_id: Option<String>,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    Ok(sessions::list_sessions(
+        app_id.as_deref(),
+        query.as_deref(),
+        limit.unwrap_or(60),
+    ))
+}
+
+#[tauri::command]
+pub async fn switch_sessions_detail(file_path: String) -> Result<Value, String> {
+    sessions::read_session_detail(&file_path)
+}
+
+#[tauri::command]
+pub async fn switch_sessions_delete(file_path: String) -> Result<Value, String> {
+    sessions::delete_session(&file_path)
+}
+
+// === Milestone 4: DeepLink / 加密备份 / WebDAV 云同步 ===
+
+#[tauri::command]
+pub async fn switch_deeplink_parse(url: String) -> Result<Value, String> {
+    deeplink::parse_deeplink(&url)
+}
+
+#[tauri::command]
+pub async fn switch_deeplink_apply(app: AppHandle, url: String) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let home = dirs::home_dir().unwrap_or_default();
+    let res = deeplink::apply_deeplink_in(&conn, &url, &home, &crate::commands::openclaw_dir())?;
+    refresh_tray_best_effort(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn switch_bundle_export(
+    passphrase: Option<String>,
+    include_secrets: Option<bool>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let bundle = sync::export_bundle_in(
+        &conn,
+        passphrase.as_deref().unwrap_or(""),
+        include_secrets.unwrap_or(false),
+    )?;
+    let text = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    Ok(json!({ "bundle": bundle, "bundleText": text }))
+}
+
+#[tauri::command]
+pub async fn switch_bundle_import(
+    app: AppHandle,
+    bundle_text: String,
+    passphrase: Option<String>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let res = sync::import_bundle_in(
+        &conn,
+        &crate::commands::openclaw_dir(),
+        &bundle_text,
+        passphrase.as_deref().unwrap_or(""),
+    )?;
+    refresh_tray_best_effort(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn switch_webdav_config_get() -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    sync::get_webdav_config_public(&conn)
+}
+
+#[tauri::command]
+pub async fn switch_webdav_config_save(config: Value) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    sync::save_webdav_config(&conn, &config)
+}
+
+#[tauri::command]
+pub async fn switch_webdav_push() -> Result<Value, String> {
+    sync::webdav_push().await
+}
+
+#[tauri::command]
+pub async fn switch_webdav_pull(app: AppHandle) -> Result<Value, String> {
+    let res = sync::webdav_pull().await?;
+    refresh_tray_best_effort(&app);
+    Ok(res)
 }

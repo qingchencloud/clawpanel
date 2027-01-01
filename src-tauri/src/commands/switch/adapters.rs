@@ -677,12 +677,29 @@ pub fn detect_all_apps_in(
                     .unwrap_or("")
                     .into();
             }
-            "antigravity" | "cursor" | "claude-desktop" | "copilot-cli" => {
+            "antigravity" | "cursor" | "claude-desktop" | "copilot-cli" | "windsurf" | "cline"
+            | "roo-code" | "kiro" | "codebuddy" | "factory-droid" | "grok-build" => {
                 config_exists = paths.mcp_file.as_ref().is_some_and(|m| m.is_file())
                     || paths.prompt_file.as_ref().is_some_and(|f| f.is_file())
                     || paths.config_dir.exists();
                 if config_exists {
                     installed = true;
+                }
+            }
+            "aider" => {
+                let p = paths.primary_config.as_ref().unwrap();
+                config_exists = p.is_file();
+                if let Ok(doc) = serde_yaml::from_str::<Value>(&read_text_or_empty(p)) {
+                    detected_base_url = doc
+                        .get("openai-api-base")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into();
+                    detected_model = doc
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .into();
                 }
             }
             "openclaw" => {
@@ -1237,9 +1254,43 @@ pub fn plan_app_apply_in(
                 "更新 Qoder CLI settings.json 模型配置".into(),
             );
         }
-        "antigravity" | "cursor" | "claude-desktop" | "copilot-cli" => {
+        "aider" => {
+            let p = resolved_paths.primary_config.clone().unwrap();
+            let before = read_text_or_empty(&p);
+            let (base_url, api_key) = if route_mode == "router" {
+                (
+                    format!("http://127.0.0.1:{port}/app/aider/v1"),
+                    router.token.clone(),
+                )
+            } else {
+                let pr = provider.as_ref().unwrap();
+                (pr.base_url.clone(), pr.api_key.clone())
+            };
+            let mut doc: serde_yaml::Mapping = serde_yaml::from_str(&before).unwrap_or_default();
+            doc.insert(
+                serde_yaml::Value::String("openai-api-base".into()),
+                serde_yaml::Value::String(base_url),
+            );
+            doc.insert(
+                serde_yaml::Value::String("openai-api-key".into()),
+                serde_yaml::Value::String(api_key),
+            );
+            if !model_id.is_empty() {
+                doc.insert(
+                    serde_yaml::Value::String("model".into()),
+                    serde_yaml::Value::String(format!("openai/{model_id}")),
+                );
+            }
+            let mut after = serde_yaml::to_string(&doc).map_err(|e| e.to_string())?;
+            if !after.ends_with('\n') {
+                after.push('\n');
+            }
+            push_file(p, before, after, "更新 Aider .aider.conf.yml 配置".into());
+        }
+        "antigravity" | "cursor" | "claude-desktop" | "copilot-cli" | "windsurf" | "cline"
+        | "roo-code" | "kiro" | "codebuddy" | "factory-droid" | "grok-build" => {
             warnings.push(
-                "该应用的模型账号由客户端自身安全管理，ClawPanel 不篡改其登录态；请前往「扩展资产」统一管理其 MCP、规则与 Skills"
+                "该应用的模型账号由客户端自身安全管理，ClawPanel 不篡改其登录态；请前往「共享资产」统一管理其 MCP、规则与 Skills"
                     .into(),
             );
         }
@@ -1782,7 +1833,7 @@ mod tests {
         );
 
         let apps = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
-        assert_eq!(apps.len(), 17);
+        assert_eq!(apps.len(), 25);
 
         let _ = std::fs::remove_dir_all(&home);
     }

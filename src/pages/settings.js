@@ -5,6 +5,7 @@
 import { api } from '../lib/tauri-api.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
+import { mountSwitchSyncPanel } from '../components/switch-sync-panel.js'
 import { t, getLang, setLang, getAvailableLangs, onLangChange } from '../lib/i18n.js'
 import { isMacPlatform } from '../lib/app-state.js'
 import { renderSidebar } from '../components/sidebar.js'
@@ -134,6 +135,11 @@ export async function render() {
       <div id="autostart-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
     </div>` : ''}
 
+    <div class="config-section" id="switch-sync-section">
+      <div class="config-section-title">云同步、加密备份与远程节点</div>
+      <div id="switch-sync-bar"><div class="stat-card loading-placeholder" style="height:64px"></div></div>
+    </div>
+
     <div class="config-section" id="labs-section">
       <div class="config-section-title">${t('sw.labsSection')}</div>
       <div class="sw-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
@@ -154,7 +160,12 @@ export async function render() {
 
 async function loadAll(page) {
   const isHermes = getActiveEngineId() === 'hermes'
-  const tasks = [loadProxyConfig(page), loadModelProxyConfig(page), loadHermesMirror(page)]
+  const tasks = [
+    loadProxyConfig(page),
+    loadModelProxyConfig(page),
+    loadHermesMirror(page),
+    mountSwitchSyncPanel(page.querySelector('#switch-sync-bar')),
+  ]
   if (!isHermes) {
     tasks.push(loadOpenclawDir(page), loadOpenclawSearchPaths(page), loadDockerDefaults(page), loadGitPath(page), loadCliBinding(page), loadPortableMigration(page), loadRegistry(page))
   }

@@ -1,0 +1,21 @@
+{
+  "validProviderCcSwitch": {
+    "url": "ccswitch://v1/import?resource=provider&app=claude-code&name=NewAPI%20Pro&endpoint=https%3A%2F%2Fapi.newapi.test%2Fv1&apiKey=sk-demo-12345678&protocol=openai-completions&model=claude-sonnet-4-5",
+    "expectedScheme": "ccswitch",
+    "expectedResource": "provider",
+    "expectedName": "NewAPI Pro",
+    "expectedBaseUrl": "https://api.newapi.test/v1"
+  },
+  "validMcpClawPanel": {
+    "url": "clawpanel://v1/import?resource=mcp&id=context7&name=Context7&transport=stdio&command=npx&args=-y,%40upstash%2Fcontext7-mcp&apps=claude-code,antigravity",
+    "expectedScheme": "clawpanel",
+    "expectedResource": "mcp",
+    "expectedId": "context7"
+  },
+  "invalidUrls": [
+    "javascript:alert(1)",
+    "https://evil.example.com/v1/import?resource=provider",
+    "ccswitch://v1/import?resource=provider&name=Bad&endpoint=file:///etc/passwd",
+    "clawpanel://v1/import?resource=unknown&name=Nope"
+  ]
+}

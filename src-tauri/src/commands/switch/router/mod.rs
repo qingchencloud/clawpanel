@@ -10,10 +10,14 @@
 
 pub mod circuit_breaker;
 pub mod probe;
+pub mod rectifier;
 pub mod wire_codec;
 
 use self::circuit_breaker::{
     estimate_cost_usd, is_failover_status, now_ms, CircuitBreakerRegistry,
+};
+use self::rectifier::{
+    detect_fake_200_error, estimate_cost_with_cache, rectify_request, RectifierConfig,
 };
 use self::wire_codec::{
     decode_request_to_ir, decode_response_to_ir, encode_ir_to_request, encode_ir_to_response,
@@ -22,8 +26,8 @@ use self::wire_codec::{
 };
 use crate::commands::switch::db::{
     get_app_binding_conn, get_router_settings_conn, insert_traffic_log_conn,
-    list_providers_private_conn, open_db_at, query_today_summary_conn, AppBindingRecord,
-    ProviderRecord, TrafficLogEntry,
+    list_model_pricing_conn, list_providers_private_conn, open_db_at, query_today_summary_conn,
+    AppBindingRecord, ProviderRecord, TrafficLogEntry,
 };
 use axum::{
     body::{Body, Bytes},
@@ -328,8 +332,47 @@ impl LocalRouter {
         Ok(())
     }
 
-    fn record_log(&self, entry: TrafficLogEntry) {
+    fn record_log(&self, mut entry: TrafficLogEntry) {
         if let Ok(conn) = self.open_db() {
+            if entry.input_tokens > 0 || entry.output_tokens > 0 {
+                let model_low = entry.model_id.to_ascii_lowercase();
+                let custom = list_model_pricing_conn(&conn).ok().and_then(|rows| {
+                    rows.into_iter().find_map(|row| {
+                        let pat = row
+                            .get("modelId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        if !pat.is_empty() && (model_low == pat || model_low.contains(&pat)) {
+                            Some((
+                                row.get("inputPer1mUsd")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0),
+                                row.get("outputPer1mUsd")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0),
+                                row.get("cacheReadPer1mUsd")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0),
+                                row.get("cacheWritePer1mUsd")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                });
+                entry.estimated_cost_usd = estimate_cost_with_cache(
+                    &entry.model_id,
+                    entry.input_tokens,
+                    entry.output_tokens,
+                    0,
+                    0,
+                    custom,
+                );
+            }
             let _ = insert_traffic_log_conn(&conn, &entry);
         }
     }
@@ -479,6 +522,17 @@ impl LocalRouter {
         };
 
         let failover_enabled = binding.as_ref().is_none_or(|b| b.failover_enabled);
+        let rectifier_cfg: RectifierConfig = self
+            .open_db()
+            .ok()
+            .and_then(|c| {
+                crate::commands::switch::db::get_meta_json_conn(&c, "router_rectifier")
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let (incoming, _) = rectify_request(inbound_proto, &incoming, &rectifier_cfg);
         let mut last_status = StatusCode::BAD_GATEWAY;
         let mut last_code = "upstream_unavailable".to_string();
         let mut last_msg = "All upstream providers failed".to_string();
@@ -757,6 +811,22 @@ impl LocalRouter {
                 .unwrap_or("application/json; charset=utf-8")
                 .to_string();
             let resp_text = upstream_resp.text().await.unwrap_or_default();
+            if rectifier_cfg.enabled && rectifier_cfg.detect_fake_200_error {
+                if let Some(fake_err) = detect_fake_200_error(&resp_text) {
+                    last_status = StatusCode::BAD_GATEWAY;
+                    last_code = "fake_200_error".into();
+                    last_msg = fake_err;
+                    self.breakers.lock().await.record_failure(
+                        &provider.id,
+                        now_ms(),
+                        false,
+                        &last_msg,
+                    );
+                    if failover_enabled && idx + 1 < attempt_list.len() {
+                        continue;
+                    }
+                }
+            }
             let resp_json: Option<Value> = serde_json::from_str(&resp_text).ok();
 
             if passthrough {

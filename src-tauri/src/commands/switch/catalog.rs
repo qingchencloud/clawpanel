@@ -453,6 +453,128 @@ pub fn resolve_app_paths(
                 ..Default::default()
             }
         }
+        "windsurf" => {
+            let dir = custom.unwrap_or_else(|| home_dir.join(".codeium").join("windsurf"));
+            let mcp = dir.join("mcp_config.json");
+            ResolvedAppPaths {
+                primary_config: Some(mcp.clone()),
+                mcp_file: Some(mcp),
+                skills_dir: Some(dir.join("skills")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
+        "cline" => {
+            let dir = custom.unwrap_or_else(|| home_dir.join(".cline"));
+            let mcp = dir
+                .join("data")
+                .join("settings")
+                .join("cline_mcp_settings.json");
+            ResolvedAppPaths {
+                primary_config: Some(mcp.clone()),
+                mcp_file: Some(mcp),
+                skills_dir: Some(dir.join("skills")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
+        "roo-code" => {
+            let dir = custom.unwrap_or_else(|| {
+                #[cfg(target_os = "macos")]
+                {
+                    home_dir
+                        .join("Library")
+                        .join("Application Support")
+                        .join("Code")
+                        .join("User")
+                        .join("globalStorage")
+                        .join("rooveterinaryinc.roo-cline")
+                        .join("settings")
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    env_path("APPDATA")
+                        .unwrap_or_else(|| home_dir.join("AppData").join("Roaming"))
+                        .join("Code")
+                        .join("User")
+                        .join("globalStorage")
+                        .join("rooveterinaryinc.roo-cline")
+                        .join("settings")
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    home_dir
+                        .join(".config")
+                        .join("Code")
+                        .join("User")
+                        .join("globalStorage")
+                        .join("rooveterinaryinc.roo-cline")
+                        .join("settings")
+                }
+            });
+            let mcp = dir.join("mcp_settings.json");
+            ResolvedAppPaths {
+                primary_config: Some(mcp.clone()),
+                mcp_file: Some(mcp),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
+        "kiro" => {
+            let dir = custom.unwrap_or_else(|| home_dir.join(".kiro"));
+            let mcp = dir.join("settings").join("mcp.json");
+            ResolvedAppPaths {
+                primary_config: Some(mcp.clone()),
+                mcp_file: Some(mcp),
+                prompt_file: Some(dir.join("steering").join("clawpanel-global.md")),
+                skills_dir: Some(dir.join("skills")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
+        "codebuddy" => {
+            let dir = custom.unwrap_or_else(|| home_dir.join(".workbuddy"));
+            let mcp = dir.join("mcp.json");
+            ResolvedAppPaths {
+                primary_config: Some(mcp.clone()),
+                mcp_file: Some(mcp),
+                prompt_file: Some(dir.join("AGENTS.md")),
+                skills_dir: Some(dir.join("skills")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
+        "factory-droid" => {
+            let dir = custom.unwrap_or_else(|| home_dir.join(".factory"));
+            let mcp = dir.join("mcp.json");
+            ResolvedAppPaths {
+                primary_config: Some(mcp.clone()),
+                mcp_file: Some(mcp),
+                skills_dir: Some(dir.join("skills")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
+        "aider" => {
+            let dir = custom.unwrap_or_else(|| home_dir.to_path_buf());
+            let cfg = dir.join(".aider.conf.yml");
+            ResolvedAppPaths {
+                primary_config: Some(cfg),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
+        "grok-build" => {
+            let dir = custom.unwrap_or_else(|| home_dir.join(".grok"));
+            let mcp = dir.join("mcp.json");
+            ResolvedAppPaths {
+                primary_config: Some(mcp.clone()),
+                mcp_file: Some(mcp),
+                prompt_file: Some(dir.join("GROK.md")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
         other => return Err(format!("未知工具: {other}")),
     };
     Ok(resolved)

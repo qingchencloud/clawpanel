@@ -26,6 +26,18 @@ import {
   installSkill,
   deleteSkill,
 } from './skills-hub.js'
+import { normalizeRectifierConfig } from './rectifier.js'
+import { scanEnvConflicts, commentShellEnvLine } from './env-check.js'
+import { listSessions, readSessionDetail, deleteSession } from './sessions.js'
+import { parseDeeplink, applyDeeplink } from './deeplink.js'
+import {
+  exportBundle,
+  importBundle,
+  getWebdavConfigPublic,
+  saveWebdavConfig,
+  webdavPush,
+  webdavPull,
+} from './sync.js'
 import { restoreSnapshot } from './snapshot.js'
 
 export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
@@ -348,6 +360,131 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
     async switch_skills_delete({ slug } = {}) {
       const { store } = await ensureReady()
       return deleteSkill(store, { slug })
+    },
+
+    // === Milestone 3 ===
+    async switch_rectifier_get() {
+      const { store } = await ensureReady()
+      return normalizeRectifierConfig(store.getMetaJson('router_rectifier'))
+    },
+
+    async switch_rectifier_save({ config } = {}) {
+      const { store } = await ensureReady()
+      const next = normalizeRectifierConfig(config)
+      store.setMetaJson('router_rectifier', next)
+      return next
+    },
+
+    async switch_pricing_list() {
+      const { store } = await ensureReady()
+      return {
+        rules: store.listModelPricing(),
+        prefs: store.getMetaJson('pricing_prefs') || { currency: 'USD', cnyRate: 7.25 },
+      }
+    },
+
+    async switch_pricing_save({
+      modelPattern,
+      inputPerMtok,
+      outputPerMtok,
+      cacheReadPerMtok,
+      cacheWritePerMtok,
+      currency,
+      cnyRate,
+    } = {}) {
+      const { store } = await ensureReady()
+      if (modelPattern && String(modelPattern).trim()) {
+        store.upsertModelPricing({
+          modelPattern,
+          inputPerMtok,
+          outputPerMtok,
+          cacheReadPerMtok,
+          cacheWritePerMtok,
+        })
+      }
+      if (currency !== undefined || cnyRate !== undefined) {
+        const prev = store.getMetaJson('pricing_prefs') || { currency: 'USD', cnyRate: 7.25 }
+        const nextCur = currency === 'CNY' || currency === 'USD' ? currency : (prev.currency || 'USD')
+        const nRate = Number(cnyRate)
+        const nextRate = Number.isFinite(nRate) && nRate > 0.1 && nRate < 100 ? nRate : (Number(prev.cnyRate) || 7.25)
+        store.setMetaJson('pricing_prefs', { currency: nextCur, cnyRate: nextRate })
+      }
+      return {
+        rules: store.listModelPricing(),
+        prefs: store.getMetaJson('pricing_prefs') || { currency: 'USD', cnyRate: 7.25 },
+      }
+    },
+
+    async switch_pricing_delete({ modelPattern } = {}) {
+      const { store } = await ensureReady()
+      return { deleted: store.deleteModelPricing(modelPattern) }
+    },
+
+    async switch_traffic_analytics({ days = 14 } = {}) {
+      const { store } = await ensureReady()
+      return store.queryTrafficAnalytics(days)
+    },
+
+    async switch_env_scan() {
+      return scanEnvConflicts()
+    },
+
+    async switch_env_comment_line({ filePath, lineNumber, varName } = {}) {
+      const { store } = await ensureReady()
+      return commentShellEnvLine(store, { filePath, lineNumber, varName })
+    },
+
+    async switch_sessions_list({ appId = '', query = '', limit = 60 } = {}) {
+      return listSessions({ appId, query, limit })
+    },
+
+    async switch_sessions_detail({ filePath } = {}) {
+      return readSessionDetail({ filePath })
+    },
+
+    async switch_sessions_delete({ filePath } = {}) {
+      return deleteSession({ filePath })
+    },
+
+    // === Milestone 4 ===
+    async switch_deeplink_parse({ url } = {}) {
+      return parseDeeplink(url)
+    },
+
+    async switch_deeplink_apply({ url } = {}) {
+      const { store } = await ensureReady()
+      return applyDeeplink(store, url)
+    },
+
+    async switch_bundle_export({ passphrase = '', includeSecrets = false } = {}) {
+      const { store } = await ensureReady()
+      const bundle = exportBundle(store, { passphrase, includeSecrets })
+      return { bundle, bundleText: JSON.stringify(bundle, null, 2) }
+    },
+
+    async switch_bundle_import({ bundleText = '', passphrase = '' } = {}) {
+      const { store } = await ensureReady()
+      return importBundle(store, { bundleText, passphrase })
+    },
+
+    async switch_webdav_config_get() {
+      const { store } = await ensureReady()
+      return getWebdavConfigPublic(store)
+    },
+
+    async switch_webdav_config_save({ config } = {}) {
+      const { store } = await ensureReady()
+      return saveWebdavConfig(store, config)
+    },
+
+    async switch_webdav_push() {
+      const { store } = await ensureReady()
+      return webdavPush(store)
+    },
+
+    async switch_webdav_pull() {
+      const { store } = await ensureReady()
+      return webdavPull(store)
     },
   }
 

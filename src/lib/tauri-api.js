@@ -160,8 +160,86 @@ async function platformInvoke(command, args = {}) {
   return nativeInvoke('platform_call', { command, args })
 }
 
+// === 桌面/Web 通用远程 Headless 节点切换（Switch Hub 多机管控） ===
+const REMOTE_NODES_KEY = 'clawpanel_switch_remote_nodes'
+const ACTIVE_NODE_KEY = 'clawpanel_switch_active_node'
+
+export function listSwitchRemoteNodes() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(REMOTE_NODES_KEY) || '[]')
+    return Array.isArray(raw) ? raw.filter(n => n && n.id && n.url) : []
+  } catch {
+    return []
+  }
+}
+
+export function getActiveSwitchNode() {
+  try {
+    const id = localStorage.getItem(ACTIVE_NODE_KEY) || 'local'
+    if (id === 'local') return { id: 'local', name: '本机', url: '', token: '' }
+    return listSwitchRemoteNodes().find(n => n.id === id) || { id: 'local', name: '本机', url: '', token: '' }
+  } catch {
+    return { id: 'local', name: '本机', url: '', token: '' }
+  }
+}
+
+export function setActiveSwitchNode(id) {
+  try {
+    localStorage.setItem(ACTIVE_NODE_KEY, id || 'local')
+  } catch {}
+  invalidate()
+  return getActiveSwitchNode()
+}
+
+export function saveSwitchRemoteNode({ id = '', name = '', url = '', token = '' } = {}) {
+  const cleanUrl = String(url || '').trim().replace(/\/+$/, '')
+  if (!cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://')) {
+    throw new Error('远程节点地址必须以 http:// 或 https:// 开头')
+  }
+  const cleanName = String(name || '').trim() || cleanUrl
+  const list = listSwitchRemoteNodes()
+  const nodeId = String(id || '').trim() || `node-${Date.now().toString(36)}`
+  const next = { id: nodeId, name: cleanName, url: cleanUrl, token: String(token || '').trim() }
+  const idx = list.findIndex(n => n.id === nodeId)
+  if (idx >= 0) list[idx] = next
+  else list.push(next)
+  localStorage.setItem(REMOTE_NODES_KEY, JSON.stringify(list))
+  return next
+}
+
+export function deleteSwitchRemoteNode(id) {
+  const list = listSwitchRemoteNodes().filter(n => n.id !== id)
+  localStorage.setItem(REMOTE_NODES_KEY, JSON.stringify(list))
+  if (getActiveSwitchNode().id === id) setActiveSwitchNode('local')
+  return list
+}
+
+async function remoteSwitchInvoke(node, cmd, args) {
+  const headers = { 'Content-Type': 'application/json' }
+  if (node.token) headers.Authorization = `Bearer ${node.token}`
+  const resp = await fetch(`${node.url.replace(/\/+$/, '')}/__api/${cmd}`, {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify(args || {}),
+  })
+  if (!resp.ok) {
+    const data = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }))
+    throw new Error(`远程节点 [${node.name}] ${data.error || `HTTP ${resp.status}`}`)
+  }
+  return resp.json()
+}
+
 async function invoke(cmd, args = {}) {
   const start = Date.now()
+  if (cmd.startsWith('switch_')) {
+    const activeNode = getActiveSwitchNode()
+    if (activeNode.id !== 'local' && activeNode.url) {
+      const result = await remoteSwitchInvoke(activeNode, cmd, args)
+      logRequest(`${activeNode.name}:${cmd}`, args, Date.now() - start, false)
+      return result
+    }
+  }
   const tauriInvoke = WEB_ONLY_CMDS.has(cmd) ? null : await getTauriInvoke()
   if (tauriInvoke) {
     const result = await tauriInvoke(cmd, args)
@@ -476,6 +554,57 @@ export const api = {
   switchSkillsDelete: (slug) => {
     invalidate('switch_skills_list', 'switch_apps_status')
     return invoke('switch_skills_delete', { slug })
+  },
+  // Milestone 3: Rectifier / 定价分析 / 环境变量冲突 / 跨工具会话
+  switchRectifierGet: () => cachedInvoke('switch_rectifier_get', {}, 5000),
+  switchRectifierSave: (config) => {
+    invalidate('switch_rectifier_get')
+    return invoke('switch_rectifier_save', { config })
+  },
+  switchPricingList: () => cachedInvoke('switch_pricing_list', {}, 5000),
+  switchPricingSave: (args) => {
+    invalidate('switch_pricing_list', 'switch_traffic_analytics')
+    return invoke('switch_pricing_save', args)
+  },
+  switchPricingDelete: (modelPattern) => {
+    invalidate('switch_pricing_list', 'switch_traffic_analytics')
+    return invoke('switch_pricing_delete', { modelPattern })
+  },
+  switchTrafficAnalytics: (days = 14) => cachedInvoke('switch_traffic_analytics', { days }, 5000),
+  switchEnvScan: () => cachedInvoke('switch_env_scan', {}, 5000),
+  switchEnvCommentLine: ({ filePath, lineNumber, varName }) => {
+    invalidate('switch_env_scan', 'switch_snapshots_list')
+    return invoke('switch_env_comment_line', { filePath, lineNumber, varName })
+  },
+  switchSessionsList: (args = {}) => cachedInvoke('switch_sessions_list', args, 5000),
+  switchSessionsDetail: (filePath) => invoke('switch_sessions_detail', { filePath }),
+  switchSessionsDelete: (filePath) => {
+    invalidate('switch_sessions_list')
+    return invoke('switch_sessions_delete', { filePath })
+  },
+  // Milestone 4: DeepLink / 加密备份 / WebDAV 云同步
+  switchDeeplinkParse: (url) => invoke('switch_deeplink_parse', { url }),
+  switchDeeplinkApply: (url) => {
+    invalidate('switch_providers_list', 'switch_apps_status', 'switch_mcp_list', 'switch_prompts_list', 'switch_skills_list')
+    return invoke('switch_deeplink_apply', { url })
+  },
+  switchBundleExport: ({ passphrase = '', includeSecrets = false } = {}) => invoke('switch_bundle_export', { passphrase, includeSecrets }),
+  switchBundleImport: ({ bundleText, passphrase = '' }) => {
+    invalidate()
+    return invoke('switch_bundle_import', { bundleText, passphrase })
+  },
+  switchWebdavConfigGet: () => cachedInvoke('switch_webdav_config_get', {}, 5000),
+  switchWebdavConfigSave: (config) => {
+    invalidate('switch_webdav_config_get')
+    return invoke('switch_webdav_config_save', { config })
+  },
+  switchWebdavPush: () => {
+    invalidate('switch_webdav_config_get')
+    return invoke('switch_webdav_push')
+  },
+  switchWebdavPull: () => {
+    invalidate()
+    return invoke('switch_webdav_pull')
   },
 
   // DeepSeek Harness（回环服务；Web 与 Tauri 使用同名后端命令）

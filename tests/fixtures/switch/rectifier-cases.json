@@ -1,0 +1,40 @@
+{
+  "anthropicThinkingAndSystem": {
+    "protocol": "anthropic-messages",
+    "input": {
+      "model": "claude-sonnet-4-5",
+      "system": "Base system instruction.",
+      "messages": [
+        { "role": "system", "content": "Extra injected rule." },
+        {
+          "role": "assistant",
+          "content": [
+            { "type": "thinking", "thinking": "broken chain without signature" },
+            { "type": "text", "text": "Part 1" }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            { "type": "text", "text": "Part 2" }
+          ]
+        },
+        { "role": "user", "content": "Hello" }
+      ]
+    },
+    "expectedSystemContains": ["Base system instruction.", "Extra injected rule."],
+    "expectedMessageCount": 2,
+    "expectedFirstRole": "assistant"
+  },
+  "fake200ErrorDetection": {
+    "fakeCases": [
+      "{\"error\":{\"message\":\"upstream overloaded\",\"type\":\"server_error\"}}",
+      "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}",
+      "{\"code\":429,\"msg\":\"rate limit exceeded\",\"data\":null}"
+    ],
+    "validCases": [
+      "{\"id\":\"msg_123\",\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}",
+      "{\"id\":\"chatcmpl-1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}"
+    ]
+  }
+}
