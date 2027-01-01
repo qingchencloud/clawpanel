@@ -40,6 +40,11 @@ keyring = { version = "3.6", default-features = false }
 open = "5"
 zeroize = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["process", "time", "sync", "net", "io-util", "io-std", "macros", "rt-multi-thread"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+toml_edit = "0.22"
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "query", "tokio"] }
+tokio-stream = "0.1"
+bytes = "1"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", features = ["windows-native"] }

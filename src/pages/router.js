@@ -1,0 +1,477 @@
+/**
+ * 线路与智能路由总控页（#/router）
+ *
+ * 合并原「模型渠道 + 官方通道 + 本地智能路由引擎 + Failover/四级映射」为单一高频工作区。
+ */
+import { api, isTauriRuntime } from '../lib/tauri-api.js'
+import { getPlatformAccount } from '../lib/platform-account.js'
+import { PROVIDER_PRESETS, API_TYPES } from '../lib/model-presets.js'
+import { navigate } from '../router.js'
+import { toast } from '../components/toast.js'
+import { showConfirm } from '../components/modal.js'
+import { t } from '../lib/i18n.js'
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+export async function render() {
+  const page = document.createElement('div')
+  page.className = 'page sw-page'
+
+  const state = {
+    router: null,
+    providers: [],
+    apps: [],
+    probeMap: new Map(),
+    probing: false,
+    editing: null,
+    selectedAppId: 'claude-code',
+  }
+
+  page.innerHTML = `
+    <div class="page-header sw-head-row">
+      <div>
+        <h1 class="page-title">${esc(t('sw.routerTitle'))}</h1>
+        <p class="page-desc">${esc(t('sw.routerDesc'))}</p>
+      </div>
+      <div class="sw-head-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-probe-all">${esc(t('sw.probeAll'))}</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-add-provider">+ ${esc(t('sw.addProvider'))}</button>
+      </div>
+    </div>
+    <div id="sw-router-body">
+      <div class="stat-card loading-placeholder" style="height:120px"></div>
+    </div>
+  `
+
+  bindEvents(page, state)
+  loadAll(page, state)
+  return page
+}
+
+async function loadAll(page, state) {
+  try {
+    const [provRes, appsRes] = await Promise.all([
+      api.switchProvidersList(),
+      api.switchAppsStatus(),
+    ])
+    state.providers = Array.isArray(provRes?.providers) ? provRes.providers : []
+    state.apps = Array.isArray(appsRes?.apps) ? appsRes.apps : []
+    state.router = appsRes?.router || null
+    renderBody(page, state)
+  } catch (err) {
+    const el = page.querySelector('#sw-router-body')
+    if (el) el.innerHTML = `<div class="sw-empty">${esc(err?.message || String(err))}</div>`
+  }
+}
+
+function renderHealthBadge(p, probe) {
+  if (probe) {
+    return probe.ok
+      ? `<span class="sw-pill is-ok sw-mono">${probe.latencyMs}ms</span>`
+      : `<span class="sw-pill is-err" title="${esc(probe.error)}">${esc(probe.error || 'ERR')}</span>`
+  }
+  const h = p.health || {}
+  if (h.state === 'open') {
+    return `<span class="sw-pill is-err">${esc(t('sw.healthOpen', { sec: h.cooldownRemainingSecs || 0 }))}</span>`
+  }
+  if (h.state === 'half_open') {
+    return `<span class="sw-pill is-warn">${esc(t('sw.healthHalfOpen'))}</span>`
+  }
+  return `<span class="sw-pill is-ok">${esc(t('sw.healthClosed'))}</span>`
+}
+
+function renderEditor(draft) {
+  const modelText = (draft.models || []).map(m => (typeof m === 'string' ? m : m.id)).filter(Boolean).join('\n')
+  return `
+    <div class="sw-panel" id="sw-provider-editor">
+      <div class="sw-panel-head">
+        <span class="sw-panel-title">${esc(draft.id ? t('sw.editProvider') : t('sw.addProvider'))}</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-editor-cancel">${esc(t('common.cancel'))}</button>
+      </div>
+      <div class="sw-form-grid">
+        <div>
+          <label class="sw-field-label">${esc(t('modelChannels.preset'))}</label>
+          <select class="sw-select" id="ed-preset">
+            <option value="">${esc(t('modelChannels.presetCustom'))}</option>
+            ${PROVIDER_PRESETS.map(p => `<option value="${esc(p.key)}" ${p.key === draft.presetKey ? 'selected' : ''}>${esc(p.label)}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label class="sw-field-label">${esc(t('modelChannels.name'))}</label>
+          <input class="sw-input" id="ed-name" value="${esc(draft.name || '')}" placeholder="${esc(t('modelChannels.namePlaceholder'))}">
+        </div>
+        <div>
+          <label class="sw-field-label">${esc(t('modelChannels.baseUrl'))}</label>
+          <input class="sw-input sw-mono" id="ed-url" value="${esc(draft.baseUrl || '')}" placeholder="https://api.openai.com/v1">
+        </div>
+        <div>
+          <label class="sw-field-label">${esc(t('modelChannels.apiType'))}</label>
+          <select class="sw-select" id="ed-proto">
+            ${API_TYPES.map(a => `<option value="${esc(a.value)}" ${a.value === (draft.protocol || 'openai-completions') ? 'selected' : ''}>${esc(a.label)}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label class="sw-field-label">${esc(t('modelChannels.apiKey'))}</label>
+          <input class="sw-input sw-mono" type="password" id="ed-key" value="" placeholder="${esc(draft.apiKeySaved ? `${t('modelChannels.keySaved', { mask: draft.apiKeyMask })}（${t('modelChannels.apiKeyHint')}）` : 'sk-...')}">
+        </div>
+        <div>
+          <label class="sw-field-label">${esc(t('modelChannels.defaultModel'))}</label>
+          <input class="sw-input sw-mono" id="ed-default-model" value="${esc(draft.defaultModel || '')}" placeholder="${esc(t('modelChannels.defaultModelNone'))}">
+        </div>
+        <div class="wide">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+            <label class="sw-field-label" style="margin:0">${esc(t('modelChannels.models'))}</label>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-ed-fetch">${esc(t('modelChannels.fetchModels'))}</button>
+          </div>
+          <textarea class="sw-textarea" id="ed-models" placeholder="gpt-4o&#10;claude-sonnet-4-5&#10;deepseek-chat">${esc(modelText)}</textarea>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-editor-cancel-2">${esc(t('common.cancel'))}</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-editor-save">${esc(t('modelChannels.save'))}</button>
+      </div>
+    </div>
+  `
+}
+
+function renderBody(page, state) {
+  const root = page.querySelector('#sw-router-body')
+  if (!root) return
+  const r = state.router || {}
+  const running = Boolean(r.running)
+  const selectedApp = state.apps.find(a => a.id === state.selectedAppId) || state.apps[0]
+  const binding = selectedApp?.binding || {}
+  const tiers = binding.tierModels || {}
+  const account = isTauriRuntime() ? getPlatformAccount() : null
+
+  root.innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:16px">
+      ${state.editing ? renderEditor(state.editing) : ''}
+
+      <div class="sw-panel">
+        <div class="sw-panel-head">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <span class="sw-status-dot ${running ? 'is-on' : ''}"></span>
+            <span class="sw-panel-title">${esc(t('sw.routerEngineTitle'))}</span>
+            <span class="sw-pill sw-mono">${esc(r.baseUrl || 'http://127.0.0.1:18799')}</span>
+            <span class="sw-pill">Anthropic ↔ OpenAI ↔ Responses ↔ Gemini</span>
+          </div>
+          <div class="sw-head-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-rctrl="${running ? 'restart' : 'start'}">${esc(running ? t('sw.routerRestart') : t('sw.routerStart'))}</button>
+            ${running ? `<button type="button" class="btn btn-ghost btn-sm" data-rctrl="stop">${esc(t('sw.routerStop'))}</button>` : ''}
+          </div>
+        </div>
+        <div class="sw-form-grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">
+          <div>
+            <label class="sw-field-label">${esc(t('sw.routerPort'))}</label>
+            <input class="sw-input sw-mono" type="number" id="rt-port" value="${esc(r.configuredPort || r.port || 18799)}" min="1024" max="65535">
+          </div>
+          <div>
+            <label class="sw-field-label">${esc(t('sw.routerThreshold'))}</label>
+            <input class="sw-input sw-mono" type="number" id="rt-threshold" value="${esc(r.failoverThreshold || 3)}" min="1" max="20">
+          </div>
+          <div>
+            <label class="sw-field-label">${esc(t('sw.routerCooldown'))}</label>
+            <input class="sw-input sw-mono" type="number" id="rt-cooldown" value="${esc(r.cooldownSecs || 30)}" min="5" max="600">
+          </div>
+          <div style="display:flex;align-items:flex-end">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-rt-save" style="width:100%">${esc(t('sw.routerSaveApply'))}</button>
+          </div>
+        </div>
+        <label style="display:inline-flex;align-items:center;gap:8px;margin-top:12px;font-size:12.5px;color:var(--text-secondary);cursor:pointer">
+          <input type="checkbox" id="rt-autostart" ${r.autoStart !== false ? 'checked' : ''}>
+          ${esc(t('sw.routerAutoStart'))}
+        </label>
+      </div>
+
+      ${isTauriRuntime() ? `
+        <div class="sw-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+          <div>
+            <div class="sw-panel-title">${esc(t('platform.title'))} · ${esc(account?.phase === 'bound' ? (account.member?.email_masked || '已绑定') : t('platform.guest'))}</div>
+            <div style="font-size:12px;color:var(--text-secondary);margin-top:3px">${esc(t('sw.officialFallback'))}</div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-open-account">${esc(t('platform.title'))} →</button>
+        </div>
+      ` : ''}
+
+      <div class="sw-panel">
+        <div class="sw-panel-head">
+          <span class="sw-panel-title">${esc(t('sw.providersTitle'))} (${state.providers.length})</span>
+          <a href="#/model-channels" style="font-size:12px;color:var(--accent);text-decoration:none">${esc(t('modelChannels.title'))} (旧视图) →</a>
+        </div>
+        ${state.providers.length ? `
+          <div class="sw-provider-grid">
+            ${state.providers.map(p => `
+              <div class="sw-provider-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+                  <strong style="font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</strong>
+                  ${renderHealthBadge(p, state.probeMap.get(p.id))}
+                </div>
+                <div class="sw-provider-url" title="${esc(p.baseUrl)}">${esc(p.baseUrl)}</div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <span class="sw-pill sw-mono">${esc(p.protocol)}</span>
+                  <span class="sw-pill sw-mono">${esc(p.apiKeySaved ? p.apiKeyMask : t('modelChannels.keyMissing'))}</span>
+                  <span class="sw-pill">${esc(t('modelChannels.modelCount', { count: (p.models || []).length }))}</span>
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;padding-top:8px;border-top:1px solid var(--border-secondary)">
+                  <span class="sw-mono" style="font-size:11px;color:var(--text-tertiary)">ID: ${esc(p.id)}</span>
+                  <div style="display:flex;gap:6px">
+                    <button type="button" class="btn btn-secondary btn-sm" data-edit-prov="${esc(p.id)}">${esc(t('common.edit'))}</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-del-prov="${esc(p.id)}" style="color:var(--error)">${esc(t('common.delete'))}</button>
+                  </div>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        ` : `<div class="sw-empty">${esc(t('sw.noProviderHint'))}</div>`}
+      </div>
+
+      ${selectedApp ? `
+        <div class="sw-panel">
+          <div class="sw-panel-head">
+            <span class="sw-panel-title">${esc(t('sw.failoverTitle'))}</span>
+            <select class="sw-select" id="fo-app-select" style="width:200px">
+              ${state.apps.map(a => `<option value="${esc(a.id)}" ${a.id === selectedApp.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="sw-form-grid">
+            <div>
+              <label class="sw-field-label">${esc(t('sw.fieldProvider'))}</label>
+              <select class="sw-select" id="fo-primary">
+                <option value="">${esc(t('sw.selectProvider'))}</option>
+                ${state.providers.map(p => `<option value="${esc(p.id)}" ${p.id === binding.activeProviderId ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="sw-field-label">${esc(t('sw.failoverChainLabel'))}</label>
+              <input class="sw-input sw-mono" id="fo-chain" value="${esc((binding.failoverChain || []).join(', '))}" placeholder="ch-backup1, ch-backup2">
+            </div>
+            <div>
+              <label class="sw-field-label">${esc(t('sw.tierHaiku'))}</label>
+              <input class="sw-input sw-mono" id="fo-tier-haiku" value="${esc(tiers.haiku || '')}" placeholder="可选，如 deepseek-chat">
+            </div>
+            <div>
+              <label class="sw-field-label">${esc(t('sw.tierSonnet'))}</label>
+              <input class="sw-input sw-mono" id="fo-tier-sonnet" value="${esc(tiers.sonnet || '')}" placeholder="可选，如 claude-sonnet-4-5">
+            </div>
+            <div>
+              <label class="sw-field-label">${esc(t('sw.tierOpus'))}</label>
+              <input class="sw-input sw-mono" id="fo-tier-opus" value="${esc(tiers.opus || '')}" placeholder="可选，如 deepseek-reasoner">
+            </div>
+            <div style="display:flex;flex-direction:column;justify-content:center;gap:6px">
+              <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+                <input type="checkbox" id="fo-enabled" ${binding.failoverEnabled !== false ? 'checked' : ''}>
+                ${esc(t('sw.failoverEnable'))}
+              </label>
+              ${isTauriRuntime() ? `
+                <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+                  <input type="checkbox" id="fo-official" ${binding.officialFallback ? 'checked' : ''}>
+                  ${esc(t('sw.officialFallback'))}
+                </label>
+              ` : ''}
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;margin-top:14px">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-fo-save">${esc(t('sw.saveRouting'))}</button>
+          </div>
+        </div>
+      ` : ''}
+    </div>
+  `
+}
+
+function bindEvents(page, state) {
+  page.addEventListener('change', e => {
+    if (e.target.id === 'ed-preset') {
+      const preset = PROVIDER_PRESETS.find(p => p.key === e.target.value)
+      if (preset) {
+        const nameEl = page.querySelector('#ed-name')
+        const urlEl = page.querySelector('#ed-url')
+        const protoEl = page.querySelector('#ed-proto')
+        if (nameEl && !nameEl.value.trim()) nameEl.value = preset.label
+        if (urlEl) urlEl.value = preset.baseUrl
+        if (protoEl) protoEl.value = preset.api
+      }
+      return
+    }
+    if (e.target.id === 'fo-app-select') {
+      state.selectedAppId = e.target.value
+      renderBody(page, state)
+    }
+  })
+
+  page.addEventListener('click', async e => {
+    if (e.target.closest('#btn-open-account')) { navigate('/account'); return }
+
+    if (e.target.closest('#btn-add-provider')) {
+      state.editing = { id: '', name: '', presetKey: '', baseUrl: '', protocol: 'openai-completions', models: [], defaultModel: '' }
+      renderBody(page, state)
+      return
+    }
+
+    if (e.target.closest('#btn-editor-cancel') || e.target.closest('#btn-editor-cancel-2')) {
+      state.editing = null
+      renderBody(page, state)
+      return
+    }
+
+    if (e.target.closest('#btn-ed-fetch')) {
+      const baseUrl = page.querySelector('#ed-url')?.value.trim() || ''
+      const apiKey = page.querySelector('#ed-key')?.value.trim() || ''
+      const apiType = page.querySelector('#ed-proto')?.value || 'openai-completions'
+      if (!baseUrl) { toast(t('modelChannels.fetchNeedInput'), 'warning'); return }
+      try {
+        const realKey = apiKey || (state.editing?.id ? await api.revealModelChannelKey(state.editing.id).catch(() => '') : '')
+        const list = await api.listRemoteModels(baseUrl, realKey, apiType)
+        const ids = (Array.isArray(list) ? list : []).map(m => (typeof m === 'string' ? m : m.id)).filter(Boolean)
+        if (!ids.length) { toast(t('modelChannels.fetchEmpty'), 'warning'); return }
+        const area = page.querySelector('#ed-models')
+        const existing = (area?.value || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+        const merged = Array.from(new Set([...existing, ...ids]))
+        if (area) area.value = merged.join('\n')
+        toast(t('modelChannels.fetchOk', { count: ids.length }), 'success')
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-editor-save')) {
+      const name = page.querySelector('#ed-name')?.value.trim() || ''
+      const baseUrl = page.querySelector('#ed-url')?.value.trim() || ''
+      const protocol = page.querySelector('#ed-proto')?.value || 'openai-completions'
+      const presetKey = page.querySelector('#ed-preset')?.value || ''
+      const apiKey = page.querySelector('#ed-key')?.value.trim() || '__KEEP__'
+      const defaultModel = page.querySelector('#ed-default-model')?.value.trim() || ''
+      const models = (page.querySelector('#ed-models')?.value || '')
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean)
+        .map(id => ({ id }))
+      if (!name) { toast(t('modelChannels.nameRequired'), 'warning'); return }
+      if (!/^https?:\/\//i.test(baseUrl)) { toast(t('modelChannels.baseUrlRequired'), 'warning'); return }
+      try {
+        await api.switchProviderSave({
+          id: state.editing?.id || '',
+          name,
+          presetKey,
+          baseUrl,
+          protocol,
+          apiKey,
+          models,
+          defaultModel,
+          enabled: true,
+        })
+        state.editing = null
+        toast(t('modelChannels.saved'), 'success')
+        await loadAll(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    const editBtn = e.target.closest('[data-edit-prov]')
+    if (editBtn) {
+      const p = state.providers.find(x => x.id === editBtn.dataset.editProv)
+      if (p) { state.editing = { ...p }; renderBody(page, state) }
+      return
+    }
+
+    const delBtn = e.target.closest('[data-del-prov]')
+    if (delBtn) {
+      const p = state.providers.find(x => x.id === delBtn.dataset.delProv)
+      if (!p) return
+      const ok = await showConfirm(t('modelChannels.deleteConfirm', { name: p.name }))
+      if (!ok) return
+      try {
+        await api.switchProviderDelete(p.id)
+        toast(t('modelChannels.deleted'), 'success')
+        await loadAll(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-probe-all') && !state.probing) {
+      state.probing = true
+      try {
+        const res = await api.switchProvidersProbe()
+        for (const r of res?.results || []) state.probeMap.set(r.id, r)
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      } finally {
+        state.probing = false
+      }
+      return
+    }
+
+    const rctrl = e.target.closest('[data-rctrl]')
+    if (rctrl) {
+      try {
+        state.router = await api.switchRouterControl({ action: rctrl.dataset.rctrl })
+        toast(state.router?.running ? t('sw.routerRunning') : t('sw.routerStopped'), 'success')
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-rt-save')) {
+      try {
+        const port = parseInt(page.querySelector('#rt-port')?.value, 10)
+        const failoverThreshold = parseInt(page.querySelector('#rt-threshold')?.value, 10)
+        const cooldownSecs = parseInt(page.querySelector('#rt-cooldown')?.value, 10)
+        const autoStart = Boolean(page.querySelector('#rt-autostart')?.checked)
+        const action = state.router?.running ? 'restart' : 'status'
+        state.router = await api.switchRouterControl({ action, port, failoverThreshold, cooldownSecs, autoStart })
+        toast(t('sw.routingSaved'), 'success')
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-fo-save')) {
+      const appId = state.selectedAppId
+      const activeProviderId = page.querySelector('#fo-primary')?.value || ''
+      const failoverChain = (page.querySelector('#fo-chain')?.value || '')
+        .split(/[,\s]+/)
+        .map(s => s.trim())
+        .filter(Boolean)
+      const tierModels = {}
+      const h = page.querySelector('#fo-tier-haiku')?.value.trim()
+      const s = page.querySelector('#fo-tier-sonnet')?.value.trim()
+      const o = page.querySelector('#fo-tier-opus')?.value.trim()
+      if (h) tierModels.haiku = h
+      if (s) tierModels.sonnet = s
+      if (o) tierModels.opus = o
+      const failoverEnabled = Boolean(page.querySelector('#fo-enabled')?.checked)
+      const officialFallback = Boolean(page.querySelector('#fo-official')?.checked)
+      try {
+        await api.switchAppUpdateRouting({
+          appId,
+          activeProviderId,
+          tierModels,
+          failoverChain,
+          failoverEnabled,
+          officialFallback,
+        })
+        toast(t('sw.routingSaved'), 'success')
+        await loadAll(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+    }
+  })
+}

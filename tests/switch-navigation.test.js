@@ -1,0 +1,62 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const root = path.resolve(__dirname, '..')
+const read = rel => fs.readFileSync(path.join(root, rel), 'utf8')
+
+test('Switch-First 导航契约：默认首屏进入 /apps，5 大核心入口就绪，且旧路由全保留', () => {
+  const main = read('src/main.js')
+  const sidebar = read('src/components/sidebar.js')
+  const settings = read('src/pages/settings.js')
+  const about = read('src/pages/about.js')
+
+  // 默认首屏路由与核心页面注册
+  assert.match(main, /setDefaultRoute\('\/apps'\)/)
+  for (const route of ['/apps', '/router', '/assets', '/activity', '/media', '/model-channels', '/x/landing']) {
+    assert.ok(main.includes(`registerRoute('${route}'`), `main.js 缺少路由注册: ${route}`)
+  }
+
+  // 心甜Claw 移出主引擎注册，改为关于页生态入口，源码文件保留
+  assert.doesNotMatch(main, /registerEngine\(xintianEngine\)/)
+  assert.ok(fs.existsSync(path.join(root, 'src/engines/xintian/index.js')))
+  assert.match(about, /ecosystemXintianTitle/)
+
+  // 媒体中心移出主侧栏，收纳至设置实验室
+  assert.match(sidebar, /NAV_ITEMS_SWITCH_HUB/)
+  assert.match(sidebar, /#btn-back-to-hub|btn-back-to-hub/)
+  assert.match(settings, /labsMediaTitle/)
+  assert.match(settings, /href="#\/media"/)
+})
+
+test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等', () => {
+  const libRs = read('src-tauri/src/lib.rs')
+  const switchIndexJs = read('scripts/switch/index.js')
+  const tauriApi = read('src/lib/tauri-api.js')
+
+  const expectedCmds = [
+    'switch_providers_list',
+    'switch_provider_save',
+    'switch_provider_delete',
+    'switch_providers_probe',
+    'switch_router_status',
+    'switch_router_control',
+    'switch_apps_status',
+    'switch_app_plan_apply',
+    'switch_app_apply',
+    'switch_app_update_routing',
+    'switch_app_install',
+    'switch_traffic_query',
+    'switch_snapshots_list',
+    'switch_snapshot_restore',
+  ]
+
+  for (const cmd of expectedCmds) {
+    assert.ok(libRs.includes(`switch::${cmd}`), `src-tauri/src/lib.rs 未注册命令: ${cmd}`)
+    assert.ok(switchIndexJs.includes(`async ${cmd}(`), `scripts/switch/index.js 未实现命令: ${cmd}`)
+    assert.ok(tauriApi.includes(`'${cmd}'`), `src/lib/tauri-api.js 未封装命令: ${cmd}`)
+  }
+})

@@ -1,0 +1,1323 @@
+//! Switch 核心存储层（SQLite WAL 单一事实源）
+//!
+//! 存储路径：`openclaw_dir()/clawpanel/switch.db`（自动跟随 U 盘便携模式）。
+//! 与 Web 端 `scripts/switch/db.js`（`node:sqlite`）共享同一份 DDL 与文件格式。
+//!
+//! 安全不变量：
+//! - 对外列表/读取接口对 API Key 永远返回掩码（`apiKeySaved` + `apiKeyMask`）；
+//! - 更新支持空串 / `__KEEP__` / 掩码哨兵保留旧 Key；
+//! - 官网模型凭据只留在原生 `platform` vault（OS Keyring），永不落入 `switch.db`。
+
+use rand::RngCore;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+const DB_FILE: &str = "switch.db";
+const LEGACY_CHANNELS_FILE: &str = "model-channels.json";
+const MAX_PROVIDERS: usize = 100;
+const MAX_SNAPSHOTS_PER_APP: usize = 30;
+const MAX_TRAFFIC_LOGS: i64 = 20_000;
+
+pub const DEFAULT_ROUTER_PORT: u16 = 18799;
+
+const SCHEMA_SQL: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS providers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  preset_key TEXT NOT NULL DEFAULT '',
+  protocol TEXT NOT NULL DEFAULT 'openai-completions',
+  base_url TEXT NOT NULL DEFAULT '',
+  auth_mode TEXT NOT NULL DEFAULT 'api_key',
+  api_key TEXT NOT NULL DEFAULT '',
+  api_key_ref_json TEXT NOT NULL DEFAULT '',
+  provider_config_json TEXT NOT NULL DEFAULT '{}',
+  models_json TEXT NOT NULL DEFAULT '[]',
+  default_model TEXT NOT NULL DEFAULT '',
+  priority INTEGER NOT NULL DEFAULT 100,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  credential_version INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS app_bindings (
+  app_id TEXT PRIMARY KEY,
+  route_mode TEXT NOT NULL DEFAULT 'direct',
+  active_provider_id TEXT NOT NULL DEFAULT '',
+  active_model_id TEXT NOT NULL DEFAULT '',
+  tier_models_json TEXT NOT NULL DEFAULT '{}',
+  failover_chain_json TEXT NOT NULL DEFAULT '[]',
+  failover_enabled INTEGER NOT NULL DEFAULT 1,
+  official_fallback INTEGER NOT NULL DEFAULT 0,
+  last_synced_hash TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS router_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  port INTEGER NOT NULL DEFAULT 18799,
+  token TEXT NOT NULL DEFAULT '',
+  auto_start INTEGER NOT NULL DEFAULT 1,
+  failover_threshold INTEGER NOT NULL DEFAULT 3,
+  cooldown_secs INTEGER NOT NULL DEFAULT 30,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS config_snapshots (
+  id TEXT PRIMARY KEY,
+  app_id TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  sha256_before TEXT NOT NULL,
+  backup_rel_path TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_snapshots_app_created ON config_snapshots(app_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS request_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at TEXT NOT NULL,
+  app_id TEXT NOT NULL,
+  provider_id TEXT NOT NULL,
+  provider_name TEXT NOT NULL DEFAULT '',
+  model_id TEXT NOT NULL DEFAULT '',
+  inbound_proto TEXT NOT NULL DEFAULT '',
+  upstream_proto TEXT NOT NULL DEFAULT '',
+  status_code INTEGER NOT NULL DEFAULT 0,
+  ttfb_ms INTEGER NOT NULL DEFAULT 0,
+  total_ms INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+  is_failover INTEGER NOT NULL DEFAULT 0,
+  is_official_fallback INTEGER NOT NULL DEFAULT 0,
+  error_code TEXT NOT NULL DEFAULT '',
+  error_summary TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_request_logs_created ON request_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_request_logs_app ON request_logs(app_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+  target TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  state_json TEXT NOT NULL,
+  PRIMARY KEY (target, channel_id)
+);
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderRecord {
+    pub id: String,
+    pub name: String,
+    pub preset_key: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub auth_mode: String,
+    pub api_key: String,
+    pub api_key_ref: Option<Value>,
+    pub provider_config: Value,
+    pub models: Vec<Value>,
+    pub default_model: String,
+    pub priority: i64,
+    pub enabled: bool,
+    pub credential_version: u64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppBindingRecord {
+    pub app_id: String,
+    pub route_mode: String,
+    pub active_provider_id: String,
+    pub active_model_id: String,
+    pub tier_models: Value,
+    pub failover_chain: Vec<String>,
+    pub failover_enabled: bool,
+    pub official_fallback: bool,
+    pub last_synced_hash: String,
+    pub updated_at: String,
+}
+
+impl Default for AppBindingRecord {
+    fn default() -> Self {
+        Self {
+            app_id: String::new(),
+            route_mode: "direct".into(),
+            active_provider_id: String::new(),
+            active_model_id: String::new(),
+            tier_models: json!({}),
+            failover_chain: Vec::new(),
+            failover_enabled: true,
+            official_fallback: false,
+            last_synced_hash: String::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouterSettings {
+    pub port: u16,
+    pub token: String,
+    pub auto_start: bool,
+    pub failover_threshold: u32,
+    pub cooldown_secs: u64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotRecord {
+    pub id: String,
+    pub app_id: String,
+    pub file_path: String,
+    pub sha256_before: String,
+    pub backup_rel_path: String,
+    pub reason: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficLogEntry {
+    pub id: i64,
+    pub created_at: String,
+    pub app_id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub model_id: String,
+    pub inbound_proto: String,
+    pub upstream_proto: String,
+    pub status_code: u16,
+    pub ttfb_ms: i64,
+    pub total_ms: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub estimated_cost_usd: f64,
+    pub is_failover: bool,
+    pub is_official_fallback: bool,
+    pub error_code: String,
+    pub error_summary: String,
+}
+
+pub fn switch_dir_in(base_openclaw_dir: &Path) -> PathBuf {
+    base_openclaw_dir.join("clawpanel")
+}
+
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn random_hex_token(bytes_len: usize) -> String {
+    let mut buf = vec![0u8; bytes_len];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn is_keep_sentinel(key: &str) -> bool {
+    let k = key.trim();
+    k.is_empty() || k == "__KEEP__" || k == "••••••••" || k == "********"
+}
+
+pub fn normalize_protocol(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => "openai-completions".into(),
+        "openai-codex-responses" => "openai-chatgpt-responses".into(),
+        "google-gemini" | "gemini" | "google" => "google-generative-ai".into(),
+        "anthropic" => "anthropic-messages".into(),
+        "openai" | "openai-chat" => "openai-completions".into(),
+        other => other.to_string(),
+    }
+}
+
+fn str_of(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn normalize_model_entry(entry: &Value) -> Option<Value> {
+    if let Some(id) = entry.as_str() {
+        let id = id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        return Some(json!({ "id": id }));
+    }
+    let id = str_of(entry, "id");
+    if id.is_empty() {
+        return None;
+    }
+    let mut out = entry.as_object()?.clone();
+    out.insert("id".into(), Value::String(id));
+    let name = str_of(entry, "name");
+    if !name.is_empty() {
+        out.insert("name".into(), Value::String(name));
+    } else {
+        out.remove("name");
+    }
+    for key in ["contextWindow", "contextTokens", "maxTokens"] {
+        match entry.get(key).and_then(Value::as_u64).filter(|v| *v > 0) {
+            Some(v) => {
+                out.insert(key.into(), Value::Number(v.into()));
+            }
+            None => {
+                out.remove(key);
+            }
+        }
+    }
+    if let Some(api) = entry.get("api").and_then(Value::as_str) {
+        out.insert("api".into(), Value::String(normalize_protocol(api)));
+    }
+    Some(Value::Object(out))
+}
+
+fn normalize_api_key_ref(value: Option<&Value>) -> Option<Value> {
+    let map = value?.as_object()?;
+    let wrapped = Value::Object(map.clone());
+    if str_of(&wrapped, "source").is_empty() || str_of(&wrapped, "id").is_empty() {
+        return None;
+    }
+    Some(wrapped)
+}
+
+/// 打开并初始化 SQLite（若需要则执行建表和 `model-channels.json` 幂等迁移）
+pub fn open_db_at(base_openclaw_dir: &Path) -> Result<Connection, String> {
+    let dir = switch_dir_in(base_openclaw_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 switch 数据目录失败: {e}"))?;
+    let path = dir.join(DB_FILE);
+    let conn = Connection::open(&path).map_err(|e| format!("打开 switch.db 失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    conn.execute_batch(SCHEMA_SQL)
+        .map_err(|e| format!("初始化 switch.db 表结构失败: {e}"))?;
+
+    ensure_router_settings_row(&conn)?;
+    migrate_legacy_model_channels_if_needed(&conn, &dir)?;
+    Ok(conn)
+}
+
+pub fn open_default_db() -> Result<Connection, String> {
+    open_db_at(&crate::commands::openclaw_dir())
+}
+
+pub fn init() {
+    if let Err(err) = open_default_db() {
+        eprintln!("[switch/db] 初始化失败: {err}");
+    }
+}
+
+fn ensure_router_settings_row(conn: &Connection) -> Result<(), String> {
+    let exists: Option<i64> = conn
+        .query_row("SELECT id FROM router_settings WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| format!("查询路由配置失败: {e}"))?;
+    if exists.is_none() {
+        let token = format!("cp-sw-{}", random_hex_token(16));
+        conn.execute(
+            "INSERT INTO router_settings (id, port, token, auto_start, failover_threshold, cooldown_secs, updated_at)
+             VALUES (1, ?1, ?2, 1, 3, 30, ?3)",
+            params![i64::from(DEFAULT_ROUTER_PORT), token, now_iso()],
+        )
+        .map_err(|e| format!("初始化路由默认配置失败: {e}"))?;
+    }
+    Ok(())
+}
+
+fn migrate_legacy_model_channels_if_needed(conn: &Connection, dir: &Path) -> Result<(), String> {
+    let migrated: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'migrated_model_channels'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("读取迁移标记失败: {e}"))?;
+    if migrated.as_deref() == Some("1") {
+        return Ok(());
+    }
+
+    let legacy_path = dir.join(LEGACY_CHANNELS_FILE);
+    if legacy_path.is_file() {
+        if let Ok(raw) = std::fs::read(&legacy_path) {
+            let bytes = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+            if let Ok(doc) = serde_json::from_slice::<Value>(bytes) {
+                if let Some(channels) = doc.get("channels").and_then(Value::as_array) {
+                    for (idx, item) in channels.iter().take(MAX_PROVIDERS).enumerate() {
+                        if let Ok(record) =
+                            normalize_provider_input(item, None, (idx as i64 + 1) * 10)
+                        {
+                            let _ = upsert_provider_conn(conn, &record);
+                        }
+                    }
+                }
+                if let Some(sync_state) = doc.get("syncState").and_then(Value::as_object) {
+                    for (target, entries) in sync_state {
+                        if let Some(map) = entries.as_object() {
+                            for (channel_id, state) in map {
+                                let _ = conn.execute(
+                                    "INSERT OR REPLACE INTO sync_state (target, channel_id, state_json) VALUES (?1, ?2, ?3)",
+                                    params![target, channel_id, state.to_string()],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('migrated_model_channels', '1')",
+        [],
+    )
+    .map_err(|e| format!("写入迁移标记失败: {e}"))?;
+    Ok(())
+}
+
+pub fn normalize_provider_input(
+    entry: &Value,
+    current: Option<&ProviderRecord>,
+    default_priority: i64,
+) -> Result<ProviderRecord, String> {
+    let raw_id = str_of(entry, "id");
+    let id = if raw_id.is_empty() {
+        format!("ch-{}", random_hex_token(6))
+    } else {
+        raw_id
+    };
+    let name = str_of(entry, "name");
+    if name.is_empty() {
+        return Err("渠道名称不能为空".into());
+    }
+    let base_url = str_of(entry, "baseUrl").trim_end_matches('/').to_string();
+    if !(base_url.is_empty() || base_url.starts_with("https://") || base_url.starts_with("http://"))
+    {
+        return Err("接口地址必须以 http:// 或 https:// 开头".into());
+    }
+
+    let protocol_raw = if entry.get("protocol").is_some() {
+        str_of(entry, "protocol")
+    } else {
+        str_of(entry, "apiType")
+    };
+    let protocol = normalize_protocol(&protocol_raw);
+
+    let incoming_key = str_of(entry, "apiKey");
+    let keep_key = is_keep_sentinel(&incoming_key);
+    let current_key = current.map(|c| c.api_key.clone()).unwrap_or_default();
+    let api_key = if keep_key {
+        current_key.clone()
+    } else {
+        incoming_key
+    };
+
+    let incoming_ref = normalize_api_key_ref(entry.get("apiKeyRef"));
+    let current_ref = current.and_then(|c| c.api_key_ref.clone());
+    let api_key_ref = if keep_key {
+        incoming_ref.or_else(|| current_ref.clone())
+    } else {
+        None
+    };
+
+    let current_version = current
+        .map(|c| c.credential_version)
+        .unwrap_or_else(|| u64::from(!current_key.is_empty()));
+    let stored_version = entry
+        .get("credentialVersion")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let credential_version = if current.is_some() {
+        if (!keep_key && api_key != current_key) || api_key_ref != current_ref {
+            current_version.saturating_add(1)
+        } else {
+            current_version
+        }
+    } else {
+        stored_version.max(u64::from(!api_key.is_empty() || api_key_ref.is_some()))
+    };
+
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = entry.get("models").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(model) = normalize_model_entry(item) {
+                let model_id = str_of(&model, "id");
+                if seen.insert(model_id) {
+                    models.push(model);
+                }
+            }
+        }
+    }
+    let default_model_in = str_of(entry, "defaultModel");
+    let default_model = if !default_model_in.is_empty()
+        && models.iter().any(|m| str_of(m, "id") == default_model_in)
+    {
+        default_model_in
+    } else {
+        models.first().map(|m| str_of(m, "id")).unwrap_or_default()
+    };
+
+    let mut provider_config = entry
+        .get("providerConfig")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for managed in ["baseUrl", "api", "apiKey", "models"] {
+        provider_config.remove(managed);
+    }
+
+    let auth_mode = if api_key_ref.is_some() {
+        "secret_ref".to_string()
+    } else {
+        let m = str_of(entry, "authMode");
+        if m.is_empty() {
+            "api_key".to_string()
+        } else {
+            m
+        }
+    };
+
+    let priority = entry
+        .get("priority")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(|| current.map(|c| c.priority).unwrap_or(default_priority));
+    let enabled = entry
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| current.map(|c| c.enabled).unwrap_or(true));
+    let updated_at = {
+        let u = str_of(entry, "updatedAt");
+        if u.is_empty() {
+            now_iso()
+        } else {
+            u
+        }
+    };
+
+    Ok(ProviderRecord {
+        id,
+        name,
+        preset_key: str_of(entry, "presetKey"),
+        protocol,
+        base_url,
+        auth_mode,
+        api_key,
+        api_key_ref,
+        provider_config: Value::Object(provider_config),
+        models,
+        default_model,
+        priority,
+        enabled,
+        credential_version,
+        updated_at,
+    })
+}
+
+fn row_to_provider(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderRecord> {
+    let api_key_ref_raw: String = row.get(7)?;
+    let api_key_ref = if api_key_ref_raw.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str(&api_key_ref_raw).ok()
+    };
+    let provider_config_raw: String = row.get(8)?;
+    let provider_config = serde_json::from_str(&provider_config_raw).unwrap_or_else(|_| json!({}));
+    let models_raw: String = row.get(9)?;
+    let models: Vec<Value> = serde_json::from_str(&models_raw).unwrap_or_default();
+    Ok(ProviderRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        preset_key: row.get(2)?,
+        protocol: row.get(3)?,
+        base_url: row.get(4)?,
+        auth_mode: row.get(5)?,
+        api_key: row.get(6)?,
+        api_key_ref,
+        provider_config,
+        models,
+        default_model: row.get(10)?,
+        priority: row.get(11)?,
+        enabled: row.get::<_, i64>(12)? != 0,
+        credential_version: row.get::<_, i64>(13)?.max(0) as u64,
+        updated_at: row.get(14)?,
+    })
+}
+
+pub fn list_providers_private_conn(conn: &Connection) -> Result<Vec<ProviderRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, preset_key, protocol, base_url, auth_mode, api_key,
+                    api_key_ref_json, provider_config_json, models_json, default_model,
+                    priority, enabled, credential_version, updated_at
+             FROM providers
+             ORDER BY priority ASC, updated_at DESC, id ASC",
+        )
+        .map_err(|e| format!("查询渠道失败: {e}"))?;
+    let rows = stmt
+        .query_map([], row_to_provider)
+        .map_err(|e| format!("读取渠道行失败: {e}"))?;
+    let mut list = Vec::new();
+    for item in rows {
+        list.push(item.map_err(|e| format!("解析渠道行失败: {e}"))?);
+    }
+    Ok(list)
+}
+
+pub fn get_provider_private_conn(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<ProviderRecord>, String> {
+    conn.query_row(
+        "SELECT id, name, preset_key, protocol, base_url, auth_mode, api_key,
+                api_key_ref_json, provider_config_json, models_json, default_model,
+                priority, enabled, credential_version, updated_at
+         FROM providers WHERE id = ?1",
+        params![id.trim()],
+        row_to_provider,
+    )
+    .optional()
+    .map_err(|e| format!("查询渠道失败: {e}"))
+}
+
+pub fn upsert_provider_conn(conn: &Connection, p: &ProviderRecord) -> Result<(), String> {
+    let api_key_ref_json = p
+        .api_key_ref
+        .as_ref()
+        .map(Value::to_string)
+        .unwrap_or_default();
+    let provider_config_json = p.provider_config.to_string();
+    let models_json = serde_json::to_string(&p.models).unwrap_or_else(|_| "[]".into());
+    conn.execute(
+        "INSERT INTO providers (
+            id, name, preset_key, protocol, base_url, auth_mode, api_key,
+            api_key_ref_json, provider_config_json, models_json, default_model,
+            priority, enabled, credential_version, updated_at
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            preset_key = excluded.preset_key,
+            protocol = excluded.protocol,
+            base_url = excluded.base_url,
+            auth_mode = excluded.auth_mode,
+            api_key = excluded.api_key,
+            api_key_ref_json = excluded.api_key_ref_json,
+            provider_config_json = excluded.provider_config_json,
+            models_json = excluded.models_json,
+            default_model = excluded.default_model,
+            priority = excluded.priority,
+            enabled = excluded.enabled,
+            credential_version = excluded.credential_version,
+            updated_at = excluded.updated_at",
+        params![
+            p.id,
+            p.name,
+            p.preset_key,
+            p.protocol,
+            p.base_url,
+            p.auth_mode,
+            p.api_key,
+            api_key_ref_json,
+            provider_config_json,
+            models_json,
+            p.default_model,
+            p.priority,
+            i64::from(p.enabled),
+            p.credential_version as i64,
+            p.updated_at,
+        ],
+    )
+    .map_err(|e| format!("保存渠道失败: {e}"))?;
+    Ok(())
+}
+
+pub fn delete_provider_conn(conn: &Connection, id: &str) -> Result<bool, String> {
+    let trimmed = id.trim();
+    let affected = conn
+        .execute("DELETE FROM providers WHERE id = ?1", params![trimmed])
+        .map_err(|e| format!("删除渠道失败: {e}"))?;
+    let _ = conn.execute(
+        "UPDATE app_bindings SET active_provider_id = '' WHERE active_provider_id = ?1",
+        params![trimmed],
+    );
+    Ok(affected > 0)
+}
+
+/// 对外脱敏视图（同时兼容 modelChannels 与 switch 前端字段）
+pub fn sanitize_provider_for_read(p: &ProviderRecord) -> Value {
+    let has_ref = p.api_key_ref.is_some();
+    let key_saved = !p.api_key.trim().is_empty() || has_ref;
+    let key_mask = if has_ref {
+        "SecretRef".to_string()
+    } else {
+        crate::commands::media::api_key_mask(&p.api_key)
+    };
+    let mut out = json!({
+        "id": p.id,
+        "name": p.name,
+        "presetKey": p.preset_key,
+        "protocol": p.protocol,
+        "apiType": p.protocol,
+        "baseUrl": p.base_url,
+        "authMode": p.auth_mode,
+        "apiKey": "",
+        "apiKeySaved": key_saved,
+        "apiKeyMask": key_mask,
+        "credentialVersion": p.credential_version,
+        "providerConfig": p.provider_config,
+        "models": p.models,
+        "defaultModel": p.default_model,
+        "priority": p.priority,
+        "enabled": p.enabled,
+        "updatedAt": p.updated_at,
+    });
+    if let Some(ref_val) = &p.api_key_ref {
+        out["apiKeyRef"] = ref_val.clone();
+    }
+    out
+}
+
+pub fn read_sync_state_map(conn: &Connection) -> Result<Value, String> {
+    let mut stmt = conn
+        .prepare("SELECT target, channel_id, state_json FROM sync_state")
+        .map_err(|e| format!("查询同步状态失败: {e}"))?;
+    let mut root = serde_json::Map::new();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| format!("读取同步状态失败: {e}"))?;
+    for row in rows {
+        let (target, channel_id, state_raw) = row.map_err(|e| format!("解析同步状态失败: {e}"))?;
+        let state = serde_json::from_str::<Value>(&state_raw).unwrap_or_else(|_| json!({}));
+        let entry = root
+            .entry(target)
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(map) = entry.as_object_mut() {
+            map.insert(channel_id, state);
+        }
+    }
+    Ok(Value::Object(root))
+}
+
+pub fn replace_sync_state_map(conn: &Connection, sync_state: &Value) -> Result<(), String> {
+    conn.execute("DELETE FROM sync_state", [])
+        .map_err(|e| format!("清理同步状态失败: {e}"))?;
+    if let Some(targets) = sync_state.as_object() {
+        for (target, entries) in targets {
+            if let Some(map) = entries.as_object() {
+                for (channel_id, val) in map {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sync_state (target, channel_id, state_json) VALUES (?1, ?2, ?3)",
+                        params![target, channel_id, val.to_string()],
+                    )
+                    .map_err(|e| format!("写入同步状态失败: {e}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 替换全量渠道文档（供兼容旧 `write_model_channels` 原子同步至 SQLite）
+pub fn sync_legacy_channels_doc_to_db(conn: &Connection, doc: &Value) -> Result<(), String> {
+    let existing = list_providers_private_conn(conn)?;
+    let incoming_channels = doc
+        .get("channels")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut keep_ids = HashSet::new();
+    for (idx, item) in incoming_channels.iter().take(MAX_PROVIDERS).enumerate() {
+        let id = str_of(item, "id");
+        let prev = existing.iter().find(|p| p.id == id);
+        if let Ok(rec) = normalize_provider_input(item, prev, (idx as i64 + 1) * 10) {
+            keep_ids.insert(rec.id.clone());
+            upsert_provider_conn(conn, &rec)?;
+        }
+    }
+    for old in existing {
+        if !keep_ids.contains(&old.id) {
+            delete_provider_conn(conn, &old.id)?;
+        }
+    }
+    if let Some(sync_state) = doc.get("syncState") {
+        replace_sync_state_map(conn, sync_state)?;
+    }
+    Ok(())
+}
+
+pub fn get_router_settings_conn(conn: &Connection) -> Result<RouterSettings, String> {
+    ensure_router_settings_row(conn)?;
+    conn.query_row(
+        "SELECT port, token, auto_start, failover_threshold, cooldown_secs, updated_at
+         FROM router_settings WHERE id = 1",
+        [],
+        |r| {
+            Ok(RouterSettings {
+                port: r.get::<_, i64>(0)?.clamp(1024, 65535) as u16,
+                token: r.get(1)?,
+                auto_start: r.get::<_, i64>(2)? != 0,
+                failover_threshold: r.get::<_, i64>(3)?.clamp(1, 20) as u32,
+                cooldown_secs: r.get::<_, i64>(4)?.clamp(5, 600) as u64,
+                updated_at: r.get(5)?,
+            })
+        },
+    )
+    .map_err(|e| format!("读取路由配置失败: {e}"))
+}
+
+pub fn save_router_settings_conn(
+    conn: &Connection,
+    settings: &RouterSettings,
+) -> Result<(), String> {
+    ensure_router_settings_row(conn)?;
+    conn.execute(
+        "UPDATE router_settings
+         SET port = ?1, token = ?2, auto_start = ?3, failover_threshold = ?4, cooldown_secs = ?5, updated_at = ?6
+         WHERE id = 1",
+        params![
+            i64::from(settings.port),
+            settings.token,
+            i64::from(settings.auto_start),
+            i64::from(settings.failover_threshold),
+            settings.cooldown_secs as i64,
+            now_iso(),
+        ],
+    )
+    .map_err(|e| format!("保存路由配置失败: {e}"))?;
+    Ok(())
+}
+
+pub fn get_app_binding_conn(
+    conn: &Connection,
+    app_id: &str,
+) -> Result<Option<AppBindingRecord>, String> {
+    conn.query_row(
+        "SELECT app_id, route_mode, active_provider_id, active_model_id, tier_models_json,
+                failover_chain_json, failover_enabled, official_fallback, last_synced_hash, updated_at
+         FROM app_bindings WHERE app_id = ?1",
+        params![app_id],
+        |r| {
+            let tier_raw: String = r.get(4)?;
+            let chain_raw: String = r.get(5)?;
+            Ok(AppBindingRecord {
+                app_id: r.get(0)?,
+                route_mode: r.get(1)?,
+                active_provider_id: r.get(2)?,
+                active_model_id: r.get(3)?,
+                tier_models: serde_json::from_str(&tier_raw).unwrap_or_else(|_| json!({})),
+                failover_chain: serde_json::from_str(&chain_raw).unwrap_or_default(),
+                failover_enabled: r.get::<_, i64>(6)? != 0,
+                official_fallback: r.get::<_, i64>(7)? != 0,
+                last_synced_hash: r.get(8)?,
+                updated_at: r.get(9)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("查询工具绑定失败: {e}"))
+}
+
+pub fn list_app_bindings_conn(conn: &Connection) -> Result<Vec<AppBindingRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT app_id, route_mode, active_provider_id, active_model_id, tier_models_json,
+                    failover_chain_json, failover_enabled, official_fallback, last_synced_hash, updated_at
+             FROM app_bindings ORDER BY app_id ASC",
+        )
+        .map_err(|e| format!("查询所有工具绑定失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let tier_raw: String = r.get(4)?;
+            let chain_raw: String = r.get(5)?;
+            Ok(AppBindingRecord {
+                app_id: r.get(0)?,
+                route_mode: r.get(1)?,
+                active_provider_id: r.get(2)?,
+                active_model_id: r.get(3)?,
+                tier_models: serde_json::from_str(&tier_raw).unwrap_or_else(|_| json!({})),
+                failover_chain: serde_json::from_str(&chain_raw).unwrap_or_default(),
+                failover_enabled: r.get::<_, i64>(6)? != 0,
+                official_fallback: r.get::<_, i64>(7)? != 0,
+                last_synced_hash: r.get(8)?,
+                updated_at: r.get(9)?,
+            })
+        })
+        .map_err(|e| format!("读取工具绑定失败: {e}"))?;
+    let mut list = Vec::new();
+    for item in rows {
+        list.push(item.map_err(|e| format!("解析工具绑定失败: {e}"))?);
+    }
+    Ok(list)
+}
+
+pub fn upsert_app_binding_conn(conn: &Connection, b: &AppBindingRecord) -> Result<(), String> {
+    let tier_json = b.tier_models.to_string();
+    let chain_json = serde_json::to_string(&b.failover_chain).unwrap_or_else(|_| "[]".into());
+    let updated = if b.updated_at.is_empty() {
+        now_iso()
+    } else {
+        b.updated_at.clone()
+    };
+    conn.execute(
+        "INSERT INTO app_bindings (
+            app_id, route_mode, active_provider_id, active_model_id, tier_models_json,
+            failover_chain_json, failover_enabled, official_fallback, last_synced_hash, updated_at
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(app_id) DO UPDATE SET
+            route_mode = excluded.route_mode,
+            active_provider_id = excluded.active_provider_id,
+            active_model_id = excluded.active_model_id,
+            tier_models_json = excluded.tier_models_json,
+            failover_chain_json = excluded.failover_chain_json,
+            failover_enabled = excluded.failover_enabled,
+            official_fallback = excluded.official_fallback,
+            last_synced_hash = excluded.last_synced_hash,
+            updated_at = excluded.updated_at",
+        params![
+            b.app_id,
+            b.route_mode,
+            b.active_provider_id,
+            b.active_model_id,
+            tier_json,
+            chain_json,
+            i64::from(b.failover_enabled),
+            i64::from(b.official_fallback),
+            b.last_synced_hash,
+            updated,
+        ],
+    )
+    .map_err(|e| format!("保存工具绑定失败: {e}"))?;
+    Ok(())
+}
+
+pub fn insert_snapshot_conn(conn: &Connection, snap: &SnapshotRecord) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO config_snapshots (id, app_id, file_path, sha256_before, backup_rel_path, reason, created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            snap.id,
+            snap.app_id,
+            snap.file_path,
+            snap.sha256_before,
+            snap.backup_rel_path,
+            snap.reason,
+            snap.created_at,
+        ],
+    )
+    .map_err(|e| format!("记录配置快照失败: {e}"))?;
+    Ok(())
+}
+
+pub fn list_snapshots_conn(
+    conn: &Connection,
+    app_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SnapshotRecord>, String> {
+    let limit_i64 = limit.clamp(1, 200) as i64;
+    let mut out = Vec::new();
+    if let Some(aid) = app_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, app_id, file_path, sha256_before, backup_rel_path, reason, created_at
+                 FROM config_snapshots WHERE app_id = ?1
+                 ORDER BY created_at DESC LIMIT ?2",
+            )
+            .map_err(|e| format!("查询快照失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![aid, limit_i64], |r| {
+                Ok(SnapshotRecord {
+                    id: r.get(0)?,
+                    app_id: r.get(1)?,
+                    file_path: r.get(2)?,
+                    sha256_before: r.get(3)?,
+                    backup_rel_path: r.get(4)?,
+                    reason: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| format!("读取快照失败: {e}"))?;
+        for row in rows {
+            out.push(row.map_err(|e| format!("解析快照失败: {e}"))?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, app_id, file_path, sha256_before, backup_rel_path, reason, created_at
+                 FROM config_snapshots ORDER BY created_at DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("查询快照失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![limit_i64], |r| {
+                Ok(SnapshotRecord {
+                    id: r.get(0)?,
+                    app_id: r.get(1)?,
+                    file_path: r.get(2)?,
+                    sha256_before: r.get(3)?,
+                    backup_rel_path: r.get(4)?,
+                    reason: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| format!("读取快照失败: {e}"))?;
+        for row in rows {
+            out.push(row.map_err(|e| format!("解析快照失败: {e}"))?);
+        }
+    }
+    Ok(out)
+}
+
+pub fn get_snapshot_conn(conn: &Connection, id: &str) -> Result<Option<SnapshotRecord>, String> {
+    conn.query_row(
+        "SELECT id, app_id, file_path, sha256_before, backup_rel_path, reason, created_at
+         FROM config_snapshots WHERE id = ?1",
+        params![id.trim()],
+        |r| {
+            Ok(SnapshotRecord {
+                id: r.get(0)?,
+                app_id: r.get(1)?,
+                file_path: r.get(2)?,
+                sha256_before: r.get(3)?,
+                backup_rel_path: r.get(4)?,
+                reason: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("查询快照失败: {e}"))
+}
+
+pub fn prune_old_snapshots_conn(conn: &Connection, app_id: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, backup_rel_path FROM config_snapshots
+             WHERE app_id = ?1 ORDER BY created_at DESC LIMIT -1 OFFSET ?2",
+        )
+        .map_err(|e| format!("清理旧快照查询失败: {e}"))?;
+    let rows = stmt
+        .query_map(params![app_id, MAX_SNAPSHOTS_PER_APP as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| format!("读取旧快照失败: {e}"))?;
+    let mut removed_paths = Vec::new();
+    for item in rows {
+        let (id, rel) = item.map_err(|e| format!("解析旧快照失败: {e}"))?;
+        let _ = conn.execute("DELETE FROM config_snapshots WHERE id = ?1", params![id]);
+        removed_paths.push(rel);
+    }
+    Ok(removed_paths)
+}
+
+pub fn insert_traffic_log_conn(conn: &Connection, entry: &TrafficLogEntry) -> Result<i64, String> {
+    let created = if entry.created_at.is_empty() {
+        now_iso()
+    } else {
+        entry.created_at.clone()
+    };
+    conn.execute(
+        "INSERT INTO request_logs (
+            created_at, app_id, provider_id, provider_name, model_id,
+            inbound_proto, upstream_proto, status_code, ttfb_ms, total_ms,
+            input_tokens, output_tokens, estimated_cost_usd,
+            is_failover, is_official_fallback, error_code, error_summary
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+        params![
+            created,
+            entry.app_id,
+            entry.provider_id,
+            entry.provider_name,
+            entry.model_id,
+            entry.inbound_proto,
+            entry.upstream_proto,
+            i64::from(entry.status_code),
+            entry.ttfb_ms,
+            entry.total_ms,
+            entry.input_tokens,
+            entry.output_tokens,
+            entry.estimated_cost_usd,
+            i64::from(entry.is_failover),
+            i64::from(entry.is_official_fallback),
+            entry.error_code,
+            entry.error_summary,
+        ],
+    )
+    .map_err(|e| format!("写入流量日志失败: {e}"))?;
+    let id = conn.last_insert_rowid();
+    // 轻量裁剪超出上限的旧日志
+    if id % 200 == 0 {
+        let _ = conn.execute(
+            "DELETE FROM request_logs WHERE id <= (SELECT COALESCE(MAX(id), 0) - ?1 FROM request_logs)",
+            params![MAX_TRAFFIC_LOGS],
+        );
+    }
+    Ok(id)
+}
+
+pub fn query_traffic_conn(
+    conn: &Connection,
+    app_id: Option<&str>,
+    provider_id: Option<&str>,
+    status_filter: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> Result<Value, String> {
+    let mut clauses = Vec::new();
+    let mut bind_vals: Vec<String> = Vec::new();
+    if let Some(a) = app_id.map(str::trim).filter(|s| !s.is_empty()) {
+        clauses.push(format!("app_id = ?{}", bind_vals.len() + 1));
+        bind_vals.push(a.to_string());
+    }
+    if let Some(p) = provider_id.map(str::trim).filter(|s| !s.is_empty()) {
+        clauses.push(format!("provider_id = ?{}", bind_vals.len() + 1));
+        bind_vals.push(p.to_string());
+    }
+    match status_filter.map(str::trim) {
+        Some("error") => clauses.push("status_code >= 400 OR status_code = 0".into()),
+        Some("ok") => clauses.push("status_code >= 200 AND status_code < 400".into()),
+        Some("failover") => clauses.push("is_failover = 1".into()),
+        _ => {}
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT id, created_at, app_id, provider_id, provider_name, model_id,
+                inbound_proto, upstream_proto, status_code, ttfb_ms, total_ms,
+                input_tokens, output_tokens, estimated_cost_usd,
+                is_failover, is_official_fallback, error_code, error_summary
+         FROM request_logs {where_sql}
+         ORDER BY id DESC LIMIT {} OFFSET {}",
+        limit.clamp(1, 200),
+        offset
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("查询流量日志失败: {e}"))?;
+    let params_ref: Vec<&dyn rusqlite::ToSql> = bind_vals
+        .iter()
+        .map(|s| s as &dyn rusqlite::ToSql)
+        .collect();
+    let rows = stmt
+        .query_map(params_ref.as_slice(), |r| {
+            Ok(TrafficLogEntry {
+                id: r.get(0)?,
+                created_at: r.get(1)?,
+                app_id: r.get(2)?,
+                provider_id: r.get(3)?,
+                provider_name: r.get(4)?,
+                model_id: r.get(5)?,
+                inbound_proto: r.get(6)?,
+                upstream_proto: r.get(7)?,
+                status_code: r.get::<_, i64>(8)?.clamp(0, 999) as u16,
+                ttfb_ms: r.get(9)?,
+                total_ms: r.get(10)?,
+                input_tokens: r.get(11)?,
+                output_tokens: r.get(12)?,
+                estimated_cost_usd: r.get(13)?,
+                is_failover: r.get::<_, i64>(14)? != 0,
+                is_official_fallback: r.get::<_, i64>(15)? != 0,
+                error_code: r.get(16)?,
+                error_summary: r.get(17)?,
+            })
+        })
+        .map_err(|e| format!("读取流量日志失败: {e}"))?;
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row.map_err(|e| format!("解析流量日志失败: {e}"))?);
+    }
+
+    let today_prefix = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let summary = query_today_summary_conn(conn, &today_prefix)?;
+    Ok(json!({
+        "items": items,
+        "today": summary,
+    }))
+}
+
+pub fn query_today_summary_conn(conn: &Connection, day_prefix: &str) -> Result<Value, String> {
+    let like = format!("{day_prefix}%");
+    conn.query_row(
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0),
+            COALESCE(AVG(CASE WHEN ttfb_ms > 0 THEN ttfb_ms END), 0),
+            COALESCE(SUM(input_tokens), 0),
+            COALESCE(SUM(output_tokens), 0),
+            COALESCE(SUM(estimated_cost_usd), 0.0),
+            COALESCE(SUM(is_failover), 0)
+         FROM request_logs WHERE created_at LIKE ?1",
+        params![like],
+        |r| {
+            let total: i64 = r.get(0)?;
+            let ok: i64 = r.get(1)?;
+            let avg_ttfb: f64 = r.get(2)?;
+            let input_tokens: i64 = r.get(3)?;
+            let output_tokens: i64 = r.get(4)?;
+            let cost_usd: f64 = r.get(5)?;
+            let failovers: i64 = r.get(6)?;
+            let success_rate = if total > 0 {
+                ((ok as f64 / total as f64) * 1000.0).round() / 10.0
+            } else {
+                100.0
+            };
+            Ok(json!({
+                "requests": total,
+                "successCount": ok,
+                "successRate": success_rate,
+                "avgTtfbMs": avg_ttfb.round() as i64,
+                "inputTokens": input_tokens,
+                "outputTokens": output_tokens,
+                "estimatedCostUsd": (cost_usd * 10000.0).round() / 10000.0,
+                "failoverCount": failovers,
+            }))
+        },
+    )
+    .map_err(|e| format!("汇总今日流量失败: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_openclaw_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "clawpanel-switch-db-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            random_hex_token(4)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn migrates_legacy_model_channels_idempotently_and_preserves_keys() {
+        let dir = temp_openclaw_dir("migrate");
+        let cp_dir = dir.join("clawpanel");
+        std::fs::create_dir_all(&cp_dir).unwrap();
+        let legacy = json!({
+            "version": 2,
+            "channels": [{
+                "id": "ch-openai",
+                "name": "OpenAI 主站",
+                "presetKey": "openai",
+                "baseUrl": "https://api.openai.com/v1/",
+                "apiType": "openai-completions",
+                "apiKey": "sk-secret-123456789",
+                "models": [{ "id": "gpt-4o", "name": "GPT-4o" }],
+                "defaultModel": "gpt-4o"
+            }],
+            "syncState": {
+                "openclaw": { "ch-openai": { "verified": true, "hash": "abc" } }
+            }
+        });
+        std::fs::write(
+            cp_dir.join(LEGACY_CHANNELS_FILE),
+            serde_json::to_string_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let conn = open_db_at(&dir).unwrap();
+        let list = list_providers_private_conn(&conn).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "ch-openai");
+        assert_eq!(list[0].base_url, "https://api.openai.com/v1");
+        assert_eq!(list[0].api_key, "sk-secret-123456789");
+
+        // 脱敏读取绝不返回明文
+        let pub_view = sanitize_provider_for_read(&list[0]);
+        assert_eq!(pub_view["apiKey"], "");
+        assert_eq!(pub_view["apiKeySaved"], true);
+        assert_eq!(pub_view["apiKeyMask"], "sk-***6789");
+
+        // 再次打开幂等且保留原文件作为备份
+        drop(conn);
+        assert!(cp_dir.join(LEGACY_CHANNELS_FILE).is_file());
+        let conn2 = open_db_at(&dir).unwrap();
+        assert_eq!(list_providers_private_conn(&conn2).unwrap().len(), 1);
+
+        // __KEEP__ 哨兵保留原 Key
+        let updated = normalize_provider_input(
+            &json!({
+                "id": "ch-openai",
+                "name": "OpenAI 重命名",
+                "baseUrl": "https://api.openai.com/v1",
+                "protocol": "openai-completions",
+                "apiKey": "__KEEP__",
+                "models": [{ "id": "gpt-4o" }]
+            }),
+            Some(&list[0]),
+            10,
+        )
+        .unwrap();
+        assert_eq!(updated.api_key, "sk-secret-123456789");
+        assert_eq!(updated.credential_version, list[0].credential_version);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn records_and_summarizes_traffic_logs() {
+        let dir = temp_openclaw_dir("traffic");
+        let conn = open_db_at(&dir).unwrap();
+        insert_traffic_log_conn(
+            &conn,
+            &TrafficLogEntry {
+                id: 0,
+                created_at: String::new(),
+                app_id: "claude-code".into(),
+                provider_id: "ch-1".into(),
+                provider_name: "Test".into(),
+                model_id: "claude-sonnet-4-5".into(),
+                inbound_proto: "anthropic-messages".into(),
+                upstream_proto: "openai-completions".into(),
+                status_code: 200,
+                ttfb_ms: 420,
+                total_ms: 1500,
+                input_tokens: 1000,
+                output_tokens: 500,
+                estimated_cost_usd: 0.012,
+                is_failover: false,
+                is_official_fallback: false,
+                error_code: String::new(),
+                error_summary: String::new(),
+            },
+        )
+        .unwrap();
+        let res = query_traffic_conn(&conn, Some("claude-code"), None, None, 20, 0).unwrap();
+        assert_eq!(res["items"].as_array().unwrap().len(), 1);
+        assert_eq!(res["today"]["requests"], 1);
+        assert_eq!(res["today"]["successRate"], 100.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

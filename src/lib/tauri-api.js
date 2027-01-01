@@ -380,10 +380,47 @@ export const api = {
   // 统一模型渠道
   readModelChannels: () => cachedInvoke('read_model_channels', {}, 5000),
   writeModelChannels: (config) => {
-    invalidate('read_model_channels')
+    invalidate('read_model_channels', 'switch_providers_list')
     return invoke('write_model_channels', { config })
   },
   revealModelChannelKey: (channelId) => invoke('reveal_model_channel_key', { channelId }),
+
+  // Switch-First 统一中枢（桌面 Rust 与 Web Node 同名同契约）
+  switchProvidersList: () => cachedInvoke('switch_providers_list', {}, 3000),
+  switchProviderSave: (provider) => {
+    invalidate('switch_providers_list', 'read_model_channels', 'switch_apps_status')
+    return invoke('switch_provider_save', { provider })
+  },
+  switchProviderDelete: (id) => {
+    invalidate('switch_providers_list', 'read_model_channels', 'switch_apps_status')
+    return invoke('switch_provider_delete', { id })
+  },
+  switchProvidersProbe: (ids = null) => invoke('switch_providers_probe', { ids }),
+  switchRouterStatus: () => cachedInvoke('switch_router_status', {}, 2000),
+  switchRouterControl: (args = {}) => {
+    invalidate('switch_router_status', 'switch_apps_status')
+    return invoke('switch_router_control', args)
+  },
+  switchAppsStatus: () => cachedInvoke('switch_apps_status', {}, 3000),
+  switchAppPlanApply: (args) => invoke('switch_app_plan_apply', args),
+  switchAppApply: (args) => {
+    invalidate('switch_apps_status', 'switch_router_status', 'switch_snapshots_list', 'read_openclaw_config')
+    return invoke('switch_app_apply', args)
+  },
+  switchAppUpdateRouting: (args) => {
+    invalidate('switch_apps_status', 'switch_router_status')
+    return invoke('switch_app_update_routing', args)
+  },
+  switchAppInstall: (appId) => {
+    invalidate('switch_apps_status')
+    return invoke('switch_app_install', { appId })
+  },
+  switchTrafficQuery: (args = {}) => cachedInvoke('switch_traffic_query', args, 2000),
+  switchSnapshotsList: (appId = '', limit = 50) => cachedInvoke('switch_snapshots_list', { appId: appId || null, limit }, 3000),
+  switchSnapshotRestore: (snapshotId) => {
+    invalidate('switch_snapshots_list', 'switch_apps_status', 'read_openclaw_config')
+    return invoke('switch_snapshot_restore', { snapshotId })
+  },
 
   // DeepSeek Harness（回环服务；Web 与 Tauri 使用同名后端命令）
   // 官方模型：作为普通 provider 一键接入引擎配置（凭据仍由本机代理托管）

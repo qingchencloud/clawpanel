@@ -1,0 +1,76 @@
+{
+  "anthropicToOpenAiChatWithTools": {
+    "inboundProtocol": "anthropic-messages",
+    "upstreamProtocol": "openai-completions",
+    "request": {
+      "model": "claude-sonnet-4-5-20250514",
+      "system": "You are a concise Rust expert.",
+      "max_tokens": 2048,
+      "messages": [
+        { "role": "user", "content": "Read Cargo.toml" },
+        {
+          "role": "assistant",
+          "content": [
+            { "type": "text", "text": "Sure, checking." },
+            { "type": "tool_use", "id": "toolu_01", "name": "read_file", "input": { "path": "Cargo.toml" } }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            { "type": "tool_result", "tool_use_id": "toolu_01", "content": "name = \"clawpanel\"" }
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a file",
+          "input_schema": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }
+        }
+      ]
+    },
+    "upstreamResponse": {
+      "id": "chatcmpl-test-1",
+      "object": "chat.completion",
+      "model": "deepseek-chat",
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "The crate is clawpanel.",
+            "tool_calls": [
+              { "id": "call_99", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"README.md\"}" } }
+            ]
+          },
+          "finish_reason": "tool_calls"
+        }
+      ],
+      "usage": { "prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165 }
+    }
+  },
+  "responsesToOpenAiChat": {
+    "inboundProtocol": "openai-responses",
+    "upstreamProtocol": "openai-completions",
+    "request": {
+      "model": "gpt-5-codex",
+      "instructions": "Be direct.",
+      "input": "Fix the bug",
+      "max_output_tokens": 1024
+    },
+    "upstreamResponse": {
+      "id": "chatcmpl-test-2",
+      "object": "chat.completion",
+      "model": "deepseek-chat",
+      "choices": [
+        {
+          "index": 0,
+          "message": { "role": "assistant", "content": "Fixed." },
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": { "prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35 }
+    }
+  }
+}

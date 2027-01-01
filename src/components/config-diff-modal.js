@@ -1,0 +1,86 @@
+/**
+ * 配置写入前 Diff 预览与确认弹窗
+ *
+ * 在写入外部 CLI 配置文件（settings.json / config.toml / .env / openclaw.json 等）前，
+ * 展示逐文件红绿行级变更并提示自动快照保护，让用户彻底放心。
+ */
+import { t } from '../lib/i18n.js'
+
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function renderDiffLines(diffText) {
+  if (!diffText) {
+    return `<span class="sw-diff-line is-meta">${esc(t('sw.diffNoChange'))}</span>`
+  }
+  return diffText.split('\n').map(line => {
+    let cls = ''
+    if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) cls = 'is-meta'
+    else if (line.startsWith('+')) cls = 'is-add'
+    else if (line.startsWith('-')) cls = 'is-del'
+    return `<span class="sw-diff-line ${cls}">${esc(line)}</span>`
+  }).join('')
+}
+
+/**
+ * 打开 Diff 预览弹窗，返回 Promise<boolean>（true=确认写入，false=取消）
+ */
+export function showConfigDiffModal(plan, { title = '', confirmLabel = '' } = {}) {
+  return new Promise(resolve => {
+    const old = document.getElementById('sw-diff-overlay')
+    if (old) old.remove()
+
+    const files = Array.isArray(plan?.files) ? plan.files : []
+    const warnings = Array.isArray(plan?.warnings) ? plan.warnings : []
+
+    const overlay = document.createElement('div')
+    overlay.id = 'sw-diff-overlay'
+    overlay.className = 'modal-overlay'
+    overlay.setAttribute('role', 'dialog')
+    overlay.setAttribute('aria-modal', 'true')
+    overlay.innerHTML = `
+      <div class="modal sw-diff-modal">
+        <div class="modal-title">${esc(title || t('sw.diffTitle'))}</div>
+        <div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:12px">
+          ${esc(t('sw.diffSafetyNotice'))}
+        </div>
+        ${warnings.length ? `
+          <div style="padding:10px 12px;border-radius:8px;background:var(--warning-muted);color:var(--warning);font-size:12px;margin-bottom:12px;line-height:1.6">
+            ${warnings.map(w => `<div>⚠ ${esc(w)}</div>`).join('')}
+          </div>
+        ` : ''}
+        <div style="max-height:420px;overflow-y:auto">
+          ${files.length ? files.map(file => `
+            <div class="sw-diff-file">
+              <div class="sw-diff-file-head">
+                <span class="sw-mono" style="font-weight:600;color:var(--text-primary);word-break:break-all">${esc(file.path)}</span>
+                <span class="sw-pill ${file.changed ? 'is-router' : ''}">${esc(file.summary || (file.changed ? t('sw.diffWillChange') : t('sw.diffUnchanged')))}</span>
+              </div>
+              <pre class="sw-diff-pre">${renderDiffLines(file.diff)}</pre>
+            </div>
+          `).join('') : `<div class="sw-empty">${esc(t('sw.diffNoFiles'))}</div>`}
+        </div>
+        <div class="modal-actions" style="margin-top:16px">
+          <button type="button" class="btn btn-secondary btn-sm" id="sw-diff-cancel">${esc(t('common.cancel'))}</button>
+          <button type="button" class="btn btn-primary btn-sm" id="sw-diff-confirm">${esc(confirmLabel || t('sw.diffConfirmWrite'))}</button>
+        </div>
+      </div>
+    `
+
+    const finish = ok => {
+      overlay.remove()
+      resolve(ok)
+    }
+
+    document.body.appendChild(overlay)
+    overlay.querySelector('#sw-diff-cancel')?.addEventListener('click', () => finish(false))
+    overlay.querySelector('#sw-diff-confirm')?.addEventListener('click', () => finish(true))
+    overlay.addEventListener('click', e => { if (e.target === overlay) finish(false) })
+    overlay.addEventListener('keydown', e => { if (e.key === 'Escape') finish(false) })
+  })
+}

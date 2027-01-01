@@ -1,0 +1,304 @@
+//! Switch-First 统一控制中枢模块
+//!
+//! 职责划分：
+//! - `db`：SQLite WAL 单一事实源（`openclaw_dir()/clawpanel/switch.db`）与旧渠道无损迁移
+//! - `snapshot`：外部 CLI 配置文件写入前原子快照、行级 Diff 预览与字节级回滚
+//! - `router`：通用本地智能路由代理（四协议互转 + 3 态熔断 Failover + 流量记账）
+//! - `adapters`：8 大工具统一适配器（Claude Code / Codex / Gemini CLI + 5 受管引擎）
+
+pub mod adapters;
+pub mod db;
+pub mod router;
+pub mod snapshot;
+
+use self::adapters::ApplyIntent;
+use serde_json::{json, Value};
+use tauri::AppHandle;
+
+pub async fn shutdown() {
+    let _ = router::global_router().stop().await;
+}
+
+fn refresh_tray_best_effort(app: &AppHandle) {
+    crate::tray::refresh_tray_menu(app);
+}
+
+#[tauri::command]
+pub async fn switch_providers_list() -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let status = router::global_router().status().await?;
+    let breakers = status.get("breakers").cloned().unwrap_or_else(|| json!({}));
+    let providers: Vec<Value> = db::list_providers_private_conn(&conn)?
+        .into_iter()
+        .map(|p| {
+            let mut item = db::sanitize_provider_for_read(&p);
+            let health = breakers
+                .get(&p.id)
+                .cloned()
+                .unwrap_or_else(|| json!({"state":"closed","consecutiveFailures":0,"cooldownRemainingSecs":0,"lastError":""}));
+            item["health"] = health;
+            item
+        })
+        .collect();
+    Ok(json!({ "providers": providers }))
+}
+
+#[tauri::command]
+pub async fn switch_provider_save(app: AppHandle, provider: Value) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let existing = provider
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|id| db::get_provider_private_conn(&conn, id).ok().flatten());
+    let next_priority = (db::list_providers_private_conn(&conn)?.len() as i64 + 1) * 10;
+    let normalized = db::normalize_provider_input(&provider, existing.as_ref(), next_priority)?;
+    db::upsert_provider_conn(&conn, &normalized)?;
+    refresh_tray_best_effort(&app);
+    Ok(json!({ "provider": db::sanitize_provider_for_read(&normalized) }))
+}
+
+#[tauri::command]
+pub async fn switch_provider_delete(app: AppHandle, id: String) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let deleted = db::delete_provider_conn(&conn, &id)?;
+    refresh_tray_best_effort(&app);
+    Ok(json!({ "deleted": deleted }))
+}
+
+#[tauri::command]
+pub async fn switch_providers_probe(ids: Option<Vec<String>>) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let mut providers: Vec<db::ProviderRecord> = db::list_providers_private_conn(&conn)?
+        .into_iter()
+        .filter(|p| p.enabled)
+        .collect();
+    if let Some(filter) = ids.filter(|v| !v.is_empty()) {
+        providers.retain(|p| filter.contains(&p.id));
+    }
+    let results = router::probe::probe_providers(providers).await;
+    Ok(json!({ "results": results }))
+}
+
+#[tauri::command]
+pub async fn switch_router_status() -> Result<Value, String> {
+    router::global_router().status().await
+}
+
+#[tauri::command]
+pub async fn switch_router_control(
+    app: AppHandle,
+    action: Option<String>,
+    port: Option<u16>,
+    auto_start: Option<bool>,
+    failover_threshold: Option<u32>,
+    cooldown_secs: Option<u64>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let mut cur = db::get_router_settings_conn(&conn)?;
+    let mut dirty = false;
+    if let Some(p) = port.filter(|p| *p >= 1024) {
+        cur.port = p;
+        dirty = true;
+    }
+    if let Some(a) = auto_start {
+        cur.auto_start = a;
+        dirty = true;
+    }
+    if let Some(t) = failover_threshold.filter(|t| *t >= 1) {
+        cur.failover_threshold = t;
+        dirty = true;
+    }
+    if let Some(c) = cooldown_secs.filter(|c| *c >= 5) {
+        cur.cooldown_secs = c;
+        dirty = true;
+    }
+    if dirty {
+        db::save_router_settings_conn(&conn, &cur)?;
+        router::global_router().reload_settings().await;
+    }
+    drop(conn);
+
+    let r = router::global_router();
+    let res = match action.as_deref().unwrap_or("status") {
+        "start" => r.start(Some(cur.port)).await?,
+        "stop" => r.stop().await?,
+        "restart" => {
+            r.stop().await?;
+            r.start(Some(cur.port)).await?
+        }
+        _ => r.status().await?,
+    };
+    refresh_tray_best_effort(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn switch_apps_status() -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let apps = adapters::detect_all_apps(&conn)?;
+    drop(conn);
+    let r = router::global_router().status().await?;
+    Ok(json!({ "apps": apps, "router": r }))
+}
+
+#[tauri::command]
+pub async fn switch_app_plan_apply(
+    app_id: String,
+    route_mode: Option<String>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    tier_models: Option<Value>,
+) -> Result<Value, String> {
+    let r = router::global_router().status().await?;
+    let active_port = r
+        .get("running")
+        .and_then(Value::as_bool)
+        .filter(|b| *b)
+        .and_then(|_| r.get("port").and_then(Value::as_u64))
+        .map(|p| p as u16);
+    let conn = db::open_default_db()?;
+    let plan = adapters::plan_app_apply(
+        &conn,
+        &ApplyIntent {
+            app_id,
+            route_mode: route_mode.unwrap_or_else(|| "direct".into()),
+            provider_id: provider_id.unwrap_or_default(),
+            model_id: model_id.unwrap_or_default(),
+            tier_models: tier_models.unwrap_or_else(|| json!({})),
+            failover_chain: None,
+            failover_enabled: None,
+            official_fallback: None,
+        },
+        active_port,
+    )?;
+    serde_json::to_value(plan).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn switch_app_apply(
+    app: AppHandle,
+    app_id: String,
+    route_mode: Option<String>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    tier_models: Option<Value>,
+    failover_chain: Option<Vec<String>>,
+    failover_enabled: Option<bool>,
+    official_fallback: Option<bool>,
+) -> Result<Value, String> {
+    let mode = route_mode.unwrap_or_else(|| "direct".into());
+    let r = router::global_router();
+    let mut r_status = r.status().await?;
+    if mode == "router" && r_status["running"] != true {
+        r_status = r.start(None).await?;
+    }
+    let active_port = r_status
+        .get("running")
+        .and_then(Value::as_bool)
+        .filter(|b| *b)
+        .and_then(|_| r_status.get("port").and_then(Value::as_u64))
+        .map(|p| p as u16);
+
+    let conn = db::open_default_db()?;
+    let receipt = adapters::apply_app_plan(
+        &conn,
+        &ApplyIntent {
+            app_id,
+            route_mode: mode,
+            provider_id: provider_id.unwrap_or_default(),
+            model_id: model_id.unwrap_or_default(),
+            tier_models: tier_models.unwrap_or_else(|| json!({})),
+            failover_chain,
+            failover_enabled,
+            official_fallback,
+        },
+        active_port,
+    )?;
+    refresh_tray_best_effort(&app);
+    Ok(receipt)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn switch_app_update_routing(
+    app: AppHandle,
+    app_id: String,
+    active_provider_id: Option<String>,
+    active_model_id: Option<String>,
+    tier_models: Option<Value>,
+    failover_chain: Option<Vec<String>>,
+    failover_enabled: Option<bool>,
+    official_fallback: Option<bool>,
+) -> Result<Value, String> {
+    let id = app_id.trim();
+    if id.is_empty() {
+        return Err("appId 不能为空".into());
+    }
+    let conn = db::open_default_db()?;
+    let prev = db::get_app_binding_conn(&conn, id)?.unwrap_or_else(|| db::AppBindingRecord {
+        app_id: id.to_string(),
+        route_mode: "router".into(),
+        ..Default::default()
+    });
+    let next = db::AppBindingRecord {
+        app_id: id.to_string(),
+        route_mode: prev.route_mode,
+        active_provider_id: active_provider_id.unwrap_or(prev.active_provider_id),
+        active_model_id: active_model_id.unwrap_or(prev.active_model_id),
+        tier_models: tier_models.unwrap_or(prev.tier_models),
+        failover_chain: failover_chain.unwrap_or(prev.failover_chain),
+        failover_enabled: failover_enabled.unwrap_or(prev.failover_enabled),
+        official_fallback: official_fallback.unwrap_or(prev.official_fallback),
+        last_synced_hash: prev.last_synced_hash,
+        updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    };
+    db::upsert_app_binding_conn(&conn, &next)?;
+    refresh_tray_best_effort(&app);
+    Ok(json!({ "ok": true, "binding": next }))
+}
+
+#[tauri::command]
+pub async fn switch_app_install(app: AppHandle, app_id: String) -> Result<Value, String> {
+    let res = adapters::install_cli_app(app_id).await?;
+    refresh_tray_best_effort(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn switch_traffic_query(
+    app_id: Option<String>,
+    provider_id: Option<String>,
+    status_filter: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    db::query_traffic_conn(
+        &conn,
+        app_id.as_deref(),
+        provider_id.as_deref(),
+        status_filter.as_deref(),
+        limit.unwrap_or(50),
+        offset.unwrap_or(0),
+    )
+}
+
+#[tauri::command]
+pub async fn switch_snapshots_list(
+    app_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let list = db::list_snapshots_conn(&conn, app_id.as_deref(), limit.unwrap_or(50))?;
+    Ok(json!({ "snapshots": list }))
+}
+
+#[tauri::command]
+pub async fn switch_snapshot_restore(app: AppHandle, snapshot_id: String) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    let snap = snapshot::restore_snapshot(&conn, &crate::commands::openclaw_dir(), &snapshot_id)?;
+    refresh_tray_best_effort(&app);
+    Ok(json!({ "ok": true, "snapshot": snap }))
+}

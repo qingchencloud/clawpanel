@@ -870,7 +870,21 @@ const PROJECTS = [
 
 function renderProjects(page) {
   const el = page.querySelector('#projects-list')
-  el.innerHTML = PROJECTS.map(p => `
+  const xintianCard = `
+    <div class="service-card">
+      <div class="service-info">
+        <div>
+          <div class="service-name">${t('sw.ecosystemXintianTitle')}</div>
+          <div class="service-desc">${t('sw.ecosystemXintianDesc')}</div>
+        </div>
+      </div>
+      <div class="service-actions">
+        <a class="btn btn-secondary btn-sm" href="#/x/landing">${t('sw.viewIntro')}</a>
+        <a class="btn btn-primary btn-sm" href="https://xtclaw.xtnet.cc/" target="_blank" rel="noopener">xtclaw.xtnet.cc</a>
+      </div>
+    </div>
+  `
+  el.innerHTML = xintianCard + PROJECTS.map(p => `
     <div class="service-card">
       <div class="service-info">
         <div>

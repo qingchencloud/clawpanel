@@ -7,7 +7,7 @@ use commands::{
     agent, assistant, cli_conflict, config, deepseek_harness, device, diagnose, engine_official,
     extensions, hermes, hermes_providers, logs, media, memory, messaging, model_channels,
     official_provider, openclaw_gateway_official, opencode, pairing, pi, platform, portable,
-    service, site_api, skills, update,
+    service, site_api, skills, switch, update,
 };
 
 pub fn run() {
@@ -84,6 +84,13 @@ pub fn run() {
             // 已有官方模型接入时，按持久化端口恢复本机代理；失败不影响启动。
             tauri::async_runtime::spawn(async {
                 commands::platform::ensure_official_proxy().await;
+            });
+            // 初始化 Switch SQLite 存储并按配置恢复本地智能路由代理
+            switch::db::init();
+            let app_for_router = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                switch::router::global_router().ensure_auto_started().await;
+                tray::refresh_tray_menu(&app_for_router);
             });
             Ok(())
         })
@@ -218,6 +225,21 @@ pub fn run() {
             model_channels::read_model_channels,
             model_channels::write_model_channels,
             model_channels::reveal_model_channel_key,
+            // Switch-First 统一路由、工具适配与快照回滚
+            switch::switch_providers_list,
+            switch::switch_provider_save,
+            switch::switch_provider_delete,
+            switch::switch_providers_probe,
+            switch::switch_router_status,
+            switch::switch_router_control,
+            switch::switch_apps_status,
+            switch::switch_app_plan_apply,
+            switch::switch_app_apply,
+            switch::switch_app_update_routing,
+            switch::switch_app_install,
+            switch::switch_traffic_query,
+            switch::switch_snapshots_list,
+            switch::switch_snapshot_restore,
             // Pi：私有 Node 桥，共用 Web 运行时适配
             pi::pi_call,
             engine_official::official_engine_connect,
@@ -487,6 +509,7 @@ pub fn run() {
                             platform::stop_official_runtimes(None),
                         )
                         .await;
+                        switch::shutdown().await;
                         pi::shutdown();
                         app.exit(code);
                     });

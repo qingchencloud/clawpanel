@@ -48,6 +48,7 @@ import deepseekHarness from './modules/deepseek-harness.js'
 import openCode from './modules/opencode.js'
 import pi from './modules/pi.js'
 import platform from './modules/platform.js'
+import sw from './modules/switch.js'
 
 const MODULES = {
   common, sidebar, instance, dashboard, services, settings,
@@ -55,7 +56,7 @@ const MODULES = {
   memory, dreaming, cron, usage, skills, chat, chatDebug, setup, about,
   ext, logs, assistant, toast, modal, engagement, diagnose, routeMap, extensions,
   engine, ciaoBug, cliConflict, glossary, hermesLazyDeps, notifications, kernel, siteMessages, media,
-  modelChannels, deepseekHarness, openCode, pi, platform,
+  modelChannels, deepseekHarness, openCode, pi, platform, sw,
 }
 
 /** 判断是否是 _() 调用产生的翻译对象（有 'zh-CN' 字符串字段） */

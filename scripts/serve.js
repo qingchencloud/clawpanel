@@ -16,7 +16,7 @@ import path from 'path'
 import { fileURLToPath } from 'url'
 import { homedir } from 'os'
 import net from 'net'
-import { _initApi, _apiMiddleware, _handleDshUpgrade, _handleOpenCodeUpgrade, _isWebSocketAuthorized, _disposePiRuntime, isOpenCodeEmbedRequest, isDshEmbedRequest } from './dev-api.js'
+import { _initApi, _apiMiddleware, _handleDshUpgrade, _handleOpenCodeUpgrade, _isWebSocketAuthorized, _disposePiRuntime, _disposeSwitchRuntime, isOpenCodeEmbedRequest, isDshEmbedRequest } from './dev-api.js'
 import { serializeGatewayWebSocketHeaders } from './gateway-ws-proxy.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -211,6 +211,7 @@ async function main() {
 
   // 优雅退出
   const shutdown = async () => {
+    await _disposeSwitchRuntime().catch(error => console.warn('[switch]', error.message))
     await _disposePiRuntime().catch(error => console.warn('[pi]', error.message))
     console.log('\n  👋 服务已停止')
     process.exit(0)

@@ -236,6 +236,36 @@ fn normalize_channels_doc(config: &Value, current: Option<&Value>) -> Value {
 }
 
 fn read_channels_private() -> Value {
+    if let Ok(conn) = super::switch::db::open_default_db() {
+        if let Ok(providers) = super::switch::db::list_providers_private_conn(&conn) {
+            let sync_state =
+                super::switch::db::read_sync_state_map(&conn).unwrap_or_else(|_| json!({}));
+            let channels: Vec<Value> = providers
+                .into_iter()
+                .map(|p| {
+                    let mut entry = json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "presetKey": p.preset_key,
+                        "baseUrl": p.base_url,
+                        "apiType": p.protocol,
+                        "apiKey": p.api_key,
+                        "credentialVersion": p.credential_version,
+                        "providerConfig": p.provider_config,
+                        "models": p.models,
+                        "defaultModel": p.default_model,
+                        "enabled": p.enabled,
+                        "updatedAt": p.updated_at,
+                    });
+                    if let Some(api_key_ref) = p.api_key_ref {
+                        entry["apiKeyRef"] = api_key_ref;
+                    }
+                    entry
+                })
+                .collect();
+            return json!({ "version": 2, "channels": channels, "syncState": sync_state });
+        }
+    }
     let parsed = super::read_json_file_content(&channels_path())
         .and_then(|content| serde_json::from_str::<Value>(&content).ok())
         .unwrap_or_else(default_channels_doc);
@@ -311,6 +341,9 @@ pub fn write_model_channels(config: Value) -> Result<Value, String> {
         }
     }
     super::media::write_json_atomic(&path, &normalized)?;
+    if let Ok(conn) = super::switch::db::open_default_db() {
+        let _ = super::switch::db::sync_legacy_channels_doc_to_db(&conn, &normalized);
+    }
     Ok(sanitize_doc_for_read(&normalized))
 }
 

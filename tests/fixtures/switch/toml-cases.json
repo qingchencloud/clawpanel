@@ -1,0 +1,29 @@
+{
+  "preserveCommentsAndUpdateExisting": {
+    "source": "# Codex user config\nmodel = \"gpt-4o\" # keep inline comment\nmodel_provider = \"openai\"\n\n# Custom settings\napproval_policy = \"on-request\"\n\n[model_providers.openai]\nname = \"OpenAI\"\nbase_url = \"https://api.openai.com/v1\"\nwire_api = \"responses\"\n",
+    "patch": {
+      "root": {
+        "model": "gpt-5-codex",
+        "model_provider": "clawpanel"
+      },
+      "sections": {
+        "model_providers.clawpanel": {
+          "name": "ClawPanel Router",
+          "base_url": "http://127.0.0.1:18799/app/codex/v1",
+          "wire_api": "responses"
+        }
+      }
+    },
+    "mustContain": [
+      "# Codex user config",
+      "# keep inline comment",
+      "# Custom settings",
+      "approval_policy = \"on-request\"",
+      "model = \"gpt-5-codex\"",
+      "model_provider = \"clawpanel\"",
+      "[model_providers.openai]",
+      "[model_providers.clawpanel]",
+      "base_url = \"http://127.0.0.1:18799/app/codex/v1\""
+    ]
+  }
+}

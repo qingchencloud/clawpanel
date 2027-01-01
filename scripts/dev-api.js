@@ -18,6 +18,7 @@ import crypto from 'crypto'
 import { once } from 'events'
 import * as YAML from 'yaml'
 import { PiRuntime } from './pi-runtime.js'
+import { createSwitchRuntime } from './switch/index.js'
 import { createDshAuth, redactDshOutput } from './deepseek-harness-auth.js'
 import { channelPluginStatusAt, channelPluginStatusFromInventory, installChannelPluginAt, redactPluginOutput } from './channel-plugin-install.js'
 import { buildWeixinCompatibilityStatus, resolveWeixinInstallVersion } from './weixin-compat.js'
@@ -10012,6 +10013,20 @@ export async function _disposePiRuntime() {
   _piRuntime = null
   if (previous) await previous.dispose()
 }
+
+const _switchRuntime = createSwitchRuntime({
+  getOpenclawDir: () => OPENCLAW_DIR,
+  getNpmRegistry: () => {
+    try {
+      const p = path.join(OPENCLAW_DIR, 'npm-registry.txt')
+      return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim() : ''
+    } catch { return '' }
+  },
+})
+
+export async function _disposeSwitchRuntime() {
+  await _switchRuntime.dispose()
+}
 function getPiRuntime() {
   const root = path.join(OPENCLAW_DIR, 'clawpanel', 'pi')
   if (_piRuntime && _piRuntime.root !== path.resolve(root)) {
@@ -13243,6 +13258,9 @@ export function _handleOpenCodeUpgrade(req, socket, head) {
 }
 
 const handlers = {
+  // Switch-First 统一路由、工具适配与快照回滚（模块化于 scripts/switch/）
+  ..._switchRuntime.handlers,
+
   // 配置读写
   read_openclaw_config() {
     return readOpenclawConfigRequired()
@@ -16322,9 +16340,13 @@ const handlers = {
     return sanitizeModelChannelsForRead(readModelChannelsPrivate())
   },
 
+  // 统一模型渠道（同步镜像到 switch.db 保持双源一致）
   write_model_channels({ config }) {
     const normalized = normalizeModelChannelsDoc(config, readModelChannelsPrivate())
     writeJsonAtomic(modelChannelsPath(), normalized, { backup: true })
+    _switchRuntime.ensureReady().then(({ store }) => {
+      try { store.syncLegacyChannelsDoc(normalized) } catch {}
+    }).catch(() => {})
     return sanitizeModelChannelsForRead(normalized)
   },
 
@@ -20255,6 +20277,7 @@ function _initApi() {
   console.log('[api] API 已启动，配置目录:', OPENCLAW_DIR)
   console.log('[api] 平台:', isMac ? 'macOS' : process.platform)
   console.log('[api] 访问密码:', pw ? '已设置' : (cfg.ignoreRisk ? '无视风险模式（无密码）' : '未设置'))
+  void _switchRuntime.init()
 
   // 定时清理过期 session 和登录限速记录（每 10 分钟）
   setInterval(() => {
@@ -20853,13 +20876,19 @@ export function devApiPlugin() {
     configureServer(server) {
       ensureInit()
       attachDshUpgrade(server)
-      server.httpServer?.once('close', () => { _disposePiRuntime().catch(error => console.warn('[pi]', error.message)) })
+      server.httpServer?.once('close', () => {
+        _disposePiRuntime().catch(error => console.warn('[pi]', error.message))
+        _disposeSwitchRuntime().catch(error => console.warn('[switch]', error.message))
+      })
       server.middlewares.use(_apiMiddleware)
     },
     configurePreviewServer(server) {
       ensureInit()
       attachDshUpgrade(server)
-      server.httpServer?.once('close', () => { _disposePiRuntime().catch(error => console.warn('[pi]', error.message)) })
+      server.httpServer?.once('close', () => {
+        _disposePiRuntime().catch(error => console.warn('[pi]', error.message))
+        _disposeSwitchRuntime().catch(error => console.warn('[switch]', error.message))
+      })
       server.middlewares.use(_apiMiddleware)
     },
   }

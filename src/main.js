@@ -28,7 +28,6 @@ import hermesEngine from './engines/hermes/index.js'
 import deepseekHarnessEngine from './engines/deepseek-harness/index.js'
 import openCodeEngine from './engines/opencode/index.js'
 import piEngine from './engines/pi/index.js'
-import xintianEngine from './engines/xintian/index.js'
 import { showGatewayStartDiagnostics } from './lib/gateway-start-diagnostics.js'
 import { restorePlatformAccount, installPlatformAccountReturnRefresh, onPlatformAccountChange } from './lib/platform-account.js'
 import './style/platform-account.css'
@@ -45,6 +44,7 @@ import './style/debug.css'
 import './style/assistant.css'
 import './style/ai-drawer.css'
 import './style/site-message-center.css'
+import './style/switch.css'
 // 引擎专属样式（scope 到 [data-engine="<id>"] 子树，不影响其他引擎）
 import './engines/hermes/style/hermes.css'
 import './engines/xintian/style/xintian.css'
@@ -642,27 +642,36 @@ const sidebar = document.getElementById('sidebar')
 const content = document.getElementById('content')
 
 async function boot() {
-  // 注册引擎
+  // 注册 5 大受管运行时引擎（心甜Claw 作为生态产品移至「关于/生态」展示，保留源码待升级真引擎）
   registerEngine(openclawEngine)
   registerEngine(hermesEngine)
   registerEngine(deepseekHarnessEngine)
   registerEngine(openCodeEngine)
   registerEngine(piEngine)
-  registerEngine(xintianEngine)
+
+  // 注册所有引擎的深度管理路由（确保从工具台任意卡片跳转或旧书签直达始终可用）
+  for (const eng of [openclawEngine, hermesEngine, deepseekHarnessEngine, openCodeEngine, piEngine]) {
+    for (const r of eng.getRoutes()) {
+      registerRoute(r.path, r.loader)
+    }
+  }
+
+  // 注册 Switch-First 核心 5 入口与全局共享路由
+  registerRoute('/apps', () => import('./pages/apps.js'))
+  registerRoute('/router', () => import('./pages/router.js'))
+  registerRoute('/assets', () => import('./pages/assets.js'))
+  registerRoute('/activity', () => import('./pages/activity.js'))
   registerRoute('/engine-select', () => import('./pages/engine-select.js'))
   registerRoute('/media', () => import('./pages/media.js'))
   registerRoute('/model-channels', () => import('./pages/model-channels.js'))
   registerRoute('/account', () => import('./pages/account.js'))
+  registerRoute('/x/landing', () => import('./engines/xintian/pages/landing.js'))
 
-  // 初始化引擎管理器：读取 clawpanel.json 的 engineMode，注册对应路由
+  // 初始化引擎管理器：保留既有受管运行时状态同步
   await initEngineManager()
 
-  // 用户尚未做过明确的引擎选择（无 engineSetupChoice）→ 立即把默认路由
-  // 指向 /engine-select，避免初始化期间先闪到 /dashboard 或 /setup 再被
-  // 后续逻辑弹回选择页。引擎就绪后会在下方自动 adopt 并跳到 dashboard。
-  if (needsInitialEngineChoice() || isEngineSetupDeferred()) {
-    setDefaultRoute('/engine-select')
-  }
+  // Switch-First 默认首屏统一进入工具台（不再强制拦截 /engine-select）
+  setDefaultRoute('/apps')
 
   // 订阅内核版本变化：低于硬地板时弹出全屏拦截，恢复后自动隐藏；
   // 同时刷新 sidebar 以反映 "内核可升级" 提示卡片状态。
@@ -693,6 +702,9 @@ async function boot() {
 
   renderSidebar(sidebar)
   initRouter(content)
+  window.addEventListener('hashchange', () => {
+    if (sidebar) renderSidebar(sidebar)
+  })
   // 官网离线或系统凭据库不可用均不阻塞本地工作区。
   if (isTauriRuntime()) {
     onPlatformAccountChange(() => updateSidebarAccount(sidebar))
@@ -819,25 +831,13 @@ async function boot() {
       renderSidebar(sidebar)
     }
 
-    if (needsInitialEngineChoice() && !engine.isReady()) {
-      setDefaultRoute('/engine-select')
-      navigate('/engine-select')
-    } else if (isEngineSetupDeferred() && !engine.isReady()) {
-      setDefaultRoute('/engine-select')
-      const currentHash = window.location.hash.slice(1) || ''
-      if (!currentHash || currentHash === engine.getSetupRoute()) {
-        navigate('/engine-select')
-      }
-    } else if (!engine.isReady()) {
-      setDefaultRoute(engine.getSetupRoute())
-      navigate(engine.getSetupRoute())
-    } else {
-      const setupRoute = engine.getSetupRoute()
-      const currentHash = window.location.hash.slice(1) || ''
-      if (currentHash === setupRoute || !currentHash) {
-        navigate(engine.getDefaultRoute())
-      }
+    // Switch-First：默认落地 /apps；保留空 hash 时进入工具台，不把新用户强行锁在 /engine-select 或 /setup
+    const currentHash = window.location.hash.slice(1) || ''
+    if (!currentHash) {
+      navigate('/apps')
+    }
 
+    if (engine.isReady()) {
       // Gateway 横幅（所有引擎均注册，update() 内部按引擎判断显隐）
       setupGatewayBanner()
 
@@ -1375,6 +1375,41 @@ function startAnnouncementChecker() {
 
     registerPageContext('/setup', () => {
       return { detail: '用户正在进行 OpenClaw 初始安装，请帮助检查 Node.js 环境和网络状况' }
+    })
+
+    registerPageContext('/activity', async () => {
+      const { api } = await import('./lib/tauri-api.js')
+      try {
+        const [st, tr] = await Promise.all([
+          api.switchRouterStatus(),
+          api.switchTrafficQuery({ statusFilter: 'error', limit: 5 }),
+        ])
+        const lines = [
+          '## 本地智能路由与最近失败请求快照',
+          `- 本地路由: ${st?.running ? `运行中 (${st.baseUrl})` : '已停止'}`,
+          `- 今日请求: ${st?.today?.requests || 0} 次 · 成功率 ${st?.today?.successRate ?? 100}%`,
+        ]
+        for (const item of tr?.items || []) {
+          lines.push(`- 失败: [${item.appId}] ${item.providerName || item.providerId} / ${item.modelId} -> HTTP ${item.statusCode || 'ERR'} (${item.errorCode}): ${String(item.errorSummary || '').slice(0, 140)}`)
+        }
+        return { detail: lines.join('\n') }
+      } catch { return null }
+    })
+
+    registerPageContext('/router', async () => {
+      const { api } = await import('./lib/tauri-api.js')
+      try {
+        const [st, pv] = await Promise.all([api.switchRouterStatus(), api.switchProvidersList()])
+        const lines = [
+          '## 线路与智能路由配置快照',
+          `- 代理状态: ${st?.running ? `运行中 (${st.baseUrl})` : '未运行'}`,
+          `- 已配置线路数: ${(pv?.providers || []).length}`,
+        ]
+        for (const p of pv?.providers || []) {
+          lines.push(`- 线路 ${p.name} (${p.id}): ${p.protocol} · ${p.baseUrl} · 健康=${p.health?.state || 'closed'}`)
+        }
+        return { detail: lines.join('\n') }
+      } catch { return null }
     })
 
     // 挂到全局，供安装/升级失败时调用

@@ -126,12 +126,40 @@ function NAV_ITEMS_ENGINE_SELECT() { return [
   }
 ] }
 
+const HUB_ROUTES = new Set([
+  '/apps', '/router', '/assets', '/activity', '/settings',
+  '/about', '/assistant', '/account', '/model-channels', '/media',
+  '/x/landing', '/engine-select',
+])
+
+function NAV_ITEMS_SWITCH_HUB() {
+  return [
+    {
+      section: '',
+      items: [
+        { route: '/apps', label: t('sw.navApps'), icon: 'dashboard' },
+        { route: '/router', label: t('sw.navRouter'), icon: 'channels-hub' },
+        { route: '/assets', label: t('sw.navAssets'), icon: 'package' },
+        { route: '/activity', label: t('sw.navActivity'), icon: 'bar-chart' },
+        { route: '/settings', label: t('sw.navSettings'), icon: 'settings' },
+      ],
+    },
+    {
+      section: t('sidebar.sectionCommon'),
+      items: [
+        { route: '/assistant', label: t('sidebar.assistant'), icon: 'assistant' },
+        { route: '/about', label: t('sidebar.about'), icon: 'about' },
+      ],
+    },
+  ]
+}
+
 function COMMON_NAV_ITEMS() { return [{
   section: t('sidebar.sectionCommon'),
   items: [
     { route: '/assistant', label: t('sidebar.assistant'), icon: 'assistant' },
+    { route: '/router', label: t('sw.navRouter'), icon: 'channels-hub' },
     { route: '/model-channels', label: t('sidebar.modelChannels'), icon: 'channels-hub' },
-    { route: '/media', label: t('sidebar.media'), icon: 'media' },
   ],
 }] }
 
@@ -239,10 +267,13 @@ export function updateSidebarAccount(el) {
 }
 
 export function renderSidebar(el) {
-  const current = getCurrentRoute()
+  const current = (getCurrentRoute() || '/apps').split('?')[0]
   el.classList.remove('lang-menu-open')
 
   const collapsed = _isDesktopSidebarCollapsed()
+  const engine = getActiveEngine()
+  const inHubMode = HUB_ROUTES.has(current)
+
   let html = `
     <div class="sidebar-header">
       <div class="sidebar-logo">
@@ -253,16 +284,14 @@ export function renderSidebar(el) {
       <button class="sidebar-close-btn" id="btn-sidebar-close" title="${t('sidebar.closeMenu')}">&times;</button>
     </div>
     <div id="sidebar-portable-badge">${_renderPortableBadge()}</div>
-    ${_renderEngineSwitcher()}
+    ${inHubMode ? '' : `<button type="button" class="sidebar-deep-back" id="btn-back-to-hub"><span>← ${_escSidebar(t('sw.backToHub'))}</span><span style="opacity:0.75">${_escSidebar(engine?.name || '')}</span></button>`}
     <nav class="sidebar-nav">
   `
 
-  // 从当前引擎获取菜单（回退到原有逻辑）
-  const engine = getActiveEngine()
-  const navItemsBase = needsInitialEngineChoice() || isEngineSetupDeferred()
-    ? NAV_ITEMS_ENGINE_SELECT()
-    : (engine ? engine.getNavItems() : (isOpenclawReady() ? NAV_ITEMS_FULL() : NAV_ITEMS_SETUP()))
-  const navItems = withCommonNavItems(navItemsBase)
+  // Switch-First 主导航（5 入口）；进入某受管引擎深度管理页时展开其原有菜单并带一键返回工具台
+  const navItems = inHubMode
+    ? NAV_ITEMS_SWITCH_HUB()
+    : withCommonNavItems(engine ? engine.getNavItems() : (isOpenclawReady() ? NAV_ITEMS_FULL() : NAV_ITEMS_SETUP()))
 
   for (const section of navItems) {
     html += `<div class="nav-section">
@@ -350,6 +379,11 @@ export function renderSidebar(el) {
   if (!_delegated) {
     _delegated = true
     el.addEventListener('click', async (e) => {
+      if (e.target.closest('#btn-back-to-hub')) {
+        navigate('/apps')
+        _closeMobileSidebar()
+        return
+      }
       if (e.target.closest('[data-platform-account]')) { navigate('/account'); return }
       if (e.target.closest('[data-invitation-entry]')) { showInvitationDialog({ manual: true }); return }
       // 导航点击

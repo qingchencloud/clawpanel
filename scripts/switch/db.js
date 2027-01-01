@@ -1,0 +1,725 @@
+/**
+ * Switch 核心存储层（Web / Headless 端）
+ *
+ * 使用 Node 22.13+ / 24.x 原生内置的 `node:sqlite`（零 C++ 编译依赖），
+ * 与 Rust 端 `rusqlite` 共享同一份 `openclaw_dir()/clawpanel/switch.db`（WAL 模式 + busy_timeout=5000）。
+ * 若运行在更早的 Node 18/20 环境，自动降级至原子 JSON 存储并打印告警，保证不崩溃。
+ */
+import fs from 'node:fs'
+import path from 'node:path'
+import crypto from 'node:crypto'
+
+export const DEFAULT_ROUTER_PORT = 18799
+const DB_FILE = 'switch.db'
+const LEGACY_CHANNELS_FILE = 'model-channels.json'
+const MAX_PROVIDERS = 100
+const MAX_SNAPSHOTS_PER_APP = 30
+const MAX_TRAFFIC_LOGS = 20000
+
+const SCHEMA_SQL = `
+PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS providers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  preset_key TEXT NOT NULL DEFAULT '',
+  protocol TEXT NOT NULL DEFAULT 'openai-completions',
+  base_url TEXT NOT NULL DEFAULT '',
+  auth_mode TEXT NOT NULL DEFAULT 'api_key',
+  api_key TEXT NOT NULL DEFAULT '',
+  api_key_ref_json TEXT NOT NULL DEFAULT '',
+  provider_config_json TEXT NOT NULL DEFAULT '{}',
+  models_json TEXT NOT NULL DEFAULT '[]',
+  default_model TEXT NOT NULL DEFAULT '',
+  priority INTEGER NOT NULL DEFAULT 100,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  credential_version INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS app_bindings (
+  app_id TEXT PRIMARY KEY,
+  route_mode TEXT NOT NULL DEFAULT 'direct',
+  active_provider_id TEXT NOT NULL DEFAULT '',
+  active_model_id TEXT NOT NULL DEFAULT '',
+  tier_models_json TEXT NOT NULL DEFAULT '{}',
+  failover_chain_json TEXT NOT NULL DEFAULT '[]',
+  failover_enabled INTEGER NOT NULL DEFAULT 1,
+  official_fallback INTEGER NOT NULL DEFAULT 0,
+  last_synced_hash TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS router_settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  port INTEGER NOT NULL DEFAULT 18799,
+  token TEXT NOT NULL DEFAULT '',
+  auto_start INTEGER NOT NULL DEFAULT 1,
+  failover_threshold INTEGER NOT NULL DEFAULT 3,
+  cooldown_secs INTEGER NOT NULL DEFAULT 30,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS config_snapshots (
+  id TEXT PRIMARY KEY,
+  app_id TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  sha256_before TEXT NOT NULL,
+  backup_rel_path TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_snapshots_app_created ON config_snapshots(app_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS request_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at TEXT NOT NULL,
+  app_id TEXT NOT NULL,
+  provider_id TEXT NOT NULL,
+  provider_name TEXT NOT NULL DEFAULT '',
+  model_id TEXT NOT NULL DEFAULT '',
+  inbound_proto TEXT NOT NULL DEFAULT '',
+  upstream_proto TEXT NOT NULL DEFAULT '',
+  status_code INTEGER NOT NULL DEFAULT 0,
+  ttfb_ms INTEGER NOT NULL DEFAULT 0,
+  total_ms INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+  is_failover INTEGER NOT NULL DEFAULT 0,
+  is_official_fallback INTEGER NOT NULL DEFAULT 0,
+  error_code TEXT NOT NULL DEFAULT '',
+  error_summary TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_request_logs_created ON request_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_request_logs_app ON request_logs(app_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+  target TEXT NOT NULL,
+  channel_id TEXT NOT NULL,
+  state_json TEXT NOT NULL,
+  PRIMARY KEY (target, channel_id)
+);
+`
+
+let _sqliteModule = undefined
+async function loadSqlite() {
+  if (_sqliteModule !== undefined) return _sqliteModule
+  try {
+    _sqliteModule = await import('node:sqlite')
+  } catch {
+    _sqliteModule = null
+  }
+  return _sqliteModule
+}
+
+export function apiKeyMask(apiKey) {
+  const trimmed = String(apiKey || '').trim()
+  if (!trimmed) return ''
+  const chars = Array.from(trimmed)
+  if (chars.length <= 8) return '已保存'
+  return `${chars.slice(0, 3).join('')}***${chars.slice(-4).join('')}`
+}
+
+export function isKeepSentinel(key) {
+  const k = String(key || '').trim()
+  return !k || k === '__KEEP__' || k === '••••••••' || k === '********'
+}
+
+export function normalizeProtocol(raw) {
+  const value = String(raw || '').trim().toLowerCase()
+  if (!value) return 'openai-completions'
+  const aliases = {
+    'openai-codex-responses': 'openai-chatgpt-responses',
+    'google-gemini': 'google-generative-ai',
+    gemini: 'google-generative-ai',
+    google: 'google-generative-ai',
+    anthropic: 'anthropic-messages',
+    openai: 'openai-completions',
+    'openai-chat': 'openai-completions',
+  }
+  return aliases[value] || value
+}
+
+function normalizeModelEntry(entry) {
+  if (typeof entry === 'string') {
+    const id = entry.trim()
+    return id ? { id } : null
+  }
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null
+  const id = String(entry.id || '').trim()
+  if (!id) return null
+  const out = { ...entry, id }
+  const name = String(entry.name || '').trim()
+  if (name) out.name = name
+  else delete out.name
+  for (const key of ['contextWindow', 'contextTokens', 'maxTokens']) {
+    const n = Number(entry[key])
+    if (Number.isInteger(n) && n > 0) out[key] = n
+    else delete out[key]
+  }
+  if (typeof entry.api === 'string') out.api = normalizeProtocol(entry.api)
+  return out
+}
+
+function normalizeApiKeyRef(ref) {
+  if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return null
+  if (!String(ref.source || '').trim() || !String(ref.id || '').trim()) return null
+  return { ...ref }
+}
+
+export function normalizeProviderInput(entry, current = null, defaultPriority = 100) {
+  const id = String(entry?.id || '').trim() || `ch-${crypto.randomBytes(6).toString('hex')}`
+  const name = String(entry?.name || '').trim()
+  if (!name) throw new Error('渠道名称不能为空')
+  const baseUrl = String(entry?.baseUrl || '').trim().replace(/\/+$/, '')
+  if (baseUrl && !baseUrl.startsWith('https://') && !baseUrl.startsWith('http://')) {
+    throw new Error('接口地址必须以 http:// 或 https:// 开头')
+  }
+  const protocol = normalizeProtocol(entry?.protocol ?? entry?.apiType)
+  const incomingKey = String(entry?.apiKey || '').trim()
+  const keepKey = isKeepSentinel(incomingKey)
+  const currentKey = current?.apiKey || ''
+  const apiKey = keepKey ? currentKey : incomingKey
+  const incomingRef = normalizeApiKeyRef(entry?.apiKeyRef)
+  const currentRef = normalizeApiKeyRef(current?.apiKeyRef)
+  const apiKeyRef = keepKey ? (incomingRef || currentRef) : null
+
+  const currentVersion = Number.isInteger(current?.credentialVersion)
+    ? current.credentialVersion
+    : (currentKey ? 1 : 0)
+  const storedVersion = Number.isInteger(entry?.credentialVersion) ? entry.credentialVersion : 0
+  const refChanged = JSON.stringify(apiKeyRef) !== JSON.stringify(currentRef)
+  const credentialVersion = current
+    ? ((!keepKey && apiKey !== currentKey) || refChanged ? currentVersion + 1 : currentVersion)
+    : Math.max(storedVersion, apiKey || apiKeyRef ? 1 : 0)
+
+  const seen = new Set()
+  const models = []
+  for (const item of Array.isArray(entry?.models) ? entry.models : []) {
+    const m = normalizeModelEntry(item)
+    if (m && !seen.has(m.id)) {
+      seen.add(m.id)
+      models.push(m)
+    }
+  }
+  const dm = String(entry?.defaultModel || '').trim()
+  const defaultModel = dm && models.some(m => m.id === dm) ? dm : (models[0]?.id || '')
+
+  const providerConfig = entry?.providerConfig && typeof entry.providerConfig === 'object' && !Array.isArray(entry.providerConfig)
+    ? { ...entry.providerConfig }
+    : {}
+  for (const k of ['baseUrl', 'api', 'apiKey', 'models']) delete providerConfig[k]
+
+  const authMode = apiKeyRef ? 'secret_ref' : (String(entry?.authMode || '').trim() || 'api_key')
+  const priority = Number.isInteger(Number(entry?.priority))
+    ? Number(entry.priority)
+    : (current?.priority ?? defaultPriority)
+  const enabled = typeof entry?.enabled === 'boolean' ? entry.enabled : (current?.enabled ?? true)
+  const updatedAt = String(entry?.updatedAt || '').trim() || new Date().toISOString()
+
+  return {
+    id,
+    name,
+    presetKey: String(entry?.presetKey || '').trim(),
+    protocol,
+    baseUrl,
+    authMode,
+    apiKey,
+    apiKeyRef,
+    providerConfig,
+    models,
+    defaultModel,
+    priority,
+    enabled,
+    credentialVersion,
+    updatedAt,
+  }
+}
+
+export function sanitizeProviderForRead(p) {
+  const hasRef = Boolean(p.apiKeyRef)
+  const keySaved = Boolean((p.apiKey || '').trim()) || hasRef
+  const out = {
+    id: p.id,
+    name: p.name,
+    presetKey: p.presetKey,
+    protocol: p.protocol,
+    apiType: p.protocol,
+    baseUrl: p.baseUrl,
+    authMode: p.authMode,
+    apiKey: '',
+    apiKeySaved: keySaved,
+    apiKeyMask: hasRef ? 'SecretRef' : apiKeyMask(p.apiKey),
+    credentialVersion: p.credentialVersion,
+    providerConfig: p.providerConfig || {},
+    models: p.models || [],
+    defaultModel: p.defaultModel || '',
+    priority: p.priority ?? 100,
+    enabled: p.enabled !== false,
+    updatedAt: p.updatedAt || '',
+  }
+  if (hasRef) out.apiKeyRef = p.apiKeyRef
+  return out
+}
+
+export class SwitchStore {
+  constructor(openclawDir, sqliteMod) {
+    this.openclawDir = openclawDir
+    this.dir = path.join(openclawDir, 'clawpanel')
+    fs.mkdirSync(this.dir, { recursive: true })
+    this.dbPath = path.join(this.dir, DB_FILE)
+    this.db = new sqliteMod.DatabaseSync(this.dbPath)
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(this.dbPath, 0o600) } catch {}
+    }
+    this.db.exec(SCHEMA_SQL)
+    this._ensureRouterSettings()
+    this._migrateLegacyIfNeeded()
+  }
+
+  close() {
+    try { this.db.close() } catch {}
+  }
+
+  _ensureRouterSettings() {
+    const row = this.db.prepare('SELECT id FROM router_settings WHERE id = 1').get()
+    if (!row) {
+      const token = `cp-sw-${crypto.randomBytes(16).toString('hex')}`
+      this.db.prepare(
+        `INSERT INTO router_settings (id, port, token, auto_start, failover_threshold, cooldown_secs, updated_at)
+         VALUES (1, ?, ?, 1, 3, 30, ?)`
+      ).run(DEFAULT_ROUTER_PORT, token, new Date().toISOString())
+    }
+  }
+
+  _migrateLegacyIfNeeded() {
+    const flag = this.db.prepare("SELECT value FROM meta WHERE key = 'migrated_model_channels'").get()
+    if (flag?.value === '1') return
+    const legacyPath = path.join(this.dir, LEGACY_CHANNELS_FILE)
+    if (fs.existsSync(legacyPath)) {
+      try {
+        const raw = fs.readFileSync(legacyPath, 'utf8').replace(/^\uFEFF/, '')
+        const doc = JSON.parse(raw)
+        const channels = Array.isArray(doc?.channels) ? doc.channels : []
+        channels.slice(0, MAX_PROVIDERS).forEach((item, idx) => {
+          try {
+            const rec = normalizeProviderInput(item, null, (idx + 1) * 10)
+            this.upsertProvider(rec)
+          } catch {}
+        })
+        if (doc?.syncState && typeof doc.syncState === 'object') {
+          for (const [target, entries] of Object.entries(doc.syncState)) {
+            if (!entries || typeof entries !== 'object') continue
+            for (const [channelId, state] of Object.entries(entries)) {
+              this.db.prepare(
+                'INSERT OR REPLACE INTO sync_state (target, channel_id, state_json) VALUES (?, ?, ?)'
+              ).run(target, channelId, JSON.stringify(state))
+            }
+          }
+        }
+      } catch {}
+    }
+    this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('migrated_model_channels', '1')").run()
+  }
+
+  _rowToProvider(r) {
+    return {
+      id: r.id,
+      name: r.name,
+      presetKey: r.preset_key,
+      protocol: r.protocol,
+      baseUrl: r.base_url,
+      authMode: r.auth_mode,
+      apiKey: r.api_key,
+      apiKeyRef: r.api_key_ref_json ? JSON.parse(r.api_key_ref_json) : null,
+      providerConfig: r.provider_config_json ? JSON.parse(r.provider_config_json) : {},
+      models: r.models_json ? JSON.parse(r.models_json) : [],
+      defaultModel: r.default_model,
+      priority: r.priority,
+      enabled: Boolean(r.enabled),
+      credentialVersion: r.credential_version,
+      updatedAt: r.updated_at,
+    }
+  }
+
+  listProvidersPrivate() {
+    const rows = this.db.prepare(
+      `SELECT id, name, preset_key, protocol, base_url, auth_mode, api_key,
+              api_key_ref_json, provider_config_json, models_json, default_model,
+              priority, enabled, credential_version, updated_at
+       FROM providers ORDER BY priority ASC, updated_at DESC, id ASC`
+    ).all()
+    return rows.map(r => this._rowToProvider(r))
+  }
+
+  getProviderPrivate(id) {
+    const row = this.db.prepare(
+      `SELECT id, name, preset_key, protocol, base_url, auth_mode, api_key,
+              api_key_ref_json, provider_config_json, models_json, default_model,
+              priority, enabled, credential_version, updated_at
+       FROM providers WHERE id = ?`
+    ).get(String(id || '').trim())
+    return row ? this._rowToProvider(row) : null
+  }
+
+  upsertProvider(p) {
+    this.db.prepare(
+      `INSERT INTO providers (
+        id, name, preset_key, protocol, base_url, auth_mode, api_key,
+        api_key_ref_json, provider_config_json, models_json, default_model,
+        priority, enabled, credential_version, updated_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        preset_key = excluded.preset_key,
+        protocol = excluded.protocol,
+        base_url = excluded.base_url,
+        auth_mode = excluded.auth_mode,
+        api_key = excluded.api_key,
+        api_key_ref_json = excluded.api_key_ref_json,
+        provider_config_json = excluded.provider_config_json,
+        models_json = excluded.models_json,
+        default_model = excluded.default_model,
+        priority = excluded.priority,
+        enabled = excluded.enabled,
+        credential_version = excluded.credential_version,
+        updated_at = excluded.updated_at`
+    ).run(
+      p.id,
+      p.name,
+      p.presetKey || '',
+      p.protocol || 'openai-completions',
+      p.baseUrl || '',
+      p.authMode || 'api_key',
+      p.apiKey || '',
+      p.apiKeyRef ? JSON.stringify(p.apiKeyRef) : '',
+      JSON.stringify(p.providerConfig || {}),
+      JSON.stringify(p.models || []),
+      p.defaultModel || '',
+      p.priority ?? 100,
+      p.enabled ? 1 : 0,
+      p.credentialVersion ?? 0,
+      p.updatedAt || new Date().toISOString()
+    )
+  }
+
+  deleteProvider(id) {
+    const trimmed = String(id || '').trim()
+    const info = this.db.prepare('DELETE FROM providers WHERE id = ?').run(trimmed)
+    this.db.prepare("UPDATE app_bindings SET active_provider_id = '' WHERE active_provider_id = ?").run(trimmed)
+    return info.changes > 0
+  }
+
+  readSyncStateMap() {
+    const rows = this.db.prepare('SELECT target, channel_id, state_json FROM sync_state').all()
+    const root = {}
+    for (const r of rows) {
+      if (!root[r.target]) root[r.target] = {}
+      try { root[r.target][r.channel_id] = JSON.parse(r.state_json) } catch { root[r.target][r.channel_id] = {} }
+    }
+    return root
+  }
+
+  syncLegacyChannelsDoc(doc) {
+    const existing = this.listProvidersPrivate()
+    const incoming = Array.isArray(doc?.channels) ? doc.channels : []
+    const keep = new Set()
+    incoming.slice(0, MAX_PROVIDERS).forEach((item, idx) => {
+      const prev = existing.find(p => p.id === String(item?.id || '').trim()) || null
+      try {
+        const rec = normalizeProviderInput(item, prev, (idx + 1) * 10)
+        keep.add(rec.id)
+        this.upsertProvider(rec)
+      } catch {}
+    })
+    for (const old of existing) {
+      if (!keep.has(old.id)) this.deleteProvider(old.id)
+    }
+    if (doc?.syncState && typeof doc.syncState === 'object') {
+      this.db.prepare('DELETE FROM sync_state').run()
+      for (const [target, entries] of Object.entries(doc.syncState)) {
+        if (!entries || typeof entries !== 'object') continue
+        for (const [channelId, state] of Object.entries(entries)) {
+          this.db.prepare(
+            'INSERT OR REPLACE INTO sync_state (target, channel_id, state_json) VALUES (?, ?, ?)'
+          ).run(target, channelId, JSON.stringify(state))
+        }
+      }
+    }
+  }
+
+  getRouterSettings() {
+    this._ensureRouterSettings()
+    const r = this.db.prepare(
+      'SELECT port, token, auto_start, failover_threshold, cooldown_secs, updated_at FROM router_settings WHERE id = 1'
+    ).get()
+    return {
+      port: Math.min(65535, Math.max(1024, Number(r.port) || DEFAULT_ROUTER_PORT)),
+      token: r.token,
+      autoStart: Boolean(r.auto_start),
+      failoverThreshold: Math.min(20, Math.max(1, Number(r.failover_threshold) || 3)),
+      cooldownSecs: Math.min(600, Math.max(5, Number(r.cooldown_secs) || 30)),
+      updatedAt: r.updated_at,
+    }
+  }
+
+  saveRouterSettings(s) {
+    this._ensureRouterSettings()
+    this.db.prepare(
+      `UPDATE router_settings
+       SET port = ?, token = ?, auto_start = ?, failover_threshold = ?, cooldown_secs = ?, updated_at = ?
+       WHERE id = 1`
+    ).run(
+      s.port,
+      s.token,
+      s.autoStart ? 1 : 0,
+      s.failoverThreshold,
+      s.cooldownSecs,
+      new Date().toISOString()
+    )
+  }
+
+  _rowToBinding(r) {
+    return {
+      appId: r.app_id,
+      routeMode: r.route_mode,
+      activeProviderId: r.active_provider_id,
+      activeModelId: r.active_model_id,
+      tierModels: r.tier_models_json ? JSON.parse(r.tier_models_json) : {},
+      failoverChain: r.failover_chain_json ? JSON.parse(r.failover_chain_json) : [],
+      failoverEnabled: Boolean(r.failover_enabled),
+      officialFallback: Boolean(r.official_fallback),
+      lastSyncedHash: r.last_synced_hash,
+      updatedAt: r.updated_at,
+    }
+  }
+
+  getAppBinding(appId) {
+    const r = this.db.prepare(
+      `SELECT app_id, route_mode, active_provider_id, active_model_id, tier_models_json,
+              failover_chain_json, failover_enabled, official_fallback, last_synced_hash, updated_at
+       FROM app_bindings WHERE app_id = ?`
+    ).get(appId)
+    return r ? this._rowToBinding(r) : null
+  }
+
+  listAppBindings() {
+    return this.db.prepare(
+      `SELECT app_id, route_mode, active_provider_id, active_model_id, tier_models_json,
+              failover_chain_json, failover_enabled, official_fallback, last_synced_hash, updated_at
+       FROM app_bindings ORDER BY app_id ASC`
+    ).all().map(r => this._rowToBinding(r))
+  }
+
+  upsertAppBinding(b) {
+    this.db.prepare(
+      `INSERT INTO app_bindings (
+        app_id, route_mode, active_provider_id, active_model_id, tier_models_json,
+        failover_chain_json, failover_enabled, official_fallback, last_synced_hash, updated_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(app_id) DO UPDATE SET
+        route_mode = excluded.route_mode,
+        active_provider_id = excluded.active_provider_id,
+        active_model_id = excluded.active_model_id,
+        tier_models_json = excluded.tier_models_json,
+        failover_chain_json = excluded.failover_chain_json,
+        failover_enabled = excluded.failover_enabled,
+        official_fallback = excluded.official_fallback,
+        last_synced_hash = excluded.last_synced_hash,
+        updated_at = excluded.updated_at`
+    ).run(
+      b.appId,
+      b.routeMode || 'direct',
+      b.activeProviderId || '',
+      b.activeModelId || '',
+      JSON.stringify(b.tierModels || {}),
+      JSON.stringify(Array.isArray(b.failoverChain) ? b.failoverChain : []),
+      b.failoverEnabled !== false ? 1 : 0,
+      b.officialFallback ? 1 : 0,
+      b.lastSyncedHash || '',
+      b.updatedAt || new Date().toISOString()
+    )
+  }
+
+  insertSnapshot(snap) {
+    this.db.prepare(
+      `INSERT INTO config_snapshots (id, app_id, file_path, sha256_before, backup_rel_path, reason, created_at)
+       VALUES (?,?,?,?,?,?,?)`
+    ).run(snap.id, snap.appId, snap.filePath, snap.sha256Before, snap.backupRelPath, snap.reason || '', snap.createdAt)
+  }
+
+  listSnapshots(appId = '', limit = 50) {
+    const cap = Math.min(200, Math.max(1, Number(limit) || 50))
+    const rows = appId
+      ? this.db.prepare(
+        `SELECT id, app_id, file_path, sha256_before, backup_rel_path, reason, created_at
+         FROM config_snapshots WHERE app_id = ? ORDER BY created_at DESC LIMIT ?`
+      ).all(appId, cap)
+      : this.db.prepare(
+        `SELECT id, app_id, file_path, sha256_before, backup_rel_path, reason, created_at
+         FROM config_snapshots ORDER BY created_at DESC LIMIT ?`
+      ).all(cap)
+    return rows.map(r => ({
+      id: r.id,
+      appId: r.app_id,
+      filePath: r.file_path,
+      sha256Before: r.sha256_before,
+      backupRelPath: r.backup_rel_path,
+      reason: r.reason,
+      createdAt: r.created_at,
+    }))
+  }
+
+  getSnapshot(id) {
+    const r = this.db.prepare(
+      `SELECT id, app_id, file_path, sha256_before, backup_rel_path, reason, created_at
+       FROM config_snapshots WHERE id = ?`
+    ).get(String(id || '').trim())
+    if (!r) return null
+    return {
+      id: r.id,
+      appId: r.app_id,
+      filePath: r.file_path,
+      sha256Before: r.sha256_before,
+      backupRelPath: r.backup_rel_path,
+      reason: r.reason,
+      createdAt: r.created_at,
+    }
+  }
+
+  pruneOldSnapshots(appId) {
+    const rows = this.db.prepare(
+      `SELECT id, backup_rel_path FROM config_snapshots
+       WHERE app_id = ? ORDER BY created_at DESC LIMIT -1 OFFSET ?`
+    ).all(appId, MAX_SNAPSHOTS_PER_APP)
+    const removed = []
+    for (const r of rows) {
+      this.db.prepare('DELETE FROM config_snapshots WHERE id = ?').run(r.id)
+      removed.push(r.backup_rel_path)
+    }
+    return removed
+  }
+
+  insertTrafficLog(entry) {
+    const createdAt = entry.createdAt || new Date().toISOString()
+    const info = this.db.prepare(
+      `INSERT INTO request_logs (
+        created_at, app_id, provider_id, provider_name, model_id,
+        inbound_proto, upstream_proto, status_code, ttfb_ms, total_ms,
+        input_tokens, output_tokens, estimated_cost_usd,
+        is_failover, is_official_fallback, error_code, error_summary
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).run(
+      createdAt,
+      entry.appId || 'default',
+      entry.providerId || '',
+      entry.providerName || '',
+      entry.modelId || '',
+      entry.inboundProto || '',
+      entry.upstreamProto || '',
+      Number(entry.statusCode) || 0,
+      Math.round(Number(entry.ttfbMs) || 0),
+      Math.round(Number(entry.totalMs) || 0),
+      Math.round(Number(entry.inputTokens) || 0),
+      Math.round(Number(entry.outputTokens) || 0),
+      Number(entry.estimatedCostUsd) || 0,
+      entry.isFailover ? 1 : 0,
+      entry.isOfficialFallback ? 1 : 0,
+      entry.errorCode || '',
+      entry.errorSummary || ''
+    )
+    const rowId = Number(info.lastInsertRowid || 0)
+    if (rowId > 0 && rowId % 200 === 0) {
+      this.db.prepare(
+        'DELETE FROM request_logs WHERE id <= (SELECT COALESCE(MAX(id), 0) - ? FROM request_logs)'
+      ).run(MAX_TRAFFIC_LOGS)
+    }
+    return rowId
+  }
+
+  queryTraffic({ appId = '', providerId = '', statusFilter = '', limit = 50, offset = 0 } = {}) {
+    const clauses = []
+    const binds = []
+    if (appId) { clauses.push('app_id = ?'); binds.push(appId) }
+    if (providerId) { clauses.push('provider_id = ?'); binds.push(providerId) }
+    if (statusFilter === 'error') clauses.push('(status_code >= 400 OR status_code = 0)')
+    else if (statusFilter === 'ok') clauses.push('(status_code >= 200 AND status_code < 400)')
+    else if (statusFilter === 'failover') clauses.push('is_failover = 1')
+
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    const cap = Math.min(200, Math.max(1, Number(limit) || 50))
+    const off = Math.max(0, Number(offset) || 0)
+    const rows = this.db.prepare(
+      `SELECT id, created_at, app_id, provider_id, provider_name, model_id,
+              inbound_proto, upstream_proto, status_code, ttfb_ms, total_ms,
+              input_tokens, output_tokens, estimated_cost_usd,
+              is_failover, is_official_fallback, error_code, error_summary
+       FROM request_logs ${where}
+       ORDER BY id DESC LIMIT ? OFFSET ?`
+    ).all(...binds, cap, off)
+
+    const items = rows.map(r => ({
+      id: r.id,
+      createdAt: r.created_at,
+      appId: r.app_id,
+      providerId: r.provider_id,
+      providerName: r.provider_name,
+      modelId: r.model_id,
+      inboundProto: r.inbound_proto,
+      upstreamProto: r.upstream_proto,
+      statusCode: r.status_code,
+      ttfbMs: r.ttfb_ms,
+      totalMs: r.total_ms,
+      inputTokens: r.input_tokens,
+      outputTokens: r.output_tokens,
+      estimatedCostUsd: r.estimated_cost_usd,
+      isFailover: Boolean(r.is_failover),
+      isOfficialFallback: Boolean(r.is_official_fallback),
+      errorCode: r.error_code,
+      errorSummary: r.error_summary,
+    }))
+    return { items, today: this.queryTodaySummary() }
+  }
+
+  queryTodaySummary(dayPrefix = new Date().toISOString().slice(0, 10)) {
+    const r = this.db.prepare(
+      `SELECT
+        COUNT(*) AS total,
+        COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0) AS ok_count,
+        COALESCE(AVG(CASE WHEN ttfb_ms > 0 THEN ttfb_ms END), 0) AS avg_ttfb,
+        COALESCE(SUM(input_tokens), 0) AS input_tokens,
+        COALESCE(SUM(output_tokens), 0) AS output_tokens,
+        COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd,
+        COALESCE(SUM(is_failover), 0) AS failovers
+       FROM request_logs WHERE created_at LIKE ?`
+    ).get(`${dayPrefix}%`)
+    const total = Number(r?.total || 0)
+    const okCount = Number(r?.ok_count || 0)
+    return {
+      requests: total,
+      successCount: okCount,
+      successRate: total > 0 ? Math.round((okCount / total) * 1000) / 10 : 100.0,
+      avgTtfbMs: Math.round(Number(r?.avg_ttfb || 0)),
+      inputTokens: Number(r?.input_tokens || 0),
+      outputTokens: Number(r?.output_tokens || 0),
+      estimatedCostUsd: Math.round(Number(r?.cost_usd || 0) * 10000) / 10000,
+      failoverCount: Number(r?.failovers || 0),
+    }
+  }
+}
+
+export async function openSwitchStore(openclawDir) {
+  const sqlite = await loadSqlite()
+  if (!sqlite?.DatabaseSync) {
+    throw new Error('当前 Node.js 版本不支持内置 node:sqlite，请升级到 Node.js >= 22.13（推荐 24.x）')
+  }
+  return new SwitchStore(openclawDir, sqlite)
+}

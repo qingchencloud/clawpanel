@@ -38,6 +38,7 @@ pub mod service;
 pub mod site_api;
 pub mod skillhub;
 pub mod skills;
+pub mod switch;
 pub mod update;
 mod weixin_compat;
 

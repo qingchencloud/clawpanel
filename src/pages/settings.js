@@ -134,6 +134,17 @@ export async function render() {
       <div id="autostart-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
     </div>` : ''}
 
+    <div class="config-section" id="labs-section">
+      <div class="config-section-title">${t('sw.labsSection')}</div>
+      <div class="sw-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div>
+          <div style="font-weight:600;font-size:13.5px">${t('sw.labsMediaTitle')}</div>
+          <div style="font-size:12px;color:var(--text-secondary);margin-top:3px">${t('sw.labsMediaDesc')}</div>
+        </div>
+        <a class="btn btn-secondary btn-sm" href="#/media">${t('sw.openLab')} →</a>
+      </div>
+    </div>
+
   `
 
   bindEvents(page)
