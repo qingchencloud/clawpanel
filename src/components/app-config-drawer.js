@@ -2,10 +2,13 @@
  * 右侧滑出式统一应用详情与配置抽屉（Unified App Detail & Config Drawer）
  *
  * 兼容全部 4 类卡片入口：
- * 1. Provider 能力已就绪工具（Tab 1 模型与路由配置 / Tab 2 应用详情与资产）；
+ * 1. Provider 能力已就绪工具（Tab 1 模型与路由配置 / Tab 2 详情与维护）；
  * 2. 资产同步类 IDE / 扩展（直达应用详情与 MCP/规则/Skills 资产面板，零冗余模型表单）；
  * 3. L3 桌面套件如心甜Claw（展示运行态、主程序/CLI/数据路径、实时检查更新、启动与产品页）；
  * 4. 未安装工具（展示安装概览、预期路径、自定义/WSL 目录配置及一键安装/下载入口）。
+ *
+ * 所有层级共享同一个「安装与维护」区块：安装 / 升级 / 重装 / 卸载 四个生命周期动作
+ * 统一经 `runAppLifecycle` 下发，能力判定统一经 `resolveAppLifecycle` 推导。
  */
 import { api, getActiveSwitchNode, openExternalUrl } from '../lib/tauri-api.js'
 import { getPlatformAccount, onPlatformAccountChange, restorePlatformAccount } from '../lib/platform-account.js'
@@ -187,6 +190,57 @@ function renderAssetPathLine(pathStr) {
   `
 }
 
+/**
+ * 从后端应用对象推导生命周期能力（唯一事实来源：installPkg / installMethod / canAuto*）。
+ * 旧版后端未下发 canAuto* 时，以「是否存在 npm/pip 包名」作为自动托管的判据。
+ */
+export function resolveAppLifecycle(app) {
+  const pkg = String(app?.installPkg || '').trim()
+  const auto = Boolean(pkg)
+  const method = app?.installMethod || (pkg ? 'npm' : (app?.setupRoute ? 'wizard' : (app?.downloadUrl ? 'download' : '')))
+  const flag = v => (typeof v === 'boolean' ? v : auto)
+  return {
+    pkg,
+    method,
+    auto,
+    canInstall: flag(app?.canAutoInstall),
+    canUpgrade: flag(app?.canAutoUpgrade),
+    canReinstall: flag(app?.canAutoReinstall),
+    canUninstall: flag(app?.canAutoUninstall),
+  }
+}
+
+/** 安装来源短标签：`npm · @google/gemini-cli` / `pip · aider-chat` / 桌面客户端 */
+export function appSourceLabel(app) {
+  const lc = resolveAppLifecycle(app)
+  if (lc.pkg) return `${lc.method === 'pip' ? 'pip' : 'npm'} · ${lc.pkg}`
+  if (lc.method === 'wizard') return t('sw.installWizard')
+  if (lc.method === 'download') return t('sw.sourceDesktopClient')
+  return ''
+}
+
+const LIFECYCLE_API = {
+  install: 'switchAppInstall',
+  upgrade: 'switchAppUpgrade',
+  reinstall: 'switchAppReinstall',
+  uninstall: 'switchAppUninstall',
+}
+
+/** 统一下发 安装 / 升级 / 重装 / 卸载；旧后端缺少 upgrade 时回落为 install（npm @latest 等价升级） */
+export async function runAppLifecycle(action, appId) {
+  let fn = api[LIFECYCLE_API[action]]
+  if (typeof fn !== 'function' && action === 'upgrade') fn = api.switchAppInstall
+  if (typeof fn !== 'function') throw new Error(t('sw.lcUnavailable'))
+  return fn.call(api, appId)
+}
+
+function lifecycleToast(action, name) {
+  if (action === 'install') return t('sw.drawerInstalledToast', { name })
+  if (action === 'upgrade') return t('sw.cliUpgradedToast', { name })
+  if (action === 'reinstall') return t('sw.lcReinstalledToast', { name })
+  return t('sw.lcUninstalledToast', { name })
+}
+
 function assetCountLabel(total, managed, nativeCount) {
   if (nativeCount > 0 || total > managed) {
     return t('sw.drawerAssetCountSummary', { total, managed, native: nativeCount })
@@ -201,6 +255,7 @@ export function openAppConfigDrawer({
   onUpdateChecked = null,
   onSaved = () => {},
   onNavigate = null,
+  initialTab = 'config',
 }) {
   return new Promise(resolve => {
     const binding = app.binding || {}
@@ -208,7 +263,7 @@ export function openAppConfigDrawer({
     const initialMode = binding.routeMode || (app.liveMode === 'router' ? 'router' : 'direct')
     const state = {
       app,
-      activeTab: 'config', // provider 类型下：config | details
+      activeTab: initialTab === 'details' ? 'details' : 'config', // provider 类型下：config | details
       routeMode: initialProviderId === 'clawpanel-official' && initialMode === 'direct' ? 'router' : initialMode,
       providerId: initialProviderId,
       modelId: binding.activeModelId || app.detectedModel || '',
@@ -346,6 +401,89 @@ export function openAppConfigDrawer({
       `
     }
 
+    /**
+     * 「安装与维护」区块：同一函数覆盖 自动托管（npm/pip）/ 桌面独立安装 / 未安装 三种形态。
+     * 所有可执行动作统一使用 `data-dr-lc`，由单一点击分支 + state.actionBusy 互斥锁处理。
+     */
+    const renderLifecycleSection = (currentApp, { showStatus = true } = {}) => {
+      const lc = resolveAppLifecycle(currentApp)
+      const installed = Boolean(currentApp.installed)
+      const busy = state.actionBusy
+      const upd = state.updateInfo
+      const latestClean = upd?.latestVersion ? String(upd.latestVersion).replace(/^v/i, '') : ''
+      const cleanVer = currentApp.version ? `v${String(currentApp.version).replace(/^v/i, '')}` : ''
+      const sourceText = lc.pkg ? `${lc.method === 'pip' ? 'pip' : 'npm'}: ${lc.pkg}` : t('sw.lcSourceDesktop')
+      const statusPill = !installed
+        ? `<span class="sw-pill">${esc(t('sw.drawerBadgeUninstalled'))}</span>`
+        : (currentApp.running
+          ? `<span class="sw-pill is-running"><span class="sw-status-dot is-on"></span>${esc(t('sw.drawerStatusRunning'))}</span>`
+          : `<span class="sw-pill is-ok">${esc(t('sw.badgeSuiteInstalled'))}</span>`)
+      const disabledAttr = busy ? 'disabled' : ''
+
+      let actions = ''
+      let note = ''
+      if (installed && lc.auto) {
+        actions = `
+          <button type="button" class="btn btn-secondary btn-sm" data-dr-lc="check" ${state.checkingUpdate || busy ? 'disabled' : ''}>
+            ${esc(state.checkingUpdate ? t('sw.checkingUpdateBtn') : (upd && !upd.hasUpdate ? t('sw.upToDateShort') : t('sw.btnCheckUpdate')))}
+          </button>
+          ${lc.canUpgrade ? `
+            <button type="button" class="btn ${upd?.hasUpdate ? 'btn-primary' : 'btn-secondary'} btn-sm" data-dr-lc="upgrade" ${disabledAttr}>
+              ${esc(upd?.hasUpdate && latestClean ? t('sw.lcUpgradeTo', { version: latestClean }) : t('sw.lcUpgradeLatest'))}
+            </button>
+          ` : ''}
+          ${lc.canReinstall ? `<button type="button" class="btn btn-secondary btn-sm" data-dr-lc="reinstall" ${disabledAttr}>${esc(t('sw.lcReinstall'))}</button>` : ''}
+          ${lc.canUninstall ? `<button type="button" class="btn btn-sm sw-btn-danger-ghost" data-dr-lc="uninstall" ${disabledAttr}>${esc(t('sw.lcUninstall'))}</button>` : ''}
+          ${currentApp.setupRoute ? `<button type="button" class="btn btn-ghost btn-sm" id="dr-setup-route">${esc(t('sw.lcAdvancedWizard'))} →</button>` : ''}
+        `
+        note = t('sw.lcSafeHint')
+      } else if (installed) {
+        actions = `
+          ${currentApp.downloadUrl ? `<button type="button" class="btn btn-secondary btn-sm" data-dr-download="${esc(currentApp.downloadUrl)}">${esc(t('sw.lcDownloadReinstall'))} ↗</button>` : ''}
+          ${currentApp.setupRoute ? `<button type="button" class="btn btn-ghost btn-sm" id="dr-setup-route">${esc(t('sw.lcOpenManageWizard'))} →</button>` : ''}
+        `
+        note = t('sw.lcDesktopNote')
+      } else {
+        const hasPkgInstall = lc.auto && lc.canInstall
+        actions = `
+          ${hasPkgInstall ? `<button type="button" class="btn btn-primary btn-sm" data-dr-lc="install" ${disabledAttr}>${esc(t('sw.installBtn'))}</button>` : ''}
+          ${currentApp.setupRoute ? `<button type="button" class="btn ${hasPkgInstall ? 'btn-ghost' : 'btn-primary'} btn-sm" id="dr-setup-route">${esc(currentApp.capabilities?.versionManage ? t('sw.btnLearnDownload') : t('sw.lcEnterWizard'))} →</button>` : ''}
+          ${currentApp.downloadUrl ? `<button type="button" class="btn ${hasPkgInstall || currentApp.setupRoute ? 'btn-ghost' : 'btn-primary'} btn-sm" data-dr-download="${esc(currentApp.downloadUrl)}">${esc(t('sw.drawerOpenDownloadPage'))} ↗</button>` : ''}
+        `
+        note = hasPkgInstall
+          ? t('sw.lcInstallHintPkg', { method: lc.method === 'pip' ? 'pip' : 'npm', pkg: lc.pkg })
+          : t('sw.lcInstallHintManual')
+      }
+
+      return `
+        <div>
+          <label class="sw-field-label">${esc(t('sw.lcSectionTitle'))}</label>
+          <div class="sw-info-card sw-lifecycle-card ${installed ? '' : 'is-uninstalled'}">
+            ${showStatus ? `
+              <div class="sw-lifecycle-meta">
+                <div>
+                  <div class="sw-info-label">${esc(t('sw.lcLabelStatus'))}</div>
+                  <div style="margin-top:3px">${statusPill}</div>
+                </div>
+                ${installed ? `
+                  <div>
+                    <div class="sw-info-label">${esc(t('sw.drawerCurrentVersionLabel'))}</div>
+                    <div class="sw-info-val sw-mono">${esc(cleanVer || t('sw.versionUnknown'))}${upd?.hasUpdate && latestClean ? ` <span class="sw-lifecycle-next">→ v${esc(latestClean)}</span>` : ''}</div>
+                  </div>
+                ` : ''}
+                <div class="sw-lifecycle-source">
+                  <div class="sw-info-label">${esc(t('sw.lcLabelSource'))}</div>
+                  <div class="sw-info-val ${lc.pkg ? 'sw-mono' : ''}" title="${esc(sourceText)}">${esc(sourceText)}</div>
+                </div>
+              </div>
+            ` : ''}
+            ${actions.trim() ? `<div class="sw-lifecycle-actions">${actions}</div>` : ''}
+            ${note ? `<div class="sw-lifecycle-note">${esc(note)}</div>` : ''}
+          </div>
+        </div>
+      `
+    }
+
     const renderDetailsAndAssetsBody = (currentApp, { showLiveSection, showSnapshots }) => {
       const caps = currentApp.capabilities || {}
       const primaryConfigPath = currentApp.primaryConfig || (!caps.provider ? currentApp.mcpFile : '') || ''
@@ -365,6 +503,8 @@ export function openAppConfigDrawer({
       const resolvedModel = currentApp.detectedModel || currentApp.binding?.activeModelId || ''
 
       return `
+        ${renderLifecycleSection(currentApp)}
+
         <div>
           <label class="sw-field-label">${esc(t('sw.drawerSectionPaths'))}</label>
           <div class="sw-info-card">
@@ -511,6 +651,8 @@ export function openAppConfigDrawer({
             `}
           </div>
         </div>
+
+        ${renderLifecycleSection(currentApp, { showStatus: false })}
       `
     }
 
@@ -518,6 +660,8 @@ export function openAppConfigDrawer({
       const caps = currentApp.capabilities || {}
       const primaryConfigPath = currentApp.primaryConfig || currentApp.mcpFile || ''
       return `
+        ${renderLifecycleSection(currentApp)}
+
         <div>
           <label class="sw-field-label">${esc(t('sw.drawerInstallOverviewTitle'))}</label>
           <div class="sw-info-card">
@@ -532,6 +676,7 @@ export function openAppConfigDrawer({
               ${caps.provider ? `<span class="sw-pill">${esc(t('sw.drawerCapabilityModel'))}</span>` : ''}
               ${caps.versionManage ? `<span class="sw-pill">${esc(t('sw.drawerCapabilityVersion'))}</span>` : ''}
               ${caps.mcp ? '<span class="sw-pill">MCP</span>' : ''}
+              ${caps.prompt ? `<span class="sw-pill">${esc(t('sw.drawerAssetRulesTitle'))}</span>` : ''}
               ${caps.skills ? '<span class="sw-pill">Skills</span>' : ''}
             </div>
           </div>
@@ -754,24 +899,9 @@ export function openAppConfigDrawer({
           </div>
         `
       }
-      // uninstalled
+      // uninstalled：主操作统一在顶部「安装与维护」区块中呈现
       return `
         <button type="button" class="btn btn-ghost btn-sm" id="dr-cancel">${esc(t('common.close'))}</button>
-        <div style="display:flex;gap:8px">
-          ${currentApp.installPkg ? `
-            <button type="button" class="btn btn-primary btn-sm" id="dr-install" ${state.actionBusy ? 'disabled' : ''}>
-              ${esc(state.actionBusy ? t('sw.installing') : t('sw.installBtn'))}
-            </button>
-          ` : (currentApp.setupRoute ? `
-            <button type="button" class="btn btn-primary btn-sm" id="dr-setup-route">
-              ${esc(currentApp.capabilities?.versionManage ? t('sw.btnLearnDownload') : t('sw.installWizard'))} →
-            </button>
-          ` : (currentApp.downloadUrl ? `
-            <button type="button" class="btn btn-primary btn-sm" data-dr-download="${esc(currentApp.downloadUrl)}">
-              ${esc(t('sw.drawerOpenDownloadPage'))} →
-            </button>
-          ` : ''))}
-        </div>
       `
     }
 
@@ -786,7 +916,10 @@ export function openAppConfigDrawer({
       const hasBinaryPath = Boolean(String(currentApp.binaryPath || '').trim())
       const canOpenTerminal = Boolean(currentApp.installed && hasBinaryPath && !isSuite)
       const canCheckUpdate = Boolean(currentApp.installed && (isSuite || currentApp.installPkg))
-      const showQuickActions = currentApp.installed && (isSuite || canCheckUpdate || canOpenTerminal || Boolean(currentApp.deepRoute))
+      // 自动托管工具在「安装与维护」可见时，头部不再重复渲染检查更新 / 升级按钮
+      const lifecycleVisible = tier !== 'provider' || state.activeTab === 'details'
+      const headerUpdate = canCheckUpdate && !(lifecycleVisible && !isSuite)
+      const showQuickActions = currentApp.installed && (isSuite || headerUpdate || canOpenTerminal || Boolean(currentApp.deepRoute))
 
       const account = getPlatformAccount()
       const officialBound = account?.phase === 'bound'
@@ -850,10 +983,10 @@ export function openAppConfigDrawer({
                   ${esc(t('sw.btnLaunchClient'))}
                 </button>
               ` : ''}
-              ${canCheckUpdate ? (
+              ${headerUpdate ? (
                 upd?.hasUpdate ? (
                   !isSuite && currentApp.installPkg
-                    ? `<button type="button" class="btn btn-secondary btn-sm" id="dr-install" ${state.actionBusy ? 'disabled' : ''}>${esc(state.actionBusy ? t('sw.upgradingBtn') : `v${latestClean} ${t('sw.oneClickUpgradeBtn')}`)}</button>`
+                    ? `<button type="button" class="btn btn-secondary btn-sm" data-dr-lc="upgrade" ${state.actionBusy ? 'disabled' : ''}>${esc(`v${latestClean} ${t('sw.oneClickUpgradeBtn')}`)}</button>`
                     : `<button type="button" class="btn btn-secondary btn-sm" data-dr-download="${esc(upd.downloadUrl || currentApp.downloadUrl)}">${esc(`v${latestClean} ${t('sw.downloadUpdateBtn')}`)}</button>`
                 ) : `
                   <button type="button" class="btn btn-secondary btn-sm" id="dr-check-update" ${state.checkingUpdate ? 'disabled' : ''}>
@@ -882,7 +1015,7 @@ export function openAppConfigDrawer({
           <div class="sw-drawer-tabs-bar">
             <div class="sw-tabs">
               <button type="button" class="sw-tab ${state.activeTab === 'config' ? 'is-active' : ''}" data-dr-tab="config">${esc(t('sw.drawerTabModelConfig'))}</button>
-              <button type="button" class="sw-tab ${state.activeTab === 'details' ? 'is-active' : ''}" data-dr-tab="details">${esc(t('sw.drawerTabDetailsAssets'))}</button>
+              <button type="button" class="sw-tab ${state.activeTab === 'details' ? 'is-active' : ''}" data-dr-tab="details">${esc(t('sw.drawerTabDetailsLifecycle'))}</button>
             </div>
           </div>
         ` : ''}
@@ -1051,7 +1184,7 @@ export function openAppConfigDrawer({
         return
       }
 
-      const checkUpdBtn = e.target.closest('#dr-check-update')
+      const checkUpdBtn = e.target.closest('#dr-check-update, [data-dr-lc="check"]')
       if (checkUpdBtn) {
         if (state.checkingUpdate) return
         state.checkingUpdate = true
@@ -1099,28 +1232,34 @@ export function openAppConfigDrawer({
         return
       }
 
-      const installBtn = e.target.closest('#dr-install')
-      if (installBtn) {
+      const lcBtn = e.target.closest('[data-dr-lc]')
+      if (lcBtn) {
         if (state.actionBusy) return
-        const wasInstalled = Boolean(state.app.installed)
+        const action = lcBtn.dataset.drLc
+        const { id: appId, name } = state.app
+        if (action === 'reinstall' && !await showConfirm(t('sw.reinstallConfirm', { name }))) return
+        if (action === 'uninstall' && !await showConfirm(t('sw.uninstallConfirm', { name }))) return
+        if (closed || state.actionBusy) return
         state.actionBusy = true
-        await withButtonLoading(installBtn, async () => {
+        let done = false
+        await withButtonLoading(lcBtn, async () => {
           try {
-            await api.switchAppInstall(state.app.id)
+            await runAppLifecycle(action, appId)
+            done = true
             state.updateInfo = null
-            onUpdateChecked?.(state.app.id, null)
-            toast(wasInstalled
-              ? t('sw.cliUpgradedToast', { name: state.app.name })
-              : t('sw.drawerInstalledToast', { name: state.app.name }), 'success')
-            await refreshCurrentApp()
-            await onSaved()
+            onUpdateChecked?.(appId, null)
+            toast(lifecycleToast(action, name), 'success')
+            if (action !== 'install' && action !== 'uninstall') await refreshCurrentApp()
+            await onSaved({ action, appId })
           } catch (err) {
             toast(err?.message || String(err), 'error')
           } finally {
             state.actionBusy = false
-            if (!closed) renderDrawer()
           }
         })
+        // 安装 / 卸载改变了工具所属分组：关闭抽屉，让用户直接看到工具台上的最新卡片
+        if (done && (action === 'install' || action === 'uninstall')) close({ lifecycle: action, appId })
+        else if (!closed) renderDrawer()
         return
       }
 

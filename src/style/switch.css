@@ -214,13 +214,65 @@
   font-weight: 600;
 }
 
-/* 分类筛选栏 */
+/* 分类筛选栏：左侧双轴（安装状态 × 应用类型），右侧搜索 */
 .sw-filter-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.sw-filter-axes {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.sw-filter-axes .sw-tabs {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sw-filter-axes .sw-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.sw-tabs-primary .sw-tab.is-active {
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.sw-tabs-secondary {
+  background: transparent;
+  border-color: transparent;
+}
+
+.sw-tabs-secondary .sw-tab {
+  padding: 5px 11px;
+  font-size: 12px;
+}
+
+.sw-tabs-secondary .sw-tab.is-active {
+  background: var(--bg-tertiary);
+  box-shadow: inset 0 0 0 1px var(--sw-border);
+}
+
+.sw-filter-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 720px) {
+  .sw-filter-tools,
+  .sw-filter-tools .sw-search-wrap {
+    width: 100%;
+  }
 }
 
 .sw-search-wrap {
@@ -337,11 +389,23 @@
 .sw-app-card.is-uninstalled {
   background: var(--bg-card);
   box-shadow: none;
-  opacity: 0.84;
+  border-style: dashed;
+  border-color: var(--sw-border-strong);
+}
+
+.sw-app-card.is-uninstalled .sw-app-identity > :first-child {
+  filter: grayscale(0.55);
+  opacity: 0.78;
+  transition: filter 160ms var(--sw-ease), opacity 160ms var(--sw-ease);
 }
 
 .sw-app-card.is-uninstalled:hover {
-  opacity: 0.96;
+  border-style: solid;
+}
+
+.sw-app-card.is-uninstalled:hover .sw-app-identity > :first-child {
+  filter: none;
+  opacity: 1;
 }
 
 .sw-app-card.is-pinned {
@@ -2813,6 +2877,147 @@
 
   .sw-cselect-menu,
   .sw-mpicker-menu {
+    animation: none;
+  }
+}
+
+/* ============ 安装状态筛选 · 未安装卡片预览 · 安装与维护生命周期 ============ */
+.sw-pill.is-absent {
+  border-style: dashed;
+  border-color: var(--sw-border-strong);
+  background: transparent;
+  color: var(--text-tertiary);
+}
+
+.sw-app-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sw-app-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.sw-cap-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.sw-cap-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--sw-surface-subtle);
+  border: 1px solid var(--sw-border);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 550;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.sw-inline-pill.is-manage {
+  background: transparent;
+  color: var(--text-tertiary);
+}
+
+.sw-inline-pill.is-manage:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--sw-border));
+  background: var(--accent-muted);
+}
+
+.sw-app-card.is-fresh {
+  border-color: var(--accent);
+  animation: sw-fresh-ring 2.2s var(--sw-ease) 1;
+}
+
+@keyframes sw-fresh-ring {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); }
+  60% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--accent) 0%, transparent); }
+  100% { box-shadow: var(--sw-shadow-card); }
+}
+
+/* 抽屉「安装与维护」区块 */
+.sw-lifecycle-card {
+  gap: 11px;
+}
+
+.sw-lifecycle-card.is-uninstalled {
+  border-style: dashed;
+  border-color: var(--sw-border-strong);
+}
+
+.sw-lifecycle-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 22px;
+  align-items: flex-start;
+}
+
+.sw-lifecycle-source {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.sw-lifecycle-source .sw-info-val {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sw-lifecycle-next {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.sw-lifecycle-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-secondary);
+}
+
+.sw-lifecycle-card > .sw-lifecycle-actions:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+
+.sw-lifecycle-note {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-tertiary);
+}
+
+.btn.sw-btn-danger-ghost {
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
+  color: var(--error);
+}
+
+.btn.sw-btn-danger-ghost:hover:not(:disabled) {
+  background: var(--error-muted);
+  border-color: var(--error);
+}
+
+.btn.sw-btn-danger-ghost:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sw-app-card.is-fresh {
     animation: none;
   }
 }

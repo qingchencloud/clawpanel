@@ -3,6 +3,7 @@
  *
  * 设计亮点：
  * - 单行融合指挥条：本地路由实时状态、今日遥测与高频动作一屏呈现；
+ * - 双轴筛选：安装状态（已安装 / 未安装 / 全部）× 应用类型，未安装工具一等化且每张卡片都有明确主操作；
  * - 卡片彻底去表单化：专属本地品牌矢量 SVG/PNG 图标 + 紧凑当前线路/模型摘要 + 一键打开右侧配置抽屉；
  * - ClawPanel 官方通道一等化：快捷切换胶囊与配置抽屉均支持直选 `clawpanel-official`；
  * - 中文输入法（IME）安全搜索：仅局部刷新网格区，绝不重建搜索框打断拼音组合；
@@ -16,7 +17,7 @@ import { switchEngine } from '../lib/engine-manager.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
 import { enhanceSwSelects } from '../components/sw-select.js'
-import { isWindowsHost, openAppConfigDrawer, wslSubdirForApp } from '../components/app-config-drawer.js'
+import { appSourceLabel, isWindowsHost, openAppConfigDrawer, resolveAppLifecycle, runAppLifecycle, wslSubdirForApp } from '../components/app-config-drawer.js'
 import { showDeeplinkImportModal } from '../components/deeplink-import-modal.js'
 import { withButtonLoading } from '../lib/sw-loading.js'
 import { t } from '../lib/i18n.js'
@@ -33,6 +34,22 @@ const SEARCH_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" 
 const TERM_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>'
 
 let disposeAccountSub = null
+
+const INSTALL_FILTER_KEY = 'clawpanel_apps_install_filter'
+const INSTALL_FILTERS = ['installed', 'uninstalled', 'all']
+
+function readInstallFilter() {
+  try {
+    const v = sessionStorage.getItem(INSTALL_FILTER_KEY)
+    return INSTALL_FILTERS.includes(v) ? v : 'installed'
+  } catch {
+    return 'installed'
+  }
+}
+
+function writeInstallFilter(v) {
+  try { sessionStorage.setItem(INSTALL_FILTER_KEY, v) } catch { /* 隐私模式下忽略 */ }
+}
 
 export function cleanup() {
   disposeAccountSub?.()
@@ -52,9 +69,10 @@ export async function render() {
     updateMap: new Map(),
     routerBusy: false,
     showCatalog: false,
-    showUninstalled: false,
     catalogKind: 'all',
+    installFilter: readInstallFilter(), // installed | uninstalled | all
     viewFilter: 'all', // all | cli | ide | managed
+    freshAppId: '', // 刚完成安装的工具，卡片短暂高亮以便用户定位
     searchQuery: '',
     isComposing: false,
     envConflicts: [],
@@ -349,6 +367,7 @@ function hasAppBinaryPath(app) {
 
 function renderAppCard(app, state, installed, isRemoteNode) {
   const busy = state.busyApp === app.id
+  const lc = resolveAppLifecycle(app)
   const checkingUpdate = state.checkingUpdateApp === app.id
   const upd = state.updateMap.get(app.id) || null
   const latestClean = upd?.latestVersion ? String(upd.latestVersion).replace(/^v/i, '') : ''
@@ -375,7 +394,7 @@ function renderAppCard(app, state, installed, isRemoteNode) {
   const terminalTitle = isRemoteNode
     ? t('sw.remoteTerminalUnsupported')
     : t('sw.btnTerminalTitle', { bin: app.binary || app.binaryPath })
-  const showInlineUpdate = Boolean(installed && (isSuite || app.installPkg))
+  const showInlineUpdate = Boolean(installed && (isSuite || lc.auto))
   const mcpTooltip = (nativeMcpCount > 0 || mcpCount > managedMcpCount)
     ? t('sw.assetMcpTooltip', { total: mcpCount, managed: managedMcpCount, native: nativeMcpCount })
     : (app.mcpFile || '')
@@ -394,6 +413,14 @@ function renderAppCard(app, state, installed, isRemoteNode) {
       })}${app.mcpFile || app.configDir ? ` · ${app.mcpFile || app.configDir}` : ''}`
     : (app.mcpFile || app.configDir || '')
   const subTitle = app.version ? `${app.version} · ${app.description}` : app.description
+  const sourceLabel = appSourceLabel(app)
+  const capChips = [
+    supportsProvider ? t('sw.drawerCapabilityModel') : '',
+    app.capabilities?.mcp ? 'MCP' : '',
+    app.capabilities?.prompt ? t('sw.drawerAssetRulesTitle') : '',
+    app.capabilities?.skills ? 'Skills' : '',
+    isSuite ? t('sw.drawerCapabilityVersion') : '',
+  ].filter(Boolean)
   const pinned = Boolean(app.preference?.pinned)
   const providerTitle = matched
     ? matched.name
@@ -409,33 +436,49 @@ function renderAppCard(app, state, installed, isRemoteNode) {
   ]
 
   return `
-    <div class="sw-app-card ${installed ? '' : 'is-uninstalled'} ${pinned ? 'is-pinned' : ''}" data-app-card="${esc(app.id)}">
+    <div class="sw-app-card ${installed ? '' : 'is-uninstalled'} ${pinned ? 'is-pinned' : ''} ${state.freshAppId === app.id ? 'is-fresh' : ''}" data-app-card="${esc(app.id)}">
       <div class="sw-app-card-head">
         <div class="sw-app-identity">
           ${renderAppBrandBadge(app, 38)}
           <div style="min-width:0;flex:1">
             <div class="sw-app-title">${pinned ? '<span style="color:var(--accent)">★</span>' : ''}${esc(app.name)}</div>
             <div class="sw-app-sub-row">
-              <span class="sw-app-sub" title="${esc(subTitle)}">${esc(app.version || app.description)}</span>
+              ${installed
+                ? `<span class="sw-app-sub" title="${esc(subTitle)}">${esc(app.version || app.description)}</span>`
+                : `<span class="sw-app-sub ${lc.pkg ? 'sw-mono' : ''}" title="${esc(sourceLabel || app.description)}">${esc(sourceLabel || kindLabel(app.kind))}</span>`}
               ${showInlineUpdate ? `
                 <span class="sw-sub-sep" aria-hidden="true">·</span>
                 ${upd?.hasUpdate ? (
-                  !isSuite && app.installPkg
-                    ? `<button type="button" class="sw-inline-pill is-update" data-app-install="${esc(app.id)}" ${busy ? 'disabled' : ''}>${esc(busy ? t('sw.upgradingBtn') : `v${latestClean} ${t('sw.oneClickUpgradeBtn')}`)}</button>`
+                  !isSuite && lc.canUpgrade
+                    ? `<button type="button" class="sw-inline-pill is-update" data-app-upgrade="${esc(app.id)}" ${busy ? 'disabled' : ''}>${esc(busy ? t('sw.upgradingBtn') : `v${latestClean} ${t('sw.oneClickUpgradeBtn')}`)}</button>`
                     : `<button type="button" class="sw-inline-pill is-update" data-app-download="${esc(upd.downloadUrl || app.downloadUrl)}">${esc(`v${latestClean} ${t('sw.downloadUpdateBtn')}`)}</button>`
                 ) : `
                   <button type="button" class="sw-inline-pill ${upd ? 'is-ok' : ''}" data-app-check-update="${esc(app.id)}" ${checkingUpdate ? 'disabled' : ''}>
                     ${esc(checkingUpdate ? t('sw.checkingUpdateBtn') : (upd ? t('sw.upToDateShort') : t('sw.btnCheckUpdate')))}
                   </button>
                 `}
+                ${lc.auto ? `
+                  <button type="button" class="sw-inline-pill is-manage" data-app-manage="${esc(app.id)}" title="${esc(t('sw.btnManageTitle'))}">${esc(t('sw.btnManage'))}</button>
+                ` : ''}
               ` : ''}
             </div>
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0">
-          ${installed ? liveBadge(app) : `<span class="sw-pill">${esc(kindLabel(app.kind))}</span>`}
+          ${installed ? liveBadge(app) : `<span class="sw-pill is-absent">${esc(t('sw.drawerBadgeUninstalled'))}</span>`}
         </div>
       </div>
+
+      ${!installed ? `
+        <div class="sw-app-preview">
+          ${app.description ? `<div class="sw-app-desc" title="${esc(app.description)}">${esc(app.description)}</div>` : ''}
+          ${capChips.length ? `
+            <div class="sw-cap-strip">
+              ${capChips.map(c => `<span class="sw-cap-chip">${esc(c)}</span>`).join('')}
+            </div>
+          ` : ''}
+        </div>
+      ` : ''}
 
       ${installed && isSuite ? `
         <div class="sw-card-state">
@@ -478,12 +521,14 @@ function renderAppCard(app, state, installed, isRemoteNode) {
       ` : ''))}
 
       <div class="sw-app-footer">
-        <span class="sw-mono ${!isSuite && supportsProvider ? 'sw-footer-meta' : 'sw-footer-path'}" style="font-size:11px;color:var(--text-tertiary)" title="${esc(footerTitle)}">
-          ${isSuite
-            ? esc(app.configDir || app.description || kindLabel(app.kind))
-            : (supportsProvider
-              ? `MCP ${mcpCount} · Skills ${skillsCount}`
-              : esc(app.mcpFile || app.configDir || kindLabel(app.kind)))}
+        <span class="sw-mono ${!isSuite && supportsProvider ? 'sw-footer-meta' : 'sw-footer-path'}" style="font-size:11px;color:var(--text-tertiary)" title="${esc(installed ? footerTitle : (app.configDir || ''))}">
+          ${!installed
+            ? esc(kindLabel(app.kind))
+            : (isSuite
+              ? esc(app.configDir || app.description || kindLabel(app.kind))
+              : (supportsProvider
+                ? `MCP ${mcpCount} · Skills ${skillsCount}`
+                : esc(app.mcpFile || app.configDir || kindLabel(app.kind))))}
         </span>
         <div class="sw-app-footer-actions">
           ${installed && isSuite ? `
@@ -501,15 +546,21 @@ function renderAppCard(app, state, installed, isRemoteNode) {
             <button type="button" class="btn ${app.liveMode === 'unmanaged' ? 'btn-secondary' : 'btn-primary'} btn-sm" data-app-config="${esc(app.id)}" ${busy ? 'disabled' : ''}>${esc(t('sw.btnConfigSwitch'))}</button>
           ` : (installed ? `
             <button type="button" class="btn btn-secondary btn-sm" data-go-asset-tab="mcp">${esc(t('sw.btnSyncAssets'))}</button>
-          ` : (app.installPkg ? `
+          ` : (lc.auto && lc.canInstall ? `
             <button type="button" class="btn btn-primary btn-sm" data-app-install="${esc(app.id)}" ${busy ? 'disabled' : ''}>
               ${esc(busy ? t('sw.installing') : t('sw.installBtn'))}
             </button>
           ` : (app.setupRoute ? `
-            <button type="button" class="btn btn-secondary btn-sm" data-app-deep="${esc(app.id)}" data-deep-route="${esc(app.setupRoute)}">
+            <button type="button" class="btn btn-primary btn-sm" data-app-deep="${esc(app.id)}" data-deep-route="${esc(app.setupRoute)}">
               ${esc(isSuite ? t('sw.btnLearnDownload') : t('sw.installWizard'))} →
             </button>
-          ` : ''))))}
+          ` : (app.downloadUrl ? `
+            <button type="button" class="btn btn-primary btn-sm" data-app-download="${esc(app.downloadUrl)}">
+              ${esc(t('sw.drawerOpenDownloadPage'))} ↗
+            </button>
+          ` : `
+            <button type="button" class="btn btn-secondary btn-sm" data-app-config="${esc(app.id)}">${esc(t('sw.btnViewDetails'))}</button>
+          `)))))}
           ${canOpenTerminal ? `
             <button type="button" class="btn btn-secondary btn-sm" data-app-terminal="${esc(app.id)}"
               ${isRemoteNode ? 'disabled' : ''}
@@ -529,6 +580,43 @@ function renderAppCard(app, state, installed, isRemoteNode) {
   `
 }
 
+function appMatchesQuery(app, q) {
+  return !q || `${app.name} ${app.id} ${app.description} ${app.binary || ''} ${app.installPkg || ''}`.toLowerCase().includes(q)
+}
+
+/** 双轴筛选栏：安装状态（主轴）× 应用类型（次轴，计数跟随主轴）。独立容器局部重绘，不触碰搜索框 */
+function renderFilterTabs(page, state) {
+  const host = page.querySelector('#sw-apps-filter-tabs')
+  if (!host) return
+  const visibleApps = state.apps.filter(a => a.preference?.visible !== false)
+  const installedCount = visibleApps.filter(a => Boolean(a.installed)).length
+  const scope = state.installFilter === 'all'
+    ? visibleApps
+    : visibleApps.filter(a => Boolean(a.installed) === (state.installFilter === 'installed'))
+  const installTabs = [
+    { id: 'installed', label: t('sw.installFilterInstalled', { count: installedCount }) },
+    { id: 'uninstalled', label: t('sw.installFilterUninstalled', { count: visibleApps.length - installedCount }) },
+    { id: 'all', label: t('sw.installFilterAll', { count: visibleApps.length }) },
+  ]
+  const kindTabs = [
+    { id: 'all', label: t('sw.kindFilterAll', { count: scope.length }) },
+    { id: 'cli', label: t('sw.kindCli', { count: scope.filter(a => a.kind === 'cli').length }) },
+    { id: 'ide', label: t('sw.kindIde', { count: scope.filter(a => a.kind === 'ide').length }) },
+    { id: 'managed', label: t('sw.kindManaged', { count: scope.filter(a => a.kind === 'managed').length }) },
+  ]
+  const tabGroup = (tabs, attr, current, aria, extraCls = '') => `
+    <div class="sw-tabs ${extraCls}" role="tablist" aria-label="${esc(aria)}">
+      ${tabs.map(tab => `
+        <button type="button" role="tab" aria-selected="${current === tab.id}" class="sw-tab ${current === tab.id ? 'is-active' : ''}" ${attr}="${tab.id}">${esc(tab.label)}</button>
+      `).join('')}
+    </div>
+  `
+  host.innerHTML = `
+    ${tabGroup(installTabs, 'data-install-filter', state.installFilter, t('sw.installFilterAria'), 'sw-tabs-primary')}
+    ${tabGroup(kindTabs, 'data-view-filter', state.viewFilter, t('sw.kindFilterAria'), 'sw-tabs-secondary')}
+  `
+}
+
 function renderAppsGridArea(page, state) {
   const gridArea = page.querySelector('#sw-apps-grid-area')
   if (!gridArea) return
@@ -537,46 +625,59 @@ function renderAppsGridArea(page, state) {
   const isRemoteNode = activeNode.id !== 'local'
   const visibleApps = state.apps.filter(a => a.preference?.visible !== false)
   const q = state.searchQuery.trim().toLowerCase()
+  const matchesKind = a => state.viewFilter === 'all' || a.kind === state.viewFilter
+  const pool = visibleApps.filter(a => matchesKind(a) && appMatchesQuery(a, q))
+  const inst = pool.filter(a => Boolean(a.installed))
+  const uninst = pool.filter(a => !a.installed)
+  const f = state.installFilter
 
-  const matchesSearch = a => !q || `${a.name} ${a.id} ${a.description} ${a.binary || ''}`.toLowerCase().includes(q)
-  const matchesFilter = a => state.viewFilter === 'all' || a.kind === state.viewFilter
-
-  const readyApps = visibleApps.filter(a => Boolean(a.installed) && matchesSearch(a) && matchesFilter(a))
-  const uninstalledApps = visibleApps.filter(a => !a.installed && matchesSearch(a) && matchesFilter(a))
-
-  gridArea.innerHTML = `
-    <div style="display:flex;flex-direction:column;gap:14px">
-      ${readyApps.length ? `
-        <div class="sw-app-grid">
-          ${readyApps.map(a => renderAppCard(a, state, true, isRemoteNode)).join('')}
-        </div>
-      ` : `
-        <div class="sw-empty">
-          <div>${q
-            ? esc(t('sw.noMatchingReadyApps', { query: state.searchQuery }))
-            : esc(t('sw.noReadyAppsInFilter', { count: state.apps.length }))}</div>
-          <div style="margin-top:12px;display:flex;justify-content:center;gap:8px;flex-wrap:wrap">
-            ${uninstalledApps.length && !state.showUninstalled ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-sw-expand-uninstalled-empty">${esc(t('sw.expandAvailableApps', { count: uninstalledApps.length }))}</button>` : ''}
-            <button type="button" class="btn btn-primary btn-sm" id="btn-sw-open-catalog-empty">${esc(t('sw.catalogBtn'))}</button>
-          </div>
-        </div>
-      `}
-
-      ${uninstalledApps.length ? `
-        <div class="sw-section-bar" style="margin-top:6px">
-          <span class="sw-section-title">${esc(t('sw.uninstalledSection', { count: uninstalledApps.length }))}</span>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-sw-toggle-uninstalled">
-            ${esc(state.showUninstalled ? t('sw.collapseUninstalled') : t('sw.expandAvailableApps', { count: uninstalledApps.length }))}
-          </button>
-        </div>
-        ${state.showUninstalled ? `
-          <div class="sw-app-grid">
-            ${uninstalledApps.map(a => renderAppCard(a, state, false, isRemoteNode)).join('')}
-          </div>
-        ` : ''}
-      ` : ''}
+  const grid = (list, installed) => `
+    <div class="sw-app-grid">
+      ${list.map(a => renderAppCard(a, state, installed, isRemoteNode)).join('')}
     </div>
   `
+  const switchBtn = (target, label) => `
+    <button type="button" class="btn btn-primary btn-sm" data-install-filter="${target}">${esc(label)}</button>
+  `
+  const empty = (message, actions) => `
+    <div class="sw-empty">
+      <div>${esc(message)}</div>
+      <div style="margin-top:12px;display:flex;justify-content:center;gap:8px;flex-wrap:wrap">${actions}</div>
+    </div>
+  `
+  const catalogBtn = `<button type="button" class="btn btn-secondary btn-sm" id="btn-sw-open-catalog-empty">${esc(t('sw.catalogBtn'))}</button>`
+
+  let html = ''
+  if (f === 'installed') {
+    html = inst.length ? grid(inst, true) : empty(
+      q ? t('sw.noMatchingReadyApps', { query: state.searchQuery }) : t('sw.noReadyAppsInFilter', { count: state.apps.length }),
+      `${uninst.length ? switchBtn('uninstalled', q
+        ? t('sw.searchFoundInUninstalled', { count: uninst.length })
+        : t('sw.moreUninstalledAvailable', { count: uninst.length })) : ''}${catalogBtn}`
+    )
+  } else if (f === 'uninstalled') {
+    html = uninst.length ? grid(uninst, false) : empty(
+      q ? t('sw.noMatchingUninstalledApps', { query: state.searchQuery }) : t('sw.allInstalledInFilter'),
+      inst.length && q ? switchBtn('installed', t('sw.searchFoundInInstalled', { count: inst.length })) : catalogBtn
+    )
+  } else if (!pool.length) {
+    html = empty(
+      q ? t('sw.noMatchingApps', { query: state.searchQuery }) : t('sw.noReadyAppsInFilter', { count: state.apps.length }),
+      catalogBtn
+    )
+  } else {
+    html = `
+      ${inst.length ? grid(inst, true) : ''}
+      ${uninst.length ? `
+        <div class="sw-section-bar" style="margin-top:${inst.length ? '6px' : '0'}">
+          <span class="sw-section-title">${esc(t('sw.uninstalledGroupTitle', { count: uninst.length }))}</span>
+        </div>
+        ${grid(uninst, false)}
+      ` : ''}
+    `
+  }
+
+  gridArea.innerHTML = `<div style="display:flex;flex-direction:column;gap:14px">${html}</div>`
 }
 
 function renderBody(page, state) {
@@ -586,14 +687,6 @@ function renderBody(page, state) {
   const activeNode = getActiveSwitchNode()
   const visibleApps = state.apps.filter(a => a.preference?.visible !== false)
   const hiddenCount = state.apps.length - visibleApps.length
-  const allReadyVisible = visibleApps.filter(a => Boolean(a.installed))
-
-  const filterTabs = [
-    { id: 'all', label: t('sw.kindAllReady', { count: allReadyVisible.length }) },
-    { id: 'cli', label: t('sw.kindCli', { count: allReadyVisible.filter(a => a.kind === 'cli').length }) },
-    { id: 'ide', label: t('sw.kindIde', { count: allReadyVisible.filter(a => a.kind === 'ide').length }) },
-    { id: 'managed', label: t('sw.kindManaged', { count: allReadyVisible.filter(a => a.kind === 'managed').length }) },
-  ]
 
   const catBtn = page.querySelector('#btn-sw-catalog')
   if (catBtn) catBtn.textContent = t('sw.catalogBtnCount', { count: state.apps.length })
@@ -627,12 +720,8 @@ function renderBody(page, state) {
       ${renderCatalogDrawer(state)}
 
       <div class="sw-filter-bar">
-        <div class="sw-tabs">
-          ${filterTabs.map(tab => `
-            <button type="button" class="sw-tab ${state.viewFilter === tab.id ? 'is-active' : ''}" data-view-filter="${tab.id}">${esc(tab.label)}</button>
-          `).join('')}
-        </div>
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <div class="sw-filter-axes" id="sw-apps-filter-tabs"></div>
+        <div class="sw-filter-tools">
           ${hiddenCount ? `<span class="sw-pill">${esc(t('sw.hiddenAppsCount', { count: hiddenCount }))}</span>` : ''}
           <div class="sw-search-wrap">
             <span class="sw-search-icon">${SEARCH_SVG}</span>
@@ -645,23 +734,43 @@ function renderBody(page, state) {
     </div>
   `
 
+  renderFilterTabs(page, state)
   renderAppsGridArea(page, state)
   enhanceSwSelects(page)
 }
 
 function bindEvents(page, state) {
-  const openCardDrawer = async (targetApp, overrideApp = null) => {
+  // 安装成功后：若处于「未安装」视图则切到「已安装」，并短暂高亮新卡片，让用户一眼看到结果
+  let freshTimer = null
+  const revealInstalled = appId => {
+    if (state.installFilter === 'uninstalled') {
+      state.installFilter = 'installed'
+      writeInstallFilter('installed')
+    }
+    state.freshAppId = appId
+    clearTimeout(freshTimer)
+    freshTimer = setTimeout(() => {
+      state.freshAppId = ''
+      page.querySelector('.sw-app-card.is-fresh')?.classList.remove('is-fresh')
+    }, 2400)
+  }
+
+  const openCardDrawer = async (targetApp, overrideApp = null, initialTab = 'config') => {
     const appPayload = overrideApp || targetApp
     await openAppConfigDrawer({
       app: appPayload,
       providers: state.providers,
       updateInfo: state.updateMap.get(targetApp.id) || null,
+      initialTab,
       onUpdateChecked: (appId, upd) => {
         if (upd) state.updateMap.set(appId, upd)
         else state.updateMap.delete(appId)
         renderAppsGridArea(page, state)
       },
-      onSaved: () => loadData(page, state),
+      onSaved: evt => {
+        if (evt?.action === 'install') revealInstalled(evt.appId)
+        return loadData(page, state)
+      },
       onNavigate: async route => {
         if (['openclaw', 'hermes', 'opencode', 'deepseek-harness', 'pi'].includes(targetApp.id) && route === targetApp.deepRoute) {
           await switchEngine(targetApp.id).catch(() => {})
@@ -787,17 +896,18 @@ function bindEvents(page, state) {
       renderBody(page, state)
       return
     }
-    if (e.target.closest('#btn-sw-toggle-uninstalled') || e.target.closest('#btn-sw-expand-uninstalled-empty')) {
-      state.showUninstalled = !state.showUninstalled
+    const installFilterBtn = e.target.closest('[data-install-filter]')
+    if (installFilterBtn) {
+      state.installFilter = installFilterBtn.dataset.installFilter
+      writeInstallFilter(state.installFilter)
+      renderFilterTabs(page, state)
       renderAppsGridArea(page, state)
       return
     }
     const vfBtn = e.target.closest('[data-view-filter]')
     if (vfBtn) {
       state.viewFilter = vfBtn.dataset.viewFilter
-      page.querySelectorAll('[data-view-filter]').forEach(btn => {
-        btn.classList.toggle('is-active', btn.dataset.viewFilter === state.viewFilter)
-      })
+      renderFilterTabs(page, state)
       renderAppsGridArea(page, state)
       return
     }
@@ -885,6 +995,14 @@ function bindEvents(page, state) {
       const app = state.apps.find(a => a.id === cfgBtn.dataset.appConfig)
       if (!app) return
       await openCardDrawer(app)
+      return
+    }
+
+    const manageBtn = e.target.closest('[data-app-manage]')
+    if (manageBtn) {
+      const app = state.apps.find(a => a.id === manageBtn.dataset.appManage)
+      if (!app || state.busyApp === app.id) return
+      await openCardDrawer(app, null, 'details')
       return
     }
 
@@ -988,18 +1106,20 @@ function bindEvents(page, state) {
       return
     }
 
-    const installBtn = e.target.closest('[data-app-install]')
-    if (installBtn) {
-      const appId = installBtn.dataset.appInstall
+    const lcBtn = e.target.closest('[data-app-install], [data-app-upgrade]')
+    if (lcBtn) {
+      const action = lcBtn.dataset.appUpgrade ? 'upgrade' : 'install'
+      const appId = lcBtn.dataset.appUpgrade || lcBtn.dataset.appInstall
       if (state.busyApp === appId) return
       const appObj = state.apps.find(a => a.id === appId)
-      const wasInstalled = Boolean(appObj?.installed)
+      const name = appObj?.name || appId
       state.busyApp = appId
-      await withButtonLoading(installBtn, async () => {
+      await withButtonLoading(lcBtn, async () => {
         try {
-          await api.switchAppInstall(appId)
+          await runAppLifecycle(action, appId)
           state.updateMap.delete(appId)
-          toast(wasInstalled ? t('sw.cliUpgradedToast', { name: appObj?.name || appId }) : `${appId} ${t('common.success')}`, 'success')
+          toast(action === 'upgrade' ? t('sw.cliUpgradedToast', { name }) : t('sw.drawerInstalledToast', { name }), 'success')
+          if (action === 'install') revealInstalled(appId)
           await loadData(page, state)
         } catch (err) {
           toast(err?.message || String(err), 'error')
@@ -1007,7 +1127,7 @@ function bindEvents(page, state) {
           state.busyApp = ''
           renderAppsGridArea(page, state)
         }
-      }, { compact: installBtn.classList.contains('sw-inline-pill') })
+      }, { compact: lcBtn.classList.contains('sw-inline-pill') })
       return
     }
 
