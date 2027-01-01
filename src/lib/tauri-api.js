@@ -527,11 +527,12 @@ export const api = {
       apiKey: apiKey ? String(apiKey) : null,
       providerId: providerId ? String(providerId) : null,
     }),
-  switchAppCompatCheck: ({ appId, providerId = '', modelId = '' } = {}) =>
+  switchAppCompatCheck: ({ appId, providerId = '', modelId = '', routeMode = '' } = {}) =>
     invoke('switch_app_compat_check', {
       appId,
       providerId: providerId ? String(providerId) : null,
       modelId: modelId ? String(modelId) : null,
+      routeMode: routeMode ? String(routeMode) : null,
     }),
   switchGetCommonConfig: (arg = '') => {
     const appId = typeof arg === 'string' ? arg : (arg?.appId || '')

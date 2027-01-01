@@ -437,6 +437,7 @@ export function openAppConfigDrawer({ app, providers = [], onSaved = () => {} })
             appId: app.id,
             providerId: state.providerId,
             modelId: state.modelId,
+            routeMode: state.routeMode,
           })
         } catch (err) {
           toast(err?.message || String(err), 'error')

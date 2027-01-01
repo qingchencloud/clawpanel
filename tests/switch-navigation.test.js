@@ -32,8 +32,9 @@ test('Switch-First 导航契约：默认首屏进入 /apps，5 大核心入口�
   assert.match(settings, /href="#\/media"/)
 })
 
-test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等', () => {
+test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等 (79/79)', () => {
   const libRs = read('src-tauri/src/lib.rs')
+  const switchModRs = read('src-tauri/src/commands/switch/mod.rs')
   const switchIndexJs = read('scripts/switch/index.js')
   const tauriApi = read('src/lib/tauri-api.js')
 
@@ -50,6 +51,9 @@ test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等', (
     'switch_app_apply',
     'switch_app_update_routing',
     'switch_app_install',
+    'switch_app_check_update',
+    'switch_app_launch',
+    'switch_app_compat_check',
     'switch_get_common_config',
     'switch_save_common_config',
     'switch_traffic_query',
@@ -95,6 +99,7 @@ test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等', (
     'switch_list_provider_presets',
     'switch_fetch_provider_models',
     'switch_test_provider_endpoints',
+    'switch_detect_provider_protocol',
     'switch_query_provider_balance',
     'switch_get_outbound_proxy',
     'switch_save_outbound_proxy',
@@ -115,9 +120,24 @@ test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等', (
     'switch_set_lightweight_mode',
   ]
 
+  assert.equal(expectedCmds.length, 79)
+  const expectedSet = new Set(expectedCmds)
+  assert.equal(expectedSet.size, 79)
+
   for (const cmd of expectedCmds) {
     assert.ok(libRs.includes(`switch::${cmd}`), `src-tauri/src/lib.rs 未注册命令: ${cmd}`)
+    assert.match(switchModRs, new RegExp(`pub\\s+(?:async\\s+)?fn\\s+${cmd}\\s*\\(`), `src-tauri/src/commands/switch/mod.rs 未导出命令: ${cmd}`)
     assert.ok(switchIndexJs.includes(`async ${cmd}(`), `scripts/switch/index.js 未实现命令: ${cmd}`)
     assert.ok(tauriApi.includes(`'${cmd}'`), `src/lib/tauri-api.js 未封装命令: ${cmd}`)
   }
+
+  const libCmds = new Set([...libRs.matchAll(/switch::(switch_[a-z0-9_]+)/g)].map(m => m[1]))
+  const modCmds = new Set([...switchModRs.matchAll(/pub\s+(?:async\s+)?fn\s+(switch_[a-z0-9_]+)\s*\(/g)].map(m => m[1]))
+  const idxCmds = new Set([...switchIndexJs.matchAll(/async\s+(switch_[a-z0-9_]+)\s*\(/g)].map(m => m[1]))
+  const apiCmds = new Set([...tauriApi.matchAll(/'(switch_[a-z0-9_]+)'/g)].map(m => m[1]))
+
+  assert.deepEqual([...libCmds].sort(), [...expectedSet].sort(), 'lib.rs 命令集合与 79 契约不一致')
+  assert.deepEqual([...modCmds].sort(), [...expectedSet].sort(), 'switch/mod.rs 命令集合与 79 契约不一致')
+  assert.deepEqual([...idxCmds].sort(), [...expectedSet].sort(), 'scripts/switch/index.js 命令集合与 79 契约不一致')
+  assert.deepEqual([...apiCmds].sort(), [...expectedSet].sort(), 'src/lib/tauri-api.js 命令集合与 79 契约不一致')
 })
