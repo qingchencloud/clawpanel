@@ -1,148 +1,311 @@
 /**
- * 28 款 AI CLI / IDE / 受管引擎专属矢量品牌标识与柔和色标
- * 全部纯内联 SVG，零远程 CDN 依赖，自动适配亮色 / 暗色双主题。
+ * 28 款 AI CLI / IDE / 受管引擎 + ClawPanel 官方通道专属本地品牌图标库
+ *
+ * 设计约束：
+ * - 100% 本地静态资源（src/assets/app-icons/*.svg|png），经 Vite 静态打包内联，零外链 CDN；
+ * - 全彩品牌标（Claude / Gemini / DeepSeek / Qwen / MiniMax / Windsurf / Kiro / OpenClaw 等）保留官方原色；
+ * - 单色深色品牌标（Codex / ChatGPT / Cursor / Copilot / Grok / OpenCode / Factory / Cline / Roo Code）通过 currentColor 自动适配亮/暗双主题。
  */
+
+import claudeCodeSvg from '../assets/app-icons/claude-code.svg?raw'
+import claudeDesktopSvg from '../assets/app-icons/claude-desktop.svg?raw'
+import codexSvg from '../assets/app-icons/codex.svg?raw'
+import chatgptSvg from '../assets/app-icons/chatgpt.svg?raw'
+import geminiCliSvg from '../assets/app-icons/gemini-cli.svg?raw'
+import antigravitySvg from '../assets/app-icons/antigravity.svg?raw'
+import cursorSvg from '../assets/app-icons/cursor.svg?raw'
+import windsurfSvg from '../assets/app-icons/windsurf.svg?raw'
+import kimiCodeSvg from '../assets/app-icons/kimi-code.svg?raw'
+import qwenCodeSvg from '../assets/app-icons/qwen-code.svg?raw'
+import minimaxCodeSvg from '../assets/app-icons/minimax-code.svg?raw'
+import copilotCliSvg from '../assets/app-icons/copilot-cli.svg?raw'
+import qoderCliSvg from '../assets/app-icons/qoder-cli.svg?raw'
+import openclawSvg from '../assets/app-icons/openclaw.svg?raw'
+import hermesSvg from '../assets/app-icons/hermes.svg?raw'
+import opencodeSvg from '../assets/app-icons/opencode.svg?raw'
+import deepseekHarnessSvg from '../assets/app-icons/deepseek-harness.svg?raw'
+import piSvg from '../assets/app-icons/pi.svg?raw'
+import ohMyPiSvg from '../assets/app-icons/oh-my-pi.svg?raw'
+import clineSvg from '../assets/app-icons/cline.svg?raw'
+import rooCodeSvg from '../assets/app-icons/roo-code.svg?raw'
+import kiroSvg from '../assets/app-icons/kiro.svg?raw'
+import codebuddySvg from '../assets/app-icons/codebuddy.svg?raw'
+import factoryDroidSvg from '../assets/app-icons/factory-droid.svg?raw'
+import aiderPng from '../assets/app-icons/aider.png'
+import grokBuildSvg from '../assets/app-icons/grok-build.svg?raw'
+import zcodePng from '../assets/app-icons/zcode.png'
+import stepCodeSvg from '../assets/app-icons/step-code.svg?raw'
+import clawpanelOfficialPng from '../assets/app-icons/clawpanel-official.png'
+
+const DESKTOP_CORNER_SVG = '<svg viewBox="0 0 16 16" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.8" y="2.2" width="12.4" height="8.8" rx="1.6"/><path d="M5.5 13.8h5M8 11v2.8"/></svg>'
+const CHAT_CORNER_SVG = '<svg viewBox="0 0 16 16" width="9" height="9" fill="currentColor" aria-hidden="true"><path d="M8 2.2c3.5 0 6.2 2.3 6.2 5.2s-2.7 5.2-6.2 5.2c-.8 0-1.6-.13-2.3-.36L2.7 13.6l.68-2.35C2.5 10.25 1.8 8.9 1.8 7.4 1.8 4.5 4.5 2.2 8 2.2z"/></svg>'
 
 const BRAND_META = {
   'claude-code': {
+    id: 'claude-code',
+    name: 'Claude Code',
     color: '#d97757',
     bg: 'rgba(217, 119, 87, 0.12)',
-    svg: '<path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>',
+    mono: false,
+    format: 'svg',
+    svg: claudeCodeSvg,
   },
   'claude-desktop': {
-    color: '#c86a4b',
-    bg: 'rgba(200, 106, 75, 0.12)',
-    svg: '<rect x="3.5" y="4.5" width="17" height="12" rx="2.5" stroke="currentColor" stroke-width="1.8"/><path d="M8.5 20h7M12 16.5V20" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="10.5" r="2.2" fill="currentColor"/>',
+    id: 'claude-desktop',
+    name: 'Claude Desktop',
+    color: '#d97757',
+    bg: 'rgba(217, 119, 87, 0.12)',
+    mono: false,
+    format: 'svg',
+    svg: claudeDesktopSvg,
+    cornerBadge: { color: '#d97757', svg: DESKTOP_CORNER_SVG, label: 'Desktop' },
   },
   codex: {
+    id: 'codex',
+    name: 'Codex CLI',
     color: '#10a37f',
-    bg: 'rgba(16, 163, 127, 0.12)',
-    svg: '<polyline points="7 8 3.5 12 7 16" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><polyline points="17 8 20.5 12 17 16" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><line x1="13.5" y1="6.5" x2="10.5" y2="17.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+    bg: 'rgba(113, 113, 122, 0.11)',
+    mono: true,
+    format: 'svg',
+    svg: codexSvg,
   },
   chatgpt: {
-    color: '#0d9488',
-    bg: 'rgba(13, 148, 136, 0.12)',
-    svg: '<circle cx="12" cy="12" r="7.5" stroke="currentColor" stroke-width="1.8"/><path d="M12 4.5v15M4.5 12h15M6.7 6.7l10.6 10.6M17.3 6.7L6.7 17.3" stroke="currentColor" stroke-width="1.25" opacity="0.65"/>',
+    id: 'chatgpt',
+    name: 'ChatGPT Desktop',
+    color: '#10a37f',
+    bg: 'rgba(16, 163, 127, 0.13)',
+    mono: true,
+    format: 'svg',
+    svg: chatgptSvg,
+    cornerBadge: { color: '#10a37f', svg: CHAT_CORNER_SVG, label: 'ChatGPT' },
   },
   'gemini-cli': {
+    id: 'gemini-cli',
+    name: 'Gemini CLI',
     color: '#4f7cff',
     bg: 'rgba(79, 124, 255, 0.12)',
-    svg: '<path d="M12 2.5C13 8.2 15.8 11 21.5 12c-5.7 1-8.5 3.8-9.5 9.5-1-5.7-3.8-8.5-9.5-9.5 5.7-1 8.5-3.8 9.5-9.5z" fill="currentColor"/>',
+    mono: false,
+    format: 'svg',
+    svg: geminiCliSvg,
   },
   antigravity: {
-    color: '#6366f1',
-    bg: 'rgba(99, 102, 241, 0.13)',
-    svg: '<path d="M12 3L4.5 19.5h3.2l1.6-3.8h5.4l1.6 3.8h3.2L12 3zm0 5.5l1.8 4.4h-3.6L12 8.5z" fill="currentColor"/>',
+    id: 'antigravity',
+    name: 'Antigravity',
+    color: '#3186ff',
+    bg: 'rgba(49, 134, 255, 0.11)',
+    mono: false,
+    format: 'svg',
+    svg: antigravitySvg,
   },
   cursor: {
-    color: '#0ea5e9',
-    bg: 'rgba(14, 165, 233, 0.12)',
-    svg: '<path d="M5 4l14 7.2-6.2 1.8L11 19.5 5 4z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" fill="currentColor" fill-opacity="0.18"/>',
+    id: 'cursor',
+    name: 'Cursor',
+    color: '#64748b',
+    bg: 'rgba(113, 113, 122, 0.11)',
+    mono: true,
+    format: 'svg',
+    svg: cursorSvg,
   },
   windsurf: {
-    color: '#06b6d4',
-    bg: 'rgba(6, 182, 212, 0.12)',
-    svg: '<path d="M4 16c3-7 8-10 15-10-2 5-5 8-10 10 3 0 6 1 9 2-4 1.5-9 1-14-2z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="currentColor" fill-opacity="0.16"/>',
+    id: 'windsurf',
+    name: 'Windsurf',
+    color: '#09b6a2',
+    bg: 'rgba(9, 182, 162, 0.12)',
+    mono: false,
+    format: 'svg',
+    svg: windsurfSvg,
   },
   'kimi-code': {
-    color: '#3b82f6',
-    bg: 'rgba(59, 130, 246, 0.12)',
-    svg: '<path d="M6.5 5v14M6.5 12.2L15.5 5M10.2 9.4L17 19" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>',
+    id: 'kimi-code',
+    name: 'Kimi Code',
+    color: '#1783ff',
+    bg: 'rgba(23, 131, 255, 0.11)',
+    mono: true,
+    format: 'svg',
+    svg: kimiCodeSvg,
   },
   'qwen-code': {
-    color: '#7c3aed',
-    bg: 'rgba(124, 58, 237, 0.12)',
-    svg: '<circle cx="11.5" cy="11.5" r="6.5" stroke="currentColor" stroke-width="2"/><path d="M15.8 15.8L20 20" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>',
+    id: 'qwen-code',
+    name: 'Qwen Code',
+    color: '#6336e7',
+    bg: 'rgba(99, 54, 231, 0.12)',
+    mono: false,
+    format: 'svg',
+    svg: qwenCodeSvg,
   },
   'minimax-code': {
-    color: '#ec4899',
-    bg: 'rgba(236, 72, 153, 0.12)',
-    svg: '<path d="M4.5 18V7l4.5 6 3-4 3 4 4.5-6v11" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+    id: 'minimax-code',
+    name: 'MiniMax Code',
+    color: '#e2167e',
+    bg: 'rgba(226, 22, 126, 0.11)',
+    mono: false,
+    format: 'svg',
+    svg: minimaxCodeSvg,
   },
   'copilot-cli': {
+    id: 'copilot-cli',
+    name: 'GitHub Copilot CLI',
     color: '#64748b',
-    bg: 'rgba(100, 116, 139, 0.14)',
-    svg: '<rect x="3.5" y="7" width="17" height="10" rx="5" stroke="currentColor" stroke-width="1.9"/><circle cx="9.2" cy="12" r="1.6" fill="currentColor"/><circle cx="14.8" cy="12" r="1.6" fill="currentColor"/>',
+    bg: 'rgba(113, 113, 122, 0.11)',
+    mono: true,
+    format: 'svg',
+    svg: copilotCliSvg,
   },
   'qoder-cli': {
-    color: '#2563eb',
-    bg: 'rgba(37, 99, 235, 0.12)',
-    svg: '<path d="M12 4a8 8 0 100 16 8 8 0 000-16zm0 4a4 4 0 110 8 4 4 0 010-8z" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.8"/><path d="M15.5 15.5L20 20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+    id: 'qoder-cli',
+    name: 'Qoder CLI',
+    color: '#2adb5c',
+    bg: 'rgba(42, 219, 92, 0.11)',
+    mono: true,
+    format: 'svg',
+    svg: qoderCliSvg,
   },
   openclaw: {
-    color: '#ea580c',
-    bg: 'rgba(234, 88, 12, 0.12)',
-    svg: '<path d="M12 3.5c4.5 0 7.5 3.2 7.5 7.2 0 3.2-2.1 5.6-4.5 6.8v2.5h-6v-2.5C6.6 16.3 4.5 13.9 4.5 10.7 4.5 6.7 7.5 3.5 12 3.5z" stroke="currentColor" stroke-width="1.8"/><circle cx="9.5" cy="10.2" r="1.2" fill="currentColor"/><circle cx="14.5" cy="10.2" r="1.2" fill="currentColor"/>',
+    id: 'openclaw',
+    name: 'OpenClaw',
+    color: '#ff4d4d',
+    bg: 'rgba(255, 77, 77, 0.12)',
+    mono: false,
+    format: 'svg',
+    svg: openclawSvg,
   },
   hermes: {
+    id: 'hermes',
+    name: 'Hermes Agent',
     color: '#8b5cf6',
     bg: 'rgba(139, 92, 246, 0.12)',
-    svg: '<path d="M5 17L12 5l7 12H5z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M9 13.5h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+    mono: false,
+    format: 'svg',
+    svg: hermesSvg,
   },
   opencode: {
-    color: '#16a34a',
-    bg: 'rgba(22, 163, 74, 0.12)',
-    svg: '<rect x="3.5" y="4.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M8 10l2.5 2L8 14M12.5 14H16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
+    id: 'opencode',
+    name: 'OpenCode',
+    color: '#64748b',
+    bg: 'rgba(113, 113, 122, 0.11)',
+    mono: true,
+    format: 'svg',
+    svg: opencodeSvg,
   },
   'deepseek-harness': {
-    color: '#2563eb',
-    bg: 'rgba(37, 99, 235, 0.12)',
-    svg: '<path d="M4 13c2.5-5 7-7 13-6 2 3 2.5 6.5 1 9.5-4.5 1-10.5 0-14-3.5z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="14" cy="10.5" r="1.2" fill="currentColor"/>',
+    id: 'deepseek-harness',
+    name: 'DeepSeek Harness',
+    color: '#4d6bfe',
+    bg: 'rgba(77, 107, 254, 0.12)',
+    mono: false,
+    format: 'svg',
+    svg: deepseekHarnessSvg,
   },
   pi: {
-    color: '#d97706',
-    bg: 'rgba(217, 119, 6, 0.12)',
-    svg: '<path d="M5 7h14M9 7v11M15 7v8.5c0 1.4.8 2.2 2 2.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>',
+    id: 'pi',
+    name: 'Pi',
+    color: '#4d9abf',
+    bg: 'rgba(77, 154, 191, 0.12)',
+    mono: false,
+    format: 'svg',
+    svg: piSvg,
   },
   'oh-my-pi': {
-    color: '#b45309',
-    bg: 'rgba(180, 83, 9, 0.12)',
-    svg: '<path d="M4.5 7.5h15M8.5 7.5v10.5M15 7.5v8.5c0 1.3.8 2 2 2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="19" cy="5.5" r="1.5" fill="currentColor"/>',
+    id: 'oh-my-pi',
+    name: 'Oh My Pi',
+    color: '#f97316',
+    bg: 'rgba(249, 115, 22, 0.11)',
+    mono: true,
+    format: 'svg',
+    svg: ohMyPiSvg,
   },
   cline: {
-    color: '#475569',
-    bg: 'rgba(71, 85, 105, 0.13)',
-    svg: '<rect x="5" y="5" width="14" height="14" rx="4" stroke="currentColor" stroke-width="1.8"/><circle cx="9.5" cy="11.5" r="1.2" fill="currentColor"/><circle cx="14.5" cy="11.5" r="1.2" fill="currentColor"/><path d="M9.5 15.2h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>',
+    id: 'cline',
+    name: 'Cline',
+    color: '#64748b',
+    bg: 'rgba(113, 113, 122, 0.11)',
+    mono: true,
+    format: 'svg',
+    svg: clineSvg,
   },
   'roo-code': {
-    color: '#e11d48',
-    bg: 'rgba(225, 29, 72, 0.11)',
-    svg: '<path d="M6 17c1-5 4-9 9-11l3 3-4 4 3 4H6z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
+    id: 'roo-code',
+    name: 'Roo Code',
+    color: '#64748b',
+    bg: 'rgba(113, 113, 122, 0.11)',
+    mono: true,
+    format: 'svg',
+    svg: rooCodeSvg,
   },
   kiro: {
-    color: '#9333ea',
-    bg: 'rgba(147, 51, 234, 0.12)',
-    svg: '<path d="M12 3.5c4 0 6.5 2.7 6.5 6.8v7.7l-3-2-3.5 2-3.5-2-3 2v-7.7C5.5 6.2 8 3.5 12 3.5z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="10" cy="10" r="1.1" fill="currentColor"/><circle cx="14" cy="10" r="1.1" fill="currentColor"/>',
+    id: 'kiro',
+    name: 'AWS Kiro',
+    color: '#9046ff',
+    bg: 'rgba(144, 70, 255, 0.12)',
+    mono: false,
+    format: 'svg',
+    svg: kiroSvg,
   },
   codebuddy: {
-    color: '#0284c7',
-    bg: 'rgba(2, 132, 199, 0.12)',
-    svg: '<path d="M8 8.5a4 4 0 100 7M16 8.5a4 4 0 110 7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><line x1="9.5" y1="12" x2="14.5" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+    id: 'codebuddy',
+    name: 'CodeBuddy / WorkBuddy',
+    color: '#6c4dff',
+    bg: 'rgba(108, 77, 255, 0.12)',
+    mono: false,
+    format: 'svg',
+    svg: codebuddySvg,
   },
   'factory-droid': {
-    color: '#65a30d',
-    bg: 'rgba(101, 163, 13, 0.12)',
-    svg: '<rect x="5" y="7" width="14" height="12" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M9 4l1.5 3M15 4l-1.5 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="9.5" cy="12.5" r="1.2" fill="currentColor"/><circle cx="14.5" cy="12.5" r="1.2" fill="currentColor"/>',
+    id: 'factory-droid',
+    name: 'Factory Droid',
+    color: '#64748b',
+    bg: 'rgba(113, 113, 122, 0.11)',
+    mono: true,
+    format: 'svg',
+    svg: factoryDroidSvg,
   },
   aider: {
-    color: '#059669',
-    bg: 'rgba(5, 150, 105, 0.12)',
-    svg: '<path d="M6 18L12 5l6 13M8.5 13.5h7" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+    id: 'aider',
+    name: 'Aider',
+    color: '#14b014',
+    bg: 'rgba(20, 176, 20, 0.12)',
+    mono: false,
+    format: 'png',
+    src: aiderPng,
+    roundedImg: true,
   },
   'grok-build': {
-    color: '#52525b',
-    bg: 'rgba(82, 82, 91, 0.13)',
-    svg: '<path d="M5 19L19 5M7 5l10 14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>',
+    id: 'grok-build',
+    name: 'Grok Build',
+    color: '#64748b',
+    bg: 'rgba(113, 113, 122, 0.11)',
+    mono: true,
+    format: 'svg',
+    svg: grokBuildSvg,
   },
   zcode: {
-    color: '#0f766e',
-    bg: 'rgba(15, 118, 110, 0.12)',
-    svg: '<path d="M6 6h12L6 18h12" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>',
+    id: 'zcode',
+    name: 'ZCode',
+    color: '#7c3aed',
+    bg: 'rgba(148, 163, 184, 0.13)',
+    mono: false,
+    format: 'png',
+    src: zcodePng,
+    roundedImg: true,
+    framedImg: true,
   },
   'step-code': {
-    color: '#4f46e5',
-    bg: 'rgba(79, 70, 229, 0.12)',
-    svg: '<path d="M5 17h5v-5h5V7h4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>',
+    id: 'step-code',
+    name: 'Step Code',
+    color: '#0188ff',
+    bg: 'rgba(1, 136, 255, 0.12)',
+    mono: false,
+    format: 'svg',
+    svg: stepCodeSvg,
+  },
+  'clawpanel-official': {
+    id: 'clawpanel-official',
+    name: 'ClawPanel 官方通道',
+    color: '#ea580c',
+    bg: 'rgba(234, 88, 12, 0.11)',
+    mono: false,
+    format: 'png',
+    src: clawpanelOfficialPng,
   },
 }
 
@@ -150,19 +313,75 @@ function esc(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
 
-/** 渲染带专属品牌色彩与矢量图标的精致徽章 */
-export function renderAppBrandBadge(app, size = 36) {
-  const id = typeof app === 'string' ? app : app?.id
-  const glyph = typeof app === 'string' ? app.slice(0, 2).toUpperCase() : (app?.glyph || 'AI')
+function resolveAppId(appOrId) {
+  return typeof appOrId === 'string' ? appOrId : (appOrId?.id || '')
+}
+
+function injectSvgSize(rawSvg, iconSize, mono) {
+  const cls = mono ? 'sw-brand-icon sw-brand-icon--mono' : 'sw-brand-icon'
+  const style = `display:block;width:${iconSize}px;height:${iconSize}px;flex-shrink:0`
+  return rawSvg.replace(
+    '<svg ',
+    `<svg class="${cls}" width="${iconSize}" height="${iconSize}" style="${style}" aria-hidden="true" `,
+  )
+}
+
+function renderCornerBadge(cornerBadge, size) {
+  if (!cornerBadge) return ''
+  const badgeSize = Math.max(11, Math.round(size * 0.36))
+  return `<span class="sw-brand-corner" style="position:absolute;right:-3px;bottom:-3px;width:${badgeSize}px;height:${badgeSize}px;border-radius:4px;display:inline-flex;align-items:center;justify-content:center;background:var(--bg-secondary,#ffffff);color:${cornerBadge.color};border:1px solid var(--sw-border,rgba(15,23,42,0.14));box-shadow:0 1px 2px rgba(0,0,0,0.12);pointer-events:none" aria-hidden="true">${cornerBadge.svg}</span>`
+}
+
+/** 获取指定应用的官方品牌元数据（含颜色、容器底色、格式与本地资源） */
+export function getAppBrandMeta(appId) {
+  const id = resolveAppId(appId)
+  return BRAND_META[id] || null
+}
+
+/** 按 appId 渲染官方品牌图标徽章（全部采用本地静态资源，自动适配亮/暗双主题） */
+export function renderAppIcon(appId, fallbackGlyph = 'AI', size = 34) {
+  const id = resolveAppId(appId)
   const meta = BRAND_META[id]
   const radius = Math.round(size * 0.27)
+
   if (!meta) {
+    const glyph = fallbackGlyph || (id ? id.slice(0, 2).toUpperCase() : 'AI')
     return `<div class="sw-brand-badge" style="width:${size}px;height:${size}px;border-radius:${radius}px">${esc(glyph)}</div>`
   }
-  const iconSize = Math.round(size * 0.54)
-  return `
-    <div class="sw-brand-badge" style="width:${size}px;height:${size}px;border-radius:${radius}px;color:${meta.color};background:${meta.bg};border-color:color-mix(in srgb, ${meta.color} 22%, transparent)">
-      <svg viewBox="0 0 24 24" width="${iconSize}" height="${iconSize}" fill="none" aria-hidden="true">${meta.svg}</svg>
-    </div>
-  `
+
+  const badgeClass = meta.mono
+    ? 'sw-brand-badge sw-brand-icon--mono'
+    : 'sw-brand-badge sw-brand-icon--color'
+  const borderColor = meta.mono
+    ? 'var(--sw-border, rgba(15, 23, 42, 0.1))'
+    : `color-mix(in srgb, ${meta.color} 22%, transparent)`
+  const inkColor = meta.mono ? 'var(--text-primary, currentColor)' : meta.color
+
+  let inner = ''
+  if (meta.format === 'svg') {
+    const iconSize = Math.round(size * 0.62)
+    inner = injectSvgSize(meta.svg, iconSize, meta.mono)
+  } else {
+    const imgSize = Math.round(size * (meta.roundedImg ? 0.66 : 0.72))
+    const imgRadius = meta.roundedImg ? Math.max(4, Math.round(imgSize * 0.24)) : 0
+    const imgBorder = meta.framedImg ? ';box-shadow:0 0 0 1px rgba(255,255,255,0.14)' : ''
+    inner = `<img class="sw-brand-img" src="${esc(meta.src)}" alt="${esc(meta.name)}" width="${imgSize}" height="${imgSize}" loading="lazy" style="display:block;width:${imgSize}px;height:${imgSize}px;object-fit:contain;border-radius:${imgRadius}px${imgBorder}">`
+  }
+
+  const corner = renderCornerBadge(meta.cornerBadge, size)
+  return `<div class="${badgeClass}" title="${esc(meta.name)}" style="position:relative;width:${size}px;height:${size}px;border-radius:${radius}px;color:${inkColor};background:${meta.bg};border-color:${borderColor}">${inner}${corner}</div>`
+}
+
+/** 渲染带专属品牌色彩与官方图标的徽章（兼容既有组件调用签名） */
+export function renderAppBrandBadge(app, size = 36) {
+  const id = resolveAppId(app)
+  const glyph = typeof app === 'string'
+    ? app.slice(0, 2).toUpperCase()
+    : (app?.glyph || 'AI')
+  return renderAppIcon(id, glyph, size)
+}
+
+/** 渲染 ClawPanel 官方通道专属品牌图标 */
+export function renderOfficialBrandIcon(size = 34) {
+  return renderAppIcon('clawpanel-official', 'CP', size)
 }
