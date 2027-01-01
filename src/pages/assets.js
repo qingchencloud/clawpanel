@@ -81,8 +81,11 @@ export async function render() {
   const page = document.createElement('div')
   page.className = 'page sw-page'
 
+  const initialTab = sessionStorage.getItem('clawpanel_assets_tab') || 'mcp'
+  sessionStorage.removeItem('clawpanel_assets_tab')
+
   const state = {
-    tab: 'mcp',
+    tab: ['mcp', 'prompts', 'skills', 'snapshots'].includes(initialTab) ? initialTab : 'mcp',
     apps: [],
     // MCP
     mcpServers: [],

@@ -186,8 +186,8 @@ function createFab() {
     window.location.hash = '#/assistant'
   }
 
-  // ── 路由变化时隐藏/显示（助手页和实时聊天页隐藏） ──
-  const HIDE_ROUTES = ['/assistant', '/chat']
+  // ── 路由变化时隐藏/显示（助手页、聊天页与 Switch-First 主工作台隐藏，侧边栏已有入口且避免遮挡卡片操作） ──
+  const HIDE_ROUTES = ['/assistant', '/chat', '/apps', '/router', '/assets', '/activity', '/settings']
   function updateVisibility() {
     const route = getCurrentRoute()
     fab.style.display = HIDE_ROUTES.includes(route) ? 'none' : 'flex'
@@ -200,7 +200,7 @@ function createFab() {
 }
 
 function getCurrentRoute() {
-  return (window.location.hash.replace('#', '') || '/dashboard').split('?')[0]
+  return (window.location.hash.replace('#', '') || '/apps').split('?')[0]
 }
 
 function savePosition(side, top) {

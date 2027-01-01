@@ -36,10 +36,11 @@ test('编辑未知 OpenClaw API 类型时保留原值供用户选择', () => {
 
 // ===== Provider Presets =====
 
-test('服务商预设不再包含晴辰云和词元推广', () => {
-  assert.equal(PROVIDER_PRESETS.some(item => ['qtcool', 'ciyapi'].includes(item.key)), false)
+test('服务商预设不再包含晴辰云、词元和胜算云推广', () => {
+  assert.equal(PROVIDER_PRESETS.some(item => ['qtcool', 'ciyapi', 'shengsuanyun'].includes(item.key)), false)
   assert.equal('QTCOOL' in presets, false)
   assert.equal('CIYAPI' in presets, false)
+  assert.equal('SHENGSUANYUN' in presets, false)
 })
 
 test('官方和本地普通服务商预设保持可选', () => {

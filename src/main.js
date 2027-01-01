@@ -1027,9 +1027,19 @@ function setupGatewayBanner() {
     })
   }
 
+  const HUB_ROUTES_NO_GW_BANNER = new Set([
+    '/apps', '/router', '/assets', '/activity', '/settings',
+    '/about', '/assistant', '/account', '/model-channels', '/media', '/x/landing',
+  ])
+  let _lastRunning = true
+  let _lastForeign = false
+
   function update(running, foreign) {
-    // Hermes 模式不显示 OpenClaw Gateway 横幅
-    if (getActiveEngineId() !== 'openclaw') {
+    _lastRunning = running
+    _lastForeign = foreign
+    const curRoute = (window.location.hash.replace('#', '') || '/apps').split('?')[0]
+    // 非 OpenClaw 引擎或 Switch-First 主工作台视图下不展示 OpenClaw 外部 Gateway 横幅
+    if (getActiveEngineId() !== 'openclaw' || HUB_ROUTES_NO_GW_BANNER.has(curRoute)) {
       banner.classList.add('gw-banner-hidden')
       return
     }
@@ -1130,6 +1140,7 @@ function setupGatewayBanner() {
 
   update(isGatewayRunning(), isGatewayForeign())
   onGatewayChange(update)
+  window.addEventListener('hashchange', () => update(_lastRunning, _lastForeign))
   // 引擎切换时刷新横幅（Hermes 模式隐藏，OpenClaw 模式按 Gateway 状态显示）
   onEngineChange(() => update(isGatewayRunning(), isGatewayForeign()))
 }

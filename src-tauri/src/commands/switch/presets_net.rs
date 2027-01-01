@@ -401,7 +401,7 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
         .get("templateId")
         .and_then(Value::as_str)
         .or_else(|| cfg_override.get("templateId").and_then(Value::as_str))
-        .unwrap_or("oneapi-newapi")
+        .unwrap_or("openai-billing-standard")
         .trim();
 
     let tpl = templates
@@ -558,9 +558,10 @@ mod tests {
     fn presets_and_json_path_extractor_work() {
         let doc = provider_presets_doc();
         let presets = doc["presets"].as_array().unwrap();
-        assert!(presets.len() >= 20);
+        assert_eq!(presets.len(), 5);
+        assert_eq!(doc["officialChannel"]["id"], "clawpanel-official");
         let templates = doc["balanceTemplates"].as_array().unwrap();
-        assert!(templates.len() >= 5);
+        assert_eq!(templates.len(), 2);
 
         let sample = json!({
             "balance_infos": [{ "currency": "CNY", "total_balance": "42.75" }]

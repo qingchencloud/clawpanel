@@ -339,7 +339,7 @@ export async function queryProviderBalance(store, req = {}) {
   const cfgOverride = (req?.balanceConfig && typeof req.balanceConfig === 'object')
     ? req.balanceConfig
     : (saved?.providerConfig?.balanceConfig || {})
-  const templateId = String(req?.templateId || cfgOverride.templateId || 'oneapi-newapi').trim()
+  const templateId = String(req?.templateId || cfgOverride.templateId || 'openai-billing-standard').trim()
   const tpl = templates.find(t => t.id === templateId) || {}
 
   const origin = extractOrigin(baseUrl)

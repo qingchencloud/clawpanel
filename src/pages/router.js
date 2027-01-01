@@ -1,11 +1,15 @@
 /**
- * 线路与智能路由总控页（#/router）
+ * 线路与智能路由总控页（#/router）v2 三分栏精炼版
  *
- * 合并原「模型渠道 + 官方通道 + 本地智能路由引擎 + Failover/四级映射」为单一高频工作区。
+ * 定位清晰：
+ * - 唯一官方内置接口：ClawPanel 官网通道（claw.qt.cool）；
+ * - 零维护成本的第三方自由对接：不预置任何需维护的第三方商家，提供 5 种通用协议模板 + 智能粘贴识别（.env / URL+Key / JSON / ccswitch://）+ 一键拉取模型 + 多端点并行测速；
+ * - 3 子标签页解耦信息密度：官方与第三方线路 | 路由引擎与整流器 | 计费与官方多账号。
  */
 import { api, isTauriRuntime } from '../lib/tauri-api.js'
-import { getPlatformAccount } from '../lib/platform-account.js'
-import { PROVIDER_PRESETS, API_TYPES } from '../lib/model-presets.js'
+import { getPlatformAccount, formatCredits } from '../lib/platform-account.js'
+import { API_TYPES } from '../lib/model-presets.js'
+import { parseSmartProviderPaste } from '../lib/switch-smart-paste.js'
 import { navigate } from '../router.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
@@ -24,17 +28,21 @@ export async function render() {
   const page = document.createElement('div')
   page.className = 'page sw-page'
 
+  const autoOpenAdd = sessionStorage.getItem('clawpanel_router_open_add') === '1'
+  if (autoOpenAdd) sessionStorage.removeItem('clawpanel_router_open_add')
+
   const state = {
+    tab: 'providers', // providers | routing | billing
     router: null,
     providers: [],
     apps: [],
     probeMap: new Map(),
     probing: false,
-    editing: null,
+    editing: autoOpenAdd ? emptyDraft() : null,
     selectedAppId: 'claude-code',
     rectifier: null,
     pricing: { rules: [], prefs: { currency: 'USD', cnyRate: 7.25 } },
-    presetsDoc: { presets: [], balanceTemplates: [] },
+    presetsDoc: { officialChannel: null, presets: [], balanceTemplates: [] },
     accountsData: { services: [], accounts: [], live: {} },
     speedResults: null,
     showAccountAdd: false,
@@ -44,13 +52,21 @@ export async function render() {
     <div class="page-header sw-head-row">
       <div>
         <h1 class="page-title">${esc(t('sw.routerTitle'))}</h1>
-        <p class="page-desc">${esc(t('sw.routerDesc'))}</p>
+        <p class="page-desc">内置唯一官方通道，并支持无限制自由对接任意第三方接口、本地智能路由与多账号管理。</p>
       </div>
       <div class="sw-head-actions">
         <button type="button" class="btn btn-secondary btn-sm" id="btn-rt-deeplink">深链接导入</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-probe-all">${esc(t('sw.probeAll'))}</button>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-add-provider">+ ${esc(t('sw.addProvider'))}</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-add-provider">+ 对接第三方接口</button>
       </div>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <div class="sw-tabs" role="tablist">
+        <button type="button" class="sw-tab is-active" data-rt-tab="providers">官方与第三方线路</button>
+        <button type="button" class="sw-tab" data-rt-tab="routing">路由引擎与整流器</button>
+        <button type="button" class="sw-tab" data-rt-tab="billing">计费与官方多账号</button>
+      </div>
+      <span id="sw-rt-live-badge" class="sw-pill sw-mono"></span>
     </div>
     <div id="sw-router-body">
       <div class="stat-card loading-placeholder" style="height:120px"></div>
@@ -60,6 +76,19 @@ export async function render() {
   bindEvents(page, state)
   loadAll(page, state)
   return page
+}
+
+function emptyDraft() {
+  return {
+    id: '',
+    name: '',
+    presetKey: 'openai-compatible',
+    baseUrl: '',
+    protocol: 'openai-completions',
+    models: [],
+    defaultModel: '',
+    providerConfig: {},
+  }
 }
 
 async function loadAll(page, state) {
@@ -101,166 +130,181 @@ function renderHealthBadge(p, probe) {
       : `<span class="sw-pill is-err" title="${esc(probe.error)}">${esc(probe.error || 'ERR')}</span>`
   }
   const h = p.health || {}
-  if (h.state === 'open') {
-    return `<span class="sw-pill is-err">${esc(t('sw.healthOpen', { sec: h.cooldownRemainingSecs || 0 }))}</span>`
-  }
-  if (h.state === 'half_open') {
-    return `<span class="sw-pill is-warn">${esc(t('sw.healthHalfOpen'))}</span>`
-  }
-  return `<span class="sw-pill is-ok">${esc(t('sw.healthClosed'))}</span>`
+  if (h.state === 'open') return `<span class="sw-pill is-err">熔断 ${h.cooldownRemainingSecs || 0}s</span>`
+  if (h.state === 'half_open') return `<span class="sw-pill is-warn">试探恢复中</span>`
+  return `<span class="sw-pill is-ok">就绪</span>`
 }
 
-function renderEditor(draft, state) {
-  const modelText = (draft.models || []).map(m => (typeof m === 'string' ? m : m.id)).filter(Boolean).join('\n')
-  const presets = state.presetsDoc?.presets?.length ? state.presetsDoc.presets : PROVIDER_PRESETS.map(p => ({ id: p.key, name: p.label, baseUrl: p.baseUrl, protocol: p.api, category: 'official', models: [] }))
-  const balTemplates = state.presetsDoc?.balanceTemplates || []
-  const endpoints = Array.isArray(draft.providerConfig?.endpoints) ? draft.providerConfig.endpoints : []
-  const endpointsText = endpoints.map(e => (typeof e === 'string' ? e : e.url)).filter(Boolean).join('\n')
-  const balCfg = draft.providerConfig?.balanceConfig || {}
+function renderOfficialHero(state) {
+  const account = isTauriRuntime() ? getPlatformAccount() : null
+  const bound = account?.phase === 'bound'
+  const balanceText = bound && account?.wallet?.available_micro_cny !== undefined
+    ? `余额 ${formatCredits(account.wallet.available_micro_cny)}`
+    : ''
+  const modelCount = Array.isArray(account?.models) ? account.models.length : 0
 
   return `
-    <div class="sw-panel" id="sw-provider-editor">
-      <div class="sw-panel-head">
-        <span class="sw-panel-title">${esc(draft.id ? t('sw.editProvider') : t('sw.addProvider'))}</span>
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-editor-cancel">${esc(t('common.cancel'))}</button>
-      </div>
-      <div class="sw-form-grid">
-        <div>
-          <label class="sw-field-label">厂商预设模板（${presets.length} 款一键填充）</label>
-          <select class="sw-select" id="ed-preset">
-            <option value="">${esc(t('modelChannels.presetCustom'))}</option>
-            ${presets.map(p => `<option value="${esc(p.id)}" ${p.id === draft.presetKey ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
-          </select>
+    <div class="sw-official-hero">
+      <div style="min-width:240px;flex:1">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:15px">ClawPanel 官方通道</strong>
+          <span class="sw-pill is-router">唯一内置官方接口</span>
+          ${bound ? `<span class="sw-pill is-ok">${esc(account.member?.email_masked || '已登录')}</span>` : ''}
+          ${balanceText ? `<span class="sw-pill sw-mono">${esc(balanceText)}</span>` : ''}
+          ${modelCount ? `<span class="sw-pill">${modelCount} 款官方模型</span>` : ''}
         </div>
-        <div>
-          <label class="sw-field-label">${esc(t('modelChannels.name'))}</label>
-          <input class="sw-input" id="ed-name" value="${esc(draft.name || '')}" placeholder="${esc(t('modelChannels.namePlaceholder'))}">
-        </div>
-        <div>
-          <label class="sw-field-label">${esc(t('modelChannels.baseUrl'))}</label>
-          <input class="sw-input sw-mono" id="ed-url" value="${esc(draft.baseUrl || '')}" placeholder="https://api.openai.com/v1">
-        </div>
-        <div>
-          <label class="sw-field-label">${esc(t('modelChannels.apiType'))}</label>
-          <select class="sw-select" id="ed-proto">
-            ${API_TYPES.map(a => `<option value="${esc(a.value)}" ${a.value === (draft.protocol || 'openai-completions') ? 'selected' : ''}>${esc(a.label)}</option>`).join('')}
-          </select>
-        </div>
-        <div>
-          <label class="sw-field-label">${esc(t('modelChannels.apiKey'))}</label>
-          <input class="sw-input sw-mono" type="password" id="ed-key" value="" placeholder="${esc(draft.apiKeySaved ? `${t('modelChannels.keySaved', { mask: draft.apiKeyMask })}（${t('modelChannels.apiKeyHint')}）` : 'sk-...')}">
-        </div>
-        <div>
-          <label class="sw-field-label">${esc(t('modelChannels.defaultModel'))}</label>
-          <input class="sw-input sw-mono" id="ed-default-model" value="${esc(draft.defaultModel || '')}" placeholder="${esc(t('modelChannels.defaultModelNone'))}">
-        </div>
-        <div class="wide">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-            <label class="sw-field-label" style="margin:0">${esc(t('modelChannels.models'))}</label>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-ed-fetch">${esc(t('modelChannels.fetchModels'))}</button>
-          </div>
-          <textarea class="sw-textarea" id="ed-models" placeholder="gpt-4o&#10;claude-sonnet-4-5&#10;deepseek-chat">${esc(modelText)}</textarea>
-        </div>
-        <div class="wide">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-            <label class="sw-field-label" style="margin:0">多备用端点线路（每行一个 URL，支持一键并行测速优选）</label>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-ed-speedtest">并行测速并选用最快</button>
-          </div>
-          <textarea class="sw-textarea" id="ed-endpoints" style="min-height:64px" placeholder="https://mirror-1.example.com/v1&#10;https://mirror-2.example.com/v1">${esc(endpointsText)}</textarea>
-          ${state.speedResults ? `
-            <div class="sw-chip-row" style="margin-top:6px">
-              ${state.speedResults.map(r => `
-                <span class="sw-pill sw-mono ${r.ok ? 'is-ok' : (r.reachable ? 'is-warn' : 'is-err')}">
-                  ${esc(r.url)} · ${r.reachable ? `${r.latencyMs}ms (HTTP ${r.status})` : esc(r.error || '不可达')}
-                </span>
-              `).join('')}
-            </div>
-          ` : ''}
-        </div>
-        <div>
-          <label class="sw-field-label">余额 / 额度查询模板</label>
-          <select class="sw-select" id="ed-bal-tpl">
-            <option value="">自动匹配 / OneAPI 标准</option>
-            ${balTemplates.map(bt => `<option value="${esc(bt.id)}" ${bt.id === balCfg.templateId ? 'selected' : ''}>${esc(bt.name)}</option>`).join('')}
-          </select>
-        </div>
-        <div>
-          <label class="sw-field-label">自定义余额接口 URL（可选，支持 {{origin}}）</label>
-          <input class="sw-input sw-mono" id="ed-bal-url" value="${esc(balCfg.customUrl || '')}" placeholder="留空使用内置模板">
+        <div style="font-size:12.5px;color:var(--text-secondary);margin-top:5px;line-height:1.5">
+          ${bound
+            ? '官网账号已就绪：可在任意工具配置抽屉或「路由引擎与整流器」中开启官方通道作为失败兜底。'
+            : '官网统一模型服务（claw.qt.cool），开箱即用免维护；也完全支持下方无限制自由对接任意第三方 API。'}
         </div>
       </div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-editor-cancel-2">${esc(t('common.cancel'))}</button>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-editor-save">${esc(t('modelChannels.save'))}</button>
+      <div class="sw-head-actions">
+        ${isTauriRuntime()
+          ? `<button type="button" class="btn btn-primary btn-sm" id="btn-open-account">${bound ? '管理官网账号 →' : '登录官网账号 →'}</button>`
+          : `<a class="btn btn-primary btn-sm" href="https://claw.qt.cool" target="_blank" rel="noopener">访问 claw.qt.cool →</a>`}
       </div>
     </div>
   `
 }
 
-function renderBody(page, state) {
-  const root = page.querySelector('#sw-router-body')
-  if (!root) return
-  const r = state.router || {}
-  const running = Boolean(r.running)
-  const selectedApp = state.apps.find(a => a.id === state.selectedAppId) || state.apps[0]
-  const binding = selectedApp?.binding || {}
-  const tiers = binding.tierModels || {}
-  const account = isTauriRuntime() ? getPlatformAccount() : null
+function renderEditor(draft, state) {
+  const modelText = (draft.models || []).map(m => (typeof m === 'string' ? m : m.id)).filter(Boolean).join('\n')
+  const protoTemplates = state.presetsDoc?.presets || []
+  const balTemplates = state.presetsDoc?.balanceTemplates || []
+  const endpoints = Array.isArray(draft.providerConfig?.endpoints) ? draft.providerConfig.endpoints : []
+  const endpointsText = endpoints.map(e => (typeof e === 'string' ? e : e.url)).filter(Boolean).join('\n')
+  const balCfg = draft.providerConfig?.balanceConfig || {}
+  const activeTpl = protoTemplates.find(t => t.id === draft.presetKey) || protoTemplates[0]
 
-  root.innerHTML = `
-    <div style="display:flex;flex-direction:column;gap:16px">
-      ${state.editing ? renderEditor(state.editing, state) : ''}
-
-      <div class="sw-panel">
-        <div class="sw-panel-head">
-          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-            <span class="sw-status-dot ${running ? 'is-on' : ''}"></span>
-            <span class="sw-panel-title">${esc(t('sw.routerEngineTitle'))}</span>
-            <span class="sw-pill sw-mono">${esc(r.baseUrl || 'http://127.0.0.1:18799')}</span>
-            <span class="sw-pill">Anthropic ↔ OpenAI ↔ Responses ↔ Gemini</span>
-          </div>
-          <div class="sw-head-actions">
-            <button type="button" class="btn btn-secondary btn-sm" data-rctrl="${running ? 'restart' : 'start'}">${esc(running ? t('sw.routerRestart') : t('sw.routerStart'))}</button>
-            ${running ? `<button type="button" class="btn btn-ghost btn-sm" data-rctrl="stop">${esc(t('sw.routerStop'))}</button>` : ''}
+  return `
+    <div class="sw-panel" id="sw-provider-editor">
+      <div class="sw-panel-head">
+        <div>
+          <span class="sw-panel-title">${esc(draft.id ? '编辑第三方接口' : '极速对接第三方接口（无限制）')}</span>
+          <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
+            支持任意 OpenAI / Anthropic / Responses / Gemini / Ollama 端点，粘贴配置或选择协议即可 5 秒接入。
           </div>
         </div>
-        <div class="sw-form-grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">
-          <div>
-            <label class="sw-field-label">${esc(t('sw.routerPort'))}</label>
-            <input class="sw-input sw-mono" type="number" id="rt-port" value="${esc(r.configuredPort || r.port || 18799)}" min="1024" max="65535">
-          </div>
-          <div>
-            <label class="sw-field-label">${esc(t('sw.routerThreshold'))}</label>
-            <input class="sw-input sw-mono" type="number" id="rt-threshold" value="${esc(r.failoverThreshold || 3)}" min="1" max="20">
-          </div>
-          <div>
-            <label class="sw-field-label">${esc(t('sw.routerCooldown'))}</label>
-            <input class="sw-input sw-mono" type="number" id="rt-cooldown" value="${esc(r.cooldownSecs || 30)}" min="5" max="600">
-          </div>
-          <div style="display:flex;align-items:flex-end">
-            <button type="button" class="btn btn-primary btn-sm" id="btn-rt-save" style="width:100%">${esc(t('sw.routerSaveApply'))}</button>
-          </div>
-        </div>
-        <label style="display:inline-flex;align-items:center;gap:8px;margin-top:12px;font-size:12.5px;color:var(--text-secondary);cursor:pointer">
-          <input type="checkbox" id="rt-autostart" ${r.autoStart !== false ? 'checked' : ''}>
-          ${esc(t('sw.routerAutoStart'))}
-        </label>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-editor-cancel">${esc(t('common.cancel'))}</button>
       </div>
 
-      ${isTauriRuntime() ? `
-        <div class="sw-panel" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-          <div>
-            <div class="sw-panel-title">${esc(t('platform.title'))} · ${esc(account?.phase === 'bound' ? (account.member?.email_masked || '已绑定') : t('platform.guest'))}</div>
-            <div style="font-size:12px;color:var(--text-secondary);margin-top:3px">${esc(t('sw.officialFallback'))}</div>
+      ${!draft.id ? `
+        <div class="sw-smart-paste" style="margin-bottom:14px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:12px">⚡ 智能粘贴自动识别（可选）</strong>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-ed-smart-parse" style="height:26px;font-size:11.5px">识别并自动填表</button>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-open-account">${esc(t('platform.title'))} →</button>
+          <textarea class="sw-textarea" id="ed-smart-paste" style="min-height:54px;font-size:11.5px"
+            placeholder="直接粘贴任意第三方配置：.env 环境变量、export 语句、JSON 片段、ccswitch:// 深链接，或直接贴入 URL + sk-... 密钥"></textarea>
         </div>
       ` : ''}
 
+      ${protoTemplates.length ? `
+        <div style="margin-bottom:14px">
+          <label class="sw-field-label">1. 选择接口协议类型（零内置第三方商家，通用协议不限平台）</label>
+          <div class="sw-proto-grid">
+            ${protoTemplates.map(pt => `
+              <button type="button" class="sw-proto-card ${draft.presetKey === pt.id ? 'is-selected' : ''}" data-ed-proto-tpl="${esc(pt.id)}">
+                <strong style="font-size:12.5px">${esc(pt.name)}</strong>
+                <span class="sw-mono" style="font-size:10.5px;color:var(--text-tertiary)">${esc(pt.protocol)}</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+
+      <div class="sw-form-grid">
+        <div>
+          <label class="sw-field-label">线路名称</label>
+          <input class="sw-input" id="ed-name" value="${esc(draft.name || '')}" placeholder="自定义名称，如：我的主力中转 / 公司网关">
+        </div>
+        <div>
+          <label class="sw-field-label">协议类型</label>
+          <select class="sw-select" id="ed-proto">
+            ${API_TYPES.map(a => `<option value="${esc(a.value)}" ${a.value === (draft.protocol || 'openai-completions') ? 'selected' : ''}>${esc(a.label)}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label class="sw-field-label">接口地址 (Base URL)</label>
+          <input class="sw-input sw-mono" id="ed-url" value="${esc(draft.baseUrl || '')}" placeholder="${esc(activeTpl?.placeholderUrl || 'https://your-api.example.com/v1')}">
+        </div>
+        <div>
+          <label class="sw-field-label">API Key</label>
+          <input class="sw-input sw-mono" type="password" id="ed-key" value="" placeholder="${esc(draft.apiKeySaved ? `已保存 (${draft.apiKeyMask})，留空保留原密钥` : 'sk-...（本地 Ollama 可留空）')}">
+        </div>
+        <div>
+          <label class="sw-field-label">默认模型 ID</label>
+          <input class="sw-input sw-mono" id="ed-default-model" value="${esc(draft.defaultModel || '')}" placeholder="拉取模型后自动填充或手动输入">
+        </div>
+        <div>
+          <label class="sw-field-label">余额查询方式（可选）</label>
+          <select class="sw-select" id="ed-bal-tpl">
+            <option value="">不配置 / 使用通用 Billing 自动探测</option>
+            ${balTemplates.map(bt => `<option value="${esc(bt.id)}" ${bt.id === balCfg.templateId ? 'selected' : ''}>${esc(bt.name)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="wide">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
+            <label class="sw-field-label" style="margin:0">可用模型列表（每行一个 ID）</label>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-ed-fetch">一键拉取上游 /models</button>
+          </div>
+          <textarea class="sw-textarea" id="ed-models" placeholder="点击右上角「一键拉取上游 /models」自动填充，或手动每行输入一个模型 ID">${esc(modelText)}</textarea>
+        </div>
+        <div class="wide">
+          <details ${endpointsText || balCfg.customUrl || state.speedResults ? 'open' : ''}>
+            <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-secondary);user-select:none">
+              高级选项：多备用端点并行测速优选 / 自定义余额接口
+            </summary>
+            <div class="sw-form-grid" style="margin-top:10px">
+              <div class="wide">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
+                  <label class="sw-field-label" style="margin:0">备用端点 URL（每行一个，并发测速自动选最快）</label>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-ed-speedtest">并行测速并选用最快</button>
+                </div>
+                <textarea class="sw-textarea" id="ed-endpoints" style="min-height:60px" placeholder="https://mirror-1.example.com/v1&#10;https://mirror-2.example.com/v1">${esc(endpointsText)}</textarea>
+                ${state.speedResults ? `
+                  <div class="sw-chip-row" style="margin-top:6px">
+                    ${state.speedResults.map(r => `
+                      <span class="sw-pill sw-mono ${r.ok ? 'is-ok' : (r.reachable ? 'is-warn' : 'is-err')}">
+                        ${esc(r.url)} · ${r.reachable ? `${r.latencyMs}ms (HTTP ${r.status})` : esc(r.error || '不可达')}
+                      </span>
+                    `).join('')}
+                  </div>
+                ` : ''}
+              </div>
+              <div class="wide">
+                <label class="sw-field-label">自定义余额接口 URL（可选，支持 {{origin}} 占位符）</label>
+                <input class="sw-input sw-mono" id="ed-bal-url" value="${esc(balCfg.customUrl || '')}" placeholder="留空则按所选余额模板自动拼接">
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-editor-cancel-2">${esc(t('common.cancel'))}</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-editor-save">保存第三方线路</button>
+      </div>
+    </div>
+  `
+}
+
+function renderProvidersTab(state) {
+  return `
+    <div style="display:flex;flex-direction:column;gap:14px">
+      ${state.editing ? renderEditor(state.editing, state) : ''}
+      ${renderOfficialHero(state)}
+
       <div class="sw-panel">
         <div class="sw-panel-head">
-          <span class="sw-panel-title">${esc(t('sw.providersTitle'))} (${state.providers.length})</span>
-          <a href="#/model-channels" style="font-size:12px;color:var(--accent);text-decoration:none">${esc(t('modelChannels.title'))} (旧视图) →</a>
+          <div>
+            <span class="sw-panel-title">我的第三方接口（${state.providers.length}）</span>
+            <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
+              你自由对接的第三方模型服务与自建网关，完全不限厂商，随时可编辑、测速或删除。
+            </div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-add-provider-inline">+ 新增第三方接口</button>
         </div>
         ${state.providers.length ? `
           <div class="sw-provider-grid">
@@ -273,112 +317,162 @@ function renderBody(page, state) {
                 <div class="sw-provider-url" title="${esc(p.baseUrl)}">${esc(p.baseUrl)}</div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
                   <span class="sw-pill sw-mono">${esc(p.protocol)}</span>
-                  <span class="sw-pill sw-mono">${esc(p.apiKeySaved ? p.apiKeyMask : t('modelChannels.keyMissing'))}</span>
-                  <span class="sw-pill">${esc(t('modelChannels.modelCount', { count: (p.models || []).length }))}</span>
+                  <span class="sw-pill sw-mono">${esc(p.apiKeySaved ? p.apiKeyMask : '未填 Key')}</span>
+                  <span class="sw-pill">${(p.models || []).length} 模型</span>
                   ${p.providerConfig?.balanceSnapshot?.summary ? `<span class="sw-pill is-ok sw-mono" title="最近查询：${esc(p.providerConfig.balanceSnapshot.checkedAt || '')}">余额 ${esc(p.providerConfig.balanceSnapshot.summary)}</span>` : ''}
                   ${Array.isArray(p.providerConfig?.endpoints) && p.providerConfig.endpoints.length ? `<span class="sw-pill">${p.providerConfig.endpoints.length + 1} 端点</span>` : ''}
                 </div>
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;padding-top:8px;border-top:1px solid var(--border-secondary)">
-                  <span class="sw-mono" style="font-size:11px;color:var(--text-tertiary)">ID: ${esc(p.id)}</span>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:2px;padding-top:8px;border-top:1px solid var(--border-secondary)">
+                  <span class="sw-mono" style="font-size:11px;color:var(--text-tertiary)">${esc(p.defaultModel || p.id)}</span>
                   <div style="display:flex;gap:6px">
-                    <button type="button" class="btn btn-ghost btn-sm" data-bal-prov="${esc(p.id)}" title="查询该渠道实时余额 / 额度">查余额</button>
-                    <button type="button" class="btn btn-secondary btn-sm" data-edit-prov="${esc(p.id)}">${esc(t('common.edit'))}</button>
-                    <button type="button" class="btn btn-ghost btn-sm" data-del-prov="${esc(p.id)}" style="color:var(--error)">${esc(t('common.delete'))}</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-bal-prov="${esc(p.id)}" title="查询该渠道余额">查余额</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-edit-prov="${esc(p.id)}">编辑</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-del-prov="${esc(p.id)}" style="color:var(--error)">删除</button>
                   </div>
                 </div>
               </div>
             `).join('')}
           </div>
-        ` : `<div class="sw-empty">${esc(t('sw.noProviderInRouter'))}</div>`}
+        ` : `
+          <div class="sw-empty">
+            暂无自定义第三方接口。点击右上角「+ 对接第三方接口」，粘贴任意中转站 URL 与 API Key（或 .env / ccswitch:// 深链接）即可 5 秒接入。
+          </div>
+        `}
+      </div>
+    </div>
+  `
+}
+
+function renderRoutingTab(state) {
+  const r = state.router || {}
+  const running = Boolean(r.running)
+  const routableApps = state.apps.filter(a => a.capabilities?.provider !== false)
+  const curApp = routableApps.find(a => a.id === state.selectedAppId) || routableApps[0]
+  const curBinding = curApp?.binding || {}
+  const curTiers = curBinding.tierModels || {}
+  const chainList = Array.isArray(curBinding.failoverChain) ? curBinding.failoverChain : []
+
+  return `
+    <div style="display:flex;flex-direction:column;gap:14px">
+      <div class="sw-panel">
+        <div class="sw-panel-head">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <span class="sw-status-dot ${running ? 'is-on' : ''}"></span>
+            <span class="sw-panel-title">本地智能路由代理引擎</span>
+            <span class="sw-pill sw-mono">${esc(r.baseUrl || 'http://127.0.0.1:18799')}</span>
+            <span class="sw-pill">Anthropic ↔ OpenAI ↔ Responses ↔ Gemini</span>
+          </div>
+          <div class="sw-head-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-rctrl="${running ? 'restart' : 'start'}">${running ? '重启路由' : '启动路由'}</button>
+            ${running ? '<button type="button" class="btn btn-ghost btn-sm" data-rctrl="stop">停止</button>' : ''}
+          </div>
+        </div>
+        <div class="sw-form-grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">
+          <div>
+            <label class="sw-field-label">监听端口 (127.0.0.1)</label>
+            <input class="sw-input sw-mono" type="number" id="rt-port" value="${esc(r.configuredPort || r.port || 18799)}" min="1024" max="65535">
+          </div>
+          <div>
+            <label class="sw-field-label">熔断触发阈值（连续失败次数）</label>
+            <input class="sw-input sw-mono" type="number" id="rt-threshold" value="${esc(r.failoverThreshold || 3)}" min="1" max="20">
+          </div>
+          <div>
+            <label class="sw-field-label">熔断冷却时间（秒）</label>
+            <input class="sw-input sw-mono" type="number" id="rt-cooldown" value="${esc(r.cooldownSecs || 30)}" min="5" max="600">
+          </div>
+          <div style="display:flex;align-items:flex-end">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-rt-save" style="width:100%">保存并应用</button>
+          </div>
+        </div>
+        <label style="display:inline-flex;align-items:center;gap:8px;margin-top:12px;font-size:12.5px;color:var(--text-secondary);cursor:pointer">
+          <input type="checkbox" id="rt-autostart" ${r.autoStart !== false ? 'checked' : ''}>
+          启动 ClawPanel 时自动拉起本地智能路由
+        </label>
       </div>
 
-      ${selectedApp ? (() => {
-        const routableApps = state.apps.filter(a => a.capabilities?.provider !== false)
-        const curApp = routableApps.find(a => a.id === state.selectedAppId) || routableApps[0] || selectedApp
-        const curBinding = curApp?.binding || {}
-        const curTiers = curBinding.tierModels || {}
-        const chainList = Array.isArray(curBinding.failoverChain) ? curBinding.failoverChain : []
-        return `
+      ${curApp ? `
         <div class="sw-panel">
           <div class="sw-panel-head">
-            <span class="sw-panel-title">${esc(t('sw.failoverTitle'))}</span>
-            <select class="sw-select" id="fo-app-select" style="width:200px">
+            <span class="sw-panel-title">Failover 备用链与分档模型映射</span>
+            <select class="sw-select" id="fo-app-select" style="width:210px">
               ${routableApps.map(a => `<option value="${esc(a.id)}" ${a.id === curApp.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
             </select>
           </div>
           <div class="sw-form-grid">
             <div>
-              <label class="sw-field-label">${esc(t('sw.fieldProvider'))}</label>
+              <label class="sw-field-label">当前主线路</label>
               <select class="sw-select" id="fo-primary">
-                <option value="">${esc(t('sw.selectProvider'))}</option>
+                <option value="">未绑定主线路</option>
                 ${state.providers.map(p => `<option value="${esc(p.id)}" ${p.id === curBinding.activeProviderId ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
               </select>
             </div>
             <div>
-              <label class="sw-field-label">${esc(t('sw.failoverChainLabel'))}</label>
-              <input type="hidden" id="fo-chain" value="${esc(chainList.join(','))}">
-              <div class="sw-chip-row" style="min-height:32px;align-items:center">
-                ${state.providers.map(p => {
-                  const idx = chainList.indexOf(p.id)
-                  const on = idx >= 0
-                  return `<button type="button" class="sw-chip-toggle ${on ? 'is-on' : ''}" data-fo-chain-toggle="${esc(p.id)}">${on ? `#${idx + 1} ` : '+ '}${esc(p.name)}</button>`
-                }).join('') || '<span style="font-size:12px;color:var(--text-tertiary)">暂无备选线路</span>'}
-              </div>
-            </div>
-            <div>
-              <label class="sw-field-label">${esc(t('sw.tierHaiku'))}</label>
-              <input class="sw-input sw-mono" id="fo-tier-haiku" value="${esc(curTiers.haiku || '')}" placeholder="可选，如 deepseek-chat">
-            </div>
-            <div>
-              <label class="sw-field-label">${esc(t('sw.tierSonnet'))}</label>
-              <input class="sw-input sw-mono" id="fo-tier-sonnet" value="${esc(curTiers.sonnet || '')}" placeholder="可选，如 claude-sonnet-4-5">
-            </div>
-            <div>
-              <label class="sw-field-label">${esc(t('sw.tierOpus'))}</label>
-              <input class="sw-input sw-mono" id="fo-tier-opus" value="${esc(curTiers.opus || '')}" placeholder="可选，如 deepseek-reasoner">
-            </div>
-            <div style="display:flex;flex-direction:column;justify-content:center;gap:6px">
-              <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
-                <input type="checkbox" id="fo-enabled" ${curBinding.failoverEnabled !== false ? 'checked' : ''}>
-                ${esc(t('sw.failoverEnable'))}
-              </label>
-              ${isTauriRuntime() ? `
-                <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
-                  <input type="checkbox" id="fo-official" ${curBinding.officialFallback ? 'checked' : ''}>
-                  ${esc(t('sw.officialFallback'))}
-                </label>
+              <label class="sw-field-label">Failover 备用链路顺序（点击下方线路快速排入）</label>
+              <input class="sw-input sw-mono" id="fo-chain" value="${esc(chainList.join(', '))}" placeholder="主线路限流/报错时依次自动切换">
+              ${state.providers.length ? `
+                <div class="sw-chip-row" style="margin-top:6px">
+                  ${state.providers.map(p => {
+                    const idx = chainList.indexOf(p.id)
+                    return `
+                      <button type="button" class="sw-chip-toggle ${idx >= 0 ? 'is-on' : ''}" data-fo-chain-toggle="${esc(p.id)}">
+                        <span>${idx >= 0 ? `#${idx + 1} ` : '+ '}${esc(p.name)}</span>
+                      </button>
+                    `
+                  }).join('')}
+                </div>
               ` : ''}
             </div>
+            <div>
+              <label class="sw-field-label">Haiku 映射模型</label>
+              <input class="sw-input sw-mono" id="fo-tier-haiku" value="${esc(curTiers.haiku || '')}" placeholder="例如 claude-haiku-4-5">
+            </div>
+            <div>
+              <label class="sw-field-label">Sonnet 映射模型</label>
+              <input class="sw-input sw-mono" id="fo-tier-sonnet" value="${esc(curTiers.sonnet || '')}" placeholder="例如 claude-sonnet-4-5">
+            </div>
+            <div>
+              <label class="sw-field-label">Opus 映射模型</label>
+              <input class="sw-input sw-mono" id="fo-tier-opus" value="${esc(curTiers.opus || '')}" placeholder="例如 claude-opus-4-1">
+            </div>
+            <div style="display:flex;flex-direction:column;justify-content:flex-end;gap:8px">
+              <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+                <input type="checkbox" id="fo-enabled" ${curBinding.failoverEnabled !== false ? 'checked' : ''}>
+                首字节前遇 429/5xx/超时自动切换备用链
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+                <input type="checkbox" id="fo-official" ${curBinding.officialFallback ? 'checked' : ''}>
+                所有第三方线路失败时自动回落至 ClawPanel 官方通道
+              </label>
+            </div>
           </div>
-          <div style="display:flex;justify-content:flex-end;margin-top:14px">
-            <button type="button" class="btn btn-primary btn-sm" id="btn-fo-save">${esc(t('sw.saveRouting'))}</button>
+          <div style="display:flex;justify-content:flex-end;margin-top:12px">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-fo-save">保存路由与映射策略</button>
           </div>
         </div>
-      `
-      })() : ''}
+      ` : ''}
 
       <div class="sw-panel">
         <div class="sw-panel-head">
           <div>
             <span class="sw-panel-title">协议整流器（Rectifier · 专治第三方中转站兼容异常）</span>
             <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
-              自动修复 Thinking 签名块、合并 system 消息、拦截中转站「伪 HTTP 200 错误体」并触发 Failover。
+              自动修复 Thinking 签名错误、合并 System 块、降级不兼容图片块、拦截「伪 HTTP 200 错误体」触发 Failover。
             </div>
           </div>
           <button type="button" class="btn btn-primary btn-sm" id="btn-rect-save">保存整流设置</button>
         </div>
-        <div class="sw-form-grid">
+        <div class="sw-form-grid" style="grid-template-columns:repeat(auto-fit,minmax(230px,1fr))">
           <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
             <input type="checkbox" id="rect-enabled" ${state.rectifier?.enabled !== false ? 'checked' : ''}>
-            启用协议整流中间件（总开关）
+            <strong>启用协议整流器总开关</strong>
           </label>
           <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
             <input type="checkbox" id="rect-thinking" ${state.rectifier?.fixThinkingSignature !== false ? 'checked' : ''}>
-            自动清洗缺失签名的 Thinking 块
+            自动清洗缺失/损坏 signature 的 Thinking 块
           </label>
           <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
             <input type="checkbox" id="rect-system" ${state.rectifier?.mergeSystemMessages !== false ? 'checked' : ''}>
-            合并 messages 内 system 角色至顶层 system
+            自动合并 messages 中的 system 块至顶层
           </label>
           <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
             <input type="checkbox" id="rect-fake200" ${state.rectifier?.detectFake200Error !== false ? 'checked' : ''}>
@@ -398,13 +492,19 @@ function renderBody(page, state) {
           </div>
         </div>
       </div>
+    </div>
+  `
+}
 
+function renderBillingTab(state) {
+  return `
+    <div style="display:flex;flex-direction:column;gap:14px">
       <div class="sw-panel">
         <div class="sw-panel-head">
           <div>
             <span class="sw-panel-title">计费币种与模型自定义单价（含 Prompt Cache 折扣）</span>
             <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
-              已内置 Claude / GPT / Gemini / DeepSeek / Qwen / Kimi / MiniMax 单价；可在此切换 USD / CNY 展示或覆盖指定模型价格。
+              按模型关键词覆盖每百万 Token 价格（输入 / 输出 / 缓存读 / 缓存写），并自由切换 USD / CNY 展示汇率。
             </div>
           </div>
           <div class="sw-head-actions">
@@ -458,7 +558,7 @@ function renderBody(page, state) {
           <div>
             <span class="sw-panel-title">官方多账号中心（Claude / ChatGPT Codex / Gemini / Copilot / xAI）</span>
             <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
-              捕获本机已登录的官方订阅凭证为独立槽位，支持多号一键切换（切换前自动生成 SHA-256 快照可回滚）。
+              捕获本机 CLI 官方登录凭证为独立槽位，支持多号一键切换（切换前自动生成 SHA-256 快照可随时回滚）。
             </div>
           </div>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-acc-toggle-add">${state.showAccountAdd ? '收起添加' : '+ 手动添加槽位'}</button>
@@ -488,7 +588,7 @@ function renderBody(page, state) {
             </div>
             <div class="wide">
               <label class="sw-field-label">API Token 或完整凭证 JSON（本地落盘，绝不回传明文）</label>
-              <input class="sw-input sw-mono" type="password" id="acc-token" placeholder="粘贴 Token 或 {\"OPENAI_API_KEY\":\"...\"}">
+              <input class="sw-input sw-mono" type="password" id="acc-token" placeholder="粘贴 Token 或 {&quot;OPENAI_API_KEY&quot;:&quot;...&quot;}">
             </div>
             <div class="wide" style="display:flex;justify-content:flex-end">
               <button type="button" class="btn btn-primary btn-sm" id="btn-acc-save">保存官方账号槽位</button>
@@ -504,7 +604,7 @@ function renderBody(page, state) {
                     <strong style="font-size:13px">${esc(acc.label)}</strong>
                     <span class="sw-pill">${esc(acc.service)}</span>
                     ${acc.isActive ? '<span class="sw-pill is-ok">当前激活</span>' : ''}
-                    <span class="sw-pill sw-mono">${esc(acc.credentialMask || '已加密存储')}</span>
+                    <span class="sw-pill sw-mono">${esc(acc.credentialMask || '已存储')}</span>
                   </div>
                   ${acc.handle ? `<div class="sw-mono" style="font-size:11px;color:var(--text-tertiary);margin-top:2px">${esc(acc.handle)}</div>` : ''}
                 </div>
@@ -521,30 +621,26 @@ function renderBody(page, state) {
   `
 }
 
+function renderBody(page, state) {
+  page.querySelectorAll('[data-rt-tab]').forEach(btn => {
+    btn.classList.toggle('is-active', btn.dataset.rtTab === state.tab)
+  })
+  const badge = page.querySelector('#sw-rt-live-badge')
+  if (badge && state.router) {
+    badge.className = `sw-pill sw-mono ${state.router.running ? 'is-ok' : ''}`
+    badge.textContent = state.router.running
+      ? `● ${state.router.baseUrl}`
+      : `○ 路由已停 (${state.router.port || 18799})`
+  }
+  const root = page.querySelector('#sw-router-body')
+  if (!root) return
+  if (state.tab === 'routing') root.innerHTML = renderRoutingTab(state)
+  else if (state.tab === 'billing') root.innerHTML = renderBillingTab(state)
+  else root.innerHTML = renderProvidersTab(state)
+}
+
 function bindEvents(page, state) {
   page.addEventListener('change', e => {
-    if (e.target.id === 'ed-preset') {
-      const presets = state.presetsDoc?.presets || []
-      const preset = presets.find(p => p.id === e.target.value)
-        || PROVIDER_PRESETS.find(p => p.key === e.target.value)
-      if (preset) {
-        const nameEl = page.querySelector('#ed-name')
-        const urlEl = page.querySelector('#ed-url')
-        const protoEl = page.querySelector('#ed-proto')
-        const defEl = page.querySelector('#ed-default-model')
-        const modelsEl = page.querySelector('#ed-models')
-        const balTplEl = page.querySelector('#ed-bal-tpl')
-        if (nameEl) nameEl.value = preset.name || preset.label || ''
-        if (urlEl) urlEl.value = preset.baseUrl || ''
-        if (protoEl) protoEl.value = preset.protocol || preset.api || 'openai-completions'
-        if (defEl && preset.defaultModel) defEl.value = preset.defaultModel
-        if (modelsEl && Array.isArray(preset.models) && preset.models.length) {
-          modelsEl.value = preset.models.join('\n')
-        }
-        if (balTplEl && preset.balanceTemplateId) balTplEl.value = preset.balanceTemplateId
-      }
-      return
-    }
     if (e.target.id === 'fo-app-select') {
       state.selectedAppId = e.target.value
       renderBody(page, state)
@@ -552,11 +648,309 @@ function bindEvents(page, state) {
   })
 
   page.addEventListener('click', async e => {
+    const tabBtn = e.target.closest('[data-rt-tab]')
+    if (tabBtn) {
+      state.tab = tabBtn.dataset.rtTab
+      renderBody(page, state)
+      return
+    }
+
     if (e.target.closest('#btn-open-account')) { navigate('/account'); return }
 
     if (e.target.closest('#btn-rt-deeplink')) {
       const res = await showDeeplinkImportModal()
       if (res) await loadAll(page, state)
+      return
+    }
+
+    if (e.target.closest('#btn-add-provider') || e.target.closest('#btn-add-provider-inline')) {
+      state.tab = 'providers'
+      state.editing = emptyDraft()
+      state.speedResults = null
+      renderBody(page, state)
+      return
+    }
+
+    if (e.target.closest('#btn-editor-cancel') || e.target.closest('#btn-editor-cancel-2')) {
+      state.editing = null
+      state.speedResults = null
+      renderBody(page, state)
+      return
+    }
+
+    const protoTplBtn = e.target.closest('[data-ed-proto-tpl]')
+    if (protoTplBtn && state.editing) {
+      const tpl = (state.presetsDoc?.presets || []).find(t => t.id === protoTplBtn.dataset.edProtoTpl)
+      if (tpl) {
+        state.editing.presetKey = tpl.id
+        state.editing.protocol = tpl.protocol
+        if (tpl.baseUrl && !page.querySelector('#ed-url')?.value.trim()) {
+          state.editing.baseUrl = tpl.baseUrl
+        } else {
+          state.editing.baseUrl = page.querySelector('#ed-url')?.value.trim() || tpl.baseUrl || ''
+        }
+        state.editing.name = page.querySelector('#ed-name')?.value.trim() || (tpl.id === 'local-ollama' ? '本地 Ollama' : '')
+        state.editing.defaultModel = page.querySelector('#ed-default-model')?.value.trim() || ''
+        renderBody(page, state)
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-ed-smart-parse')) {
+      const raw = page.querySelector('#ed-smart-paste')?.value || ''
+      const parsed = parseSmartProviderPaste(raw)
+      if (!parsed) {
+        toast('未识别到有效的接口地址或 API Key，请检查粘贴内容', 'warning')
+        return
+      }
+      if (state.editing) {
+        if (parsed.name && !state.editing.name) state.editing.name = parsed.name
+        if (parsed.baseUrl) state.editing.baseUrl = parsed.baseUrl
+        if (parsed.protocol) {
+          state.editing.protocol = parsed.protocol
+          const matchedTpl = (state.presetsDoc?.presets || []).find(t => t.protocol === parsed.protocol)
+          if (matchedTpl) state.editing.presetKey = matchedTpl.id
+        }
+        if (parsed.model) state.editing.defaultModel = parsed.model
+      }
+      renderBody(page, state)
+      const pasteEl = page.querySelector('#ed-smart-paste')
+      if (pasteEl) pasteEl.value = raw
+      const keyEl = page.querySelector('#ed-key')
+      if (keyEl && parsed.apiKey) keyEl.value = parsed.apiKey
+      toast(`已自动识别并填表（协议：${parsed.protocol}），可点「一键拉取上游 /models」`, 'success')
+      return
+    }
+
+    if (e.target.closest('#btn-ed-fetch')) {
+      const baseUrl = page.querySelector('#ed-url')?.value.trim() || ''
+      const apiKey = page.querySelector('#ed-key')?.value.trim() || '__KEEP__'
+      const protocol = page.querySelector('#ed-proto')?.value || 'openai-completions'
+      if (!baseUrl) { toast('请先填写接口地址 (Base URL)', 'warning'); return }
+      try {
+        const res = await api.switchFetchProviderModels({
+          providerId: state.editing?.id || '',
+          baseUrl,
+          apiKey,
+          protocol,
+        })
+        const ids = (res?.models || []).map(m => (typeof m === 'string' ? m : m.id)).filter(Boolean)
+        if (!ids.length) { toast('上游未返回模型列表，可手动填写模型 ID', 'warning'); return }
+        const area = page.querySelector('#ed-models')
+        const existing = (area?.value || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+        const merged = Array.from(new Set([...existing, ...ids]))
+        if (area) area.value = merged.join('\n')
+        const defEl = page.querySelector('#ed-default-model')
+        if (defEl && !defEl.value.trim()) defEl.value = ids[0]
+        toast(`已拉取 ${ids.length} 个上游模型 (${res?.latencyMs || 0}ms)`, 'success')
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-ed-speedtest')) {
+      const mainUrl = page.querySelector('#ed-url')?.value.trim() || ''
+      const extra = (page.querySelector('#ed-endpoints')?.value || '')
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean)
+      const allUrls = Array.from(new Set([mainUrl, ...extra].filter(Boolean)))
+      if (!allUrls.length) { toast('请至少填写一个端点 URL', 'warning'); return }
+      try {
+        const res = await api.switchTestProviderEndpoints({
+          providerId: state.editing?.id || '',
+          baseUrl: mainUrl,
+          apiKey: page.querySelector('#ed-key')?.value.trim() || '__KEEP__',
+          protocol: page.querySelector('#ed-proto')?.value || 'openai-completions',
+          endpoints: allUrls,
+        })
+        state.speedResults = res?.results || []
+        if (res?.fastestUrl) {
+          state.editing.baseUrl = res.fastestUrl
+          toast(`测速完成，已选用最快端点：${res.fastestUrl}`, 'success')
+        } else {
+          toast('所有端点均不可达，请检查网络或全局出站代理', 'warning')
+        }
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-editor-save')) {
+      const name = page.querySelector('#ed-name')?.value.trim() || ''
+      const baseUrl = page.querySelector('#ed-url')?.value.trim() || ''
+      const protocol = page.querySelector('#ed-proto')?.value || 'openai-completions'
+      const apiKey = page.querySelector('#ed-key')?.value.trim() || '__KEEP__'
+      const defaultModel = page.querySelector('#ed-default-model')?.value.trim() || ''
+      const models = (page.querySelector('#ed-models')?.value || '')
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean)
+        .map(id => ({ id }))
+      const endpoints = (page.querySelector('#ed-endpoints')?.value || '')
+        .split(/\r?\n/)
+        .map(s => s.trim())
+        .filter(Boolean)
+        .map((url, idx) => ({ url, label: `备用线路 ${idx + 1}` }))
+      const balTpl = page.querySelector('#ed-bal-tpl')?.value || ''
+      const balUrl = page.querySelector('#ed-bal-url')?.value?.trim() || ''
+      const providerConfig = {
+        ...(state.editing?.providerConfig || {}),
+        endpoints,
+        balanceConfig: {
+          ...(state.editing?.providerConfig?.balanceConfig || {}),
+          templateId: balTpl,
+          customUrl: balUrl,
+        },
+      }
+      if (!name) { toast('请填写线路名称', 'warning'); return }
+      if (!/^https?:\/\//i.test(baseUrl)) { toast('接口地址必须以 http:// 或 https:// 开头', 'warning'); return }
+      try {
+        await api.switchProviderSave({
+          id: state.editing?.id || '',
+          name,
+          presetKey: state.editing?.presetKey || 'custom',
+          baseUrl,
+          protocol,
+          apiKey,
+          models,
+          defaultModel,
+          providerConfig,
+          enabled: true,
+        })
+        state.editing = null
+        state.speedResults = null
+        toast('第三方线路已保存', 'success')
+        await loadAll(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    const editBtn = e.target.closest('[data-edit-prov]')
+    if (editBtn) {
+      const p = state.providers.find(x => x.id === editBtn.dataset.editProv)
+      if (p) { state.tab = 'providers'; state.editing = { ...p }; state.speedResults = null; renderBody(page, state) }
+      return
+    }
+
+    const delBtn = e.target.closest('[data-del-prov]')
+    if (delBtn) {
+      const p = state.providers.find(x => x.id === delBtn.dataset.delProv)
+      if (!p) return
+      if (!await showConfirm(`确定删除第三方线路「${p.name}」？`)) return
+      try {
+        await api.switchProviderDelete(p.id)
+        toast('线路已删除', 'success')
+        await loadAll(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    const balBtn = e.target.closest('[data-bal-prov]')
+    if (balBtn) {
+      try {
+        const res = await api.switchQueryProviderBalance({ providerId: balBtn.dataset.balProv })
+        toast(`实时余额：${res?.summary || '查询完成'}`, 'success')
+        await loadAll(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-probe-all') && !state.probing) {
+      state.probing = true
+      try {
+        const res = await api.switchProvidersProbe()
+        for (const r of res?.results || []) state.probeMap.set(r.id, r)
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      } finally {
+        state.probing = false
+      }
+      return
+    }
+
+    const rctrl = e.target.closest('[data-rctrl]')
+    if (rctrl) {
+      try {
+        state.router = await api.switchRouterControl({ action: rctrl.dataset.rctrl })
+        toast(state.router?.running ? '本地路由已启动' : '本地路由已停止', 'success')
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-rt-save')) {
+      try {
+        const port = parseInt(page.querySelector('#rt-port')?.value, 10)
+        const failoverThreshold = parseInt(page.querySelector('#rt-threshold')?.value, 10)
+        const cooldownSecs = parseInt(page.querySelector('#rt-cooldown')?.value, 10)
+        const autoStart = Boolean(page.querySelector('#rt-autostart')?.checked)
+        const action = state.router?.running ? 'restart' : 'status'
+        state.router = await api.switchRouterControl({ action, port, failoverThreshold, cooldownSecs, autoStart })
+        toast('本地路由配置已生效', 'success')
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    const chainBtn = e.target.closest('[data-fo-chain-toggle]')
+    if (chainBtn) {
+      const pid = chainBtn.dataset.foChainToggle
+      const appObj = state.apps.find(a => a.id === state.selectedAppId)
+      if (appObj) {
+        if (!appObj.binding) appObj.binding = { appId: appObj.id, failoverChain: [] }
+        const cur = Array.isArray(appObj.binding.failoverChain) ? [...appObj.binding.failoverChain] : []
+        const idx = cur.indexOf(pid)
+        if (idx >= 0) cur.splice(idx, 1)
+        else cur.push(pid)
+        appObj.binding.failoverChain = cur
+        renderBody(page, state)
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-fo-save')) {
+      const appId = state.selectedAppId
+      const activeProviderId = page.querySelector('#fo-primary')?.value || ''
+      const failoverChain = (page.querySelector('#fo-chain')?.value || '')
+        .split(/[,\s]+/)
+        .map(s => s.trim())
+        .filter(Boolean)
+      const tierModels = {}
+      const h = page.querySelector('#fo-tier-haiku')?.value.trim()
+      const s = page.querySelector('#fo-tier-sonnet')?.value.trim()
+      const o = page.querySelector('#fo-tier-opus')?.value.trim()
+      if (h) tierModels.haiku = h
+      if (s) tierModels.sonnet = s
+      if (o) tierModels.opus = o
+      try {
+        await api.switchAppUpdateRouting({
+          appId,
+          activeProviderId,
+          tierModels,
+          failoverChain,
+          failoverEnabled: Boolean(page.querySelector('#fo-enabled')?.checked),
+          officialFallback: Boolean(page.querySelector('#fo-official')?.checked),
+        })
+        toast('路由与分档映射已保存', 'success')
+        await loadAll(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
       return
     }
 
@@ -572,6 +966,51 @@ function bindEvents(page, state) {
           streamIdleTimeoutSecs: parseInt(page.querySelector('#rect-idle')?.value, 10) || 90,
         })
         toast('协议整流器设置已生效', 'success')
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-pricing-prefs-save')) {
+      try {
+        state.pricing = await api.switchPricingSave({
+          currency: page.querySelector('#pr-currency')?.value || 'USD',
+          cnyRate: parseFloat(page.querySelector('#pr-cny-rate')?.value) || 7.25,
+        })
+        toast('计费币种与汇率已更新', 'success')
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    if (e.target.closest('#btn-pricing-add')) {
+      const modelPattern = page.querySelector('#pr-pat')?.value?.trim() || ''
+      if (!modelPattern) { toast('请输入模型匹配关键词', 'warning'); return }
+      try {
+        state.pricing = await api.switchPricingSave({
+          modelPattern,
+          inputPerMtok: parseFloat(page.querySelector('#pr-in')?.value) || 0,
+          outputPerMtok: parseFloat(page.querySelector('#pr-out')?.value) || 0,
+          cacheReadPerMtok: parseFloat(page.querySelector('#pr-cr')?.value) || 0,
+          cacheWritePerMtok: parseFloat(page.querySelector('#pr-cw')?.value) || 0,
+        })
+        toast(`已保存 ${modelPattern} 单价覆盖`, 'success')
+        renderBody(page, state)
+      } catch (err) {
+        toast(err?.message || String(err), 'error')
+      }
+      return
+    }
+
+    const delPriceBtn = e.target.closest('[data-pricing-del]')
+    if (delPriceBtn) {
+      try {
+        await api.switchPricingDelete(delPriceBtn.dataset.pricingDel)
+        state.pricing = await api.switchPricingList()
+        renderBody(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')
       }
@@ -630,299 +1069,6 @@ function bindEvents(page, state) {
       try {
         await api.switchAccountsDelete(accDelBtn.dataset.accDel)
         toast('已删除槽位', 'success')
-        await loadAll(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
-      return
-    }
-
-    const balBtn = e.target.closest('[data-bal-prov]')
-    if (balBtn) {
-      const pid = balBtn.dataset.balProv
-      try {
-        const res = await api.switchQueryProviderBalance({ providerId: pid })
-        toast(`实时余额：${res?.summary || '查询完成'}`, 'success')
-        await loadAll(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
-      return
-    }
-
-    if (e.target.closest('#btn-pricing-prefs-save')) {
-      try {
-        state.pricing = await api.switchPricingSave({
-          currency: page.querySelector('#pr-currency')?.value || 'USD',
-          cnyRate: parseFloat(page.querySelector('#pr-cny-rate')?.value) || 7.25,
-        })
-        toast('计费币种与汇率已更新', 'success')
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
-      return
-    }
-
-    if (e.target.closest('#btn-pricing-add')) {
-      const modelPattern = page.querySelector('#pr-pat')?.value?.trim() || ''
-      if (!modelPattern) { toast('请输入模型匹配关键词', 'warning'); return }
-      try {
-        state.pricing = await api.switchPricingSave({
-          modelPattern,
-          inputPerMtok: parseFloat(page.querySelector('#pr-in')?.value) || 0,
-          outputPerMtok: parseFloat(page.querySelector('#pr-out')?.value) || 0,
-          cacheReadPerMtok: parseFloat(page.querySelector('#pr-cr')?.value) || 0,
-          cacheWritePerMtok: parseFloat(page.querySelector('#pr-cw')?.value) || 0,
-        })
-        toast(`已保存 ${modelPattern} 单价覆盖`, 'success')
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
-      return
-    }
-
-    const delPriceBtn = e.target.closest('[data-pricing-del]')
-    if (delPriceBtn) {
-      try {
-        await api.switchPricingDelete(delPriceBtn.dataset.pricingDel)
-        state.pricing = await api.switchPricingList()
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
-      return
-    }
-
-    if (e.target.closest('#btn-add-provider')) {
-      state.editing = { id: '', name: '', presetKey: '', baseUrl: '', protocol: 'openai-completions', models: [], defaultModel: '' }
-      renderBody(page, state)
-      return
-    }
-
-    if (e.target.closest('#btn-editor-cancel') || e.target.closest('#btn-editor-cancel-2')) {
-      state.editing = null
-      renderBody(page, state)
-      return
-    }
-
-    if (e.target.closest('#btn-ed-fetch')) {
-      const baseUrl = page.querySelector('#ed-url')?.value.trim() || ''
-      const apiKey = page.querySelector('#ed-key')?.value.trim() || '__KEEP__'
-      const protocol = page.querySelector('#ed-proto')?.value || 'openai-completions'
-      if (!baseUrl) { toast(t('modelChannels.fetchNeedInput'), 'warning'); return }
-      try {
-        const res = await api.switchFetchProviderModels({
-          providerId: state.editing?.id || '',
-          baseUrl,
-          apiKey,
-          protocol,
-        })
-        const ids = (res?.models || []).map(m => (typeof m === 'string' ? m : m.id)).filter(Boolean)
-        if (!ids.length) { toast(t('modelChannels.fetchEmpty'), 'warning'); return }
-        const area = page.querySelector('#ed-models')
-        const existing = (area?.value || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
-        const merged = Array.from(new Set([...existing, ...ids]))
-        if (area) area.value = merged.join('\n')
-        toast(`已拉取 ${ids.length} 个模型 (${res?.latencyMs || 0}ms)`, 'success')
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
-      return
-    }
-
-    if (e.target.closest('#btn-ed-speedtest')) {
-      const mainUrl = page.querySelector('#ed-url')?.value.trim() || ''
-      const extra = (page.querySelector('#ed-endpoints')?.value || '')
-        .split(/\r?\n/)
-        .map(s => s.trim())
-        .filter(Boolean)
-      const allUrls = Array.from(new Set([mainUrl, ...extra].filter(Boolean)))
-      if (!allUrls.length) { toast('请至少填写一个端点 URL', 'warning'); return }
-      try {
-        const res = await api.switchTestProviderEndpoints({
-          providerId: state.editing?.id || '',
-          baseUrl: mainUrl,
-          apiKey: page.querySelector('#ed-key')?.value.trim() || '__KEEP__',
-          protocol: page.querySelector('#ed-proto')?.value || 'openai-completions',
-          endpoints: allUrls,
-        })
-        state.speedResults = res?.results || []
-        if (res?.fastestUrl) {
-          const urlEl = page.querySelector('#ed-url')
-          if (urlEl) urlEl.value = res.fastestUrl
-          toast(`测速完成，已选用最快端点：${res.fastestUrl}`, 'success')
-        } else {
-          toast('所有端点均不可达，请检查网络或出站代理', 'warning')
-        }
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
-      return
-    }
-
-    if (e.target.closest('#btn-editor-save')) {
-      const name = page.querySelector('#ed-name')?.value.trim() || ''
-      const baseUrl = page.querySelector('#ed-url')?.value.trim() || ''
-      const protocol = page.querySelector('#ed-proto')?.value || 'openai-completions'
-      const presetKey = page.querySelector('#ed-preset')?.value || ''
-      const apiKey = page.querySelector('#ed-key')?.value.trim() || '__KEEP__'
-      const defaultModel = page.querySelector('#ed-default-model')?.value.trim() || ''
-      const models = (page.querySelector('#ed-models')?.value || '')
-        .split(/\r?\n/)
-        .map(s => s.trim())
-        .filter(Boolean)
-        .map(id => ({ id }))
-      const endpoints = (page.querySelector('#ed-endpoints')?.value || '')
-        .split(/\r?\n/)
-        .map(s => s.trim())
-        .filter(Boolean)
-        .map((url, idx) => ({ url, label: `备用线路 ${idx + 1}` }))
-      const balTpl = page.querySelector('#ed-bal-tpl')?.value || ''
-      const balUrl = page.querySelector('#ed-bal-url')?.value?.trim() || ''
-      const providerConfig = {
-        ...(state.editing?.providerConfig || {}),
-        endpoints,
-        balanceConfig: {
-          ...(state.editing?.providerConfig?.balanceConfig || {}),
-          templateId: balTpl,
-          customUrl: balUrl,
-        },
-      }
-      if (!name) { toast(t('modelChannels.nameRequired'), 'warning'); return }
-      if (!/^https?:\/\//i.test(baseUrl)) { toast(t('modelChannels.baseUrlRequired'), 'warning'); return }
-      try {
-        await api.switchProviderSave({
-          id: state.editing?.id || '',
-          name,
-          presetKey,
-          baseUrl,
-          protocol,
-          apiKey,
-          models,
-          defaultModel,
-          providerConfig,
-          enabled: true,
-        })
-        state.editing = null
-        state.speedResults = null
-        toast(t('modelChannels.saved'), 'success')
-        await loadAll(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
-      return
-    }
-
-    const editBtn = e.target.closest('[data-edit-prov]')
-    if (editBtn) {
-      const p = state.providers.find(x => x.id === editBtn.dataset.editProv)
-      if (p) { state.editing = { ...p }; renderBody(page, state) }
-      return
-    }
-
-    const delBtn = e.target.closest('[data-del-prov]')
-    if (delBtn) {
-      const p = state.providers.find(x => x.id === delBtn.dataset.delProv)
-      if (!p) return
-      const ok = await showConfirm(t('modelChannels.deleteConfirm', { name: p.name }))
-      if (!ok) return
-      try {
-        await api.switchProviderDelete(p.id)
-        toast(t('modelChannels.deleted'), 'success')
-        await loadAll(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
-      return
-    }
-
-    if (e.target.closest('#btn-probe-all') && !state.probing) {
-      state.probing = true
-      try {
-        const res = await api.switchProvidersProbe()
-        for (const r of res?.results || []) state.probeMap.set(r.id, r)
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      } finally {
-        state.probing = false
-      }
-      return
-    }
-
-    const rctrl = e.target.closest('[data-rctrl]')
-    if (rctrl) {
-      try {
-        state.router = await api.switchRouterControl({ action: rctrl.dataset.rctrl })
-        toast(state.router?.running ? t('sw.routerRunning') : t('sw.routerStopped'), 'success')
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
-      return
-    }
-
-    if (e.target.closest('#btn-rt-save')) {
-      try {
-        const port = parseInt(page.querySelector('#rt-port')?.value, 10)
-        const failoverThreshold = parseInt(page.querySelector('#rt-threshold')?.value, 10)
-        const cooldownSecs = parseInt(page.querySelector('#rt-cooldown')?.value, 10)
-        const autoStart = Boolean(page.querySelector('#rt-autostart')?.checked)
-        const action = state.router?.running ? 'restart' : 'status'
-        state.router = await api.switchRouterControl({ action, port, failoverThreshold, cooldownSecs, autoStart })
-        toast(t('sw.routingSaved'), 'success')
-        renderBody(page, state)
-      } catch (err) {
-        toast(err?.message || String(err), 'error')
-      }
-      return
-    }
-
-    const chainBtn = e.target.closest('[data-fo-chain-toggle]')
-    if (chainBtn) {
-      const pid = chainBtn.dataset.foChainToggle
-      const appObj = state.apps.find(a => a.id === state.selectedAppId)
-      if (appObj) {
-        if (!appObj.binding) appObj.binding = { appId: appObj.id, failoverChain: [] }
-        const cur = Array.isArray(appObj.binding.failoverChain) ? [...appObj.binding.failoverChain] : []
-        const idx = cur.indexOf(pid)
-        if (idx >= 0) cur.splice(idx, 1)
-        else cur.push(pid)
-        appObj.binding.failoverChain = cur
-        renderBody(page, state)
-      }
-      return
-    }
-
-    if (e.target.closest('#btn-fo-save')) {
-      const appId = state.selectedAppId
-      const activeProviderId = page.querySelector('#fo-primary')?.value || ''
-      const failoverChain = (page.querySelector('#fo-chain')?.value || '')
-        .split(/[,\s]+/)
-        .map(s => s.trim())
-        .filter(Boolean)
-      const tierModels = {}
-      const h = page.querySelector('#fo-tier-haiku')?.value.trim()
-      const s = page.querySelector('#fo-tier-sonnet')?.value.trim()
-      const o = page.querySelector('#fo-tier-opus')?.value.trim()
-      if (h) tierModels.haiku = h
-      if (s) tierModels.sonnet = s
-      if (o) tierModels.opus = o
-      const failoverEnabled = Boolean(page.querySelector('#fo-enabled')?.checked)
-      const officialFallback = Boolean(page.querySelector('#fo-official')?.checked)
-      try {
-        await api.switchAppUpdateRouting({
-          appId,
-          activeProviderId,
-          tierModels,
-          failoverChain,
-          failoverEnabled,
-          officialFallback,
-        })
-        toast(t('sw.routingSaved'), 'success')
         await loadAll(page, state)
       } catch (err) {
         toast(err?.message || String(err), 'error')

@@ -104,8 +104,9 @@ test('M5 厂商预设目录 + 拉取模型 + 多端点测速 + 声明式余额�
   const store = await openSwitchStore(tmp)
 
   const doc = providerPresetsDoc()
-  assert.ok(doc.presets.length >= 24, `期望 >= 24 款预设，实际 ${doc.presets.length}`)
-  assert.ok(doc.balanceTemplates.length >= 6, `期望 >= 6 套余额模板，实际 ${doc.balanceTemplates.length}`)
+  assert.equal(doc.officialChannel?.id, 'clawpanel-official')
+  assert.equal(doc.presets.length, 5, `期望 5 套纯通用协议模板，实际 ${doc.presets.length}`)
+  assert.equal(doc.balanceTemplates.length, 2, `期望 2 套通用余额模板，实际 ${doc.balanceTemplates.length}`)
 
   const mock = await startMockServer((req, res) => {
     if (req.url === '/v1/models') {
@@ -155,8 +156,8 @@ test('M5 厂商预设目录 + 拉取模型 + 多端点测速 + 声明式余额�
     assert.equal(speed.results[0].ok, true)
     assert.equal(speed.results[1].ok, false)
 
-    // 3. 安全声明式余额查询（OneAPI/NewAPI 双接口聚合）
-    const bal = await queryProviderBalance(store, { providerId: 'p-mock', templateId: 'oneapi-newapi' })
+    // 3. 安全声明式余额查询（通用 OpenAI Billing 双接口聚合）
+    const bal = await queryProviderBalance(store, { providerId: 'p-mock', templateId: 'openai-billing-standard' })
     assert.equal(bal.ok, true)
     assert.equal(bal.total, 100)
     assert.equal(bal.used, 25.5)
