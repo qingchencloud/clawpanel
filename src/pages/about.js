@@ -385,24 +385,24 @@ function renderCommunity(page) {
 
       <div class="sw-about-qr-grid">
         <div class="sw-about-qr-card">
-          <img src="/images/OpenClaw-QQ.png" alt="${esc(t('about.qqGroup'))}">
+          <img src="/images/OpenClaw-QQ.png" alt="${esc(t('about.qqGroup'))}" style="width:140px;height:140px;object-fit:contain;background:#fff">
           <div class="sw-about-qr-label">${esc(t('about.qqGroup'))}</div>
         </div>
         <div class="sw-about-qr-card">
-          <img src="/images/OpenClawWx.png" alt="${esc(t('about.wechatGroup'))}">
+          <img src="/images/OpenClawWx.png" alt="${esc(t('about.wechatGroup'))}" style="width:140px;height:140px;object-fit:contain;background:#fff">
           <div class="sw-about-qr-label">${esc(t('about.wechatGroup'))}</div>
         </div>
         <div class="sw-about-qr-card">
-          <img src="https://qt.cool/c/OpenClawDY/qr.png" alt="${esc(t('about.douyinGroup'))}" loading="lazy">
+          <img src="https://qt.cool/c/OpenClawDY/qr.png" alt="${esc(t('about.douyinGroup'))}" loading="lazy" style="width:140px;height:140px;object-fit:contain;background:#fff">
           <div class="sw-about-qr-label">${esc(t('about.douyinGroup'))}</div>
         </div>
         <div class="sw-about-qr-card">
-          <img src="https://qt.cool/c/feishu/qr.png" alt="${esc(t('about.feishuGroup'))}" loading="lazy">
+          <img src="https://qt.cool/c/feishu/qr.png" alt="${esc(t('about.feishuGroup'))}" loading="lazy" style="width:140px;height:140px;object-fit:contain;background:#fff">
           <div class="sw-about-qr-label">${esc(t('about.feishuGroup'))}</div>
         </div>
         <div class="sw-about-qr-card">
           <a href="https://t.me/+rjRE3PgVL9tmOGZk" target="_blank" rel="noopener noreferrer" data-telegram-invite="qr">
-            <img src="/images/ClawPanel-Telegram.png" alt="${esc(t('about.telegramGroup'))}">
+            <img src="/images/ClawPanel-Telegram.png" alt="${esc(t('about.telegramGroup'))}" style="width:140px;height:140px;object-fit:contain;background:#fff">
           </a>
           <div class="sw-about-qr-label">${esc(t('about.telegramGroup'))}</div>
         </div>
