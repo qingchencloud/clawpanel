@@ -1,6 +1,6 @@
 {
   "name": "clawpanel",
-  "version": "0.22.14",
+  "version": "1.0.0",
   "private": true,
   "description": "ClawPanel - Switch-First 的 AI CLI 与 Agent 统一控制中心：一键切换模型与供应商、本地智能路由、MCP/Prompts/Skills 资产同步，并深度管理 OpenClaw / Hermes 等引擎（基于 Tauri v2 的跨平台桌面应用）",
   "type": "module",

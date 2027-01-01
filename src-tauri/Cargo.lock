@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "clawpanel"
-version = "0.22.14"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
