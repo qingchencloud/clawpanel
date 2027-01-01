@@ -6,6 +6,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { openSwitchStore, normalizeProviderInput } from '../scripts/switch/db.js'
+import { createSwitchRuntime } from '../scripts/switch/index.js'
 import { applyAppPlan, detectAllApps } from '../scripts/switch/adapters.js'
 import {
   normalizeMcpInput,
@@ -302,5 +303,28 @@ test('Tier 1 新增应用适配器：Qwen Code / Kimi Code / MiniMax Code / Qode
   } finally {
     store.close()
     fs.rmSync(homeDir, { recursive: true, force: true })
+  }
+})
+
+test('createSwitchRuntime switch_mcp_save / switch_mcp_delete 委托 mcp.js 维护 tombstones 与 known_ids', async () => {
+  const openclawDir = fs.mkdtempSync(path.join(os.tmpdir(), 'clawpanel-m2-rt-mcp-'))
+  const rt = createSwitchRuntime({ getOpenclawDir: () => openclawDir })
+  try {
+    const { store } = await rt.ensureReady()
+    await rt.handlers.switch_mcp_save({
+      server: { id: 'rt-mcp', name: 'RT MCP', transport: 'stdio', command: 'npx', args: ['-y', 'rt-mcp'] },
+      autoSync: false,
+    })
+    assert.ok((store.getMetaJson('mcp_known_ids') || []).includes('rt-mcp'))
+    await rt.handlers.switch_mcp_delete({ id: 'rt-mcp', autoSync: false })
+    assert.ok((store.getMetaJson('mcp_tombstones') || []).includes('rt-mcp'))
+    await rt.handlers.switch_mcp_save({
+      server: { id: 'rt-mcp', name: 'RT MCP', transport: 'stdio', command: 'npx', args: ['-y', 'rt-mcp'] },
+      autoSync: false,
+    })
+    assert.equal((store.getMetaJson('mcp_tombstones') || []).includes('rt-mcp'), false)
+  } finally {
+    await rt.dispose()
+    fs.rmSync(openclawDir, { recursive: true, force: true })
   }
 })

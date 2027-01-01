@@ -15,7 +15,8 @@ import {
 import { findCatalogApp } from './catalog.js'
 import {
   listMcpOverview,
-  normalizeMcpInput,
+  saveMcpServer,
+  deleteMcpServer,
   planMcpSync,
   applyMcpSync,
   importMcpFromApps,
@@ -329,18 +330,12 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
 
     async switch_mcp_save({ server, autoSync = false } = {}) {
       const { store } = await ensureReady()
-      const existing = server?.id ? store.getMcpServer(server.id) : null
-      const rec = normalizeMcpInput(server, existing)
-      store.upsertMcpServer(rec)
-      const sync = autoSync ? applyMcpSync(store) : null
-      return { server: rec, sync }
+      return saveMcpServer(store, { server, autoSync })
     },
 
     async switch_mcp_delete({ id, autoSync = false } = {}) {
       const { store } = await ensureReady()
-      const deleted = store.deleteMcpServer(id)
-      const sync = deleted && autoSync ? applyMcpSync(store, { extraRemovedIds: [String(id || '')] }) : null
-      return { deleted, sync }
+      return deleteMcpServer(store, { id, autoSync })
     },
 
     async switch_mcp_plan_sync({ appIds = null } = {}) {
