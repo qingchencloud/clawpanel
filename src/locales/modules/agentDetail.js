@@ -20,6 +20,7 @@ export default {
   addFallback: _('+ 添加备选', '+ Add Fallback'),
   noFallback: _('未配置备选模型（主模型不可用时无法切换）', 'No fallback models configured.'),
   removeFallback: _('移除', 'Remove'),
+  thinking: _('推理', 'Thinking', '推理', '思考', '추론', 'Suy luận', 'Razonamiento', 'Raciocínio', 'Рассуждение', 'Réflexion', 'Denken'),
   thinkingLevel: _('推理级别', 'Thinking Level'),
   thinkingOff: _('关闭', 'Off'),
   thinkingMinimal: _('最小', 'Minimal'),

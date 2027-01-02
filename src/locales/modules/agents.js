@@ -26,6 +26,7 @@ export default {
   labelName: _('名称:', 'Name:', '名稱:', '名前:', '이름:'),
   labelModel: _('模型:', 'Model:', '', 'モデル:', '모델:'),
   labelWorkspace: _('工作区:', 'Workspace:', '工作區:', 'ワークスペース:', '워크스페이스:'),
+  labelRuntime: _('运行时:', 'Runtime:', '執行環境:', 'ランタイム:', '런타임:', 'Runtime:', 'Runtime:', 'Runtime:', 'Среда:', 'Runtime :', 'Laufzeit:'),
   labelBindings: _('绑定渠道:', 'Bindings:', '綁定頻道:', 'バインドチャンネル:', '바인딩 채널:'),
   notSet: _('未设置', 'Not set', '未設定', '未設定', '미설정', 'Chưa đặt', 'No configurado', 'Não definido', 'Не задано', 'Non défini', 'Nicht gesetzt'),
   noBinding: _('未绑定渠道', 'No channel bound', '未綁定頻道', 'チャンネル未バインド', '채널 미바인딩'),

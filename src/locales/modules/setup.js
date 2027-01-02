@@ -213,4 +213,5 @@ export default {
   bgTaskStarted: _('后台安装任务已启动，请等待完成...', 'Background install task started, please wait...', '後台安裝任務已啟動，請等待完成...'),
   webModeLogHint: _('Web 模式：安装日志不可用，请等待完成...', 'Web mode: Install logs unavailable, please wait...', 'Web 模式：安裝日誌不可用，請等待完成...'),
   installScene: _('初始安装 OpenClaw', 'Initial OpenClaw installation', '初始安裝 OpenClaw', 'OpenClaw 初期インストール'),
+  notInstalled: _('未安装', 'Not installed', '未安裝', '未インストール', '미설치', 'Chưa cài đặt', 'No instalado', 'Não instalado', 'Не установлено', 'Non installé', 'Nicht installiert'),
 }

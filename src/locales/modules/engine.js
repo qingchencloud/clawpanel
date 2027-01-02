@@ -1418,6 +1418,7 @@ export default {
   // Batch 2 §G: 多 Gateway 看板
   hermesGatewaysTitle: _('多 Gateway 看板', 'Multi Gateway', '多 Gateway 看板'),
   hermesGatewaysDesc: _('管理不同 Profile 的 Gateway；新版由共享宿主提供服务，旧版保留独立实例', 'Manage profile Gateways: shared host on newer versions, independent instances on older versions', '管理不同 Profile 的 Gateway；新版由共用宿主提供服務，舊版保留獨立實例'),
+  hermesGatewaysLoadFailed: _('加载 Gateway 列表失败', 'Failed to load gateways', '載入 Gateway 列表失敗', 'Gateway 一覧の読み込みに失敗しました', 'Gateway 목록을 불러오지 못했습니다', 'Tải danh sách Gateway thất bại', 'Error al cargar la lista de Gateways', 'Falha ao carregar a lista de Gateways', 'Не удалось загрузить список Gateway', 'Échec du chargement des Gateways', 'Gateway-Liste konnte nicht geladen werden'),
   hermesGatewaysEmpty: _('尚未配置任何 Gateway', 'No gateways configured', '尚未設定任何 Gateway'),
   hermesGatewaysEmptyHint: _('点击「+ 添加」给一个 Profile 配置 Gateway 实例', 'Click "+ Add" to configure a gateway instance for a profile', '點擊「+ 新增」給一個 Profile 設定 Gateway 實例'),
   hermesGatewayAdd: _('添加', 'Add', '新增'),
