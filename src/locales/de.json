@@ -6236,6 +6236,20 @@
       "registrationOnce": "Registration trial eligibility is evaluated once on first email registration. No invitation is required. Signing in, connecting or reinstalling does not issue it again.",
       "technicalDetails": "Usage details and limits"
     },
+    "checkin": {
+      "title": "Täglicher Check-in",
+      "claimButton": "{amount} Credits abholen",
+      "streak": "{days} Tage in Folge",
+      "cadenceCalendarDay": "Wird jeden Kalendertag zurückgesetzt. Check-in-Credits sind {hours} Stunden gültig.",
+      "cadenceRolling": "Einmal alle {interval} Stunden verfügbar. Check-in-Credits sind {hours} Stunden gültig.",
+      "bindToClaim": "Verbinden Sie diese App, um den täglichen Check-in abzuholen.",
+      "claimedToday": "Heutiger Check-in erledigt",
+      "waitingNext": "Nächster Check-in ausstehend",
+      "unavailableHint": "Der tägliche Check-in ist derzeit nicht verfügbar. Aktualisieren Sie Ihren Kontostatus und versuchen Sie es erneut.",
+      "zeroBalanceHint": "Verfügbare Credits: 0. Holen Sie sich Check-in-Credits oder nutzen Sie weiterhin Ihren eigenen Key.",
+      "claimedNotice": "{amount} Credits erhalten.",
+      "nextReset": "Nächster Check-in"
+    },
     "guestTitle": "Connect your account for official models",
     "guestIntro": "Use your existing models and your own key, or sign in to choose official models.",
     "ownKeyHint": "Your own key works without signing in",
@@ -6262,6 +6276,7 @@
     "sidebarLoginTitle": "Anmelden & Verknüpfen",
     "sidebarLoginSubtitle": "Offizieller Kanal ohne API-Keys",
     "sidebarBoundBalance": "Guthaben {credits} Credits",
+    "sidebarCheckinReady": "Check-in: {amount} Credits sichern",
     "openAppsHub": "Tools im App-Hub einrichten",
     "legacyEnginesTitle": "Native Engine-Anbindungen (OpenClaw / Hermes / DSH / OpenCode / Pi)",
     "legacyEnginesBadge": "Kompatibilität",
@@ -6409,6 +6424,7 @@
       "growth_newcomer": "Campaign connection credit",
       "referral_inviter": "Invitation reward",
       "referral_invitee": "Invitee reward",
+      "daily_allowance": "Täglicher Check-in",
       "other": "Service credit"
     },
     "request": {
@@ -6456,6 +6472,11 @@
       "response_invalid": "The website returned an unexpected result. Try again later.",
       "key_unavailable": "The local account key is unavailable. Connect your account again.",
       "journal_unavailable": "The local account state file is unavailable. Check the disk and try again.",
+      "device_binding_required": "Verbinden Sie diese App, bevor Sie Ihre täglichen Check-in-Credits abholen.",
+      "daily_allowance_already_claimed": "Die heutigen Check-in-Credits wurden bereits abgeholt. Warten Sie auf den nächsten Check-in.",
+      "daily_allowance_unavailable": "Der tägliche Check-in ist derzeit nicht verfügbar. Aktualisieren Sie Ihren Kontostatus und versuchen Sie es erneut.",
+      "daily_allowance_claim_disabled": "Das Abholen der täglichen Check-in-Credits ist derzeit deaktiviert.",
+      "insufficient_credit_can_checkin": "Für dieses Modell sind keine gültigen Credits verfügbar. Holen Sie sich heute {amount} Check-in-Credits oder nutzen Sie weiterhin Ihren eigenen Key.",
       "revocation_pending": "Signed out locally. Server revocation remains unconfirmed.",
       "unavailable": "Official service is unavailable. Refresh later.",
       "desktop_required": "This feature requires the desktop app.",

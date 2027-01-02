@@ -8,7 +8,7 @@ import { renderPlatformOnboarding, renderPlatformOnboardingCompact } from '../li
 import { createPlatformEngineAccessCard } from '../components/platform-engine-access.js'
 import { createOfficialProviderCard } from '../components/official-provider-card.js'
 import { createPlatformSwitchBatchCard } from '../components/platform-switch-batch-card.js'
-import { getPlatformAccount, isPlatformSupported, initPlatformAccount, restorePlatformAccount, refreshPlatformAccount, onPlatformAccountChange, platformAccountAction, openPlatformMember, formatCredits, displayPlanName, trialPresentation, platformErrorText, recoverPlatformRequest, getPlatformPublicOffer, loadPlatformPublicOffer, onPlatformPublicOfferChange } from '../lib/platform-account.js'
+import { getPlatformAccount, isPlatformSupported, initPlatformAccount, restorePlatformAccount, refreshPlatformAccount, onPlatformAccountChange, platformAccountAction, openPlatformMember, formatCredits, displayPlanName, trialPresentation, dailyAllowancePresentation, claimDailyAllowance, platformErrorText, recoverPlatformRequest, getPlatformPublicOffer, loadPlatformPublicOffer, onPlatformPublicOfferChange } from '../lib/platform-account.js'
 import '../style/platform-onboarding.css'
 
 let dispose = null
@@ -26,6 +26,34 @@ const button = (action, key, primary = false, extra = '') => `<button type="butt
 const textButton = (action, key) => `<button type="button" class="platform-text-button" data-platform-action="${action}">${escape(t(`platform.${key}`))}</button>`
 const assistantLink = (primary = true, guest = false) => `<a class="btn btn-${primary ? 'primary' : 'secondary'}" href="#/assistant" data-platform-open-assistant ${guest ? 'data-platform-guest-primary' : ''}>${icon('message-square', 16)}${t('platform.openAssistant')}</a>`
 const appsHubLink = () => `<a class="btn btn-secondary btn-sm" href="#/apps" data-platform-open-apps>${escape(t('platform.openAppsHub'))}</a>`
+
+function dailyCheckinView(state) {
+  const allowance = state.dailyAllowance
+  // 仅签到启用，或已启用绑定前置且当前可签到时展示；活动未开放时不占首屏。
+  if (!(allowance?.enabled === true || (allowance?.binding_required === true && allowance?.status === 'eligible'))) return ''
+  const checkin = dailyAllowancePresentation(allowance)
+  const cadence = checkin.resetMode === 'calendar_day'
+    ? t('platform.checkin.cadenceCalendarDay', { hours: checkin.validHours })
+    : t('platform.checkin.cadenceRolling', { interval: checkin.intervalHours, hours: checkin.validHours })
+  let actions = ''
+  if (checkin.claimable) actions = `<button type="button" class="btn btn-primary btn-sm" data-platform-action="claim-daily">${escape(t('platform.checkin.claimButton', { amount: checkin.amount }))}</button>`
+  else if (checkin.bindingRequired && checkin.status === 'eligible') actions = `<span class="form-hint">${escape(t('platform.checkin.bindToClaim'))}</span>${state.phase === 'logged_in' ? button('bind', 'bind', true) : ''}`
+  else if (checkin.status === 'issued') actions = `<span class="platform-checkin-badge is-ok">${escape(t('platform.checkin.claimedToday'))}</span><span class="form-hint">${escape(t('platform.expires'))}: ${escape(date(checkin.expiresAt))}</span><span class="form-hint">${escape(t('platform.checkin.nextReset'))}: ${escape(date(checkin.nextEligibleAt))}</span>${assistantLink(false)}${appsHubLink()}`
+  else if (checkin.status === 'waiting') actions = `<span class="platform-checkin-badge">${escape(t('platform.checkin.waitingNext'))}</span><span class="form-hint">${escape(t('platform.checkin.nextReset'))}: ${escape(date(checkin.nextEligibleAt))}</span>`
+  else actions = `<span class="form-hint">${escape(t('platform.checkin.unavailableHint'))}</span>`
+  return `<section class="card platform-checkin-card" data-platform-checkin data-checkin-status="${escape(checkin.status)}">
+    <div class="platform-checkin-head">
+      <h2 class="platform-checkin-title">${escape(t('platform.checkin.title'))}</h2>
+      <div class="platform-checkin-badges">
+        <span class="platform-checkin-pill">+${escape(checkin.amount)} ${escape(t('platform.credits'))}</span>
+        ${checkin.streakDays > 0 ? `<span class="platform-checkin-pill platform-checkin-streak">${escape(t('platform.checkin.streak', { days: checkin.streakDays }))}</span>` : ''}
+        ${checkin.simulated ? `<span class="platform-checkin-pill">${escape(t('platform.simulated'))}</span>` : ''}
+      </div>
+    </div>
+    <p class="platform-checkin-meta">${escape(cadence)}</p>
+    <div class="platform-checkin-actions">${actions}</div>
+  </section>`
+}
 
 function authorizeFallbackView(state) {
   if (!['authorizing', 'binding', 'reauthorizing'].includes(state.phase) || !state.authorizeUrl) return ''
@@ -164,6 +192,7 @@ function memberView(state, phase) {
   const trialPending = ['pending_delivery', 'pending_budget', 'pending_review', 'configuration_unavailable'].includes(trial.status)
   const avatar = String(member.email_masked || '?').trim().charAt(0).toUpperCase()
   const reserved = formatCredits(wallet?.summary?.reserved_micro_cny)
+  const zeroBalance = (wallet?.summary?.available_micro_cny === '0' || wallet?.summary?.available_micro_cny === 0) && state.dailyAllowance?.claimable !== true
   return `<section class="card platform-member" data-platform-member ${state.phase === 'bound' ? 'data-platform-bound' : ''}>
     <div class="platform-member-head">
       <span class="platform-avatar" aria-hidden="true">${escape(avatar)}</span>
@@ -171,11 +200,12 @@ function memberView(state, phase) {
       <div class="platform-member-actions">${mainAction}${state.phase === 'logged_in' || needsLogin ? assistantLink(false) : ''}${state.phase === 'bound' ? appsHubLink() : ''}${waiting ? button('login-cancel', 'cancel') : ''}${button('refresh', 'refresh')}${button('invite', 'invite')}</div>
     </div>
     <div class="platform-metrics">
-      <div class="platform-metric"><span class="platform-metric-label">${t('platform.available')}</span><strong class="platform-metric-value" data-platform-balance>${pointsText(wallet?.summary?.available_micro_cny)}<small>${t('platform.credits')}</small></strong><span class="platform-metric-sub">${t('platform.creditUnit')}</span></div>
+      <div class="platform-metric"><span class="platform-metric-label">${t('platform.available')}</span><strong class="platform-metric-value" data-platform-balance>${pointsText(wallet?.summary?.available_micro_cny)}<small>${t('platform.credits')}</small></strong><span class="platform-metric-sub">${t('platform.creditUnit')}</span>${zeroBalance ? `<span class="form-hint" data-platform-zero-balance-hint>${escape(t('platform.checkin.zeroBalanceHint'))}</span>` : ''}</div>
       <div class="platform-metric"><span class="platform-metric-label">${t('platform.reserved')}</span><strong class="platform-metric-value">${reserved}<small>${t('platform.credits')}</small></strong></div>
       <div class="platform-metric"><span class="platform-metric-label">${t('platform.group')}</span><strong class="platform-metric-value platform-metric-plan" data-platform-plan>${escape(displayPlanName(member))}</strong><span class="platform-metric-sub">${escape(serviceLabel)}</span></div>
     </div>
   </section>
+  ${dailyCheckinView(state)}
   ${bindingView(state)}
   ${state.phase === 'bound' ? '<div data-platform-switch-batch-slot></div>' : ''}
   <details class="card platform-section sw-advanced-details platform-legacy-engines" data-platform-legacy-engines>
@@ -272,6 +302,10 @@ export function render() {
         if (version === actionVersion) error = ''
       }
       else if (action === 'refresh') await refreshPlatformAccount({ force: true })
+      else if (action === 'claim-daily') {
+        const res = await claimDailyAllowance()
+        if (version === actionVersion) notice = t('platform.checkin.claimedNotice', { amount: formatCredits(res?.amountMicroCny ?? res?.amount_micro_cny ?? getPlatformAccount().dailyAllowance?.amount_micro_cny) })
+      }
       else if (action === 'member') {
         await openPlatformMember('account')
         if (version === actionVersion) notice = t('platform.browserAccountHint')

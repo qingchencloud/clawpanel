@@ -6236,6 +6236,20 @@
       "registrationOnce": "Registration trial eligibility is evaluated once on first email registration. No invitation is required. Signing in, connecting or reinstalling does not issue it again.",
       "technicalDetails": "Usage details and limits"
     },
+    "checkin": {
+      "title": "Điểm danh hằng ngày",
+      "claimButton": "Điểm danh nhận {amount} điểm",
+      "streak": "Chuỗi {days} ngày liên tiếp",
+      "cadenceCalendarDay": "Đặt lại theo ngày dương lịch. Điểm điểm danh có hiệu lực trong {hours} giờ.",
+      "cadenceRolling": "Có thể điểm danh mỗi {interval} giờ. Điểm điểm danh có hiệu lực trong {hours} giờ.",
+      "bindToClaim": "Kết nối ứng dụng này để điểm danh nhận điểm.",
+      "claimedToday": "Đã điểm danh hôm nay",
+      "waitingNext": "Đang chờ lần điểm danh tiếp theo",
+      "unavailableHint": "Hiện chưa thể điểm danh. Hãy làm mới trạng thái tài khoản và thử lại sau.",
+      "zeroBalanceHint": "Điểm khả dụng là 0. Hãy điểm danh nhận điểm hoặc tiếp tục dùng Key riêng.",
+      "claimedNotice": "Đã nhận {amount} điểm.",
+      "nextReset": "Lần điểm danh kế tiếp"
+    },
     "guestTitle": "Connect your account for official models",
     "guestIntro": "Use your existing models and your own key, or sign in to choose official models.",
     "ownKeyHint": "Your own key works without signing in",
@@ -6262,6 +6276,7 @@
     "sidebarLoginTitle": "Đăng nhập & Liên kết",
     "sidebarLoginSubtitle": "Dùng kênh chính thức không cần Key",
     "sidebarBoundBalance": "Số dư {credits} điểm",
+    "sidebarCheckinReady": "Điểm danh nhận {amount} điểm",
     "openAppsHub": "Cấu hình công cụ tại Hub",
     "legacyEnginesTitle": "Kết nối gốc cho Engine quản lý (OpenClaw / Hermes / DSH / OpenCode / Pi)",
     "legacyEnginesBadge": "Tương thích",
@@ -6409,6 +6424,7 @@
       "growth_newcomer": "Campaign connection credit",
       "referral_inviter": "Invitation reward",
       "referral_invitee": "Invitee reward",
+      "daily_allowance": "Điểm danh hằng ngày",
       "other": "Service credit"
     },
     "request": {
@@ -6456,6 +6472,11 @@
       "response_invalid": "The website returned an unexpected result. Try again later.",
       "key_unavailable": "The local account key is unavailable. Connect your account again.",
       "journal_unavailable": "The local account state file is unavailable. Check the disk and try again.",
+      "device_binding_required": "Hãy kết nối ứng dụng này trước khi nhận điểm điểm danh hằng ngày.",
+      "daily_allowance_already_claimed": "Điểm điểm danh hôm nay đã được nhận. Hãy chờ lần điểm danh tiếp theo.",
+      "daily_allowance_unavailable": "Điểm danh hằng ngày hiện không khả dụng. Hãy làm mới trạng thái tài khoản và thử lại sau.",
+      "daily_allowance_claim_disabled": "Hiện chưa mở nhận điểm danh hằng ngày.",
+      "insufficient_credit_can_checkin": "Mô hình này chưa có điểm khả dụng. Hãy điểm danh nhận {amount} điểm hôm nay hoặc tiếp tục dùng Key riêng.",
       "revocation_pending": "Signed out locally. Server revocation remains unconfirmed.",
       "unavailable": "Official service is unavailable. Refresh later.",
       "desktop_required": "This feature requires the desktop app.",

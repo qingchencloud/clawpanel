@@ -6236,6 +6236,20 @@
       "registrationOnce": "Registration trial eligibility is evaluated once on first email registration. No invitation is required. Signing in, connecting or reinstalling does not issue it again.",
       "technicalDetails": "Usage details and limits"
     },
+    "checkin": {
+      "title": "Registro diario",
+      "claimButton": "Reclamar {amount} créditos",
+      "streak": "Racha de {days} días",
+      "cadenceCalendarDay": "Se restablece cada día calendario. Los créditos del registro son válidos durante {hours} horas.",
+      "cadenceRolling": "Disponible cada {interval} horas. Los créditos del registro son válidos durante {hours} horas.",
+      "bindToClaim": "Conecta esta aplicación para reclamar tu registro diario.",
+      "claimedToday": "Registro de hoy completado",
+      "waitingNext": "Esperando el próximo registro",
+      "unavailableHint": "El registro diario no está disponible ahora. Actualiza el estado de tu cuenta e inténtalo de nuevo.",
+      "zeroBalanceHint": "Los créditos disponibles son 0. Reclama los créditos del registro o sigue usando tu propia clave.",
+      "claimedNotice": "Has reclamado {amount} créditos.",
+      "nextReset": "Próximo registro"
+    },
     "guestTitle": "Connect your account for official models",
     "guestIntro": "Use your existing models and your own key, or sign in to choose official models.",
     "ownKeyHint": "Your own key works without signing in",
@@ -6262,6 +6276,7 @@
     "sidebarLoginTitle": "Iniciar sesión y vincular",
     "sidebarLoginSubtitle": "Canal oficial sin configurar claves",
     "sidebarBoundBalance": "Saldo {credits} créditos",
+    "sidebarCheckinReady": "Regístrate y recibe {amount} créditos",
     "openAppsHub": "Configurar apps en el Centro",
     "legacyEnginesTitle": "Conexiones nativas de motores (OpenClaw / Hermes / DSH / OpenCode / Pi)",
     "legacyEnginesBadge": "Compatibilidad",
@@ -6409,6 +6424,7 @@
       "growth_newcomer": "Campaign connection credit",
       "referral_inviter": "Invitation reward",
       "referral_invitee": "Invitee reward",
+      "daily_allowance": "Registro diario",
       "other": "Service credit"
     },
     "request": {
@@ -6456,6 +6472,11 @@
       "response_invalid": "The website returned an unexpected result. Try again later.",
       "key_unavailable": "The local account key is unavailable. Connect your account again.",
       "journal_unavailable": "The local account state file is unavailable. Check the disk and try again.",
+      "device_binding_required": "Conecta esta aplicación antes de reclamar tus créditos de registro diario.",
+      "daily_allowance_already_claimed": "Los créditos del registro de hoy ya se reclamaron. Espera el próximo registro.",
+      "daily_allowance_unavailable": "El registro diario no está disponible ahora. Actualiza el estado de tu cuenta e inténtalo de nuevo.",
+      "daily_allowance_claim_disabled": "Los reclamos del registro diario están deshabilitados por ahora.",
+      "insufficient_credit_can_checkin": "No hay créditos válidos para este modelo. Reclama {amount} créditos del registro de hoy o sigue usando tu propia clave.",
       "revocation_pending": "Signed out locally. Server revocation remains unconfirmed.",
       "unavailable": "Official service is unavailable. Refresh later.",
       "desktop_required": "This feature requires the desktop app.",

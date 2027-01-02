@@ -6236,6 +6236,20 @@
       "registrationOnce": "Registration trial eligibility is evaluated once on first email registration. No invitation is required. Signing in, connecting or reinstalling does not issue it again.",
       "technicalDetails": "Usage details and limits"
     },
+    "checkin": {
+      "title": "Daily check-in",
+      "claimButton": "Claim {amount} credits",
+      "streak": "{days}-day streak",
+      "cadenceCalendarDay": "Resets each calendar day. Check-in credits are valid for {hours} hours.",
+      "cadenceRolling": "Available once every {interval} hours. Check-in credits are valid for {hours} hours.",
+      "bindToClaim": "Connect this app to claim your daily check-in.",
+      "claimedToday": "Checked in today",
+      "waitingNext": "Next check-in pending",
+      "unavailableHint": "Daily check-in is unavailable right now. Refresh your account status and try again.",
+      "zeroBalanceHint": "Available credits are 0. Claim check-in credits or keep using your own key.",
+      "claimedNotice": "Claimed {amount} credits.",
+      "nextReset": "Next check-in"
+    },
     "guestTitle": "Connect your account for official models",
     "guestIntro": "Use your existing models and your own key, or sign in to choose official models.",
     "ownKeyHint": "Your own key works without signing in",
@@ -6262,6 +6276,7 @@
     "sidebarLoginTitle": "Sign in & Bind Official",
     "sidebarLoginSubtitle": "Zero-key official model channel",
     "sidebarBoundBalance": "Balance {credits} credits",
+    "sidebarCheckinReady": "Check in for {amount} credits",
     "openAppsHub": "Configure Tools in Apps Hub",
     "legacyEnginesTitle": "Managed Engine Native Bindings (OpenClaw / Hermes / DSH / OpenCode / Pi)",
     "legacyEnginesBadge": "Legacy",
@@ -6409,6 +6424,7 @@
       "growth_newcomer": "Campaign connection credit",
       "referral_inviter": "Invitation reward",
       "referral_invitee": "Invitee reward",
+      "daily_allowance": "Daily check-in",
       "other": "Service credit"
     },
     "request": {
@@ -6456,6 +6472,11 @@
       "response_invalid": "The website returned an unexpected result. Try again later.",
       "key_unavailable": "The local account key is unavailable. Connect your account again.",
       "journal_unavailable": "The local account state file is unavailable. Check the disk and try again.",
+      "device_binding_required": "Connect this app before claiming your daily check-in credits.",
+      "daily_allowance_already_claimed": "Today’s check-in credits were already claimed. Wait for the next check-in.",
+      "daily_allowance_unavailable": "Daily check-in is unavailable right now. Refresh your account status and try again.",
+      "daily_allowance_claim_disabled": "Daily check-in claims are currently disabled.",
+      "insufficient_credit_can_checkin": "No valid credit is available for this model. Claim {amount} check-in credits today, or keep using your own key.",
       "revocation_pending": "Signed out locally. Server revocation remains unconfirmed.",
       "unavailable": "Official service is unavailable. Refresh later.",
       "desktop_required": "This feature requires the desktop app.",

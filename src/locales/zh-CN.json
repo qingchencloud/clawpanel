@@ -6236,6 +6236,20 @@
       "registrationOnce": "注册体验在首次邮箱注册时判定一次，无需邀请；重登、连接或重装不重复发放。",
       "technicalDetails": "使用详情与限额"
     },
+    "checkin": {
+      "title": "每日签到",
+      "claimButton": "签到领取 {amount} 积分",
+      "streak": "已连续签到 {days} 天",
+      "cadenceCalendarDay": "按自然日重置，签到积分有效 {hours} 小时。",
+      "cadenceRolling": "每 {interval} 小时可签到一次，签到积分有效 {hours} 小时。",
+      "bindToClaim": "连接此客户端后即可签到领取。",
+      "claimedToday": "今日已签到",
+      "waitingNext": "等待下次签到",
+      "unavailableHint": "当前暂不可签到，请稍后刷新账户状态。",
+      "zeroBalanceHint": "可用积分为 0，签到可领取积分，也可继续使用自有 Key。",
+      "claimedNotice": "已领取 {amount} 积分。",
+      "nextReset": "下次可签到"
+    },
     "guestTitle": "连接账号，使用官方模型",
     "guestIntro": "使用已有模型和自有 Key，登录后也可选择官方模型。",
     "ownKeyHint": "使用自有 Key，无需登录",
@@ -6262,6 +6276,7 @@
     "sidebarLoginTitle": "登录绑定官网",
     "sidebarLoginSubtitle": "免配 Key 用官方模型通道",
     "sidebarBoundBalance": "余额 {credits} 积分",
+    "sidebarCheckinReady": "签到可领 {amount} 积分",
     "openAppsHub": "去工具台一键配置应用",
     "legacyEnginesTitle": "受管引擎原生配置接入（OpenClaw / Hermes / DSH / OpenCode / Pi）",
     "legacyEnginesBadge": "兼容模式",
@@ -6409,6 +6424,7 @@
       "growth_newcomer": "活动连接体验",
       "referral_inviter": "邀请奖励",
       "referral_invitee": "好友奖励",
+      "daily_allowance": "每日签到",
       "other": "服务额度"
     },
     "request": {
@@ -6456,6 +6472,11 @@
       "response_invalid": "官网返回了异常结果，请稍后重试。",
       "key_unavailable": "本地账户密钥不可用，请重新连接官网账户。",
       "journal_unavailable": "本地账户状态文件不可用，请检查磁盘后重试。",
+      "device_binding_required": "请先连接此客户端，再领取每日签到积分。",
+      "daily_allowance_already_claimed": "今日签到积分已领取，请等待下次签到。",
+      "daily_allowance_unavailable": "每日签到暂不可用，请稍后刷新账户状态。",
+      "daily_allowance_claim_disabled": "每日签到领取暂未开放。",
+      "insufficient_credit_can_checkin": "此模型暂无有效可用额度，今日签到可领取 {amount} 积分，也可继续使用自有 Key。",
       "revocation_pending": "本机已退出，服务器撤销仍待确认。",
       "unavailable": "官方服务暂不可用，请稍后刷新。",
       "desktop_required": "此功能仅支持桌面版。",

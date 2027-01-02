@@ -6236,6 +6236,20 @@
       "registrationOnce": "Registration trial eligibility is evaluated once on first email registration. No invitation is required. Signing in, connecting or reinstalling does not issue it again.",
       "technicalDetails": "Usage details and limits"
     },
+    "checkin": {
+      "title": "Pointage quotidien",
+      "claimButton": "Réclamer {amount} crédits",
+      "streak": "Série de {days} jours",
+      "cadenceCalendarDay": "Réinitialisation chaque jour calendaire. Les crédits de pointage sont valables {hours} heures.",
+      "cadenceRolling": "Disponible toutes les {interval} heures. Les crédits de pointage sont valables {hours} heures.",
+      "bindToClaim": "Connectez cette application pour réclamer votre pointage quotidien.",
+      "claimedToday": "Pointage du jour effectué",
+      "waitingNext": "Prochain pointage en attente",
+      "unavailableHint": "Le pointage quotidien est indisponible pour le moment. Actualisez l’état de votre compte et réessayez.",
+      "zeroBalanceHint": "Les crédits disponibles sont à 0. Réclamez les crédits de pointage ou continuez avec votre propre clé.",
+      "claimedNotice": "Vous avez réclamé {amount} crédits.",
+      "nextReset": "Prochain pointage"
+    },
     "guestTitle": "Connect your account for official models",
     "guestIntro": "Use your existing models and your own key, or sign in to choose official models.",
     "ownKeyHint": "Your own key works without signing in",
@@ -6262,6 +6276,7 @@
     "sidebarLoginTitle": "Connexion & Liaison officielle",
     "sidebarLoginSubtitle": "Canal officiel sans clé manuelle",
     "sidebarBoundBalance": "Solde {credits} crédits",
+    "sidebarCheckinReady": "Pointage : {amount} crédits à recevoir",
     "openAppsHub": "Configurer les outils",
     "legacyEnginesTitle": "Liaisons natives des moteurs (OpenClaw / Hermes / DSH / OpenCode / Pi)",
     "legacyEnginesBadge": "Compatibilité",
@@ -6409,6 +6424,7 @@
       "growth_newcomer": "Campaign connection credit",
       "referral_inviter": "Invitation reward",
       "referral_invitee": "Invitee reward",
+      "daily_allowance": "Pointage quotidien",
       "other": "Service credit"
     },
     "request": {
@@ -6456,6 +6472,11 @@
       "response_invalid": "The website returned an unexpected result. Try again later.",
       "key_unavailable": "The local account key is unavailable. Connect your account again.",
       "journal_unavailable": "The local account state file is unavailable. Check the disk and try again.",
+      "device_binding_required": "Connectez cette application avant de réclamer vos crédits de pointage quotidien.",
+      "daily_allowance_already_claimed": "Les crédits de pointage du jour ont déjà été réclamés. Attendez le prochain pointage.",
+      "daily_allowance_unavailable": "Le pointage quotidien est indisponible pour le moment. Actualisez l’état de votre compte et réessayez.",
+      "daily_allowance_claim_disabled": "Les réclamations du pointage quotidien sont désactivées pour le moment.",
+      "insufficient_credit_can_checkin": "Aucun crédit valide n’est disponible pour ce modèle. Réclamez {amount} crédits de pointage aujourd’hui ou continuez avec votre propre clé.",
       "revocation_pending": "Signed out locally. Server revocation remains unconfirmed.",
       "unavailable": "Official service is unavailable. Refresh later.",
       "desktop_required": "This feature requires the desktop app.",

@@ -276,3 +276,24 @@
   .platform-batch-row { flex-wrap:wrap; }
   .platform-batch-row-actions { width:100%; justify-content:flex-end; }
 }
+
+/* 每日签到卡片与侧栏可领提示：全部沿用主题语义变量，保证 8 套主题下对比度。 */
+.platform-checkin-card { margin-top:16px; padding:18px 22px; border-color:color-mix(in srgb,var(--accent) 26%,var(--border-primary)); background:var(--bg-secondary); }
+.platform-checkin-head { display:flex; align-items:center; justify-content:space-between; gap:10px 16px; flex-wrap:wrap; }
+.platform-checkin-title { margin:0; font-size:16px; font-weight:600; line-height:1.4; letter-spacing:-.2px; color:var(--text-primary); }
+.platform-checkin-badges { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.platform-checkin-pill { display:inline-flex; align-items:center; padding:2px 9px; border:1px solid color-mix(in srgb,var(--accent) 32%,var(--border-primary)); border-radius:999px; background:var(--accent-muted); color:var(--accent); font-size:12px; font-weight:600; line-height:1.7; font-variant-numeric:tabular-nums; }
+.platform-checkin-streak { border-color:var(--border-primary); background:var(--bg-tertiary); color:var(--text-secondary); font-weight:500; }
+.platform-checkin-badge { display:inline-flex; align-items:center; padding:2px 9px; border:1px solid var(--border-primary); border-radius:999px; background:var(--bg-tertiary); color:var(--text-secondary); font-size:12px; line-height:1.7; white-space:nowrap; }
+.platform-checkin-badge.is-ok { color:var(--success); border-color:color-mix(in srgb,var(--success) 32%,var(--border-primary)); background:var(--success-muted); }
+.platform-checkin-meta { margin:8px 0 0; font-size:12px; line-height:1.65; color:var(--text-secondary); }
+.platform-checkin-actions { display:flex; align-items:center; gap:8px 12px; flex-wrap:wrap; margin-top:14px; }
+.platform-checkin-actions .form-hint { margin:0; font-size:12px; color:var(--text-secondary); }
+.platform-checkin-actions .btn { min-height:32px; }
+.platform-metric .form-hint { margin-top:2px; font-size:11px; line-height:1.5; color:var(--text-secondary); }
+.sidebar-platform-account.has-checkin { border-color:color-mix(in srgb,var(--accent) 42%,var(--border-primary)); background:var(--accent-muted); }
+.sidebar-platform-account.has-checkin small { color:var(--accent); font-weight:600; }
+@media(max-width:760px) {
+  .platform-checkin-card { padding:16px 18px; }
+  .platform-checkin-head { align-items:flex-start; }
+}

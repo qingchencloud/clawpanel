@@ -6236,6 +6236,20 @@
       "registrationOnce": "Registration trial eligibility is evaluated once on first email registration. No invitation is required. Signing in, connecting or reinstalling does not issue it again.",
       "technicalDetails": "Usage details and limits"
     },
+    "checkin": {
+      "title": "Check-in diário",
+      "claimButton": "Resgatar {amount} créditos",
+      "streak": "Sequência de {days} dias",
+      "cadenceCalendarDay": "Reinicia a cada dia civil. Os créditos do check-in são válidos por {hours} horas.",
+      "cadenceRolling": "Disponível a cada {interval} horas. Os créditos do check-in são válidos por {hours} horas.",
+      "bindToClaim": "Conecte este aplicativo para resgatar seu check-in diário.",
+      "claimedToday": "Check-in de hoje concluído",
+      "waitingNext": "Aguardando o próximo check-in",
+      "unavailableHint": "O check-in diário não está disponível agora. Atualize o status da conta e tente novamente.",
+      "zeroBalanceHint": "Os créditos disponíveis são 0. Resgate os créditos do check-in ou continue usando sua própria chave.",
+      "claimedNotice": "Você resgatou {amount} créditos.",
+      "nextReset": "Próximo check-in"
+    },
     "guestTitle": "Connect your account for official models",
     "guestIntro": "Use your existing models and your own key, or sign in to choose official models.",
     "ownKeyHint": "Your own key works without signing in",
@@ -6262,6 +6276,7 @@
     "sidebarLoginTitle": "Entrar e vincular oficial",
     "sidebarLoginSubtitle": "Canal oficial sem chaves manuais",
     "sidebarBoundBalance": "Saldo {credits} créditos",
+    "sidebarCheckinReady": "Faça check-in e receba {amount} créditos",
     "openAppsHub": "Configurar apps na Central",
     "legacyEnginesTitle": "Conexões nativas de motores (OpenClaw / Hermes / DSH / OpenCode / Pi)",
     "legacyEnginesBadge": "Legado",
@@ -6409,6 +6424,7 @@
       "growth_newcomer": "Campaign connection credit",
       "referral_inviter": "Invitation reward",
       "referral_invitee": "Invitee reward",
+      "daily_allowance": "Check-in diário",
       "other": "Service credit"
     },
     "request": {
@@ -6456,6 +6472,11 @@
       "response_invalid": "The website returned an unexpected result. Try again later.",
       "key_unavailable": "The local account key is unavailable. Connect your account again.",
       "journal_unavailable": "The local account state file is unavailable. Check the disk and try again.",
+      "device_binding_required": "Conecte este aplicativo antes de resgatar seus créditos de check-in diário.",
+      "daily_allowance_already_claimed": "Os créditos do check-in de hoje já foram resgatados. Aguarde o próximo check-in.",
+      "daily_allowance_unavailable": "O check-in diário não está disponível agora. Atualize o status da conta e tente novamente.",
+      "daily_allowance_claim_disabled": "Os resgates do check-in diário estão desativados no momento.",
+      "insufficient_credit_can_checkin": "Não há créditos válidos para este modelo. Resgate {amount} créditos do check-in de hoje ou continue usando sua própria chave.",
       "revocation_pending": "Signed out locally. Server revocation remains unconfirmed.",
       "unavailable": "Official service is unavailable. Refresh later.",
       "desktop_required": "This feature requires the desktop app.",

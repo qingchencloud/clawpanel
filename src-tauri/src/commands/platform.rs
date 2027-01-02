@@ -68,6 +68,7 @@ struct State {
     entitlements: Value,
     trial: Value,
     wallet: Value,
+    daily_allowance: Value,
     grants: Value,
     usage: Value,
     models: Value,
@@ -181,6 +182,89 @@ fn only_args(args: &Value, fields: &[&str]) -> Result<(), String> {
         return Err("invalid_platform_arguments".into());
     }
     Ok(())
+}
+
+/// 每日签到仅投影这 16 个公开字段，会员身份、令牌或内部诊断字段不得进入 WebView 快照。
+const DAILY_ALLOWANCE_FIELDS: [&str; 16] = [
+    "enabled",
+    "status",
+    "claimable",
+    "claim_enabled",
+    "binding_required",
+    "reset_mode",
+    "amount_micro_cny",
+    "interval_hours",
+    "valid_hours",
+    "simulated",
+    "last_granted_at",
+    "next_eligible_at",
+    "expires_at",
+    "streak_days",
+    "total_claims",
+    "server_time",
+];
+
+fn project_daily_allowance(value: &Value) -> Value {
+    if value.is_object() {
+        project(value, &DAILY_ALLOWANCE_FIELDS)
+    } else {
+        Value::Null
+    }
+}
+
+/// 仅接受纯数字微元金额字符串，避免把异常回执写入钱包快照。
+fn valid_micro_cny(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 领取后的刷新遇到账号切换或凭据失效时必须向上抛出；其余临时故障由领取回执兜底。
+fn claim_refresh_error_is_fatal(error: &str) -> bool {
+    matches!(
+        error,
+        "platform_account_changed"
+            | "platform_login_required"
+            | "platform_reauthorization_required"
+            | "invalid_token"
+            | "platform_binding_required"
+    )
+}
+
+/// 领取回执兜底：用回执中合法的签到投影与可用余额更新本机状态，避免已发放奖励被误报为失败。
+fn apply_claim_fallback(state: &mut State, receipt: &Value) {
+    let allowance = project_daily_allowance(&receipt["daily_allowance"]);
+    if allowance.is_object() {
+        state.daily_allowance = allowance;
+    }
+    let available = receipt["available_micro_cny"]
+        .as_str()
+        .filter(|value| valid_micro_cny(value));
+    if let Some(available) = available {
+        if let Some(summary) = state
+            .wallet
+            .get_mut("summary")
+            .and_then(Value::as_object_mut)
+        {
+            summary.insert("available_micro_cny".to_string(), json!(available));
+        }
+    }
+}
+
+/// 失败命令是否需要写入 state.error：海报与每日签到领取的普通业务错误只回传给调用方，
+/// 但安装级存储故障与凭据失效仍必须走 fail() 发布重新登录或存储错误状态。
+fn should_fail_after_command_error(command: &str, error: &str) -> bool {
+    if error == "platform_account_changed" {
+        return false;
+    }
+    let storage_failure = error.starts_with("platform_storage")
+        || error.starts_with("platform_journal")
+        || error == "platform_key_unavailable";
+    let credential_failure = matches!(error, "invalid_token" | "platform_reauthorization_required");
+    storage_failure
+        || credential_failure
+        || !matches!(
+            command,
+            "read_invitation_poster" | "save_invitation_poster" | "claim_daily_allowance"
+        )
 }
 
 impl Platform {
@@ -406,7 +490,7 @@ impl Platform {
         let pending: Vec<Value> = state.operations.iter().filter(|op| Some(op.member_id.as_str()) == member_id).map(|op| json!({"operationId":op.operation_id,"requestId":op.request_id,"state":op.state,"epoch":state.epoch,"engine":op.runtime,"replyComplete":op.reply_complete,"cancellationRequested":op.cancellation_requested,"admissionRejected":op.admission_rejected,"preDispatch":op.admission_rejected})).collect();
         json!({"supported":true,"epoch":state.epoch,"phase":state.phase,"origin":self.transport.origin,
             "debugLocalOnly":isolated_debug_enabled(),"member":state.member,"entitlements":state.entitlements,"trial":state.trial,
-            "wallet":state.wallet,"grants":state.grants,"usage":state.usage,"models":state.models,"binding":state.binding,"connection":state.connection,
+            "wallet":state.wallet,"dailyAllowance":state.daily_allowance,"grants":state.grants,"usage":state.usage,"models":state.models,"binding":state.binding,"connection":state.connection,
             "platformStatus":state.platform_status,"benefits":state.benefits,"error":state.error,"updatedAt":state.updated_at,
             "revocationPending":state.vault.as_ref().is_some_and(|v|v.pending_revoke.is_some()||!v.pending_revocations.is_empty()),
             "retryAfterSeconds":state.vault.as_ref().map(|v|(v.retry_after_until-chrono::Utc::now().timestamp()).max(0)).unwrap_or(0),"pendingRequests":pending})
@@ -414,7 +498,11 @@ impl Platform {
 
     async fn emit_snapshot(&self) {
         let inactive = {
-            let state = self.state.lock().await;
+            let mut state = self.state.lock().await;
+            // 登出/解绑（platform_oauth.rs）会清空 trial 与 wallet；进入访客态时同步丢弃签到缓存，避免残留上一账号数据。
+            if state.phase == "guest" {
+                state.daily_allowance = Value::Null;
+            }
             if matches!(state.phase.as_str(), "reauth_required" | "storage_error") {
                 state
                     .vault
@@ -669,6 +757,17 @@ impl Platform {
             .await
             .ok();
         let benefits = self.read_benefits(epoch).await;
+        // 每日签到为可选能力：旧版服务端未提供该接口时返回 404，不应阻断快照刷新。
+        let daily_allowance = self
+            .resource(
+                epoch,
+                Method::GET,
+                "/api/v1/member/daily-allowance",
+                &[],
+                None,
+            )
+            .await
+            .ok();
         let mut state = self.state.lock().await;
         if state.epoch != epoch || state.refresh_sequence != sequence {
             return Err("platform_account_changed".into());
@@ -735,6 +834,10 @@ impl Platform {
             &usage,
             &["from_date", "to_date", "timezone", "as_of", "days"],
         );
+        state.daily_allowance = daily_allowance
+            .as_ref()
+            .map(project_daily_allowance)
+            .unwrap_or(Value::Null);
         state.benefits = benefits;
         if let Some(status) = platform_status {
             state.platform_status = project(
@@ -772,6 +875,50 @@ impl Platform {
         drop(state);
         self.emit_snapshot().await;
         Ok(self.snapshot().await)
+    }
+
+    async fn claim_daily_allowance(self: &Arc<Self>) -> Result<Value, String> {
+        let epoch = {
+            let state = self.state.lock().await;
+            if state.phase != "bound" {
+                return Err("platform_binding_required".into());
+            }
+            state.epoch
+        };
+        // 领取请求携带一次性幂等键，网络重试或重复点击不会重复发放签到奖励。
+        let receipt = self
+            .resource(
+                epoch,
+                Method::POST,
+                "/api/v1/member/daily-allowance/claim",
+                b"{}",
+                Some(&identity::random_id()),
+            )
+            .await?;
+        // 领取后立即刷新钱包、权益与签到状态；若刷新遇到临时故障，则用领取回执兜底，
+        // 避免已经发放的奖励被误报为领取失败。
+        let snap = match self.refresh_snapshot().await {
+            Ok(snap) => snap,
+            Err(error) if !claim_refresh_error_is_fatal(&error) => {
+                {
+                    let mut state = self.state.lock().await;
+                    apply_claim_fallback(&mut state, &receipt);
+                }
+                // 兜底路径同样要发布最新快照，让界面立即看到签到结果与余额。
+                self.emit_snapshot().await;
+                self.snapshot().await
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(json!({
+            "claimed": receipt["claimed"].as_bool().unwrap_or(true),
+            "grantId": receipt["grant_id"],
+            "amountMicroCny": receipt["amount_micro_cny"],
+            "expiresAt": receipt["expires_at"],
+            "availableMicroCny": receipt["available_micro_cny"],
+            "dailyAllowance": snap["dailyAllowance"],
+            "snapshot": snap,
+        }))
     }
 
     pub async fn dispatch(self: &Arc<Self>, command: &str, args: Value) -> Result<Value, String> {
@@ -857,6 +1004,10 @@ impl Platform {
                 }
                 self.refresh_snapshot().await
             }
+            "claim_daily_allowance" => {
+                only_args(&args, &[])?;
+                self.claim_daily_allowance().await
+            }
             "models" => {
                 only_args(&args, &["modelId"])?;
                 self.models(args.get("modelId").and_then(Value::as_str))
@@ -878,12 +1029,19 @@ impl Platform {
             }
             "logout" => {
                 only_args(&args, &["localOnly"])?;
-                self.logout(args["localOnly"].as_bool().unwrap_or(false), false)
-                    .await
+                // 先完成登出；仅成功后才丢弃签到缓存，失败时保留已绑定账号的视图。
+                let result = self
+                    .logout(args["localOnly"].as_bool().unwrap_or(false), false)
+                    .await?;
+                self.state.lock().await.daily_allowance = Value::Null;
+                Ok(result)
             }
             "unbind" => {
                 only_args(&args, &[])?;
-                self.logout(false, true).await
+                // 解绑同样在 logout 成功后才清空签到缓存。
+                let result = self.logout(false, true).await?;
+                self.state.lock().await.daily_allowance = Value::Null;
+                Ok(result)
             }
             "open_member" => {
                 only_args(&args, &["section"])?;
@@ -905,19 +1063,8 @@ impl Platform {
         let result = self.dispatch(command, args).await;
         if let Err(error) = &result {
             // 普通迟到错误归原账号；安装级存储故障必须关闭当前凭据准入。
-            let storage_failure = error.starts_with("platform_storage")
-                || error.starts_with("platform_journal")
-                || error == "platform_key_unavailable";
-            // 海报是可选读取，但凭据失效仍须发布重新登录状态并关闭旧官方运行时。
-            let credential_failure = matches!(
-                error.as_str(),
-                "invalid_token" | "platform_reauthorization_required"
-            );
-            if error != "platform_account_changed"
-                && (storage_failure
-                    || credential_failure
-                    || !matches!(command, "read_invitation_poster" | "save_invitation_poster"))
-            {
+            // 海报与每日签到领取的业务错误不污染 state.error；凭据/存储故障仍走 fail()。
+            if should_fail_after_command_error(command, error) {
                 let epoch = if error.starts_with("platform_storage")
                     || error.starts_with("platform_journal")
                     || error == "platform_key_unavailable"
@@ -1012,4 +1159,207 @@ pub async fn run_harness() -> Result<(), String> {
     }
     while jobs.join_next().await.is_some() {}
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_daily_allowance_keeps_only_whitelisted_public_fields() {
+        let raw = json!({
+            "enabled": true,
+            "status": "eligible",
+            "claimable": true,
+            "claim_enabled": true,
+            "binding_required": false,
+            "reset_mode": "calendar_day",
+            "amount_micro_cny": "50000",
+            "interval_hours": 24,
+            "valid_hours": 24,
+            "simulated": false,
+            "last_granted_at": null,
+            "next_eligible_at": "2027-01-03T00:00:00Z",
+            "expires_at": null,
+            "streak_days": 0,
+            "total_claims": 0,
+            "server_time": "2027-01-02T08:00:00Z",
+            // 以下字段绝不允许进入公开快照。
+            "member_id": "mem_secret_member",
+            "access_token": "at_secret_token",
+            "private_key": "secret_private_key",
+            "nested": {"secret": true},
+            "unknown_extra": 1
+        });
+        let projected = project_daily_allowance(&raw);
+        let map = projected
+            .as_object()
+            .expect("daily allowance projection must be an object");
+        assert_eq!(map.len(), 16);
+        for field in DAILY_ALLOWANCE_FIELDS {
+            assert!(map.contains_key(field), "missing whitelisted field {field}");
+            assert_eq!(map.get(field), raw.get(field));
+        }
+        for field in [
+            "member_id",
+            "access_token",
+            "private_key",
+            "nested",
+            "unknown_extra",
+        ] {
+            assert!(
+                !map.contains_key(field),
+                "unexpected field {field} must be stripped"
+            );
+        }
+    }
+
+    #[test]
+    fn project_daily_allowance_rejects_non_objects() {
+        for raw in [
+            Value::Null,
+            json!("text"),
+            json!(42),
+            json!([{"enabled": true}]),
+        ] {
+            assert_eq!(project_daily_allowance(&raw), Value::Null);
+        }
+    }
+
+    #[test]
+    fn only_args_rejects_unexpected_fields() {
+        assert_eq!(
+            only_args(&json!({"extra": 1}), &[]),
+            Err("invalid_platform_arguments".to_string())
+        );
+        assert!(only_args(&json!({}), &[]).is_ok());
+    }
+
+    // 构造仅处于访客态的测试实例：不调用 load()/save_vault()，因此不会触碰系统凭据库或真实状态目录。
+    fn guest_platform() -> Arc<Platform> {
+        let reporter: Reporter = Arc::new(|_: Value| {});
+        let browser: Browser = Arc::new(|_: String| Ok(()));
+        Arc::new(Platform {
+            transport: Transport::new("http://127.0.0.1:9".into()).expect("测试传输层"),
+            dir: std::env::temp_dir()
+                .join(format!("clawpanel-platform-test-{}", identity::random_id())),
+            state: Mutex::new(State {
+                phase: "guest".into(),
+                epoch: 1,
+                ..Default::default()
+            }),
+            refresh_lock: Mutex::new(()),
+            model_lock: Mutex::new(()),
+            gateway: Mutex::new(Default::default()),
+            engine_sinks: Mutex::new(Default::default()),
+            reporter: RwLock::new(reporter),
+            browser: RwLock::new(browser),
+            #[cfg(debug_assertions)]
+            harness: Mutex::new(Default::default()),
+        })
+    }
+
+    #[tokio::test]
+    async fn claim_business_error_returns_cleanly_without_poisoning_state_error() {
+        let platform = guest_platform();
+        let result = platform.execute("claim_daily_allowance", json!({})).await;
+        assert_eq!(result, Err("platform_binding_required".to_string()));
+        let state = platform.state.lock().await;
+        assert_eq!(state.phase, "guest");
+        assert!(state.error.is_none(), "领取业务错误不得写入 state.error");
+        assert_eq!(state.daily_allowance, Value::Null);
+    }
+
+    #[test]
+    fn claim_business_errors_do_not_fail_but_credential_and_storage_errors_do() {
+        for error in [
+            "daily_allowance_already_claimed",
+            "device_binding_required",
+            "platform_binding_required",
+        ] {
+            assert!(
+                !should_fail_after_command_error("claim_daily_allowance", error),
+                "领取业务错误 {error} 不应触发 fail()"
+            );
+        }
+        for error in [
+            "invalid_token",
+            "platform_reauthorization_required",
+            "platform_storage_unavailable",
+            "platform_journal_unavailable",
+            "platform_key_unavailable",
+        ] {
+            assert!(
+                should_fail_after_command_error("claim_daily_allowance", error),
+                "存储/凭据错误 {error} 必须触发 fail()"
+            );
+        }
+        // 既有命令行为保持不变：普通错误仍写入 state.error，海报错误仍豁免。
+        assert!(should_fail_after_command_error(
+            "models",
+            "platform_response_invalid"
+        ));
+        assert!(!should_fail_after_command_error(
+            "read_invitation_poster",
+            "platform_response_invalid"
+        ));
+        assert!(!should_fail_after_command_error(
+            "claim_daily_allowance",
+            "platform_account_changed"
+        ));
+    }
+
+    #[test]
+    fn claim_fallback_applies_projected_allowance_and_valid_balance() {
+        let mut state = State {
+            wallet: json!({"summary":{"available_micro_cny":"0","reserved_micro_cny":"0"}}),
+            ..Default::default()
+        };
+        let receipt = json!({
+            "available_micro_cny": "50000",
+            "daily_allowance": {
+                "enabled": true,
+                "status": "issued",
+                "claimable": false,
+                "claim_enabled": true,
+                "binding_required": false,
+                "reset_mode": "calendar_day",
+                "amount_micro_cny": "50000",
+                "interval_hours": 24,
+                "valid_hours": 24,
+                "simulated": false,
+                "last_granted_at": "2027-01-02T08:00:00Z",
+                "next_eligible_at": "2027-01-03T00:00:00Z",
+                "expires_at": "2027-01-03T08:00:00Z",
+                "streak_days": 1,
+                "total_claims": 1,
+                "server_time": "2027-01-02T08:00:00Z",
+                "access_token": "at_secret_token",
+                "unknown_extra": 1
+            }
+        });
+        apply_claim_fallback(&mut state, &receipt);
+        assert_eq!(state.daily_allowance["status"], "issued");
+        assert_eq!(state.daily_allowance["streak_days"], 1);
+        assert_eq!(state.daily_allowance.as_object().map(|m| m.len()), Some(16));
+        assert!(state.daily_allowance.get("access_token").is_none());
+        assert_eq!(state.wallet["summary"]["available_micro_cny"], "50000");
+        assert_eq!(state.wallet["summary"]["reserved_micro_cny"], "0");
+    }
+
+    #[test]
+    fn claim_fallback_ignores_invalid_amount_and_non_object_allowance() {
+        let mut state = State {
+            wallet: json!({"summary":{"available_micro_cny":"0"}}),
+            daily_allowance: json!({"status":"eligible"}),
+            ..Default::default()
+        };
+        let receipt = json!({
+            "available_micro_cny": "50000abc",
+            "daily_allowance": "not-an-object"
+        });
+        apply_claim_fallback(&mut state, &receipt);
+        assert_eq!(state.wallet["summary"]["available_micro_cny"], "0");
+        assert_eq!(state.daily_allowance["status"], "eligible");
+    }
 }

@@ -6236,6 +6236,20 @@
       "registrationOnce": "Registration trial eligibility is evaluated once on first email registration. No invitation is required. Signing in, connecting or reinstalling does not issue it again.",
       "technicalDetails": "Usage details and limits"
     },
+    "checkin": {
+      "title": "데일리 체크인",
+      "claimButton": "체크인하여 {amount} 크레딧 받기",
+      "streak": "{days}일 연속 체크인",
+      "cadenceCalendarDay": "자연일 기준으로 초기화되며, 체크인 크레딧은 {hours}시간 동안 유효합니다.",
+      "cadenceRolling": "{interval}시간마다 체크인할 수 있으며, 체크인 크레딧은 {hours}시간 동안 유효합니다.",
+      "bindToClaim": "이 앱을 연결하면 체크인하여 받을 수 있습니다.",
+      "claimedToday": "오늘 체크인 완료",
+      "waitingNext": "다음 체크인 대기 중",
+      "unavailableHint": "현재 체크인할 수 없습니다. 잠시 후 계정 상태를 새로고침해 주세요.",
+      "zeroBalanceHint": "사용 가능한 크레딧이 0입니다. 체크인으로 받거나 계속 자체 Key를 사용하세요.",
+      "claimedNotice": "{amount} 크레딧을 받았습니다.",
+      "nextReset": "다음 체크인 가능"
+    },
     "guestTitle": "Connect your account for official models",
     "guestIntro": "Use your existing models and your own key, or sign in to choose official models.",
     "ownKeyHint": "Your own key works without signing in",
@@ -6262,6 +6276,7 @@
     "sidebarLoginTitle": "공식 계정 로그인 및 연결",
     "sidebarLoginSubtitle": "API 키 없이 공식 모델 사용",
     "sidebarBoundBalance": "잔액 {credits} 크레딧",
+    "sidebarCheckinReady": "체크인으로 {amount} 크레딧 받기",
     "openAppsHub": "앱 허브에서 도구 설정",
     "legacyEnginesTitle": "관리형 엔진 네이티브 연결 (OpenClaw / Hermes / DSH / OpenCode / Pi)",
     "legacyEnginesBadge": "호환 모드",
@@ -6409,6 +6424,7 @@
       "growth_newcomer": "Campaign connection credit",
       "referral_inviter": "Invitation reward",
       "referral_invitee": "Invitee reward",
+      "daily_allowance": "데일리 체크인",
       "other": "Service credit"
     },
     "request": {
@@ -6456,6 +6472,11 @@
       "response_invalid": "The website returned an unexpected result. Try again later.",
       "key_unavailable": "The local account key is unavailable. Connect your account again.",
       "journal_unavailable": "The local account state file is unavailable. Check the disk and try again.",
+      "device_binding_required": "이 앱을 연결한 후 데일리 체크인을 받으세요.",
+      "daily_allowance_already_claimed": "오늘의 체크인 크레딧은 이미 받았습니다. 다음 체크인을 기다려 주세요.",
+      "daily_allowance_unavailable": "데일리 체크인을 현재 사용할 수 없습니다. 잠시 후 계정 상태를 새로고침해 주세요.",
+      "daily_allowance_claim_disabled": "데일리 체크인 받기가 현재 비활성화되어 있습니다.",
+      "insufficient_credit_can_checkin": "이 모델에 사용 가능한 유효 크레딧이 없습니다. 오늘 체크인으로 {amount} 크레딧을 받거나 계속 자체 Key를 사용하세요.",
       "revocation_pending": "Signed out locally. Server revocation remains unconfirmed.",
       "unavailable": "Official service is unavailable. Refresh later.",
       "desktop_required": "This feature requires the desktop app.",

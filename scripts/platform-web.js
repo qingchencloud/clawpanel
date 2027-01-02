@@ -302,6 +302,18 @@ function project(value, fields) {
   return out
 }
 
+// 每日签到仅投影这 16 个公开字段，会员身份、令牌或内部诊断字段不得进入 WebView 快照。
+const DAILY_ALLOWANCE_FIELDS = [
+  'enabled', 'status', 'claimable', 'claim_enabled', 'binding_required', 'reset_mode',
+  'amount_micro_cny', 'interval_hours', 'valid_hours', 'simulated',
+  'last_granted_at', 'next_eligible_at', 'expires_at', 'streak_days', 'total_claims', 'server_time',
+]
+
+function projectDailyAllowance(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  return project(raw, DAILY_ALLOWANCE_FIELDS)
+}
+
 function publicFields(value, fields) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const out = {}
@@ -1232,6 +1244,7 @@ export function createPlatformWebRuntime({
     entitlements: null,
     trial: null,
     wallet: null,
+    dailyAllowance: null,
     grants: null,
     usage: null,
     models: null,
@@ -1289,6 +1302,7 @@ export function createPlatformWebRuntime({
     state.entitlements = null
     state.trial = null
     state.wallet = null
+    state.dailyAllowance = null
     state.grants = null
     state.usage = null
     state.models = null
@@ -1494,6 +1508,7 @@ export function createPlatformWebRuntime({
       entitlements: state.entitlements,
       trial: state.trial,
       wallet: state.wallet,
+      dailyAllowance: state.dailyAllowance,
       grants: state.grants,
       usage: state.usage,
       models: state.models || { data: [] },
@@ -1815,6 +1830,11 @@ export function createPlatformWebRuntime({
       platformStatus = await resource(epoch, 'GET', '/api/v1/platform/status')
     } catch {}
     const benefits = await readBenefits(epoch)
+    // 每日签到为可选能力：旧服务端 404 或异常时保持 null，不阻断其余快照刷新。
+    let dailyAllowance = null
+    try {
+      dailyAllowance = projectDailyAllowance(await resource(epoch, 'GET', '/api/v1/member/daily-allowance'))
+    } catch {}
 
     if (state.epoch !== epoch || state.refreshSequence !== sequence) {
       throw new Error('platform_account_changed')
@@ -1845,6 +1865,7 @@ export function createPlatformWebRuntime({
     state.wallet = project(wallet, ['currency', 'units_per_cny', 'credits_per_cny', 'summary', 'as_of', 'simulated'])
     state.grants = project(grants, ['items', 'next_cursor', 'first_page_only'])
     state.usage = project(usage, ['from_date', 'to_date', 'timezone', 'as_of', 'days'])
+    state.dailyAllowance = dailyAllowance
     state.benefits = benefits
     if (platformStatus) {
       state.platformStatus = project(platformStatus, [
@@ -1860,6 +1881,43 @@ export function createPlatformWebRuntime({
     }
     state.updatedAt = new Date().toISOString()
     return snapshot()
+  }
+
+  async function claimDailyAllowance() {
+    // 冷启动时先加载本机 Vault，再按绑定态校验，保证新建 runtime 可直接领取。
+    if (!state.loaded) load(false)
+    if (state.phase !== 'bound') throw new Error('platform_binding_required')
+    const epoch = state.epoch
+    // 领取请求携带一次性幂等键，网络重试或重复点击不会重复发放签到奖励。
+    const receipt = await resource(epoch, 'POST', '/api/v1/member/daily-allowance/claim', '{}', randomId())
+    let snap
+    try {
+      // 领取后立即刷新钱包、权益与签到状态。
+      snap = await refreshSnapshot()
+    } catch (err) {
+      const code = err?.message || 'platform_request_failed'
+      // 账号切换或凭据失效等不可恢复错误必须向上抛出；其余临时刷新故障用领取回执兜底。
+      if (['platform_account_changed', 'platform_login_required', 'platform_reauthorization_required', 'invalid_token', 'platform_binding_required'].includes(code)) {
+        throw err
+      }
+      const fallbackAllowance = projectDailyAllowance(receipt?.daily_allowance)
+      if (fallbackAllowance) state.dailyAllowance = fallbackAllowance
+      const available = receipt?.available_micro_cny
+      if (typeof available === 'string' && /^[0-9]+$/.test(available) && state.wallet?.summary && typeof state.wallet.summary === 'object') {
+        state.wallet.summary.available_micro_cny = available
+      }
+      // 兜底路径同样构建最新快照，让界面立即看到签到结果与余额。
+      snap = snapshot()
+    }
+    return {
+      claimed: receipt?.claimed !== false,
+      grantId: receipt?.grant_id ?? null,
+      amountMicroCny: receipt?.amount_micro_cny ?? null,
+      expiresAt: receipt?.expires_at ?? null,
+      availableMicroCny: receipt?.available_micro_cny ?? null,
+      dailyAllowance: snap.dailyAllowance,
+      snapshot: snap,
+    }
   }
 
   async function validateMetadata() {
@@ -2643,6 +2701,7 @@ export function createPlatformWebRuntime({
     state.entitlements = null
     state.trial = null
     state.wallet = null
+    state.dailyAllowance = null
     state.grants = null
     state.usage = null
     state.models = null
@@ -3325,6 +3384,8 @@ export function createPlatformWebRuntime({
           throw err
         }
       }
+      case 'claim_daily_allowance':
+        return claimDailyAllowance()
       case 'models':
         return fetchModels(args?.modelId || null)
       case 'send':
@@ -3359,6 +3420,7 @@ export function createPlatformWebRuntime({
     platform_submit_callback: (args = {}) => dispatch('submit_callback', args),
     platform_bind: (args = {}) => dispatch('bind', args),
     platform_refresh: () => dispatch('refresh', {}),
+    platform_claim_daily_allowance: () => dispatch('claim_daily_allowance', {}),
     platform_models: (args = {}) => dispatch('models', args),
     platform_send: (args = {}) => dispatch('send', args),
     platform_cancel: (args = {}) => dispatch('cancel', args),

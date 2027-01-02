@@ -2,7 +2,7 @@
 import { api, isTauriRuntime, safeTauriListen } from './tauri-api.js'
 import { getLang, t } from './i18n.js'
 
-let snapshot = { epoch: 0, phase: 'guest', supported: undefined, member: null, pendingRequests: [], models: [] }
+let snapshot = { epoch: 0, phase: 'guest', supported: undefined, member: null, pendingRequests: [], models: [], dailyAllowance: null }
 let initializing = null
 let refreshing = null
 let mutation = 0
@@ -139,11 +139,49 @@ export function trialPresentation(trial) {
   return { status, label: t(`platform.trial.${status}`), amount: formatCredits(trial?.amount_micro_cny), issued: status === 'issued', simulated: trial?.simulated === true }
 }
 
+/** 归一化每日签到状态；缺失或越界字段回退到安全默认值，旧快照不会被误判为可领取。 */
+export function dailyAllowancePresentation(allowance) {
+  const status = ['eligible', 'issued', 'waiting', 'unavailable'].includes(allowance?.status) ? allowance.status : 'unavailable'
+  return {
+    enabled: allowance?.enabled === true,
+    status,
+    claimable: allowance?.claimable === true,
+    claimEnabled: allowance?.claim_enabled !== false,
+    bindingRequired: allowance?.binding_required === true,
+    resetMode: allowance?.reset_mode === 'calendar_day' ? 'calendar_day' : 'rolling',
+    amount: formatCredits(allowance?.amount_micro_cny),
+    amountMicroCny: allowance?.amount_micro_cny || '0',
+    streakDays: Number.isSafeInteger(allowance?.streak_days) && allowance.streak_days >= 0 ? allowance.streak_days : 0,
+    totalClaims: Number.isSafeInteger(allowance?.total_claims) && allowance.total_claims >= 0 ? allowance.total_claims : 0,
+    validHours: Number.isSafeInteger(allowance?.valid_hours) && allowance.valid_hours > 0 ? allowance.valid_hours : 24,
+    intervalHours: Number.isSafeInteger(allowance?.interval_hours) && allowance.interval_hours > 0 ? allowance.interval_hours : 24,
+    expiresAt: allowance?.expires_at || null,
+    nextEligibleAt: allowance?.next_eligible_at || null,
+    simulated: allowance?.simulated === true,
+  }
+}
+
+/** 领取每日签到积分；返回快照时同步刷新钱包、额度与全部订阅者，并阻止在途旧刷新回滚。 */
+export async function claimDailyAllowance() {
+  await initPlatformAccount()
+  const version = ++mutation
+  const eventVersion = snapshotEventRevision
+  const result = await api.platformClaimDailyAllowance()
+  if (result?.snapshot && version === mutation && eventVersion === snapshotEventRevision) {
+    applySnapshot(result.snapshot)
+  }
+  return result
+}
+
 export function platformErrorText(error) {
   const raw = typeof error === 'string' ? error : error?.code || error?.error?.code || error?.message || ''
   const rawCode = typeof raw === 'string' ? raw : ''
   const aliases = { platform_reauthorization_required: 'reauth_required', platform_authorization_timeout: 'connection_expired', platform_authorization_denied: 'access_denied', official_request_recovery_required: 'request_pending', official_request_id_unknown: 'outcome_unknown', platform_stream_incomplete: 'outcome_unknown', platform_stream_error: 'outcome_unknown', platform_response_incomplete: 'outcome_unknown', platform_storage_corrupt: 'storage_unavailable', platform_revocation_pending: 'revocation_pending' }
   const code = aliases[rawCode] || rawCode.replace(/^platform_/, '')
+  // 402 余额不足但今日签到可领时，优先引导用户先签到，再考虑自有 Key。
+  if (code === 'insufficient_credit' && snapshot?.dailyAllowance?.claimable === true) {
+    return t('platform.errors.insufficient_credit_can_checkin', { amount: formatCredits(snapshot.dailyAllowance.amount_micro_cny) })
+  }
   const key = `platform.errors.${code}`
   const translated = t(key)
   // 未知错误码保留原文，便于定位“官方服务暂不可用”背后的真实原因。
@@ -162,6 +200,8 @@ function applySnapshot(value) {
   for (const key of ['epoch', 'phase', 'supported', 'debugLocalOnly', 'origin', 'member', 'entitlements', 'trial', 'wallet', 'grants', 'usage', 'models', 'binding', 'platformStatus', 'benefits', 'revocationPending', 'error', 'updatedAt', 'pendingRequests']) {
     if (key in value) next[key] = value[key]
   }
+  // 每日签到快照仅在为非数组对象时保留；旧后端缺省或异常数组时显式清空，避免残留过期可领状态。
+  next.dailyAllowance = value.dailyAllowance && typeof value.dailyAllowance === 'object' && !Array.isArray(value.dailyAllowance) ? value.dailyAllowance : null
   if (!isTauriRuntime() && !Object.hasOwn(next, 'supported')) {
     next.supported = snapshot.supported === true
   }

@@ -6236,6 +6236,20 @@
       "registrationOnce": "Registration trial eligibility is evaluated once on first email registration. No invitation is required. Signing in, connecting or reinstalling does not issue it again.",
       "technicalDetails": "Usage details and limits"
     },
+    "checkin": {
+      "title": "デイリーチェックイン",
+      "claimButton": "チェックインして {amount} クレジットを受け取る",
+      "streak": "{days} 日連続チェックイン",
+      "cadenceCalendarDay": "暦日ごとにリセット。チェックインクレジットの有効期限は {hours} 時間です。",
+      "cadenceRolling": "{interval} 時間ごとにチェックイン可能。チェックインクレジットの有効期限は {hours} 時間です。",
+      "bindToClaim": "このアプリを接続するとチェックインして受け取れます。",
+      "claimedToday": "本日チェックイン済み",
+      "waitingNext": "次回のチェックイン待ち",
+      "unavailableHint": "現在チェックインできません。しばらくしてからアカウント状態を更新してください。",
+      "zeroBalanceHint": "利用可能クレジットは 0 です。チェックインで受け取るか、ご自身の Key を引き続きご利用ください。",
+      "claimedNotice": "{amount} クレジットを受け取りました。",
+      "nextReset": "次回チェックイン可能"
+    },
     "guestTitle": "Connect your account for official models",
     "guestIntro": "Use your existing models and your own key, or sign in to choose official models.",
     "ownKeyHint": "Your own key works without signing in",
@@ -6262,6 +6276,7 @@
     "sidebarLoginTitle": "公式サイトにログイン",
     "sidebarLoginSubtitle": "キー設定不要の公式チャネル",
     "sidebarBoundBalance": "残高 {credits} クレジット",
+    "sidebarCheckinReady": "チェックインで {amount} クレジット獲得",
     "openAppsHub": "アプリハブでツールを設定",
     "legacyEnginesTitle": "管理エンジンネイティブ接続（OpenClaw / Hermes / DSH / OpenCode / Pi）",
     "legacyEnginesBadge": "互換モード",
@@ -6409,6 +6424,7 @@
       "growth_newcomer": "Campaign connection credit",
       "referral_inviter": "Invitation reward",
       "referral_invitee": "Invitee reward",
+      "daily_allowance": "デイリーチェックイン",
       "other": "Service credit"
     },
     "request": {
@@ -6456,6 +6472,11 @@
       "response_invalid": "The website returned an unexpected result. Try again later.",
       "key_unavailable": "The local account key is unavailable. Connect your account again.",
       "journal_unavailable": "The local account state file is unavailable. Check the disk and try again.",
+      "device_binding_required": "このアプリを接続してからデイリーチェックインを受け取ってください。",
+      "daily_allowance_already_claimed": "本日のチェックインクレジットは受け取り済みです。次回のチェックインをお待ちください。",
+      "daily_allowance_unavailable": "デイリーチェックインは現在利用できません。しばらくしてからアカウント状態を更新してください。",
+      "daily_allowance_claim_disabled": "デイリーチェックインの受け取りは現在停止中です。",
+      "insufficient_credit_can_checkin": "このモデルに有効なクレジットがありません。本日のチェックインで {amount} クレジットを受け取るか、ご自身の Key を引き続きご利用ください。",
       "revocation_pending": "Signed out locally. Server revocation remains unconfirmed.",
       "unavailable": "Official service is unavailable. Refresh later.",
       "desktop_required": "This feature requires the desktop app.",

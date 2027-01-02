@@ -6236,6 +6236,20 @@
       "registrationOnce": "Registration trial eligibility is evaluated once on first email registration. No invitation is required. Signing in, connecting or reinstalling does not issue it again.",
       "technicalDetails": "Usage details and limits"
     },
+    "checkin": {
+      "title": "Ежедневная отметка",
+      "claimButton": "Получить {amount} кред.",
+      "streak": "Серия {days} дн.",
+      "cadenceCalendarDay": "Сброс каждый календарный день. Кредиты за отметку действуют {hours} ч.",
+      "cadenceRolling": "Доступно раз в {interval} ч. Кредиты за отметку действуют {hours} ч.",
+      "bindToClaim": "Подключите это приложение, чтобы получить кредиты за отметку.",
+      "claimedToday": "Отметка за сегодня получена",
+      "waitingNext": "Ожидание следующей отметки",
+      "unavailableHint": "Ежедневная отметка сейчас недоступна. Обновите состояние аккаунта и повторите попытку.",
+      "zeroBalanceHint": "Доступно 0 кредитов. Получите кредиты за отметку или продолжайте использовать свой ключ.",
+      "claimedNotice": "Получено {amount} кред.",
+      "nextReset": "Следующая отметка"
+    },
     "guestTitle": "Connect your account for official models",
     "guestIntro": "Use your existing models and your own key, or sign in to choose official models.",
     "ownKeyHint": "Your own key works without signing in",
@@ -6262,6 +6276,7 @@
     "sidebarLoginTitle": "Войти и привязать сайт",
     "sidebarLoginSubtitle": "Официальный канал без API-ключей",
     "sidebarBoundBalance": "Баланс {credits} кред.",
+    "sidebarCheckinReady": "Отметьтесь и получите {amount} кред.",
     "openAppsHub": "Настроить инструменты в центре",
     "legacyEnginesTitle": "Нативные привязки движков (OpenClaw / Hermes / DSH / OpenCode / Pi)",
     "legacyEnginesBadge": "Совместимость",
@@ -6409,6 +6424,7 @@
       "growth_newcomer": "Campaign connection credit",
       "referral_inviter": "Invitation reward",
       "referral_invitee": "Invitee reward",
+      "daily_allowance": "Ежедневная отметка",
       "other": "Service credit"
     },
     "request": {
@@ -6456,6 +6472,11 @@
       "response_invalid": "The website returned an unexpected result. Try again later.",
       "key_unavailable": "The local account key is unavailable. Connect your account again.",
       "journal_unavailable": "The local account state file is unavailable. Check the disk and try again.",
+      "device_binding_required": "Подключите это приложение, прежде чем получать кредиты за ежедневную отметку.",
+      "daily_allowance_already_claimed": "Кредиты за сегодняшнюю отметку уже получены. Дождитесь следующей отметки.",
+      "daily_allowance_unavailable": "Ежедневная отметка сейчас недоступна. Обновите состояние аккаунта и повторите попытку.",
+      "daily_allowance_claim_disabled": "Получение кредитов за ежедневную отметку пока отключено.",
+      "insufficient_credit_can_checkin": "Для этой модели нет действительных кредитов. Получите {amount} кред. за сегодняшнюю отметку или продолжайте использовать свой ключ.",
       "revocation_pending": "Signed out locally. Server revocation remains unconfirmed.",
       "unavailable": "Official service is unavailable. Refresh later.",
       "desktop_required": "This feature requires the desktop app.",

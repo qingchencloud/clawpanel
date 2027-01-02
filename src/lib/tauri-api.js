@@ -470,20 +470,37 @@ const WEB_INSTALLER_UNSUPPORTED_MESSAGE = 'Web 模式不支持客户端覆盖安
 
 // Web/Mock 环境兜底：与 dev-api handler 保持相同字段（ok / supported / cancelled / error），避免非 Tauri 调用直接抛错
 function mockInvoke(cmd) {
-  if ([
-    'download_app_installer',
-    'cancel_app_installer_download',
-    'install_downloaded_app_installer',
-    'reveal_downloaded_installer',
-  ].includes(cmd)) {
-    return {
+  // 本地无后端调试用的 mock 处理器；返回字段与真实命令契约保持一致。
+  const mocks = {
+    // 每日签到领取：离线调试仅返回模拟结果，真实资格校验与积分发放只由 Rust/Web 后端执行。
+    platform_claim_daily_allowance: () => ({ amountMicroCny: '0', simulated: true, snapshot: null }),
+    download_app_installer: () => ({
       ok: false,
       supported: false,
       cancelled: false,
       error: WEB_INSTALLER_UNSUPPORTED_MESSAGE,
-    }
+    }),
+    cancel_app_installer_download: () => ({
+      ok: false,
+      supported: false,
+      cancelled: false,
+      error: WEB_INSTALLER_UNSUPPORTED_MESSAGE,
+    }),
+    install_downloaded_app_installer: () => ({
+      ok: false,
+      supported: false,
+      cancelled: false,
+      error: WEB_INSTALLER_UNSUPPORTED_MESSAGE,
+    }),
+    reveal_downloaded_installer: () => ({
+      ok: false,
+      supported: false,
+      cancelled: false,
+      error: WEB_INSTALLER_UNSUPPORTED_MESSAGE,
+    }),
   }
-  return { ok: false, supported: false, error: `未实现的命令: ${cmd}` }
+  const handler = mocks[cmd]
+  return handler ? handler() : { ok: false, supported: false, error: `未实现的命令: ${cmd}` }
 }
 
 function installerInvoke(cmd, args) {
@@ -503,6 +520,7 @@ export const api = {
   platformSaveInvitationPoster: (args) => platformInvoke('save_invitation_poster', args),
   platformSnapshot: () => platformInvoke('snapshot'),
   platformRestore: () => platformInvoke('restore'),
+  platformClaimDailyAllowance: () => platformInvoke('claim_daily_allowance'),
   platformLogin: (args = {}) => platformInvoke('login', args),
   platformLoginCancel: () => platformInvoke('login_cancel'),
   platformBind: (deviceName = '', args = {}) => platformInvoke('bind', { ...args, deviceName }),
