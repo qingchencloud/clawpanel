@@ -7,22 +7,31 @@
 //! - Dry-run Diff 预览 + 写入前逐文件 SHA-256 原子快照备份；
 //! - 非 Windows 平台优雅降级返回 `{ supported: false }`，且无未用代码警告。
 
+use serde_json::{json, Value};
+
+#[cfg(any(target_os = "windows", test))]
 use super::adapters::{plan_app_apply_in, ApplyIntent};
+#[cfg(any(target_os = "windows", test))]
 use super::catalog::{canonical_app_id, find_catalog_app, resolve_app_paths};
 #[cfg(target_os = "windows")]
 use super::db::open_default_db;
-use super::db::{get_app_binding_conn, get_app_preference_conn, get_router_settings_conn};
-use super::snapshot::unified_diff;
 #[cfg(any(target_os = "windows", test))]
-use super::snapshot::{capture_snapshot, write_text_atomic};
+use super::db::{get_app_binding_conn, get_app_preference_conn, get_router_settings_conn};
+#[cfg(any(target_os = "windows", test))]
+use super::snapshot::{capture_snapshot, unified_diff, write_text_atomic};
+#[cfg(any(target_os = "windows", test))]
 use rusqlite::Connection;
+#[cfg(any(target_os = "windows", test))]
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+#[cfg(any(target_os = "windows", test))]
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(any(target_os = "windows", test))]
 const DEFAULT_WSL_APPS: &[&str] = &["claude-code", "codex", "gemini-cli", "opencode", "hermes"];
+#[cfg(any(target_os = "windows", test))]
 const MAX_COPY_BYTES: u64 = 512 * 1024;
 
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WslDistroInfo {
@@ -33,6 +42,7 @@ pub struct WslDistroInfo {
     pub wsl_unc_prefix: String,
 }
 
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WslPlannedFile {
@@ -46,6 +56,7 @@ pub struct WslPlannedFile {
     pub summary: String,
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub fn validate_wsl_distro_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
@@ -60,6 +71,7 @@ pub fn validate_wsl_distro_name(name: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub fn decode_wsl_output(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
@@ -86,6 +98,7 @@ pub fn decode_wsl_output(bytes: &[u8]) -> String {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub fn parse_wsl_list_output(bytes: &[u8]) -> Vec<WslDistroInfo> {
     let text = decode_wsl_output(bytes);
     let mut distros = Vec::new();
@@ -120,6 +133,7 @@ pub fn parse_wsl_list_output(bytes: &[u8]) -> Vec<WslDistroInfo> {
     distros
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn validate_posix_home_rel(home_posix: &str) -> Result<Vec<String>, String> {
     let trimmed = home_posix.trim();
     if trimmed.is_empty() || trimmed.contains('\0') || !trimmed.starts_with('/') {
@@ -141,6 +155,7 @@ fn validate_posix_home_rel(home_posix: &str) -> Result<Vec<String>, String> {
     Ok(segs)
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub fn build_wsl_unc_home(
     unc_root: &Path,
     distro: &str,
@@ -155,6 +170,7 @@ pub fn build_wsl_unc_home(
     Ok(out)
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut stack: Vec<Component<'_>> = Vec::new();
     for comp in path.components() {
@@ -173,6 +189,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     stack.into_iter().collect()
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub fn resolve_wsl_unc_target(unc_home: &Path, rel_path: &str) -> Result<PathBuf, String> {
     let trimmed = rel_path.trim().replace('\\', "/");
     if trimmed.is_empty() || trimmed.contains('\0') || trimmed.starts_with('/') {
@@ -235,18 +252,16 @@ fn resolve_distro_unc_home(distro: &str) -> Result<PathBuf, String> {
 
 #[cfg(target_os = "windows")]
 fn default_win_home_dir() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(up) = std::env::var("USERPROFILE") {
-            let t = up.trim();
-            if !t.is_empty() {
-                return PathBuf::from(t);
-            }
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        let t = up.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
         }
     }
     dirs::home_dir().unwrap_or_default()
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn select_target_app_ids(app_ids: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let source: Vec<String> = if app_ids.is_empty() {
@@ -263,6 +278,7 @@ fn select_target_app_ids(app_ids: &[String]) -> Vec<String> {
     out
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub fn plan_wsl_sync_into_home_in(
     conn: &Connection,
     distro: &str,
