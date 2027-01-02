@@ -40,6 +40,7 @@ pub mod skillhub;
 pub mod skills;
 pub mod switch;
 pub mod update;
+mod webrouter;
 mod weixin_compat;
 
 /// 默认 OpenClaw 配置目录

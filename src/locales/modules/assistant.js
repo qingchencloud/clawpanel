@@ -199,6 +199,8 @@ export default {
   toolProcessList: _('进程列表', 'Process list', '處理程序列表'),
   toolWebSearch: _('网页搜索', 'Web search', '網頁搜尋'),
   toolWebSearchDesc: _('搜索网页获取信息', 'Search the web for information', '搜尋網頁取得資訊'),
+  webSearchProvider: _('搜索来源', 'Search source', '搜尋來源'),
+  webSearchProviderHint: _('WebRouter 免 API Key，需要本机已安装 uv。搜索词会依次发给它的免 Key 后端：先 Nimble，失败或没有结果时再换 Tavily、You.com、Exa、Parallel、Keenable。', 'WebRouter needs no API key, only uv on this machine. Queries go to its keyless backends in turn: Nimble first, then Tavily, You.com, Exa, Parallel and Keenable if one fails or returns nothing.', 'WebRouter 免 API Key，需要本機已安裝 uv。搜尋詞會依序傳給它的免 Key 後端：先 Nimble，失敗或沒有結果時再換 Tavily、You.com、Exa、Parallel、Keenable。'),
   toolMedia: _('媒体生成', 'Media generation', '媒體生成', 'メディア生成', '미디어 생성', 'Tạo media', 'Generación multimedia', 'Geração de mídia', 'Генерация медиа', 'Génération média', 'Mediengenerierung'),
   toolMediaDesc: _('调用媒体中心生成图片和视频', 'Use Media Center to generate images and videos', '調用媒體中心生成圖片和影片', 'メディアセンターで画像と動画を生成', '미디어 센터로 이미지와 비디오 생성', 'Dùng Media Center để tạo ảnh và video'),
   toolMediaConfig: _('媒体配置', 'Media config', '媒體設定'),
