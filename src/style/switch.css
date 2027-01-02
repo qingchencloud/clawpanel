@@ -4933,3 +4933,623 @@
   flex-wrap: wrap;
   gap: 8px;
 }
+
+/* ============ 8. Milestone 6: 离线用量汇总 · 365天热力图 · 轮次折叠与TOC ============ */
+.sw-obs-source-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 11px;
+  border: 1px solid var(--sw-border);
+  background: var(--sw-surface);
+}
+
+.sw-obs-source-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sw-obs-source-notice {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sw-hm-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sw-hm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sw-hm-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.sw-hm-legend-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+.sw-hm-scroll {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.sw-hm-svg {
+  width: 100%;
+  min-width: 680px;
+  height: auto;
+  display: block;
+}
+
+.sw-hm-cell {
+  cursor: pointer;
+  outline: none;
+  transition: stroke 120ms ease, opacity 120ms ease;
+}
+
+.sw-hm-cell.is-l0,
+.sw-hm-legend-swatch.is-l0 {
+  fill: var(--bg-tertiary);
+  background: var(--bg-tertiary);
+}
+
+.sw-hm-cell.is-l1,
+.sw-hm-legend-swatch.is-l1 {
+  fill: color-mix(in srgb, var(--accent) 26%, var(--bg-tertiary));
+  background: color-mix(in srgb, var(--accent) 26%, var(--bg-tertiary));
+}
+
+.sw-hm-cell.is-l2,
+.sw-hm-legend-swatch.is-l2 {
+  fill: color-mix(in srgb, var(--accent) 48%, var(--bg-tertiary));
+  background: color-mix(in srgb, var(--accent) 48%, var(--bg-tertiary));
+}
+
+.sw-hm-cell.is-l3,
+.sw-hm-legend-swatch.is-l3 {
+  fill: color-mix(in srgb, var(--accent) 72%, var(--bg-tertiary));
+  background: color-mix(in srgb, var(--accent) 72%, var(--bg-tertiary));
+}
+
+.sw-hm-cell.is-l4,
+.sw-hm-legend-swatch.is-l4 {
+  fill: var(--accent);
+  background: var(--accent);
+}
+
+.sw-hm-cell:hover,
+.sw-hm-cell:focus-visible {
+  stroke: var(--text-primary);
+  stroke-width: 1.4;
+}
+
+.sw-breakdown-bar.is-project {
+  background: #0ea5e9;
+}
+
+/* 会话阅读器轮次折叠 + 内部搜索 + 右侧目录 */
+.sw-sess-reader-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.sw-sess-find-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.sw-sess-find-count {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  min-width: 42px;
+  text-align: center;
+}
+
+.sw-sess-turns-layout {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.sw-sess-turns-layout > .sw-sess-stream {
+  flex: 1;
+  min-width: 0;
+}
+
+.sw-sess-toc {
+  width: 220px;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border-secondary);
+  background: var(--sw-surface);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.sw-sess-toc-head {
+  padding: 10px 12px;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border-secondary);
+}
+
+.sw-sess-toc-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sw-sess-toc-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.sw-sess-toc-item:hover {
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+}
+
+.sw-sess-toc-item.is-active {
+  background: var(--accent-muted);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.sw-sess-toc-idx {
+  font-size: 10.5px;
+  opacity: 0.75;
+  flex-shrink: 0;
+}
+
+.sw-sess-toc-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.sw-sess-toc-err {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--error);
+  flex-shrink: 0;
+}
+
+@media (max-width: 980px) {
+  .sw-sess-toc {
+    display: none;
+  }
+}
+
+.sw-turn-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--sw-border);
+  background: var(--sw-surface);
+  box-shadow: var(--sw-shadow-card);
+}
+
+.sw-turn-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sw-turn-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.sw-turn-user {
+  padding: 9px 12px;
+  border-radius: 9px;
+  border-left: 3px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--sw-surface-subtle));
+}
+
+.sw-turn-details {
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--sw-surface-subtle);
+  overflow: hidden;
+}
+
+.sw-turn-details > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  user-select: none;
+}
+
+.sw-turn-details > summary:hover {
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+}
+
+.sw-turn-details-body {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--border-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sw-turn-thinking-pre {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.sw-turn-tool-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-secondary);
+  background: var(--sw-surface);
+  font-size: 12px;
+}
+
+.sw-turn-tool-row.is-fail {
+  border-color: color-mix(in srgb, var(--error) 45%, var(--border-secondary));
+  background: color-mix(in srgb, var(--error) 5%, var(--sw-surface));
+}
+
+.sw-turn-tool-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.sw-turn-tool-target {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.sw-turn-tool-sum {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sw-turn-touched {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.sw-turn-file-chip {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-secondary);
+  background: var(--sw-surface-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sw-turn-file-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+mark.sw-find-mark {
+  background: color-mix(in srgb, var(--warning) 42%, transparent);
+  color: inherit;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+
+mark.sw-find-mark.is-current {
+  background: var(--warning);
+  color: #111111;
+  font-weight: 700;
+  outline: 2px solid color-mix(in srgb, var(--warning) 60%, transparent);
+}
+
+/* === Milestone 7: 声明式多开实例与 WSL 同步 === */
+.sw-inst-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border-secondary));
+  background: color-mix(in srgb, var(--accent) 9%, var(--sw-surface));
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.sw-inst-badge:hover {
+  background: color-mix(in srgb, var(--accent) 16%, var(--sw-surface));
+  border-color: var(--accent);
+}
+
+.sw-inst-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sw-inst-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-secondary);
+  background: var(--sw-surface-subtle);
+}
+
+.sw-inst-card.is-running {
+  border-color: color-mix(in srgb, var(--success) 45%, var(--border-secondary));
+}
+
+.sw-inst-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sw-inst-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sw-inst-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--accent);
+  background: var(--sw-surface);
+}
+
+.sw-wsl-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-secondary);
+  background: var(--sw-surface);
+}
+
+.sw-wsl-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sw-wsl-apps {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sw-wsl-app-chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-secondary);
+  background: var(--sw-surface-subtle);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.sw-wsl-warn {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border-secondary));
+  background: color-mix(in srgb, var(--warning) 8%, var(--sw-surface));
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  margin-bottom: 8px;
+}
+
+.sw-wsl-diff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.sw-wsl-diff-item {
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--sw-surface-subtle);
+  overflow: hidden;
+}
+
+.sw-wsl-diff-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--border-secondary);
+}
+
+.sw-wsl-diff-pre {
+  margin: 0;
+  padding: 8px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-x: auto;
+  color: var(--text-secondary);
+}
+
+.sw-wsl-empty {
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--sw-surface-subtle);
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+/* === Milestone 8: 官方账号驾驶舱、对比卡片与 30 天回收站 === */
+.sw-cockpit-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.sw-cockpit-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px;
+  margin-top: 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border-secondary));
+  background: color-mix(in srgb, var(--accent) 5%, var(--sw-surface));
+}
+
+.sw-cockpit-compare-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--sw-surface);
+  font-size: 12px;
+}
+
+.sw-recycle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-secondary);
+  background: var(--sw-surface-subtle);
+}
+
+@media (max-width: 720px) {
+  .sw-cockpit-compare {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* === Milestone 9: CLI & MCP Bridge Snippet === */
+.sw-cli-snippet {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--sw-surface-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-x: auto;
+  color: var(--text-secondary);
+}
+
+/* 深色主题原生复选框适配，避免未选中时呈现刺眼亮白底 */
+[data-theme="dark"] .sw-page input[type="checkbox"],
+[data-theme="dark"] .sw-drawer input[type="checkbox"],
+[data-theme="dark"] #wsl-sync-section input[type="checkbox"],
+[data-theme="dark"] #cli-mcp-section input[type="checkbox"] {
+  color-scheme: dark;
+  accent-color: var(--accent);
+}

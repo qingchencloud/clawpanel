@@ -203,7 +203,7 @@ export async function render() {
   if (sessionStorage.getItem('clawpanel_router_tab')) sessionStorage.removeItem('clawpanel_router_tab')
 
   const state = {
-    tab: ['providers', 'routing', 'billing'].includes(initialTab) ? initialTab : 'providers', // providers | routing | billing
+    tab: ['providers', 'routing', 'accounts', 'billing', 'recycle'].includes(initialTab) ? initialTab : 'providers',
     loadSeq: 0,
     router: null,
     providers: [],
@@ -219,6 +219,12 @@ export async function render() {
     pricing: { rules: [], prefs: { currency: 'USD', cnyRate: 7.25 } },
     presetsDoc: { officialChannel: null, presets: [], balanceTemplates: [] },
     accountsData: { services: [], accounts: [], live: {} },
+    accFilterService: 'all',
+    accFilterTier: '',
+    accCompareIds: [],
+    accShowCompare: false,
+    accEditingMetaId: '',
+    recycleItems: [],
     commonGlobalText: '',
     speedResults: null,
     detectingProto: false,
@@ -243,7 +249,9 @@ export async function render() {
       <div class="sw-tabs" role="tablist">
         <button type="button" class="sw-tab is-active" data-rt-tab="providers">${esc(t('sw.tabProviders'))}</button>
         <button type="button" class="sw-tab" data-rt-tab="routing">${esc(t('sw.tabRouting'))}</button>
+        <button type="button" class="sw-tab" data-rt-tab="accounts">${esc(t('sw.tabAccountsCockpit'))}</button>
         <button type="button" class="sw-tab" data-rt-tab="billing">${esc(t('sw.tabBilling'))}</button>
+        <button type="button" class="sw-tab" data-rt-tab="recycle">${esc(t('sw.tabRecycleBin'))}</button>
       </div>
       <span id="sw-rt-live-badge" class="sw-pill sw-mono"></span>
     </div>
@@ -277,7 +285,7 @@ export async function render() {
 async function loadAll(page, state) {
   const reqSeq = ++state.loadSeq
   try {
-    const [provRes, appsRes, rectRes, priceRes, presetsRes, accRes, commonRes] = await Promise.all([
+    const [provRes, appsRes, rectRes, priceRes, presetsRes, accRes, commonRes, recRes] = await Promise.all([
       api.switchProvidersList(),
       api.switchAppsStatus(),
       api.switchRectifierGet().catch(() => null),
@@ -285,6 +293,7 @@ async function loadAll(page, state) {
       api.switchListProviderPresets().catch(() => ({ presets: [], balanceTemplates: [] })),
       api.switchAccountsList().catch(() => ({ services: [], accounts: [], live: {} })),
       api.switchGetCommonConfig('').catch(() => null),
+      api.switchRecycleList().catch(() => ({ items: [] })),
     ])
     if (reqSeq !== state.loadSeq || !page.isConnected) return
     state.providers = Array.isArray(provRes?.providers) ? provRes.providers : []
@@ -292,6 +301,7 @@ async function loadAll(page, state) {
     state.router = appsRes?.router || null
     state.presetsDoc = presetsRes || { presets: [], balanceTemplates: [] }
     state.accountsData = accRes || { services: [], accounts: [], live: {} }
+    state.recycleItems = Array.isArray(recRes?.items) ? recRes.items : []
     state.commonGlobalText = formatSnippetText(commonRes?.global)
     state.rectifier = rectRes || {
       enabled: true,
@@ -1068,15 +1078,58 @@ function renderBillingTab(state) {
         ` : ''}
       </div>
 
+      </div>
+    </div>
+  `
+}
+
+function formatAccountQuotaSummary(quota) {
+  if (!quota || typeof quota !== 'object') return ''
+  const explicit = String(quota.summary || '').trim()
+  if (explicit) return explicit
+  const parts = []
+  if (quota.plan) parts.push(String(quota.plan).trim())
+  if (quota.statusLabel) parts.push(String(quota.statusLabel).trim())
+  if (Number.isFinite(Number(quota.balance))) {
+    parts.push(`${Number(quota.balance).toFixed(2)} ${quota.currency || 'USD'}`)
+  } else if (Number.isFinite(Number(quota.credits))) {
+    parts.push(`${Number(quota.credits)} credits`)
+  }
+  if (Number.isFinite(Number(quota.usedPercent))) {
+    parts.push(`${Number(quota.usedPercent)}% used`)
+  }
+  return parts.join(' · ')
+}
+
+function renderAccountsTab(state) {
+  const allAccounts = Array.isArray(state.accountsData?.accounts) ? state.accountsData.accounts : []
+  const tierQ = String(state.accFilterTier || '').trim().toLowerCase()
+  const filteredAccounts = allAccounts.filter(acc => {
+    if (state.accFilterService !== 'all' && acc.service !== state.accFilterService) return false
+    if (tierQ) {
+      const hay = `${acc.planTier || ''} ${(acc.tags || []).join(' ')} ${acc.label || ''} ${acc.handle || ''}`.toLowerCase()
+      if (!hay.includes(tierQ)) return false
+    }
+    return true
+  })
+  const comparePair = state.accCompareIds
+    .map(id => allAccounts.find(a => a.id === id))
+    .filter(Boolean)
+
+  return `
+    <div style="display:flex;flex-direction:column;gap:14px">
       <div class="sw-panel">
         <div class="sw-panel-head">
           <div>
-            <span class="sw-panel-title">${esc(t('sw.accountsTitle'))}</span>
+            <span class="sw-panel-title">${esc(t('sw.tabAccountsCockpit'))}</span>
             <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
               ${esc(t('sw.accountsDesc'))}
             </div>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-acc-toggle-add">${esc(state.showAccountAdd ? t('sw.collapseBtn') : t('sw.accountsAddBtn'))}</button>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-acc-compare" ${comparePair.length === 2 ? '' : 'disabled'}>${esc(t('sw.accCompareBtn', { count: comparePair.length }))}</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-acc-toggle-add">${esc(state.showAccountAdd ? t('sw.collapseBtn') : t('sw.accountsAddBtn'))}</button>
+          </div>
         </div>
         <div class="sw-chip-row" style="margin-bottom:10px">
           ${(state.accountsData?.services || []).map(svc => {
@@ -1090,6 +1143,15 @@ function renderBillingTab(state) {
             `
           }).join('')}
         </div>
+        <div class="sw-cockpit-toolbar">
+          <div class="sw-tabs">
+            <button type="button" class="sw-tab ${state.accFilterService === 'all' ? 'is-active' : ''}" data-acc-svc-filter="all">${esc(t('sw.accFilterAllSvc'))}</button>
+            ${(state.accountsData?.services || []).map(svc => `
+              <button type="button" class="sw-tab ${state.accFilterService === svc.id ? 'is-active' : ''}" data-acc-svc-filter="${esc(svc.id)}">${esc(svc.id)}</button>
+            `).join('')}
+          </div>
+          <input class="sw-input" id="acc-filter-tier" style="max-width:230px" value="${esc(state.accFilterTier)}" placeholder="${esc(t('sw.accFilterTierPh'))}">
+        </div>
         ${state.showAccountAdd ? `
           <div class="sw-form-grid" style="margin-bottom:10px">
             <div>
@@ -1102,6 +1164,14 @@ function renderBillingTab(state) {
               <label class="sw-field-label">${esc(t('sw.accountsLabelField'))}</label>
               <input class="sw-input" id="acc-label" placeholder="${esc(t('sw.accountsLabelPh'))}">
             </div>
+            <div>
+              <label class="sw-field-label">${esc(t('sw.accTierLabel'))}</label>
+              <input class="sw-input" id="acc-plan-tier" placeholder="Pro / Team / Max">
+            </div>
+            <div>
+              <label class="sw-field-label">${esc(t('sw.accTagsLabel'))}</label>
+              <input class="sw-input" id="acc-tags" placeholder="work, primary">
+            </div>
             <div class="wide">
               <label class="sw-field-label">${esc(t('sw.accountsTokenField'))}</label>
               <input class="sw-input sw-mono" type="password" id="acc-token" placeholder="${esc(t('sw.accountsTokenPh'))}">
@@ -1111,27 +1181,118 @@ function renderBillingTab(state) {
             </div>
           </div>
         ` : ''}
-        ${(state.accountsData?.accounts || []).length ? `
+        ${filteredAccounts.length ? `
           <div class="sw-catalog-list">
-            ${state.accountsData.accounts.map(acc => `
-              <div class="sw-catalog-row">
+            ${filteredAccounts.map(acc => {
+              const cmpChecked = state.accCompareIds.includes(acc.id)
+              const editingMeta = state.accEditingMetaId === acc.id
+              const quotaSummary = formatAccountQuotaSummary(acc.quota)
+              return `
+                <div class="sw-catalog-row" style="flex-direction:column;align-items:stretch;gap:8px">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                    <div style="min-width:0;flex:1">
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                        <input type="checkbox" data-acc-cmp="${esc(acc.id)}" ${cmpChecked ? 'checked' : ''} title="${esc(t('sw.accCompareBtn', { count: comparePair.length }))}">
+                        <strong style="font-size:13px">${esc(acc.label)}</strong>
+                        <span class="sw-pill">${esc(acc.service)}</span>
+                        ${acc.pinned ? '<span class="sw-pill is-router">★</span>' : ''}
+                        ${acc.planTier ? `<span class="sw-pill is-router">${esc(acc.planTier)}</span>` : ''}
+                        ${acc.isActive ? `<span class="sw-pill is-ok">${esc(t('sw.accountsActiveBadge'))}</span>` : ''}
+                        <span class="sw-pill sw-mono">${esc(acc.credentialMask || t('sw.accountsStoredBadge'))}</span>
+                        ${(acc.tags || []).map(tag => `<span class="sw-pill">#${esc(tag)}</span>`).join('')}
+                      </div>
+                      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:4px">
+                        ${acc.handle ? `<span class="sw-mono" style="font-size:11px;color:var(--text-tertiary)">${esc(acc.handle)}</span>` : ''}
+                        ${quotaSummary ? `<span class="sw-pill is-ok" style="font-size:11px">${esc(quotaSummary)}</span>` : ''}
+                      </div>
+                    </div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap">
+                      <button type="button" class="btn btn-secondary btn-sm" data-acc-pin="${esc(acc.id)}">${acc.pinned ? '★' : '☆'}</button>
+                      <button type="button" class="btn btn-secondary btn-sm" data-acc-quota="${esc(acc.id)}">${esc(t('sw.accRefreshQuotaBtn'))}</button>
+                      <button type="button" class="btn btn-ghost btn-sm" data-acc-meta-toggle="${esc(acc.id)}">${esc(t('common.edit'))}</button>
+                      <button type="button" class="btn ${acc.isActive ? 'btn-secondary' : 'btn-primary'} btn-sm" data-acc-activate="${esc(acc.id)}">${esc(acc.isActive ? t('sw.accountsReapplyBtn') : t('sw.accountsSwitchBtn'))}</button>
+                      <button type="button" class="btn btn-ghost btn-sm" style="color:var(--error)" data-acc-del="${esc(acc.id)}">${esc(t('common.delete'))}</button>
+                    </div>
+                  </div>
+                  ${editingMeta ? `
+                    <div class="sw-grid-3" style="padding-top:6px;border-top:1px solid var(--border-secondary)">
+                      <input class="sw-input" id="acc-meta-tier-${esc(acc.id)}" value="${esc(acc.planTier || '')}" placeholder="${esc(t('sw.accTierLabel'))}">
+                      <input class="sw-input" id="acc-meta-tags-${esc(acc.id)}" value="${esc((acc.tags || []).join(', '))}" placeholder="${esc(t('sw.accTagsLabel'))}">
+                      <div style="display:flex;gap:6px;justify-content:flex-end">
+                        <button type="button" class="btn btn-primary btn-sm" data-acc-meta-save="${esc(acc.id)}">${esc(t('sw.accMetaSaveBtn'))}</button>
+                      </div>
+                    </div>
+                  ` : ''}
+                </div>
+              `
+            }).join('')}
+          </div>
+        ` : `<div style="font-size:12px;color:var(--text-tertiary)">${esc(t('sw.accountsEmpty'))}</div>`}
+        ${state.accShowCompare && comparePair.length === 2 ? `
+          <div class="sw-panel-head" style="margin-top:12px">
+            <span class="sw-panel-title">${esc(t('sw.accCompareTitle'))}</span>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-acc-compare-close">${esc(t('sw.accCompareClose'))}</button>
+          </div>
+          <div class="sw-cockpit-compare">
+            ${comparePair.map(a => `
+              <div class="sw-cockpit-compare-col">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <strong>${esc(a.label)}</strong>
+                  <span class="sw-pill">${esc(a.service)}</span>
+                  ${a.isActive ? `<span class="sw-pill is-ok">${esc(t('sw.accountsActiveBadge'))}</span>` : ''}
+                </div>
+                <div><strong>${esc(t('sw.accTierLabel'))}:</strong> ${esc(a.planTier || '—')}</div>
+                <div><strong>${esc(t('sw.accCompareTagsLabel'))}:</strong> ${esc((a.tags || []).join(', ') || '—')}</div>
+                <div class="sw-mono"><strong>${esc(t('sw.accCompareHandleLabel'))}:</strong> ${esc(a.handle || '—')}</div>
+                <div class="sw-mono"><strong>${esc(t('sw.accCompareKeyLabel'))}:</strong> ${esc(a.credentialMask || '—')}</div>
+                <div><strong>${esc(t('sw.accCompareQuotaLabel'))}:</strong> ${esc(formatAccountQuotaSummary(a.quota) || '—')}</div>
+                <div class="sw-mono" style="font-size:11px;color:var(--text-tertiary)">${esc(t('sw.accCompareUpdatedLabel'))}: ${esc(String(a.quotaUpdatedAt || a.updatedAt || '—').replace('T', ' ').replace(/\.\d+Z$/, 'Z'))}</div>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+      </div>
+    </div>
+  `
+}
+
+function renderRecycleTab(state) {
+  const items = Array.isArray(state.recycleItems) ? state.recycleItems : []
+  return `
+    <div style="display:flex;flex-direction:column;gap:14px">
+      <div class="sw-panel">
+        <div class="sw-panel-head">
+          <div>
+            <span class="sw-panel-title">${esc(t('sw.recycleTitle'))}</span>
+            <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
+              ${esc(t('sw.recycleDesc'))}
+            </div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-rec-purge-expired">${esc(t('sw.recyclePurgeExpiredBtn'))}</button>
+        </div>
+        ${items.length ? `
+          <div class="sw-catalog-list">
+            ${items.map(it => `
+              <div class="sw-recycle-row">
                 <div style="min-width:0;flex:1">
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                    <strong style="font-size:13px">${esc(acc.label)}</strong>
-                    <span class="sw-pill">${esc(acc.service)}</span>
-                    ${acc.isActive ? `<span class="sw-pill is-ok">${esc(t('sw.accountsActiveBadge'))}</span>` : ''}
-                    <span class="sw-pill sw-mono">${esc(acc.credentialMask || t('sw.accountsStoredBadge'))}</span>
+                    <span class="sw-pill">${esc(it.entityType)}</span>
+                    <strong style="font-size:13px">${esc(it.label)}</strong>
+                    <span class="sw-pill sw-mono">${esc(it.entityId)}</span>
+                    <span class="sw-pill ${it.expired ? 'is-err' : 'is-warn'}">${esc(t('sw.recycleDaysLeft', { days: it.daysRemaining }))}</span>
                   </div>
-                  ${acc.handle ? `<div class="sw-mono" style="font-size:11px;color:var(--text-tertiary);margin-top:2px">${esc(acc.handle)}</div>` : ''}
+                  <div class="sw-mono" style="font-size:11px;color:var(--text-tertiary);margin-top:3px">
+                    ${esc(String(it.deletedAt || '').replace('T', ' ').slice(0, 19))}
+                  </div>
                 </div>
                 <div style="display:flex;gap:6px">
-                  <button type="button" class="btn ${acc.isActive ? 'btn-secondary' : 'btn-primary'} btn-sm" data-acc-activate="${esc(acc.id)}">${esc(acc.isActive ? t('sw.accountsReapplyBtn') : t('sw.accountsSwitchBtn'))}</button>
-                  <button type="button" class="btn btn-ghost btn-sm" style="color:var(--error)" data-acc-del="${esc(acc.id)}">${esc(t('common.delete'))}</button>
+                  <button type="button" class="btn btn-primary btn-sm" data-rec-restore="${esc(it.id)}">${esc(t('sw.recycleRestoreBtn'))}</button>
+                  <button type="button" class="btn btn-ghost btn-sm" style="color:var(--error)" data-rec-purge="${esc(it.id)}">${esc(t('sw.recyclePurgeBtn'))}</button>
                 </div>
               </div>
             `).join('')}
           </div>
-        ` : `<div style="font-size:12px;color:var(--text-tertiary)">${esc(t('sw.accountsEmpty'))}</div>`}
+        ` : `<div style="font-size:12px;color:var(--text-tertiary)">${esc(t('sw.recycleEmpty'))}</div>`}
       </div>
     </div>
   `
@@ -1142,6 +1303,9 @@ function renderBody(page, state) {
   state._editorModelPicker = null
   page.querySelectorAll('[data-rt-tab]').forEach(btn => {
     btn.classList.toggle('is-active', btn.dataset.rtTab === state.tab)
+    if (btn.dataset.rtTab === 'recycle') {
+      btn.textContent = `${t('sw.tabRecycleBin')}${state.recycleItems?.length ? ` (${state.recycleItems.length})` : ''}`
+    }
   })
   const badge = page.querySelector('#sw-rt-live-badge')
   if (badge && state.router) {
@@ -1155,7 +1319,9 @@ function renderBody(page, state) {
   const remoteBar = renderRemoteNodeBar(getActiveSwitchNode())
   let tabHtml = ''
   if (state.tab === 'routing') tabHtml = renderRoutingTab(state)
+  else if (state.tab === 'accounts') tabHtml = renderAccountsTab(state)
   else if (state.tab === 'billing') tabHtml = renderBillingTab(state)
+  else if (state.tab === 'recycle') tabHtml = renderRecycleTab(state)
   else tabHtml = renderProvidersTab(state)
   root.innerHTML = remoteBar
     ? `<div style="display:flex;flex-direction:column;gap:14px">${remoteBar}${tabHtml}</div>`
@@ -1197,6 +1363,17 @@ function bindEvents(page, state) {
   })
 
   page.addEventListener('input', e => {
+    if (e.target.id === 'acc-filter-tier') {
+      state.accFilterTier = e.target.value
+      const caret = e.target.selectionStart ?? e.target.value.length
+      renderBody(page, state)
+      const inp = page.querySelector('#acc-filter-tier')
+      if (inp) {
+        inp.focus()
+        try { inp.setSelectionRange(caret, caret) } catch {}
+      }
+      return
+    }
     if (e.target.id === 'ed-models' && state.editing) {
       syncEditorInputsFromDom(page, state)
       state._editorModelPicker?.setModels?.(state.editing.models || [])
@@ -1206,6 +1383,19 @@ function bindEvents(page, state) {
   page.addEventListener('change', e => {
     if (e.target.id === 'fo-app-select') {
       state.selectedAppId = e.target.value
+      renderBody(page, state)
+      return
+    }
+    const cmpChk = e.target.closest('[data-acc-cmp]')
+    if (cmpChk) {
+      const aid = cmpChk.dataset.accCmp
+      const list = state.accCompareIds.filter(id => id !== aid)
+      if (cmpChk.checked) {
+        if (list.length >= 2) list.shift()
+        list.push(aid)
+      }
+      state.accCompareIds = list
+      if (list.length < 2) state.accShowCompare = false
       renderBody(page, state)
       return
     }
@@ -2004,6 +2194,124 @@ function bindEvents(page, state) {
       renderBody(page, state)
       return
     }
+    const accSvcBtn = e.target.closest('[data-acc-svc-filter]')
+    if (accSvcBtn) {
+      state.accFilterService = accSvcBtn.dataset.accSvcFilter || 'all'
+      renderBody(page, state)
+      return
+    }
+    if (e.target.closest('#btn-acc-compare')) {
+      if (state.accCompareIds.length === 2) {
+        state.accShowCompare = !state.accShowCompare
+        renderBody(page, state)
+      }
+      return
+    }
+    if (e.target.closest('#btn-acc-compare-close')) {
+      state.accShowCompare = false
+      renderBody(page, state)
+      return
+    }
+    const accPinBtn = e.target.closest('[data-acc-pin]')
+    if (accPinBtn) {
+      const id = accPinBtn.dataset.accPin
+      const cur = (state.accountsData?.accounts || []).find(a => a.id === id)
+      if (cur) {
+        await withButtonLoading(accPinBtn, async () => {
+          try {
+            await api.switchAccountsUpdateMeta({ id, pinned: !Boolean(cur.pinned) })
+            await loadAll(page, state)
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          }
+        }, { compact: true })
+      }
+      return
+    }
+    const accMetaTogBtn = e.target.closest('[data-acc-meta-toggle]')
+    if (accMetaTogBtn) {
+      const id = accMetaTogBtn.dataset.accMetaToggle
+      state.accEditingMetaId = state.accEditingMetaId === id ? '' : id
+      renderBody(page, state)
+      return
+    }
+    const accMetaSaveBtn = e.target.closest('[data-acc-meta-save]')
+    if (accMetaSaveBtn) {
+      const id = accMetaSaveBtn.dataset.accMetaSave
+      const planTier = page.querySelector(`#acc-meta-tier-${CSS.escape(id)}`)?.value?.trim() || ''
+      const tagsRaw = page.querySelector(`#acc-meta-tags-${CSS.escape(id)}`)?.value || ''
+      const tags = tagsRaw.split(/[,，]/).map(s => s.trim()).filter(Boolean)
+      await withButtonLoading(accMetaSaveBtn, async () => {
+        try {
+          await api.switchAccountsUpdateMeta({ id, planTier, tags })
+          state.accEditingMetaId = ''
+          toast(t('sw.accMetaSavedToast'), 'success')
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
+      return
+    }
+    const accQuotaBtn = e.target.closest('[data-acc-quota]')
+    if (accQuotaBtn) {
+      const id = accQuotaBtn.dataset.accQuota
+      await withButtonLoading(accQuotaBtn, async () => {
+        try {
+          const res = await api.switchAccountsRefreshQuota(id)
+          if (res?.cached) {
+            toast(t('sw.accQuotaCachedToast', { secs: res.cooldownRemainingSec || 0 }), 'info')
+          } else {
+            toast(t('sw.accQuotaRefreshedToast', { summary: res?.quota?.summary || 'OK' }), 'success')
+          }
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
+      return
+    }
+    const recRestoreBtn = e.target.closest('[data-rec-restore]')
+    if (recRestoreBtn) {
+      const id = recRestoreBtn.dataset.recRestore
+      await withButtonLoading(recRestoreBtn, async () => {
+        try {
+          const res = await api.switchRecycleRestore(id)
+          toast(t('sw.recycleRestoredToast', { label: res?.label || id }), 'success')
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
+      return
+    }
+    const recPurgeBtn = e.target.closest('[data-rec-purge]')
+    if (recPurgeBtn) {
+      const id = recPurgeBtn.dataset.recPurge
+      await withButtonLoading(recPurgeBtn, async () => {
+        try {
+          const res = await api.switchRecyclePurge({ id })
+          toast(t('sw.recyclePurgedToast', { count: res?.purged || 0 }), 'info')
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
+      return
+    }
+    const recPurgeExpBtn = e.target.closest('#btn-rec-purge-expired')
+    if (recPurgeExpBtn) {
+      await withButtonLoading(recPurgeExpBtn, async () => {
+        try {
+          const res = await api.switchRecyclePurge({ expiredOnly: true })
+          toast(t('sw.recyclePurgedToast', { count: res?.purged || 0 }), 'info')
+          await loadAll(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
+      return
+    }
     const accCapBtn = e.target.closest('[data-acc-capture]')
     if (accCapBtn) {
       const service = accCapBtn.dataset.accCapture
@@ -2023,12 +2331,14 @@ function bindEvents(page, state) {
       const service = page.querySelector('#acc-service')?.value || 'claude'
       const label = page.querySelector('#acc-label')?.value?.trim() || ''
       const raw = page.querySelector('#acc-token')?.value?.trim() || ''
+      const planTier = page.querySelector('#acc-plan-tier')?.value?.trim() || ''
+      const tags = (page.querySelector('#acc-tags')?.value || '').split(/[,，]/).map(s => s.trim()).filter(Boolean)
       if (!label || !raw) { toast(t('sw.accountsNeedFields'), 'warning'); return }
       await withButtonLoading(accSaveBtn, async () => {
         try {
           const payload = raw.startsWith('{')
-            ? { service, label, credentialJson: raw }
-            : { service, label, token: raw }
+            ? { service, label, credentialJson: raw, planTier, tags }
+            : { service, label, token: raw, planTier, tags }
           await api.switchAccountsSave(payload)
           state.showAccountAdd = false
           toast(t('sw.accountsSaved'), 'success')

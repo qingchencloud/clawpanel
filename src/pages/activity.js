@@ -86,6 +86,10 @@ function resetNodeScopedState(state) {
   state.allSessionsTotal = 0
   state.selectedSession = null
   state.selectedMessages = []
+  state.selectedTurns = []
+  state.sessInQuery = ''
+  state.sessMatchIdx = 0
+  state.sessActiveTurn = 1
 }
 
 let _activeDetailClose = null
@@ -227,6 +231,8 @@ function computeSummary(state) {
   const outputTokens = s?.outputTokens ?? (useToday ? Number(td.outputTokens || 0) : dailyOut)
   const cacheReadTokens = s?.cacheReadTokens ?? (useToday ? Number(td.cacheReadTokens || 0) : dailyCacheR)
   const cacheWriteTokens = s?.cacheWriteTokens ?? (useToday ? Number(td.cacheWriteTokens || 0) : dailyCacheW)
+  const reasoningTokens = Number(s?.reasoningTokens || 0)
+  const activeDays = Number(s?.activeDays ?? daily.filter(d => Number(d.requests || d.turns || 0) > 0).length)
   const cacheDenom = inputTokens + cacheReadTokens
   const cacheHitRate = s?.cacheHitRate ?? (cacheDenom > 0 ? (cacheReadTokens / cacheDenom) * 100 : 0)
   const estimatedCostUsd = s?.estimatedCostUsd ?? (useToday ? Number(td.estimatedCostUsd || 0) : dailyCost)
@@ -243,6 +249,8 @@ function computeSummary(state) {
     outputTokens,
     cacheReadTokens,
     cacheWriteTokens,
+    reasoningTokens,
+    activeDays,
     cacheHitRate: Number(cacheHitRate || 0),
     estimatedCostUsd: Number(estimatedCostUsd || 0),
   }
@@ -418,6 +426,98 @@ function renderObservatoryChart(daily, mode, currency, cnyRate) {
       ${seriesSvg}
       ${xLabels}
       ${hitZones}
+    </svg>
+  `
+}
+
+/** 纯 SVG 365 天活跃热力图（53 周 × 7 天） */
+function renderYearHeatmapSvg(heatmap = [], currency = 'USD', cnyRate = 7.25) {
+  const byDay = new Map()
+  let maxTok = 0
+  let maxTurns = 0
+  for (const row of Array.isArray(heatmap) ? heatmap : []) {
+    if (!row?.day) continue
+    const tot = Number(row.totalTokens || 0)
+    const turns = Number(row.turns ?? row.requests ?? 0)
+    if (tot > maxTok) maxTok = tot
+    if (turns > maxTurns) maxTurns = turns
+    byDay.set(String(row.day), {
+      day: String(row.day),
+      turns,
+      totalTokens: tot,
+      costUsd: Number(row.costUsd || 0),
+    })
+  }
+
+  const now = new Date()
+  const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
+  const startRaw = new Date(todayUtc.getTime() - 364 * 86400_000)
+  // 对齐到周日作为每周第一行
+  const padDays = startRaw.getUTCDay()
+  const gridStart = new Date(startRaw.getTime() - padDays * 86400_000)
+  const totalSlots = padDays + 365
+  const cols = Math.ceil(totalSlots / 7)
+
+  const cell = 11
+  const gap = 3
+  const step = cell + gap
+  const leftPad = 24
+  const topPad = 18
+  const w = leftPad + cols * step + 6
+  const h = topPad + 7 * step + 4
+
+  const months = []
+  let prevMonth = -1
+  const cells = []
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+
+  for (let i = 0; i < totalSlots; i++) {
+    const col = Math.floor(i / 7)
+    const row = i % 7
+    const curDate = new Date(gridStart.getTime() + i * 86400_000)
+    if (i < padDays) continue
+    const dayStr = curDate.toISOString().slice(0, 10)
+    if (row === 0 || i === padDays) {
+      const m = curDate.getUTCMonth()
+      if (m !== prevMonth) {
+        prevMonth = m
+        months.push(`<text x="${leftPad + col * step}" y="12" font-size="9.5" fill="var(--text-tertiary)">${MONTHS[m]}</text>`)
+      }
+    }
+    const item = byDay.get(dayStr)
+    const metric = item ? (maxTok > 0 ? item.totalTokens : item.turns) : 0
+    const denom = maxTok > 0 ? maxTok : Math.max(1, maxTurns)
+    let lvl = 0
+    if (metric > 0) {
+      const ratio = metric / denom
+      if (ratio <= 0.2) lvl = 1
+      else if (ratio <= 0.45) lvl = 2
+      else if (ratio <= 0.72) lvl = 3
+      else lvl = 4
+    }
+    const x = leftPad + col * step
+    const y = topPad + row * step
+    const label = item
+      ? `${dayStr}: ${item.turns} / ${formatCompactTokens(item.totalTokens)} · ${formatMoney(item.costUsd, currency, cnyRate)}`
+      : `${dayStr}: 0`
+    cells.push(
+      `<rect class="sw-hm-cell is-l${lvl}" x="${x}" y="${y}" width="${cell}" height="${cell}" rx="2.2" data-hm-day="${esc(dayStr)}" data-hm-turns="${item ? item.turns : 0}" data-hm-tokens="${item ? item.totalTokens : 0}" data-hm-cost="${item ? item.costUsd : 0}" tabindex="0" aria-label="${esc(label)}"><title>${esc(label)}</title></rect>`
+    )
+  }
+
+  const weekdayLabels = [
+    { row: 1, text: 'Mon' },
+    { row: 3, text: 'Wed' },
+    { row: 5, text: 'Fri' },
+  ].map(wDay =>
+    `<text x="${leftPad - 4}" y="${topPad + wDay.row * step + 8.5}" text-anchor="end" font-size="9" fill="var(--text-tertiary)">${wDay.text}</text>`
+  ).join('')
+
+  return `
+    <svg viewBox="0 0 ${w} ${h}" class="sw-hm-svg" role="img" aria-label="${esc(t('sw.actHeatmapTitle'))}">
+      ${months.join('')}
+      ${weekdayLabels}
+      ${cells.join('')}
     </svg>
   `
 }
@@ -812,6 +912,8 @@ export async function render() {
     analyticsSeq: 0,
     sessSeq: 0,
     days: 7,
+    source: 'auto',
+    scanLoading: false,
     chartMode: 'requests',
     currency: 'USD',
     cnyRate: 7.25,
@@ -825,7 +927,19 @@ export async function render() {
     providers: [],
     items: [],
     today: {},
-    analytics: { days: 7, daily: [], byApp: [], byProvider: [], byModel: [], currency: 'USD', cnyRate: 7.25 },
+    analytics: {
+      days: 7,
+      resolvedSource: 'sessions',
+      daily: [],
+      heatmap: [],
+      byApp: [],
+      byProvider: [],
+      byModel: [],
+      byProject: [],
+      rollupMeta: { sessionFiles: 0, sessionTurns: 0, routerRequests: 0 },
+      currency: 'USD',
+      cnyRate: 7.25,
+    },
     sessApp: '',
     sessProject: '',
     sessSort: 'recent',
@@ -835,6 +949,11 @@ export async function render() {
     allSessionsTotal: 0,
     selectedSession: null,
     selectedMessages: [],
+    selectedTurns: [],
+    sessViewMode: 'turns',
+    sessInQuery: '',
+    sessMatchIdx: 0,
+    sessActiveTurn: 1,
     sessLoading: false,
     sessDetailLoading: false,
     sessDetailSeq: 0,
@@ -887,7 +1006,7 @@ async function loadTraffic(page, state) {
         statusFilter: state.statusFilter || null,
         limit: 120,
       }),
-      api.switchTrafficAnalytics(state.days).catch(() => null),
+      api.switchUsageRollupQuery({ source: state.source, days: state.days, appId: state.appId }).catch(() => null),
       state.allApps.length ? Promise.resolve({ apps: state.allApps }) : api.switchAppsStatus().catch(() => ({ apps: [] })),
       state.providers.length ? Promise.resolve({ providers: state.providers }) : api.switchProvidersList().catch(() => ({ providers: [] })),
     ])
@@ -933,7 +1052,7 @@ async function loadAnalyticsRange(page, state, days) {
   state.analyticsLoading = true
   renderBody(page, state)
   try {
-    const analyticsRes = await api.switchTrafficAnalytics(days)
+    const analyticsRes = await api.switchUsageRollupQuery({ source: state.source, days, appId: state.appId })
     if (reqSeq !== state.analyticsSeq || !page.isConnected) return
     if (analyticsRes && state.days === days) {
       state.analytics = analyticsRes
@@ -983,6 +1102,10 @@ async function selectSessionAndLoad(page, state, session) {
   if (!session) {
     state.selectedSession = null
     state.selectedMessages = []
+    state.selectedTurns = []
+    state.sessInQuery = ''
+    state.sessMatchIdx = 0
+    state.sessActiveTurn = 1
     state.sessDetailLoading = false
     renderBody(page, state)
     return
@@ -990,6 +1113,9 @@ async function selectSessionAndLoad(page, state, session) {
   const reqSeq = ++state.sessDetailSeq
   state.selectedSession = session
   state.selectedMessages = []
+  state.selectedTurns = []
+  state.sessMatchIdx = 0
+  state.sessActiveTurn = 1
   state.sessDetailLoading = true
   renderBody(page, state)
   try {
@@ -997,6 +1123,7 @@ async function selectSessionAndLoad(page, state, session) {
     if (!page.isConnected) return
     if (reqSeq === state.sessDetailSeq && state.selectedSession?.filePath === session.filePath) {
       state.selectedMessages = Array.isArray(detail?.messages) ? detail.messages : []
+      state.selectedTurns = Array.isArray(detail?.turns) ? detail.turns : []
     }
   } catch (err) {
     if (reqSeq === state.sessDetailSeq && page.isConnected) {
@@ -1129,20 +1256,183 @@ function renderTrafficRowsHtml(items, apps, cur, rate, logQuery) {
   }).join('')
 }
 
+function formatHeatmapReadout(dayStr, turns, tokens, costUsd, cur, rate) {
+  if (!dayStr) return esc(t('sw.actHeatmapHoverHint'))
+  return esc(t('sw.actHeatmapCellReadout', {
+    day: dayStr,
+    turns: Number(turns || 0).toLocaleString(),
+    tokens: formatCompactTokens(tokens),
+    cost: formatMoney(costUsd, cur, rate),
+  }))
+}
+
+function renderTurnCardHtml(turn, idx) {
+  const u = turn.usage || {}
+  const turnTokens = Number(u.inputTokens || 0) + Number(u.outputTokens || 0) + Number(u.cacheReadTokens || 0) + Number(u.reasoningTokens || 0)
+  const thinking = Array.isArray(turn.thinking) ? turn.thinking.filter(Boolean) : []
+  const tools = Array.isArray(turn.toolCalls) ? turn.toolCalls : []
+  const touched = Array.isArray(turn.touchedFiles) ? turn.touchedFiles.filter(Boolean) : []
+  const failCount = Number(turn.failedCount || 0)
+  return `
+    <article class="sw-turn-card" id="sw-turn-${turn.index}">
+      <header class="sw-turn-head">
+        <div class="sw-turn-head-left">
+          <span class="sw-msg-role is-user">${esc(t('sw.sessTurnLabel', { index: turn.index }))}</span>
+          ${turn.timestamp ? `<span class="sw-msg-ts sw-mono">${esc(shortTime(turn.timestamp))}</span>` : ''}
+          ${turnTokens > 0 ? `<span class="sw-pill sw-mono">${esc(formatCompactTokens(turnTokens))} tok</span>` : ''}
+          ${failCount > 0 ? `<span class="sw-pill is-err sw-mono">${esc(t('sw.sessTurnFailBadge', { count: failCount }))}</span>` : ''}
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-copy-turn-idx="${idx}">${esc(t('sw.sessCopyTurn'))}</button>
+      </header>
+      ${turn.userText ? `
+        <div class="sw-turn-user">
+          <div class="sw-msg-markdown">${renderSafeMarkdown(turn.userText)}</div>
+        </div>
+      ` : ''}
+      ${thinking.length ? `
+        <details class="sw-turn-details">
+          <summary>
+            <span>${esc(t('sw.sessTurnThinking', { count: thinking.length }))}</span>
+            <span class="sw-mono" style="font-size:11px;opacity:0.75">${esc(formatCompactTokens(thinking.join('\n').length))} chars</span>
+          </summary>
+          <div class="sw-turn-details-body">
+            <pre class="sw-turn-thinking-pre">${esc(thinking.join('\n\n---\n\n'))}</pre>
+          </div>
+        </details>
+      ` : ''}
+      ${tools.length ? `
+        <details class="sw-turn-details" ${failCount > 0 ? 'open' : ''}>
+          <summary>
+            <span>${esc(t('sw.sessTurnTools', { count: tools.length }))}</span>
+            ${failCount > 0 ? `<span class="sw-pill is-err sw-mono">${esc(t('sw.sessTurnFailBadge', { count: failCount }))}</span>` : ''}
+          </summary>
+          <div class="sw-turn-details-body">
+            ${tools.map(tc => `
+              <div class="sw-turn-tool-row ${tc.ok === false ? 'is-fail' : ''}">
+                <div class="sw-turn-tool-top">
+                  <span class="sw-pill ${tc.ok === false ? 'is-err' : 'is-ok'} sw-mono">${tc.ok === false ? '✗' : '✓'}</span>
+                  <span class="sw-mono" style="font-weight:650">${esc(tc.name || 'tool')}</span>
+                  ${tc.target ? `<span class="sw-turn-tool-target sw-mono" title="${esc(tc.target)}">${esc(tc.target)}</span>` : ''}
+                </div>
+                ${tc.summary ? `<div class="sw-turn-tool-sum sw-mono">${esc(tc.summary)}</div>` : ''}
+              </div>
+            `).join('')}
+          </div>
+        </details>
+      ` : ''}
+      ${touched.length ? `
+        <div class="sw-turn-touched">
+          <span>${esc(t('sw.sessTurnTouched'))}</span>
+          ${touched.map(f => `<button type="button" class="sw-turn-file-chip sw-mono" data-copy-file="${esc(f)}" title="${esc(f)}">${esc(f)}</button>`).join('')}
+        </div>
+      ` : ''}
+      ${turn.assistantText ? `<div class="sw-msg-markdown">${renderSafeMarkdown(turn.assistantText)}</div>` : ''}
+    </article>
+  `
+}
+
+/** 纯 DOM TreeWalker 安全高亮会内关键词，避免破坏 Markdown HTML 结构 */
+function applySessionSearchHighlight(page, state, scrollToActive = false) {
+  const container = page.querySelector('#sess-reader-stream')
+  const countEl = page.querySelector('#sess-find-count')
+  if (!container) return
+
+  // 先清除旧高亮并还原文本节点
+  const oldMarks = container.querySelectorAll('mark.sw-find-mark')
+  oldMarks.forEach(m => {
+    const parent = m.parentNode
+    if (!parent) return
+    parent.replaceChild(document.createTextNode(m.textContent || ''), m)
+    parent.normalize()
+  })
+
+  const rawQ = (state.sessInQuery || '').trim()
+  if (!rawQ) {
+    if (countEl) countEl.textContent = '0 / 0'
+    return
+  }
+
+  const needle = rawQ.toLowerCase()
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT)
+  const nodes = []
+  let curNode
+  while ((curNode = walker.nextNode())) {
+    if (!curNode.nodeValue || curNode.nodeValue.toLowerCase().indexOf(needle) < 0) continue
+    if (curNode.parentElement?.closest('button, summary .sw-pill')) continue
+    nodes.push(curNode)
+  }
+
+  const createdMarks = []
+  for (const textNode of nodes) {
+    const val = textNode.nodeValue
+    const low = val.toLowerCase()
+    const frag = document.createDocumentFragment()
+    let cursor = 0
+    let matchCount = 0
+    while (matchCount < 50) {
+      const idx = low.indexOf(needle, cursor)
+      if (idx < 0) break
+      if (idx > cursor) frag.appendChild(document.createTextNode(val.slice(cursor, idx)))
+      const mark = document.createElement('mark')
+      mark.className = 'sw-find-mark'
+      mark.textContent = val.slice(idx, idx + needle.length)
+      frag.appendChild(mark)
+      createdMarks.push(mark)
+      cursor = idx + needle.length
+      matchCount++
+    }
+    if (cursor < val.length) frag.appendChild(document.createTextNode(val.slice(cursor)))
+    textNode.parentNode?.replaceChild(frag, textNode)
+  }
+
+  const total = createdMarks.length
+  if (!total) {
+    state.sessMatchIdx = 0
+    if (countEl) countEl.textContent = '0 / 0'
+    return
+  }
+
+  if (state.sessMatchIdx < 0) state.sessMatchIdx = total - 1
+  if (state.sessMatchIdx >= total) state.sessMatchIdx = 0
+  const active = createdMarks[state.sessMatchIdx]
+  if (active) {
+    active.classList.add('is-current')
+    let p = active.parentElement
+    while (p && p !== container) {
+      if (p.tagName === 'DETAILS') p.open = true
+      p = p.parentElement
+    }
+    if (scrollToActive) {
+      active.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+  }
+  if (countEl) countEl.textContent = `${state.sessMatchIdx + 1} / ${total}`
+}
+
 function renderTrafficTab(state) {
   const an = state.analytics || {}
+  const resolvedSource = an.resolvedSource === 'router'
+    ? 'router'
+    : (an.resolvedSource === 'sessions'
+        ? 'sessions'
+        : (state.source === 'router' ? 'router' : 'sessions'))
   const cur = state.currency || an.currency || 'USD'
   const rate = state.cnyRate || an.cnyRate || 7.25
   const sum = computeSummary(state)
   const totalTokens = sum.inputTokens + sum.outputTokens
   const daily = Array.isArray(an.daily) ? an.daily : []
+  const heatmap = Array.isArray(an.heatmap) ? an.heatmap : []
   const byApp = Array.isArray(an.byApp) ? an.byApp : []
   const byProvider = Array.isArray(an.byProvider) ? an.byProvider : []
+  const byProject = Array.isArray(an.byProject) ? an.byProject : []
   const byModel = getByModelRows(state)
+  const meta = an.rollupMeta || { sessionFiles: 0, sessionTurns: 0, routerRequests: 0 }
 
-  const maxAppReqs = Math.max(1, ...byApp.map(a => Number(a.requests || 0)))
+  const maxAppReqs = Math.max(1, ...byApp.map(a => Number(a.requests ?? a.turns ?? 0)))
   const maxModelTok = Math.max(1, ...byModel.map(m => Number(m.inputTokens || 0) + Number(m.outputTokens || 0) || Number(m.requests || 0)))
   const maxProvReqs = Math.max(1, ...byProvider.map(p => Number(p.requests || 0)))
+  const maxProjCost = Math.max(0.0001, ...byProject.map(p => Number(p.costUsd || 0)))
+  const maxProjTok = Math.max(1, ...byProject.map(p => Number(p.tokens || 0)))
 
   const directInstalledApps = state.apps.filter(a => Boolean(a.installed) && a.liveMode !== 'router' && a.liveMode !== 'aggregate')
 
@@ -1155,6 +1445,30 @@ function renderTrafficTab(state) {
 
   return `
     <div class="sw-obs-wrap">
+      <!-- 数据口径切换与离线扫描控制栏（两个来源独立展示，不叠加重复） -->
+      <div class="sw-obs-source-bar">
+        <div class="sw-obs-source-left">
+          <div class="sw-tabs" role="tablist">
+            <button type="button" class="sw-tab ${resolvedSource === 'sessions' ? 'is-active' : ''}" data-act-source="sessions">
+              ${esc(t('sw.actSourceSessions'))}
+            </button>
+            <button type="button" class="sw-tab ${resolvedSource === 'router' ? 'is-active' : ''}" data-act-source="router">
+              ${esc(t('sw.actSourceRouter'))}
+            </button>
+          </div>
+          <span class="sw-obs-source-notice sw-mono">
+            ${esc(t('sw.actSourceNotice', {
+              files: Number(meta.sessionFiles || 0),
+              turns: Number(meta.sessionTurns || 0),
+              reqs: Number(meta.routerRequests || 0),
+            }))}
+          </span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm ${state.scanLoading ? 'is-loading' : ''}" id="btn-act-scan-usage" ${state.scanLoading ? 'disabled' : ''}>
+          ${state.scanLoading ? `${SW_SPINNER_SVG} ` : ''}${esc(t('sw.actScanUsageBtn'))}
+        </button>
+      </div>
+
       <!-- 顶部控制条：时间窗 + 筛选 + 货币切换 / 单价表 / 导出 / 刷新 -->
       <div class="sw-obs-toolbar">
         <div class="sw-obs-toolbar-left">
@@ -1191,9 +1505,11 @@ function renderTrafficTab(state) {
       <!-- 5 格核心 KPI 条 -->
       <div class="sw-kpi-grid-5">
         <div class="sw-kpi-card">
-          <div class="sw-kpi-label">${esc(t('sw.kpiTotalRequests'))}</div>
+          <div class="sw-kpi-label">${esc(resolvedSource === 'sessions' ? t('sw.kpiTotalTurns') : t('sw.kpiTotalRequests'))}</div>
           <div class="sw-kpi-value sw-mono">${sum.requests.toLocaleString()}</div>
-          <div class="sw-kpi-sub">${esc(t('sw.kpiReqSub', { rate: sum.successRate.toFixed(1), failovers: sum.failoverCount }))}</div>
+          <div class="sw-kpi-sub">${esc(resolvedSource === 'sessions'
+            ? t('sw.kpiTurnsSub', { days: sum.activeDays, files: Number(meta.sessionFiles || 0) })
+            : t('sw.kpiReqSub', { rate: sum.successRate.toFixed(1), failovers: sum.failoverCount }))}</div>
         </div>
         <div class="sw-kpi-card">
           <div class="sw-kpi-label">${esc(t('sw.kpiTotalTokens'))}</div>
@@ -1206,9 +1522,11 @@ function renderTrafficTab(state) {
           <div class="sw-kpi-sub sw-mono">${esc(t('sw.kpiCacheSub', { read: formatCompactTokens(sum.cacheReadTokens), write: formatCompactTokens(sum.cacheWriteTokens) }))}</div>
         </div>
         <div class="sw-kpi-card">
-          <div class="sw-kpi-label">${esc(t('sw.kpiAvgLatency'))}</div>
-          <div class="sw-kpi-value sw-mono">${sum.avgTtfbMs} ms</div>
-          <div class="sw-kpi-sub sw-mono">${esc(t('sw.kpiTotalLatencySub', { total: sum.avgTotalMs }))}</div>
+          <div class="sw-kpi-label">${esc(resolvedSource === 'sessions' ? t('sw.kpiActiveDays') : t('sw.kpiAvgLatency'))}</div>
+          <div class="sw-kpi-value sw-mono">${resolvedSource === 'sessions' ? `${sum.activeDays}d` : `${sum.avgTtfbMs} ms`}</div>
+          <div class="sw-kpi-sub sw-mono">${esc(resolvedSource === 'sessions'
+            ? t('sw.kpiReasoningSub', { reasoning: formatCompactTokens(sum.reasoningTokens) })
+            : t('sw.kpiTotalLatencySub', { total: sum.avgTotalMs }))}</div>
         </div>
         <div class="sw-kpi-card sw-kpi-card-accent">
           <div class="sw-kpi-label">${esc(t('sw.kpiEstCost'))} (${esc(cur)})</div>
@@ -1222,7 +1540,7 @@ function renderTrafficTab(state) {
         <div class="sw-panel-head" style="margin-bottom:10px">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span class="sw-panel-title">${esc(t('sw.actChartTitleObs'))}</span>
-            <span class="sw-pill sw-mono">${esc(t('sw.actChartMeta', { apps: byApp.length, providers: byProvider.length }))}</span>
+            <span class="sw-pill sw-mono">${esc(t('sw.actChartMeta', { apps: byApp.length, providers: resolvedSource === 'sessions' ? byProject.length : byProvider.length }))}</span>
           </div>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <div class="sw-chart-legend">
@@ -1231,9 +1549,9 @@ function renderTrafficTab(state) {
                 <span><i style="background:var(--success)"></i>${esc(t('sw.actChartLegendOutput'))}</span>
                 <span><i style="background:var(--warning)"></i>${esc(t('sw.actChartLegendCache'))}</span>
               ` : `
-                <span><i style="background:var(--accent)"></i>${esc(t('sw.kpiTotalRequests'))}</span>
+                <span><i style="background:var(--accent)"></i>${esc(resolvedSource === 'sessions' ? t('sw.kpiTotalTurns') : t('sw.kpiTotalRequests'))}</span>
                 <span><i style="background:var(--warning)"></i>${esc(t('sw.actChartLegendCost'))}</span>
-                <span><i style="background:var(--error)"></i>${esc(t('sw.actChartLegendErrors'))}</span>
+                ${resolvedSource === 'router' ? `<span><i style="background:var(--error)"></i>${esc(t('sw.actChartLegendErrors'))}</span>` : ''}
               `}
             </div>
             <div class="sw-tabs" role="tablist">
@@ -1252,7 +1570,32 @@ function renderTrafficTab(state) {
         </div>
       </div>
 
-      <!-- 3 列拆解卡片（按工具 / 按模型 / 按线路） -->
+      <!-- 365 天活跃热力图（纯 SVG） -->
+      <div class="sw-panel sw-hm-panel">
+        <div class="sw-hm-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="sw-panel-title">${esc(t('sw.actHeatmapTitle'))}</span>
+            <span class="sw-pill sw-mono">${heatmap.length}d</span>
+          </div>
+          <div class="sw-hm-legend">
+            <span>${esc(t('sw.actHeatmapLess'))}</span>
+            <i class="sw-hm-legend-swatch is-l0"></i>
+            <i class="sw-hm-legend-swatch is-l1"></i>
+            <i class="sw-hm-legend-swatch is-l2"></i>
+            <i class="sw-hm-legend-swatch is-l3"></i>
+            <i class="sw-hm-legend-swatch is-l4"></i>
+            <span>${esc(t('sw.actHeatmapMore'))}</span>
+          </div>
+        </div>
+        <div class="sw-chart-readout sw-mono" id="obs-hm-readout">
+          ${esc(t('sw.actHeatmapHoverHint'))}
+        </div>
+        <div class="sw-hm-scroll">
+          ${renderYearHeatmapSvg(heatmap, cur, rate)}
+        </div>
+      </div>
+
+      <!-- 3 列拆解卡片（按工具 / 按模型 / 按项目或按线路） -->
       <div class="sw-breakdown-grid">
         <div class="sw-panel sw-breakdown-card">
           <div class="sw-breakdown-head">
@@ -1262,7 +1605,8 @@ function renderTrafficTab(state) {
           ${byApp.length ? `
             <div class="sw-breakdown-list">
               ${byApp.slice(0, 6).map(a => {
-                const pct = Math.max(4, Math.round((Number(a.requests || 0) / maxAppReqs) * 100))
+                const reqVal = Number(a.requests ?? a.turns ?? 0)
+                const pct = Math.max(4, Math.round((reqVal / maxAppReqs) * 100))
                 return `
                   <div class="sw-breakdown-row">
                     <div class="sw-breakdown-row-top">
@@ -1271,7 +1615,7 @@ function renderTrafficTab(state) {
                         <span class="sw-breakdown-name">${esc(resolveAppName(a.appId, state.allApps))}</span>
                       </div>
                       <div class="sw-breakdown-val sw-mono">
-                        <span>${Number(a.requests || 0).toLocaleString()}</span>
+                        <span>${reqVal.toLocaleString()}</span>
                         <span class="sw-breakdown-cost">${esc(formatMoney(a.costUsd, cur, rate))}</span>
                       </div>
                     </div>
@@ -1313,38 +1657,70 @@ function renderTrafficTab(state) {
           ` : `<div class="sw-empty sw-empty-compact">${esc(t('sw.actBreakEmpty'))}</div>`}
         </div>
 
-        <div class="sw-panel sw-breakdown-card">
-          <div class="sw-breakdown-head">
-            <span class="sw-panel-title">${esc(t('sw.actBreakProvider'))}</span>
-            <span class="sw-pill sw-mono">${byProvider.length}</span>
-          </div>
-          ${byProvider.length ? `
-            <div class="sw-breakdown-list">
-              ${byProvider.slice(0, 6).map(p => {
-                const reqs = Number(p.requests || 0)
-                const pct = Math.max(4, Math.round((reqs / maxProvReqs) * 100))
-                const hasSuccess = p.successCount !== undefined && reqs > 0
-                const ratePct = hasSuccess ? Math.round((Number(p.successCount) / reqs) * 1000) / 10 : null
-                const ttfb = Number(p.avgTtfbMs || 0)
-                return `
-                  <div class="sw-breakdown-row">
-                    <div class="sw-breakdown-row-top">
-                      <div class="sw-breakdown-label">
-                        <span class="sw-breakdown-name" title="${esc(p.providerName || p.providerId)}">${esc(p.providerName || p.providerId || '—')}</span>
-                        ${ratePct !== null ? `<span class="sw-pill ${ratePct >= 95 ? 'is-ok' : (ratePct >= 80 ? 'is-warn' : 'is-err')} sw-mono" style="padding:0 5px;font-size:10px">${ratePct}%</span>` : ''}
-                      </div>
-                      <div class="sw-breakdown-val sw-mono">
-                        <span>${ttfb ? `${Math.round(ttfb)}ms` : `${reqs}r`}</span>
-                        <span class="sw-breakdown-cost">${esc(formatMoney(p.costUsd, cur, rate))}</span>
-                      </div>
-                    </div>
-                    <div class="sw-breakdown-track"><div class="sw-breakdown-bar is-provider" style="width:${pct}%"></div></div>
-                  </div>
-                `
-              }).join('')}
+        ${resolvedSource === 'sessions' ? `
+          <div class="sw-panel sw-breakdown-card">
+            <div class="sw-breakdown-head">
+              <span class="sw-panel-title">${esc(t('sw.actBreakProject'))}</span>
+              <span class="sw-pill sw-mono">${byProject.length}</span>
             </div>
-          ` : `<div class="sw-empty sw-empty-compact">${esc(t('sw.actBreakEmpty'))}</div>`}
-        </div>
+            ${byProject.length ? `
+              <div class="sw-breakdown-list">
+                ${byProject.slice(0, 6).map(p => {
+                  const pct = Number(p.costUsd || 0) > 0
+                    ? Math.max(4, Math.round((Number(p.costUsd || 0) / maxProjCost) * 100))
+                    : Math.max(4, Math.round((Number(p.tokens || 0) / maxProjTok) * 100))
+                  return `
+                    <div class="sw-breakdown-row">
+                      <div class="sw-breakdown-row-top">
+                        <div class="sw-breakdown-label">
+                          <span class="sw-breakdown-name sw-mono" title="${esc(p.project)}">${esc(p.project || '—')}</span>
+                        </div>
+                        <div class="sw-breakdown-val sw-mono">
+                          <span>${p.tokens ? esc(formatCompactTokens(p.tokens)) : `${p.turns}t`}</span>
+                          <span class="sw-breakdown-cost">${esc(formatMoney(p.costUsd, cur, rate))}</span>
+                        </div>
+                      </div>
+                      <div class="sw-breakdown-track"><div class="sw-breakdown-bar is-project" style="width:${pct}%"></div></div>
+                    </div>
+                  `
+                }).join('')}
+              </div>
+            ` : `<div class="sw-empty sw-empty-compact">${esc(t('sw.actBreakEmpty'))}</div>`}
+          </div>
+        ` : `
+          <div class="sw-panel sw-breakdown-card">
+            <div class="sw-breakdown-head">
+              <span class="sw-panel-title">${esc(t('sw.actBreakProvider'))}</span>
+              <span class="sw-pill sw-mono">${byProvider.length}</span>
+            </div>
+            ${byProvider.length ? `
+              <div class="sw-breakdown-list">
+                ${byProvider.slice(0, 6).map(p => {
+                  const reqs = Number(p.requests || 0)
+                  const pct = Math.max(4, Math.round((reqs / maxProvReqs) * 100))
+                  const hasSuccess = p.successCount !== undefined && reqs > 0
+                  const ratePct = hasSuccess ? Math.round((Number(p.successCount) / reqs) * 1000) / 10 : null
+                  const ttfb = Number(p.avgTtfbMs || 0)
+                  return `
+                    <div class="sw-breakdown-row">
+                      <div class="sw-breakdown-row-top">
+                        <div class="sw-breakdown-label">
+                          <span class="sw-breakdown-name" title="${esc(p.providerName || p.providerId)}">${esc(p.providerName || p.providerId || '—')}</span>
+                          ${ratePct !== null ? `<span class="sw-pill ${ratePct >= 95 ? 'is-ok' : (ratePct >= 80 ? 'is-warn' : 'is-err')} sw-mono" style="padding:0 5px;font-size:10px">${ratePct}%</span>` : ''}
+                        </div>
+                        <div class="sw-breakdown-val sw-mono">
+                          <span>${ttfb ? `${Math.round(ttfb)}ms` : `${reqs}r`}</span>
+                          <span class="sw-breakdown-cost">${esc(formatMoney(p.costUsd, cur, rate))}</span>
+                        </div>
+                      </div>
+                      <div class="sw-breakdown-track"><div class="sw-breakdown-bar is-provider" style="width:${pct}%"></div></div>
+                    </div>
+                  `
+                }).join('')}
+              </div>
+            ` : `<div class="sw-empty sw-empty-compact">${esc(t('sw.actBreakEmpty'))}</div>`}
+          </div>
+        `}
       </div>
 
       <!-- 请求流水表 或 智能零流量引导卡 -->
@@ -1407,7 +1783,8 @@ function renderTrafficTab(state) {
               </div>
             ` : ''}
           </div>
-          <div class="sw-obs-onboarding-actions">
+          <div class="sw-obs-onboarding-actions" style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn btn-secondary" id="btn-act-scan-now">${esc(t('sw.actScanNowCta'))}</button>
             <button type="button" class="btn btn-primary" id="btn-act-goto-apps">${esc(t('sw.actOnboardCta'))}</button>
           </div>
         </div>
@@ -1554,30 +1931,74 @@ function renderSessionsTab(state) {
                       <button type="button" class="btn sw-btn-danger-ghost btn-sm" id="btn-sess-delete">${esc(t('sw.sessDeleteBtn'))}</button>
                     </div>
                   </div>
+                  <div class="sw-sess-reader-controls">
+                    <div class="sw-tabs" role="tablist">
+                      <button type="button" class="sw-tab ${(state.sessViewMode === 'turns' && state.selectedTurns.length) ? 'is-active' : ''}" data-sess-view="turns" ${!state.selectedTurns.length ? 'disabled' : ''}>
+                        ${esc(t('sw.sessViewTurns'))} <span class="sw-mono">${state.selectedTurns.length}</span>
+                      </button>
+                      <button type="button" class="sw-tab ${(state.sessViewMode === 'raw' || !state.selectedTurns.length) ? 'is-active' : ''}" data-sess-view="raw">
+                        ${esc(t('sw.sessViewRaw'))} <span class="sw-mono">${state.selectedMessages.length}</span>
+                      </button>
+                    </div>
+                    <div class="sw-sess-find-bar">
+                      <div class="sw-search-wrap" style="width:190px">
+                        <span class="sw-search-icon" aria-hidden="true">
+                          <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="9" r="6"/><path d="M13.5 13.5L17 17" stroke-linecap="round"/></svg>
+                        </span>
+                        <input class="sw-input" id="sess-in-search" value="${esc(state.sessInQuery)}" placeholder="${esc(t('sw.sessFindPlaceholder'))}" style="height:28px;font-size:12px">
+                      </div>
+                      <span class="sw-sess-find-count sw-mono" id="sess-find-count">0 / 0</span>
+                      <button type="button" class="btn btn-ghost btn-sm" id="btn-sess-find-prev" title="↑">↑</button>
+                      <button type="button" class="btn btn-ghost btn-sm" id="btn-sess-find-next" title="↓">↓</button>
+                      ${state.sessInQuery ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-sess-find-clear">✕</button>` : ''}
+                    </div>
+                  </div>
                 </div>
 
-                <div class="sw-sess-stream">
-                  ${state.sessDetailLoading ? `
+                ${state.sessDetailLoading ? `
+                  <div class="sw-sess-stream">
                     <div class="sw-empty sw-empty-compact" style="display:flex;align-items:center;justify-content:center;gap:8px;margin:auto">
                       ${SW_SPINNER_SVG}<span>${esc(t('common.loading'))}</span>
                     </div>
-                  ` : (state.selectedMessages.length ? state.selectedMessages.map((m, idx) => {
-                    const isUser = m.role === 'user'
-                    return `
-                      <article class="sw-msg-card ${isUser ? 'is-user' : 'is-assistant'}">
-                        <header class="sw-msg-head">
-                          <div class="sw-msg-head-left">
-                            <span class="sw-msg-role ${isUser ? 'is-user' : 'is-assistant'}">${esc(isUser ? t('sw.sessRoleUser') : t('sw.sessRoleAssistant'))}</span>
-                            <span class="sw-msg-idx sw-mono">#${idx + 1}</span>
-                            ${m.timestamp ? `<span class="sw-msg-ts sw-mono">${esc(shortTime(m.timestamp))}</span>` : ''}
-                          </div>
-                          <button type="button" class="btn btn-ghost btn-sm sw-msg-copy-btn" data-copy-msg-idx="${idx}">${esc(t('sw.sessCopyMsg'))}</button>
-                        </header>
-                        <div class="sw-msg-markdown">${renderSafeMarkdown(m.text)}</div>
-                      </article>
-                    `
-                  }).join('') : `<div class="sw-empty sw-empty-compact">${esc(t('sw.sessNoMessages'))}</div>`)}
-                </div>
+                  </div>
+                ` : ((state.sessViewMode === 'turns' && state.selectedTurns.length) ? `
+                  <div class="sw-sess-turns-layout">
+                    <div class="sw-sess-stream" id="sess-reader-stream">
+                      ${state.selectedTurns.map((turn, idx) => renderTurnCardHtml(turn, idx)).join('')}
+                    </div>
+                    <aside class="sw-sess-toc" aria-label="${esc(t('sw.sessTurnTocTitle', { count: state.selectedTurns.length }))}">
+                      <div class="sw-sess-toc-head">${esc(t('sw.sessTurnTocTitle', { count: state.selectedTurns.length }))}</div>
+                      <div class="sw-sess-toc-list">
+                        ${state.selectedTurns.map(turn => `
+                          <button type="button" class="sw-sess-toc-item ${state.sessActiveTurn === turn.index ? 'is-active' : ''}" data-jump-turn="${turn.index}" title="${esc(turn.userPreview)}">
+                            <span class="sw-sess-toc-idx sw-mono">#${turn.index}</span>
+                            <span class="sw-sess-toc-txt">${esc(turn.userPreview || `Turn #${turn.index}`)}</span>
+                            ${Number(turn.failedCount || 0) > 0 ? '<span class="sw-sess-toc-err"></span>' : ''}
+                          </button>
+                        `).join('')}
+                      </div>
+                    </aside>
+                  </div>
+                ` : `
+                  <div class="sw-sess-stream" id="sess-reader-stream">
+                    ${state.selectedMessages.length ? state.selectedMessages.map((m, idx) => {
+                      const isUser = m.role === 'user'
+                      return `
+                        <article class="sw-msg-card ${isUser ? 'is-user' : 'is-assistant'}">
+                          <header class="sw-msg-head">
+                            <div class="sw-msg-head-left">
+                              <span class="sw-msg-role ${isUser ? 'is-user' : 'is-assistant'}">${esc(isUser ? t('sw.sessRoleUser') : t('sw.sessRoleAssistant'))}</span>
+                              <span class="sw-msg-idx sw-mono">#${idx + 1}</span>
+                              ${m.timestamp ? `<span class="sw-msg-ts sw-mono">${esc(shortTime(m.timestamp))}</span>` : ''}
+                            </div>
+                            <button type="button" class="btn btn-ghost btn-sm sw-msg-copy-btn" data-copy-msg-idx="${idx}">${esc(t('sw.sessCopyMsg'))}</button>
+                          </header>
+                          <div class="sw-msg-markdown">${renderSafeMarkdown(m.text)}</div>
+                        </article>
+                      `
+                    }).join('') : `<div class="sw-empty sw-empty-compact">${esc(t('sw.sessNoMessages'))}</div>`}
+                  </div>
+                `)}
               ` : `<div class="sw-empty" style="margin:auto">${esc(t('sw.sessSelectHint'))}</div>`}
             </div>
           </div>
@@ -1599,6 +2020,9 @@ function renderBody(page, state) {
     ? `<div style="display:flex;flex-direction:column;gap:14px">${remoteBar}${tabHtml}</div>`
     : tabHtml
   enhanceSwSelects(page)
+  if (state.tab === 'sessions') {
+    applySessionSearchHighlight(page, state, false)
+  }
 }
 
 function triggerDiagnose(item) {
@@ -1617,8 +2041,23 @@ function triggerDiagnose(item) {
 }
 
 function bindEvents(page, state) {
-  // SVG 柱状悬停 / 键盘聚焦实时更新顶部读数条（零整页重绘）
+  // SVG 柱状悬停与热力图悬停 / 键盘聚焦实时更新顶部读数条（零整页重绘）
   const updateChartReadout = target => {
+    const hmCell = target?.closest?.('[data-hm-day]')
+    if (hmCell) {
+      const hmReadout = page.querySelector('#obs-hm-readout')
+      if (hmReadout) {
+        hmReadout.innerHTML = formatHeatmapReadout(
+          hmCell.getAttribute('data-hm-day'),
+          hmCell.getAttribute('data-hm-turns'),
+          hmCell.getAttribute('data-hm-tokens'),
+          hmCell.getAttribute('data-hm-cost'),
+          state.currency || 'USD',
+          state.cnyRate || 7.25
+        )
+      }
+      return
+    }
     const hit = target?.closest?.('[data-chart-idx]')
     if (!hit) return
     const idx = Number(hit.dataset.chartIdx)
@@ -1650,6 +2089,12 @@ function bindEvents(page, state) {
     if (e.target.id === 'sess-search' && e.key === 'Enter') {
       state.sessQuery = e.target.value
       loadSessions(page, state)
+      return
+    }
+    if (e.target.id === 'sess-in-search' && e.key === 'Enter') {
+      e.preventDefault()
+      state.sessMatchIdx += e.shiftKey ? -1 : 1
+      applySessionSearchHighlight(page, state, true)
     }
   })
 
@@ -1666,6 +2111,12 @@ function bindEvents(page, state) {
           state.logQuery
         )
       }
+      return
+    }
+    if (e.target.id === 'sess-in-search') {
+      state.sessInQuery = e.target.value
+      state.sessMatchIdx = 0
+      applySessionSearchHighlight(page, state, true)
       return
     }
     if (e.target.id === 'sess-search') {
@@ -1699,6 +2150,37 @@ function bindEvents(page, state) {
         await loadSessions(page, state)
       } else {
         renderBody(page, state)
+      }
+      return
+    }
+
+    const sourceBtn = e.target.closest('[data-act-source]')
+    if (sourceBtn) {
+      state.source = sourceBtn.dataset.actSource === 'router' ? 'router' : 'sessions'
+      await loadAnalyticsRange(page, state, state.days)
+      return
+    }
+
+    const scanUsageBtn = e.target.closest('#btn-act-scan-usage, #btn-act-scan-now')
+    if (scanUsageBtn) {
+      if (state.scanLoading) return
+      state.scanLoading = true
+      renderBody(page, state)
+      try {
+        const res = await api.switchUsageRollupRefresh({ force: false })
+        if (!page.isConnected) return
+        toast(t('sw.actScanDoneToast', {
+          updated: Number(res?.updatedFiles || 0),
+          skipped: Number(res?.skippedFiles || 0),
+          ms: Number(res?.durationMs || 0),
+        }), 'success')
+        state.source = 'sessions'
+        await loadTraffic(page, state)
+      } catch (err) {
+        if (page.isConnected) toast(err?.message || String(err), 'error')
+      } finally {
+        state.scanLoading = false
+        if (page.isConnected) renderBody(page, state)
       }
       return
     }
@@ -1820,6 +2302,62 @@ function bindEvents(page, state) {
       return
     }
 
+    const sessViewBtn = e.target.closest('[data-sess-view]')
+    if (sessViewBtn) {
+      state.sessViewMode = sessViewBtn.dataset.sessView === 'raw' ? 'raw' : 'turns'
+      renderBody(page, state)
+      return
+    }
+
+    if (e.target.closest('#btn-sess-find-prev')) {
+      state.sessMatchIdx -= 1
+      applySessionSearchHighlight(page, state, true)
+      return
+    }
+
+    if (e.target.closest('#btn-sess-find-next')) {
+      state.sessMatchIdx += 1
+      applySessionSearchHighlight(page, state, true)
+      return
+    }
+
+    if (e.target.closest('#btn-sess-find-clear')) {
+      state.sessInQuery = ''
+      state.sessMatchIdx = 0
+      const inp = page.querySelector('#sess-in-search')
+      if (inp) inp.value = ''
+      renderBody(page, state)
+      return
+    }
+
+    const tocJumpBtn = e.target.closest('[data-jump-turn]')
+    if (tocJumpBtn) {
+      const idx = Number(tocJumpBtn.dataset.jumpTurn || 1)
+      state.sessActiveTurn = idx
+      page.querySelectorAll('.sw-sess-toc-item.is-active').forEach(el => el.classList.remove('is-active'))
+      tocJumpBtn.classList.add('is-active')
+      page.querySelector(`#sw-turn-${idx}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      return
+    }
+
+    const copyTurnBtn = e.target.closest('[data-copy-turn-idx]')
+    if (copyTurnBtn) {
+      const turn = state.selectedTurns[Number(copyTurnBtn.dataset.copyTurnIdx)]
+      if (turn) {
+        const parts = []
+        if (turn.userText) parts.push(`User:\n${turn.userText}`)
+        if (turn.assistantText) parts.push(`Assistant:\n${turn.assistantText}`)
+        if (await copyText(parts.join('\n\n'))) toast(t('sw.sessTurnCopied'), 'success')
+      }
+      return
+    }
+
+    const copyFileBtn = e.target.closest('[data-copy-file]')
+    if (copyFileBtn) {
+      if (await copyText(copyFileBtn.dataset.copyFile)) toast(t('sw.sessCwdCopied'), 'success')
+      return
+    }
+
     const copyMsgBtn = e.target.closest('[data-copy-msg-idx]')
     if (copyMsgBtn) {
       const msg = state.selectedMessages[Number(copyMsgBtn.dataset.copyMsgIdx)]
@@ -1856,6 +2394,20 @@ function bindEvents(page, state) {
     if (exportMdBtn && state.selectedSession) {
       await withButtonLoading(exportMdBtn, async () => {
         const s = state.selectedSession
+        const useTurns = state.sessViewMode === 'turns' && state.selectedTurns.length
+        const bodyLines = useTurns
+          ? state.selectedTurns.flatMap(turn => [
+              `## Turn #${turn.index}${turn.timestamp ? ` (${turn.timestamp})` : ''}`,
+              '',
+              turn.userText ? `**User**:\n\n${turn.userText}\n` : '',
+              turn.assistantText ? `**Assistant**:\n\n${turn.assistantText}\n` : '',
+            ])
+          : state.selectedMessages.flatMap((m, i) => [
+              `## #${i + 1} ${m.role === 'user' ? 'User' : 'Assistant'}${m.timestamp ? ` (${m.timestamp})` : ''}`,
+              '',
+              m.text || '',
+              '',
+            ])
         const lines = [
           `# ${s.title || s.id}`,
           '',
@@ -1866,12 +2418,7 @@ function bindEvents(page, state) {
           '',
           '---',
           '',
-          ...state.selectedMessages.flatMap((m, i) => [
-            `## #${i + 1} ${m.role === 'user' ? 'User' : 'Assistant'}${m.timestamp ? ` (${m.timestamp})` : ''}`,
-            '',
-            m.text || '',
-            '',
-          ]),
+          ...bodyLines,
         ].filter(x => x !== null)
         const slug = String(s.id || 'session').replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 40)
         downloadText(`session-${s.appId}-${slug}.md`, lines.join('\n'), 'text/markdown;charset=utf-8')

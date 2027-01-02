@@ -12,7 +12,7 @@ use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -191,9 +191,70 @@ CREATE TABLE IF NOT EXISTS official_accounts (
   snapshot_json TEXT NOT NULL DEFAULT '{}',
   is_active INTEGER NOT NULL DEFAULT 0,
   notes TEXT NOT NULL DEFAULT '',
+  plan_tier TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  quota_json TEXT NOT NULL DEFAULT '{}',
+  quota_updated_at TEXT NOT NULL DEFAULT '',
+  pinned INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_official_accounts_service ON official_accounts(service, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS recycle_bin (
+  id TEXT PRIMARY KEY,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  deleted_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recycle_bin_expires ON recycle_bin(expires_at ASC);
+
+CREATE TABLE IF NOT EXISTS session_usage_files (
+  file_path TEXT PRIMARY KEY,
+  app_id TEXT NOT NULL,
+  project TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT '',
+  mtime_ms INTEGER NOT NULL DEFAULT 0,
+  file_size INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS session_usage_daily (
+  file_path TEXT NOT NULL,
+  day TEXT NOT NULL,
+  app_id TEXT NOT NULL,
+  model_id TEXT NOT NULL DEFAULT '',
+  project TEXT NOT NULL DEFAULT '',
+  turns INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+  PRIMARY KEY (file_path, day, model_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_usage_daily_day ON session_usage_daily(day DESC, app_id);
+
+CREATE TABLE IF NOT EXISTS app_instances (
+  id TEXT PRIMARY KEY,
+  app_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  profile_dir TEXT NOT NULL,
+  provider_id TEXT NOT NULL DEFAULT '',
+  model_id TEXT NOT NULL DEFAULT '',
+  route_mode TEXT NOT NULL DEFAULT 'direct',
+  extra_args_json TEXT NOT NULL DEFAULT '[]',
+  extra_env_json TEXT NOT NULL DEFAULT '{}',
+  launch_mode TEXT NOT NULL DEFAULT 'terminal',
+  pinned INTEGER NOT NULL DEFAULT 0,
+  last_pid INTEGER NOT NULL DEFAULT 0,
+  last_started_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_app_instances_app ON app_instances(app_id, pinned DESC, updated_at DESC);
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -613,6 +674,33 @@ fn ensure_schema_migrations(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("迁移 app_preferences.installed_at 失败: {e}"))?;
     }
+    for (col, ddl) in [
+        (
+            "plan_tier",
+            "ALTER TABLE official_accounts ADD COLUMN plan_tier TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "tags_json",
+            "ALTER TABLE official_accounts ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+        (
+            "quota_json",
+            "ALTER TABLE official_accounts ADD COLUMN quota_json TEXT NOT NULL DEFAULT '{}'",
+        ),
+        (
+            "quota_updated_at",
+            "ALTER TABLE official_accounts ADD COLUMN quota_updated_at TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "pinned",
+            "ALTER TABLE official_accounts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        if !table_has_column(conn, "official_accounts", col)? {
+            conn.execute(ddl, [])
+                .map_err(|e| format!("迁移 official_accounts.{col} 失败: {e}"))?;
+        }
+    }
     Ok(())
 }
 
@@ -638,10 +726,10 @@ pub fn open_db_at(base_openclaw_dir: &Path) -> Result<Connection, String> {
             let schema_ok = conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap_or(0)
-                >= 4
+                >= 6
                 && conn
                     .query_row(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='official_accounts'",
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='recycle_bin'",
                         [],
                         |_| Ok(1i64),
                     )
@@ -664,7 +752,7 @@ pub fn open_db_at(base_openclaw_dir: &Path) -> Result<Connection, String> {
     conn.execute_batch(SCHEMA_SQL)
         .map_err(|e| format!("初始化 switch.db 表结构失败: {e}"))?;
     ensure_schema_migrations(&conn)?;
-    let _ = conn.execute_batch("PRAGMA user_version = 4;");
+    let _ = conn.execute_batch("PRAGMA user_version = 6;");
     ensure_router_settings_row(&conn)?;
     migrate_legacy_model_channels_if_needed(&conn, &dir)?;
 
@@ -971,7 +1059,9 @@ pub fn list_providers_private_conn(conn: &Connection) -> Result<Vec<ProviderReco
         .map_err(|e| format!("读取渠道行失败: {e}"))?;
     let mut list = Vec::new();
     for item in rows {
-        list.push(item.map_err(|e| format!("解析渠道行失败: {e}"))?);
+        let mut rec = item.map_err(|e| format!("解析渠道行失败: {e}"))?;
+        rec.api_key = super::vault::unseal_secret_for_conn(conn, &rec.api_key);
+        list.push(rec);
     }
     Ok(list)
 }
@@ -980,19 +1070,25 @@ pub fn get_provider_private_conn(
     conn: &Connection,
     id: &str,
 ) -> Result<Option<ProviderRecord>, String> {
-    conn.query_row(
-        "SELECT id, name, preset_key, protocol, base_url, auth_mode, api_key,
-                api_key_ref_json, provider_config_json, models_json, default_model,
-                priority, enabled, credential_version, updated_at, cost_multiplier
-         FROM providers WHERE id = ?1",
-        params![id.trim()],
-        row_to_provider,
-    )
-    .optional()
-    .map_err(|e| format!("查询渠道失败: {e}"))
+    let opt = conn
+        .query_row(
+            "SELECT id, name, preset_key, protocol, base_url, auth_mode, api_key,
+                    api_key_ref_json, provider_config_json, models_json, default_model,
+                    priority, enabled, credential_version, updated_at, cost_multiplier
+             FROM providers WHERE id = ?1",
+            params![id.trim()],
+            row_to_provider,
+        )
+        .optional()
+        .map_err(|e| format!("查询渠道失败: {e}"))?;
+    Ok(opt.map(|mut rec| {
+        rec.api_key = super::vault::unseal_secret_for_conn(conn, &rec.api_key);
+        rec
+    }))
 }
 
 pub fn upsert_provider_conn(conn: &Connection, p: &ProviderRecord) -> Result<(), String> {
+    let sealed_api_key = super::vault::seal_secret_for_conn(conn, &p.api_key);
     let api_key_ref_json = p
         .api_key_ref
         .as_ref()
@@ -1034,7 +1130,7 @@ pub fn upsert_provider_conn(conn: &Connection, p: &ProviderRecord) -> Result<(),
             p.protocol,
             p.base_url,
             p.auth_mode,
-            p.api_key,
+            sealed_api_key,
             api_key_ref_json,
             provider_config_json,
             models_json,
@@ -1090,6 +1186,15 @@ pub fn delete_provider_conn(conn: &Connection, id: &str) -> Result<bool, String>
     conn.execute_batch("SAVEPOINT sp_delete_provider;")
         .map_err(|e| format!("开启删除渠道事务失败: {e}"))?;
     let res = (|| -> Result<bool, String> {
+        if let Some(prev) = get_provider_private_conn(conn, trimmed)? {
+            archive_to_recycle_bin_conn(
+                conn,
+                "provider",
+                &prev.id,
+                &prev.name,
+                &serde_json::to_value(&prev).unwrap_or_else(|_| json!({})),
+            )?;
+        }
         let affected = conn
             .execute("DELETE FROM providers WHERE id = ?1", params![trimmed])
             .map_err(|e| format!("删除渠道失败: {e}"))?;
@@ -1098,6 +1203,11 @@ pub fn delete_provider_conn(conn: &Connection, id: &str) -> Result<bool, String>
             params![trimmed],
         )
         .map_err(|e| format!("清理激活绑定失败: {e}"))?;
+        conn.execute(
+            "UPDATE app_instances SET provider_id = '' WHERE provider_id = ?1",
+            params![trimmed],
+        )
+        .map_err(|e| format!("清理多开实例悬空渠道失败: {e}"))?;
         let mut stmt = conn
             .prepare("SELECT app_id, failover_chain_json FROM app_bindings")
             .map_err(|e| format!("查询故障转移链失败: {e}"))?;
@@ -2526,10 +2636,19 @@ pub fn delete_model_pricing_conn(conn: &Connection, pattern: &str) -> Result<boo
 }
 
 pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Value, String> {
+    query_traffic_analytics_for_app_conn(conn, days, None)
+}
+
+pub fn query_traffic_analytics_for_app_conn(
+    conn: &Connection,
+    days: i64,
+    app_id: Option<&str>,
+) -> Result<Value, String> {
     let span = days.clamp(1, 3650);
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(span - 1))
         .format("%Y-%m-%d")
         .to_string();
+    let filter_app = app_id.unwrap_or("").trim();
 
     let summary = conn
         .query_row(
@@ -2546,8 +2665,9 @@ pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Valu
                 COALESCE(SUM(cache_write_tokens), 0),
                 COALESCE(SUM(estimated_cost_usd), 0.0)
              FROM request_logs
-             WHERE substr(created_at, 1, 10) >= ?1",
-            params![cutoff],
+             WHERE substr(created_at, 1, 10) >= ?1
+               AND (?2 = '' OR app_id = ?2)",
+            params![cutoff, filter_app],
             |r| {
                 let total: i64 = r.get(0)?;
                 let ok_count: i64 = r.get(1)?;
@@ -2602,11 +2722,12 @@ pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Valu
                     COALESCE(SUM(estimated_cost_usd), 0.0)
              FROM request_logs
              WHERE substr(created_at, 1, 10) >= ?1
+               AND (?2 = '' OR app_id = ?2)
              GROUP BY day ORDER BY day ASC",
         )
         .map_err(|e| format!("查询每日统计失败: {e}"))?;
     let daily: Vec<Value> = daily_stmt
-        .query_map(params![cutoff], |r| {
+        .query_map(params![cutoff, filter_app], |r| {
             let err_cnt: i64 = r.get(2)?;
             Ok(json!({
                 "day": r.get::<_, String>(0)?,
@@ -2628,11 +2749,12 @@ pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Valu
         .prepare(
             "SELECT app_id, COUNT(*), COALESCE(SUM(input_tokens + output_tokens), 0), COALESCE(SUM(estimated_cost_usd), 0.0)
              FROM request_logs WHERE substr(created_at, 1, 10) >= ?1
+               AND (?2 = '' OR app_id = ?2)
              GROUP BY app_id ORDER BY SUM(estimated_cost_usd) DESC, COUNT(*) DESC LIMIT 12",
         )
         .map_err(|e| format!("按工具统计失败: {e}"))?;
     let by_app: Vec<Value> = app_stmt
-        .query_map(params![cutoff], |r| {
+        .query_map(params![cutoff, filter_app], |r| {
             Ok(json!({
                 "appId": r.get::<_, String>(0)?,
                 "requests": r.get::<_, i64>(1)?,
@@ -2655,11 +2777,12 @@ pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Valu
                     COALESCE(SUM(output_tokens), 0),
                     COALESCE(SUM(estimated_cost_usd), 0.0)
              FROM request_logs WHERE substr(created_at, 1, 10) >= ?1
+               AND (?2 = '' OR app_id = ?2)
              GROUP BY provider_id ORDER BY SUM(estimated_cost_usd) DESC, COUNT(*) DESC LIMIT 12",
         )
         .map_err(|e| format!("按线路统计失败: {e}"))?;
     let by_provider: Vec<Value> = prov_stmt
-        .query_map(params![cutoff], |r| {
+        .query_map(params![cutoff, filter_app], |r| {
             let prov_id: String = r.get(0)?;
             let prov_name_raw: String = r.get(1)?;
             let prov_name = if prov_name_raw.is_empty() {
@@ -2695,13 +2818,14 @@ pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Valu
                     COALESCE(SUM(estimated_cost_usd), 0.0)
              FROM request_logs
              WHERE substr(created_at, 1, 10) >= ?1
+               AND (?2 = '' OR app_id = ?2)
              GROUP BY model_key
              ORDER BY SUM(estimated_cost_usd) DESC, COUNT(*) DESC
              LIMIT 20",
         )
         .map_err(|e| format!("按模型统计失败: {e}"))?;
     let by_model: Vec<Value> = model_stmt
-        .query_map(params![cutoff], |r| {
+        .query_map(params![cutoff, filter_app], |r| {
             Ok(json!({
                 "modelId": r.get::<_, String>(0)?,
                 "requests": r.get::<_, i64>(1)?,
@@ -2733,6 +2857,463 @@ pub fn query_traffic_analytics_conn(conn: &Connection, days: i64) -> Result<Valu
     }))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SessionUsageFileMeta {
+    pub file_path: String,
+    pub app_id: String,
+    pub project: String,
+    pub session_id: String,
+    pub mtime_ms: i64,
+    pub file_size: i64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionUsageDailyRow {
+    pub file_path: String,
+    pub day: String,
+    pub app_id: String,
+    pub model_id: String,
+    pub project: String,
+    pub turns: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub estimated_cost_usd: f64,
+}
+
+/// 读取已缓存的会话文件 `(mtime_ms, file_size)` 指纹表，实现增量跳过
+pub fn list_session_usage_files_map_conn(
+    conn: &Connection,
+) -> Result<std::collections::HashMap<String, (i64, i64)>, String> {
+    let mut stmt = conn
+        .prepare("SELECT file_path, mtime_ms, file_size FROM session_usage_files")
+        .map_err(|e| format!("读取会话用量索引失败: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?),
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+/// 单事务批量替换变更文件的会话日汇总并清理磁盘已删除文件
+pub fn commit_session_usage_batch_conn(
+    conn: &Connection,
+    updates: &[(SessionUsageFileMeta, Vec<SessionUsageDailyRow>)],
+    removed_paths: &[String],
+) -> Result<(), String> {
+    if updates.is_empty() && removed_paths.is_empty() {
+        return Ok(());
+    }
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("开启会话用量事务失败: {e}"))?;
+    {
+        let mut del_daily = tx
+            .prepare("DELETE FROM session_usage_daily WHERE file_path = ?1")
+            .map_err(|e| e.to_string())?;
+        let mut del_file = tx
+            .prepare("DELETE FROM session_usage_files WHERE file_path = ?1")
+            .map_err(|e| e.to_string())?;
+        let mut upsert_file = tx
+            .prepare(
+                "INSERT INTO session_usage_files (file_path, app_id, project, session_id, mtime_ms, file_size, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(file_path) DO UPDATE SET
+                   app_id=excluded.app_id,
+                   project=excluded.project,
+                   session_id=excluded.session_id,
+                   mtime_ms=excluded.mtime_ms,
+                   file_size=excluded.file_size,
+                   updated_at=excluded.updated_at",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut insert_daily = tx
+            .prepare(
+                "INSERT INTO session_usage_daily (
+                    file_path, day, app_id, model_id, project, turns,
+                    input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, estimated_cost_usd
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )
+            .map_err(|e| e.to_string())?;
+
+        for path in removed_paths {
+            del_daily
+                .execute(params![path])
+                .map_err(|e| e.to_string())?;
+            del_file.execute(params![path]).map_err(|e| e.to_string())?;
+        }
+        let ts = now_iso();
+        for (meta, rows) in updates {
+            del_daily
+                .execute(params![meta.file_path])
+                .map_err(|e| e.to_string())?;
+            upsert_file
+                .execute(params![
+                    meta.file_path,
+                    meta.app_id,
+                    meta.project,
+                    meta.session_id,
+                    meta.mtime_ms,
+                    meta.file_size,
+                    if meta.updated_at.is_empty() {
+                        &ts
+                    } else {
+                        &meta.updated_at
+                    },
+                ])
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let row_fp = if row.file_path.is_empty() {
+                    &meta.file_path
+                } else {
+                    &row.file_path
+                };
+                insert_daily
+                    .execute(params![
+                        row_fp,
+                        row.day,
+                        row.app_id,
+                        row.model_id,
+                        row.project,
+                        row.turns,
+                        row.input_tokens,
+                        row.output_tokens,
+                        row.cache_read_tokens,
+                        row.cache_write_tokens,
+                        row.reasoning_tokens,
+                        row.estimated_cost_usd,
+                    ])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    tx.commit()
+        .map_err(|e| format!("提交会话用量事务失败: {e}"))?;
+    Ok(())
+}
+
+/// 统一用量聚合查询：支持 `"sessions"`（离线全工具会话）、`"router"`（本地路由日志）或 `"auto"`（有路由日志时优先路由否则回落会话）
+pub fn query_usage_rollup_conn(
+    conn: &Connection,
+    days: i64,
+    source: &str,
+    app_id: Option<&str>,
+) -> Result<Value, String> {
+    let span = days.clamp(1, 3650);
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(span - 1))
+        .format("%Y-%m-%d")
+        .to_string();
+    let heatmap_cutoff = (chrono::Utc::now() - chrono::Duration::days(364))
+        .format("%Y-%m-%d")
+        .to_string();
+    let filter_app = app_id.unwrap_or("").trim();
+
+    let session_files: i64 = conn
+        .query_row("SELECT COUNT(*) FROM session_usage_files", [], |r| r.get(0))
+        .unwrap_or(0);
+    let session_turns: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(turns), 0) FROM session_usage_daily",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let router_requests: i64 = conn
+        .query_row("SELECT COUNT(*) FROM request_logs", [], |r| r.get(0))
+        .unwrap_or(0);
+
+    let resolved_source = match source.trim() {
+        "sessions" => "sessions",
+        "router" => "router",
+        _ => {
+            if router_requests > 0 {
+                "router"
+            } else {
+                "sessions"
+            }
+        }
+    };
+
+    let rollup_meta = json!({
+        "sessionFiles": session_files,
+        "sessionTurns": session_turns,
+        "routerRequests": router_requests,
+    });
+
+    if resolved_source == "router" {
+        let mut base = query_traffic_analytics_for_app_conn(conn, span, app_id)?;
+        let mut hm_stmt = conn
+            .prepare(
+                "SELECT substr(created_at, 1, 10) AS day,
+                        COUNT(*) AS reqs,
+                        COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0),
+                        COALESCE(SUM(estimated_cost_usd), 0.0)
+                 FROM request_logs
+                 WHERE substr(created_at, 1, 10) >= ?1
+                   AND (?2 = '' OR app_id = ?2)
+                 GROUP BY day ORDER BY day ASC",
+            )
+            .map_err(|e| format!("查询路由热力图失败: {e}"))?;
+        let heatmap: Vec<Value> = hm_stmt
+            .query_map(params![heatmap_cutoff, filter_app], |r| {
+                let reqs: i64 = r.get(1)?;
+                Ok(json!({
+                    "day": r.get::<_, String>(0)?,
+                    "turns": reqs,
+                    "requests": reqs,
+                    "totalTokens": r.get::<_, i64>(2)?,
+                    "costUsd": (r.get::<_, f64>(3)? * 10000.0).round() / 10000.0,
+                }))
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        base["resolvedSource"] = json!("router");
+        base["heatmap"] = json!(heatmap);
+        base["byProject"] = json!([]);
+        base["rollupMeta"] = rollup_meta;
+        return Ok(base);
+    }
+
+    let summary = conn
+        .query_row(
+            "SELECT
+                COALESCE(SUM(turns), 0),
+                COUNT(DISTINCT day),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(cache_read_tokens), 0),
+                COALESCE(SUM(cache_write_tokens), 0),
+                COALESCE(SUM(reasoning_tokens), 0),
+                COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM session_usage_daily
+             WHERE day >= ?1 AND (?2 = '' OR app_id = ?2)",
+            params![cutoff, filter_app],
+            |r| {
+                let turns: i64 = r.get(0)?;
+                let active_days: i64 = r.get(1)?;
+                let input_tokens: i64 = r.get(2)?;
+                let output_tokens: i64 = r.get(3)?;
+                let cache_read_tokens: i64 = r.get(4)?;
+                let cache_write_tokens: i64 = r.get(5)?;
+                let reasoning_tokens: i64 = r.get(6)?;
+                let cost_usd: f64 = r.get(7)?;
+                let total_tokens = input_tokens
+                    + output_tokens
+                    + cache_read_tokens
+                    + cache_write_tokens
+                    + reasoning_tokens;
+                let cache_denom = input_tokens + cache_read_tokens;
+                let cache_hit_rate = if cache_denom > 0 {
+                    ((cache_read_tokens as f64 / cache_denom as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                Ok(json!({
+                    "requests": turns,
+                    "turns": turns,
+                    "activeDays": active_days,
+                    "successCount": turns,
+                    "errorCount": 0,
+                    "successRate": 100.0,
+                    "failoverCount": 0,
+                    "avgTtfbMs": 0,
+                    "avgTotalMs": 0,
+                    "inputTokens": input_tokens,
+                    "outputTokens": output_tokens,
+                    "cacheReadTokens": cache_read_tokens,
+                    "cacheWriteTokens": cache_write_tokens,
+                    "reasoningTokens": reasoning_tokens,
+                    "totalTokens": total_tokens,
+                    "cacheHitRate": cache_hit_rate,
+                    "estimatedCostUsd": (cost_usd * 10000.0).round() / 10000.0,
+                }))
+            },
+        )
+        .map_err(|e| format!("汇总离线会话用量失败: {e}"))?;
+
+    let mut daily_stmt = conn
+        .prepare(
+            "SELECT day,
+                    COALESCE(SUM(turns), 0),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cache_read_tokens), 0),
+                    COALESCE(SUM(cache_write_tokens), 0),
+                    COALESCE(SUM(reasoning_tokens), 0),
+                    COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM session_usage_daily
+             WHERE day >= ?1 AND (?2 = '' OR app_id = ?2)
+             GROUP BY day ORDER BY day ASC",
+        )
+        .map_err(|e| format!("查询会话每日统计失败: {e}"))?;
+    let daily: Vec<Value> = daily_stmt
+        .query_map(params![cutoff, filter_app], |r| {
+            let turns: i64 = r.get(1)?;
+            Ok(json!({
+                "day": r.get::<_, String>(0)?,
+                "requests": turns,
+                "turns": turns,
+                "errors": 0,
+                "errorCount": 0,
+                "inputTokens": r.get::<_, i64>(2)?,
+                "outputTokens": r.get::<_, i64>(3)?,
+                "cacheReadTokens": r.get::<_, i64>(4)?,
+                "cacheWriteTokens": r.get::<_, i64>(5)?,
+                "reasoningTokens": r.get::<_, i64>(6)?,
+                "costUsd": (r.get::<_, f64>(7)? * 10000.0).round() / 10000.0,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut hm_stmt = conn
+        .prepare(
+            "SELECT day,
+                    COALESCE(SUM(turns), 0),
+                    COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens), 0),
+                    COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM session_usage_daily
+             WHERE day >= ?1 AND (?2 = '' OR app_id = ?2)
+             GROUP BY day ORDER BY day ASC",
+        )
+        .map_err(|e| format!("查询 365 天热力图失败: {e}"))?;
+    let heatmap: Vec<Value> = hm_stmt
+        .query_map(params![heatmap_cutoff, filter_app], |r| {
+            let turns: i64 = r.get(1)?;
+            Ok(json!({
+                "day": r.get::<_, String>(0)?,
+                "turns": turns,
+                "requests": turns,
+                "totalTokens": r.get::<_, i64>(2)?,
+                "costUsd": (r.get::<_, f64>(3)? * 10000.0).round() / 10000.0,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut app_stmt = conn
+        .prepare(
+            "SELECT app_id,
+                    COALESCE(SUM(turns), 0),
+                    COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0),
+                    COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM session_usage_daily
+             WHERE day >= ?1 AND (?2 = '' OR app_id = ?2)
+             GROUP BY app_id
+             ORDER BY SUM(estimated_cost_usd) DESC, SUM(input_tokens + output_tokens) DESC
+             LIMIT 16",
+        )
+        .map_err(|e| format!("按工具统计会话用量失败: {e}"))?;
+    let by_app: Vec<Value> = app_stmt
+        .query_map(params![cutoff, filter_app], |r| {
+            let turns: i64 = r.get(1)?;
+            Ok(json!({
+                "appId": r.get::<_, String>(0)?,
+                "requests": turns,
+                "turns": turns,
+                "tokens": r.get::<_, i64>(2)?,
+                "costUsd": (r.get::<_, f64>(3)? * 10000.0).round() / 10000.0,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut model_stmt = conn
+        .prepare(
+            "SELECT COALESCE(NULLIF(TRIM(model_id), ''), 'unknown') AS model_key,
+                    COALESCE(SUM(turns), 0),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cache_read_tokens), 0),
+                    COALESCE(SUM(cache_write_tokens), 0),
+                    COALESCE(SUM(reasoning_tokens), 0),
+                    COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM session_usage_daily
+             WHERE day >= ?1 AND (?2 = '' OR app_id = ?2)
+             GROUP BY model_key
+             ORDER BY SUM(estimated_cost_usd) DESC, SUM(input_tokens + output_tokens) DESC
+             LIMIT 24",
+        )
+        .map_err(|e| format!("按模型统计会话用量失败: {e}"))?;
+    let by_model: Vec<Value> = model_stmt
+        .query_map(params![cutoff, filter_app], |r| {
+            let turns: i64 = r.get(1)?;
+            Ok(json!({
+                "modelId": r.get::<_, String>(0)?,
+                "requests": turns,
+                "turns": turns,
+                "successCount": turns,
+                "inputTokens": r.get::<_, i64>(2)?,
+                "outputTokens": r.get::<_, i64>(3)?,
+                "cacheReadTokens": r.get::<_, i64>(4)?,
+                "cacheWriteTokens": r.get::<_, i64>(5)?,
+                "reasoningTokens": r.get::<_, i64>(6)?,
+                "avgTtfbMs": 0,
+                "costUsd": (r.get::<_, f64>(7)? * 10000.0).round() / 10000.0,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut proj_stmt = conn
+        .prepare(
+            "SELECT COALESCE(NULLIF(TRIM(project), ''), 'unknown') AS proj_key,
+                    COALESCE(SUM(turns), 0),
+                    COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0),
+                    COALESCE(SUM(estimated_cost_usd), 0.0)
+             FROM session_usage_daily
+             WHERE day >= ?1 AND (?2 = '' OR app_id = ?2)
+             GROUP BY proj_key
+             ORDER BY SUM(estimated_cost_usd) DESC, SUM(input_tokens + output_tokens) DESC
+             LIMIT 12",
+        )
+        .map_err(|e| format!("按项目统计会话用量失败: {e}"))?;
+    let by_project: Vec<Value> = proj_stmt
+        .query_map(params![cutoff, filter_app], |r| {
+            let turns: i64 = r.get(1)?;
+            Ok(json!({
+                "project": r.get::<_, String>(0)?,
+                "turns": turns,
+                "requests": turns,
+                "tokens": r.get::<_, i64>(2)?,
+                "costUsd": (r.get::<_, f64>(3)? * 10000.0).round() / 10000.0,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .collect();
+
+    let prefs = get_meta_json_conn(conn, "pricing_prefs")?
+        .unwrap_or_else(|| json!({ "currency": "USD", "cnyRate": 7.25 }));
+
+    Ok(json!({
+        "days": span,
+        "resolvedSource": "sessions",
+        "summary": summary,
+        "daily": daily,
+        "heatmap": heatmap,
+        "byApp": by_app,
+        "byProvider": [],
+        "byModel": by_model,
+        "byProject": by_project,
+        "rollupMeta": rollup_meta,
+        "currency": prefs.get("currency").and_then(Value::as_str).unwrap_or("USD"),
+        "cnyRate": prefs.get("cnyRate").and_then(Value::as_f64).unwrap_or(7.25),
+    }))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OfficialAccountRecord {
@@ -2744,6 +3325,11 @@ pub struct OfficialAccountRecord {
     pub snapshot_json: Value,
     pub is_active: bool,
     pub notes: String,
+    pub plan_tier: String,
+    pub tags: Vec<String>,
+    pub quota: Value,
+    pub quota_updated_at: String,
+    pub pinned: bool,
     pub updated_at: String,
 }
 
@@ -2758,9 +3344,39 @@ impl Default for OfficialAccountRecord {
             snapshot_json: json!({}),
             is_active: false,
             notes: String::new(),
+            plan_tier: String::new(),
+            tags: Vec::new(),
+            quota: json!({}),
+            quota_updated_at: String::new(),
+            pinned: false,
             updated_at: String::new(),
         }
     }
+}
+
+fn decode_official_account_row(
+    conn: &Connection,
+    r: &rusqlite::Row<'_>,
+) -> Result<OfficialAccountRecord, rusqlite::Error> {
+    let snap_raw: String = r.get(5)?;
+    let tags_raw: String = r.get(9)?;
+    let quota_raw: String = r.get(10)?;
+    Ok(OfficialAccountRecord {
+        id: r.get(0)?,
+        service: r.get(1)?,
+        label: r.get(2)?,
+        handle: r.get(3)?,
+        credential_path: r.get(4)?,
+        snapshot_json: super::vault::unseal_json_for_conn(conn, &snap_raw),
+        is_active: r.get::<_, i64>(6)? != 0,
+        notes: r.get(7)?,
+        plan_tier: r.get(8)?,
+        tags: serde_json::from_str::<Vec<String>>(&tags_raw).unwrap_or_default(),
+        quota: serde_json::from_str::<Value>(&quota_raw).unwrap_or_else(|_| json!({})),
+        quota_updated_at: r.get(11)?,
+        pinned: r.get::<_, i64>(12)? != 0,
+        updated_at: r.get(13)?,
+    })
 }
 
 pub fn list_official_accounts_conn(
@@ -2769,28 +3385,16 @@ pub fn list_official_accounts_conn(
 ) -> Result<Vec<OfficialAccountRecord>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, service, label, handle, credential_path, snapshot_json, is_active, notes, updated_at
+            "SELECT id, service, label, handle, credential_path, snapshot_json, is_active, notes,
+                    plan_tier, tags_json, quota_json, quota_updated_at, pinned, updated_at
              FROM official_accounts
              WHERE (?1 = '' OR service = ?1)
-             ORDER BY is_active DESC, updated_at DESC",
+             ORDER BY pinned DESC, is_active DESC, updated_at DESC",
         )
         .map_err(|e| format!("查询官方账号列表失败: {e}"))?;
     let filter = service.unwrap_or("").trim();
     let rows = stmt
-        .query_map(params![filter], |r| {
-            let snap_raw: String = r.get(5)?;
-            Ok(OfficialAccountRecord {
-                id: r.get(0)?,
-                service: r.get(1)?,
-                label: r.get(2)?,
-                handle: r.get(3)?,
-                credential_path: r.get(4)?,
-                snapshot_json: serde_json::from_str(&snap_raw).unwrap_or_else(|_| json!({})),
-                is_active: r.get::<_, i64>(6)? != 0,
-                notes: r.get(7)?,
-                updated_at: r.get(8)?,
-            })
-        })
+        .query_map(params![filter], |r| decode_official_account_row(conn, r))
         .map_err(|e| e.to_string())?;
     Ok(rows.filter_map(Result::ok).collect())
 }
@@ -2801,26 +3405,14 @@ pub fn get_official_account_conn(
 ) -> Result<Option<OfficialAccountRecord>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, service, label, handle, credential_path, snapshot_json, is_active, notes, updated_at
+            "SELECT id, service, label, handle, credential_path, snapshot_json, is_active, notes,
+                    plan_tier, tags_json, quota_json, quota_updated_at, pinned, updated_at
              FROM official_accounts WHERE id = ?1",
         )
         .map_err(|e| format!("读取官方账号失败: {e}"))?;
-    stmt.query_row(params![id], |r| {
-        let snap_raw: String = r.get(5)?;
-        Ok(OfficialAccountRecord {
-            id: r.get(0)?,
-            service: r.get(1)?,
-            label: r.get(2)?,
-            handle: r.get(3)?,
-            credential_path: r.get(4)?,
-            snapshot_json: serde_json::from_str(&snap_raw).unwrap_or_else(|_| json!({})),
-            is_active: r.get::<_, i64>(6)? != 0,
-            notes: r.get(7)?,
-            updated_at: r.get(8)?,
-        })
-    })
-    .optional()
-    .map_err(|e| e.to_string())
+    stmt.query_row(params![id], |r| decode_official_account_row(conn, r))
+        .optional()
+        .map_err(|e| e.to_string())
 }
 
 pub fn upsert_official_account_conn(
@@ -2832,10 +3424,15 @@ pub fn upsert_official_account_conn(
     } else {
         rec.updated_at.clone()
     };
-    let snap_str = serde_json::to_string(&rec.snapshot_json).unwrap_or_else(|_| "{}".into());
+    let snap_str = super::vault::seal_json_for_conn(conn, &rec.snapshot_json);
+    let tags_str = serde_json::to_string(&rec.tags).unwrap_or_else(|_| "[]".into());
+    let quota_str = serde_json::to_string(&rec.quota).unwrap_or_else(|_| "{}".into());
     conn.execute(
-        "INSERT INTO official_accounts (id, service, label, handle, credential_path, snapshot_json, is_active, notes, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        "INSERT INTO official_accounts (
+            id, service, label, handle, credential_path, snapshot_json, is_active, notes,
+            plan_tier, tags_json, quota_json, quota_updated_at, pinned, updated_at
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(id) DO UPDATE SET
            service=excluded.service,
            label=excluded.label,
@@ -2844,6 +3441,11 @@ pub fn upsert_official_account_conn(
            snapshot_json=excluded.snapshot_json,
            is_active=excluded.is_active,
            notes=excluded.notes,
+           plan_tier=CASE WHEN excluded.plan_tier != '' THEN excluded.plan_tier ELSE official_accounts.plan_tier END,
+           tags_json=CASE WHEN excluded.tags_json != '[]' THEN excluded.tags_json ELSE official_accounts.tags_json END,
+           quota_json=CASE WHEN excluded.quota_updated_at != '' THEN excluded.quota_json ELSE official_accounts.quota_json END,
+           quota_updated_at=CASE WHEN excluded.quota_updated_at != '' THEN excluded.quota_updated_at ELSE official_accounts.quota_updated_at END,
+           pinned=excluded.pinned,
            updated_at=excluded.updated_at",
         params![
             rec.id,
@@ -2854,11 +3456,68 @@ pub fn upsert_official_account_conn(
             snap_str,
             if rec.is_active { 1 } else { 0 },
             rec.notes,
+            rec.plan_tier.trim(),
+            tags_str,
+            quota_str,
+            rec.quota_updated_at.trim(),
+            if rec.pinned { 1 } else { 0 },
             ts
         ],
     )
     .map_err(|e| format!("保存官方账号失败: {e}"))?;
     Ok(())
+}
+
+pub fn update_official_account_meta_conn(
+    conn: &Connection,
+    id: &str,
+    label: Option<&str>,
+    plan_tier: Option<&str>,
+    tags: Option<&[String]>,
+    pinned: Option<bool>,
+    notes: Option<&str>,
+) -> Result<Option<OfficialAccountRecord>, String> {
+    let Some(mut rec) = get_official_account_conn(conn, id.trim())? else {
+        return Ok(None);
+    };
+    if let Some(l) = label.map(str::trim).filter(|s| !s.is_empty()) {
+        rec.label = l.to_string();
+    }
+    if let Some(pt) = plan_tier {
+        rec.plan_tier = pt.trim().to_string();
+    }
+    if let Some(ts) = tags {
+        rec.tags = ts
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(p) = pinned {
+        rec.pinned = p;
+    }
+    if let Some(n) = notes {
+        rec.notes = n.trim().to_string();
+    }
+    rec.updated_at = now_iso();
+    upsert_official_account_conn(conn, &rec)?;
+    get_official_account_conn(conn, &rec.id)
+}
+
+pub fn update_official_account_quota_conn(
+    conn: &Connection,
+    id: &str,
+    quota_json: &Value,
+    quota_updated_at: &str,
+) -> Result<bool, String> {
+    let quota_str = serde_json::to_string(quota_json).unwrap_or_else(|_| "{}".into());
+    let n = conn
+        .execute(
+            "UPDATE official_accounts SET quota_json = ?1, quota_updated_at = ?2 WHERE id = ?3",
+            params![quota_str, quota_updated_at.trim(), id.trim()],
+        )
+        .map_err(|e| format!("更新官方账号额度缓存失败: {e}"))?;
+    Ok(n > 0)
 }
 
 pub fn set_active_official_account_conn(
@@ -2876,8 +3535,21 @@ pub fn set_active_official_account_conn(
 }
 
 pub fn delete_official_account_conn(conn: &Connection, id: &str) -> Result<bool, String> {
+    let trimmed = id.trim();
+    if let Some(prev) = get_official_account_conn(conn, trimmed)? {
+        archive_to_recycle_bin_conn(
+            conn,
+            "official_account",
+            &prev.id,
+            &prev.label,
+            &serde_json::to_value(&prev).unwrap_or_else(|_| json!({})),
+        )?;
+    }
     let n = conn
-        .execute("DELETE FROM official_accounts WHERE id = ?1", params![id])
+        .execute(
+            "DELETE FROM official_accounts WHERE id = ?1",
+            params![trimmed],
+        )
         .map_err(|e| format!("删除官方账号失败: {e}"))?;
     Ok(n > 0)
 }
@@ -2933,6 +3605,442 @@ pub fn build_http_client_with_proxy(
     builder
         .build()
         .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppInstanceRecord {
+    pub id: String,
+    pub app_id: String,
+    pub name: String,
+    pub profile_dir: String,
+    pub provider_id: String,
+    pub model_id: String,
+    pub route_mode: String,
+    pub extra_args: Vec<String>,
+    pub extra_env: BTreeMap<String, String>,
+    pub launch_mode: String,
+    pub pinned: bool,
+    pub last_pid: i64,
+    pub last_started_at: String,
+    pub updated_at: String,
+}
+
+impl Default for AppInstanceRecord {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            app_id: String::new(),
+            name: String::new(),
+            profile_dir: String::new(),
+            provider_id: String::new(),
+            model_id: String::new(),
+            route_mode: "direct".into(),
+            extra_args: Vec::new(),
+            extra_env: BTreeMap::new(),
+            launch_mode: "terminal".into(),
+            pinned: false,
+            last_pid: 0,
+            last_started_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+fn row_to_app_instance(row: &rusqlite::Row<'_>) -> Result<AppInstanceRecord, rusqlite::Error> {
+    let extra_args_raw: String = row.get(7)?;
+    let extra_env_raw: String = row.get(8)?;
+    let extra_args: Vec<String> = serde_json::from_str::<Vec<String>>(&extra_args_raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let extra_env: BTreeMap<String, String> =
+        serde_json::from_str::<BTreeMap<String, String>>(&extra_env_raw).unwrap_or_default();
+    Ok(AppInstanceRecord {
+        id: row.get(0)?,
+        app_id: row.get(1)?,
+        name: row.get(2)?,
+        profile_dir: row.get(3)?,
+        provider_id: row.get(4)?,
+        model_id: row.get(5)?,
+        route_mode: row.get(6)?,
+        extra_args,
+        extra_env,
+        launch_mode: row.get(9)?,
+        pinned: row.get::<_, i64>(10)? != 0,
+        last_pid: row.get(11)?,
+        last_started_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+pub fn list_app_instances_conn(
+    conn: &Connection,
+    app_id: Option<&str>,
+) -> Result<Vec<AppInstanceRecord>, String> {
+    let aid = app_id.unwrap_or("").trim().to_string();
+    let mut out = Vec::new();
+    if aid.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, app_id, name, profile_dir, provider_id, model_id, route_mode, \
+                 extra_args_json, extra_env_json, launch_mode, pinned, last_pid, last_started_at, updated_at \
+                 FROM app_instances ORDER BY pinned DESC, updated_at DESC, id ASC",
+            )
+            .map_err(|e| format!("查询多开实例失败: {e}"))?;
+        let rows = stmt
+            .query_map([], row_to_app_instance)
+            .map_err(|e| format!("读取多开实例失败: {e}"))?;
+        for r in rows {
+            out.push(r.map_err(|e| format!("解析多开实例失败: {e}"))?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, app_id, name, profile_dir, provider_id, model_id, route_mode, \
+                 extra_args_json, extra_env_json, launch_mode, pinned, last_pid, last_started_at, updated_at \
+                 FROM app_instances WHERE app_id = ?1 ORDER BY pinned DESC, updated_at DESC, id ASC",
+            )
+            .map_err(|e| format!("查询多开实例失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![aid], row_to_app_instance)
+            .map_err(|e| format!("读取多开实例失败: {e}"))?;
+        for r in rows {
+            out.push(r.map_err(|e| format!("解析多开实例失败: {e}"))?);
+        }
+    }
+    Ok(out)
+}
+
+pub fn get_app_instance_conn(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<AppInstanceRecord>, String> {
+    let key = id.trim();
+    if key.is_empty() {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT id, app_id, name, profile_dir, provider_id, model_id, route_mode, \
+         extra_args_json, extra_env_json, launch_mode, pinned, last_pid, last_started_at, updated_at \
+         FROM app_instances WHERE id = ?1",
+        params![key],
+        row_to_app_instance,
+    )
+    .optional()
+    .map_err(|e| format!("读取多开实例失败: {e}"))
+}
+
+pub fn upsert_app_instance_conn(
+    conn: &Connection,
+    input: &AppInstanceRecord,
+) -> Result<AppInstanceRecord, String> {
+    let id = input.id.trim().to_string();
+    let app_id = input.app_id.trim().to_string();
+    let name = input.name.trim().to_string();
+    let profile_dir = input.profile_dir.trim().to_string();
+    if id.is_empty() || app_id.is_empty() || name.is_empty() || profile_dir.is_empty() {
+        return Err("实例记录缺少必填字段（id / appId / name / profileDir）".into());
+    }
+    let route_mode = match input.route_mode.trim() {
+        "router" => "router",
+        "aggregate" => "aggregate",
+        _ => "direct",
+    }
+    .to_string();
+    let launch_mode = if input.launch_mode.trim() == "gui" {
+        "gui".to_string()
+    } else {
+        "terminal".to_string()
+    };
+    let updated_at = if input.updated_at.trim().is_empty() {
+        now_iso()
+    } else {
+        input.updated_at.trim().to_string()
+    };
+    let extra_args: Vec<String> = input
+        .extra_args
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let extra_env: BTreeMap<String, String> = input
+        .extra_env
+        .iter()
+        .map(|(k, v)| (k.trim().to_string(), v.clone()))
+        .filter(|(k, _)| !k.is_empty())
+        .collect();
+    let rec = AppInstanceRecord {
+        id,
+        app_id,
+        name,
+        profile_dir,
+        provider_id: input.provider_id.trim().to_string(),
+        model_id: input.model_id.trim().to_string(),
+        route_mode,
+        extra_args,
+        extra_env,
+        launch_mode,
+        pinned: input.pinned,
+        last_pid: input.last_pid.max(0),
+        last_started_at: input.last_started_at.clone(),
+        updated_at,
+    };
+    conn.execute(
+        "INSERT INTO app_instances (
+            id, app_id, name, profile_dir, provider_id, model_id, route_mode,
+            extra_args_json, extra_env_json, launch_mode, pinned, last_pid, last_started_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        ON CONFLICT(id) DO UPDATE SET
+            app_id = excluded.app_id,
+            name = excluded.name,
+            profile_dir = excluded.profile_dir,
+            provider_id = excluded.provider_id,
+            model_id = excluded.model_id,
+            route_mode = excluded.route_mode,
+            extra_args_json = excluded.extra_args_json,
+            extra_env_json = excluded.extra_env_json,
+            launch_mode = excluded.launch_mode,
+            pinned = excluded.pinned,
+            last_pid = excluded.last_pid,
+            last_started_at = excluded.last_started_at,
+            updated_at = excluded.updated_at",
+        params![
+            rec.id,
+            rec.app_id,
+            rec.name,
+            rec.profile_dir,
+            rec.provider_id,
+            rec.model_id,
+            rec.route_mode,
+            serde_json::to_string(&rec.extra_args).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&rec.extra_env).unwrap_or_else(|_| "{}".into()),
+            rec.launch_mode,
+            if rec.pinned { 1_i64 } else { 0_i64 },
+            rec.last_pid,
+            rec.last_started_at,
+            rec.updated_at,
+        ],
+    )
+    .map_err(|e| format!("保存多开实例失败: {e}"))?;
+    Ok(rec)
+}
+
+pub fn delete_app_instance_conn(conn: &Connection, id: &str) -> Result<bool, String> {
+    let key = id.trim();
+    if key.is_empty() {
+        return Ok(false);
+    }
+    if let Some(prev) = get_app_instance_conn(conn, key)? {
+        archive_to_recycle_bin_conn(
+            conn,
+            "app_instance",
+            &prev.id,
+            &prev.name,
+            &serde_json::to_value(&prev).unwrap_or_else(|_| json!({})),
+        )?;
+    }
+    let n = conn
+        .execute("DELETE FROM app_instances WHERE id = ?1", params![key])
+        .map_err(|e| format!("删除多开实例失败: {e}"))?;
+    Ok(n > 0)
+}
+
+pub fn archive_to_recycle_bin_conn(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    label: &str,
+    payload: &Value,
+) -> Result<String, String> {
+    let recycle_id = format!("rec-{}-{}", entity_type.trim(), random_hex_token(6));
+    let deleted_dt = chrono::Utc::now();
+    let expires_dt = deleted_dt + chrono::Duration::days(30);
+    let deleted_at = deleted_dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let expires_at = expires_dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let sealed_payload = super::vault::seal_json_for_conn(conn, payload);
+    let clean_label = if label.trim().is_empty() {
+        entity_id.trim().to_string()
+    } else {
+        label.trim().to_string()
+    };
+    conn.execute(
+        "INSERT INTO recycle_bin (id, entity_type, entity_id, label, payload_json, deleted_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            recycle_id,
+            entity_type.trim(),
+            entity_id.trim(),
+            clean_label,
+            sealed_payload,
+            deleted_at,
+            expires_at,
+        ],
+    )
+    .map_err(|e| format!("归档回收站失败: {e}"))?;
+    Ok(recycle_id)
+}
+
+pub fn list_recycle_bin_conn(conn: &Connection) -> Result<Vec<Value>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, entity_type, entity_id, label, deleted_at, expires_at
+             FROM recycle_bin
+             ORDER BY deleted_at DESC, id ASC",
+        )
+        .map_err(|e| format!("查询回收站失败: {e}"))?;
+    let now = chrono::Utc::now();
+    let rows = stmt
+        .query_map([], |r| {
+            let id: String = r.get(0)?;
+            let entity_type: String = r.get(1)?;
+            let entity_id: String = r.get(2)?;
+            let label: String = r.get(3)?;
+            let deleted_at: String = r.get(4)?;
+            let expires_at: String = r.get(5)?;
+            Ok((id, entity_type, entity_id, label, deleted_at, expires_at))
+        })
+        .map_err(|e| format!("读取回收站失败: {e}"))?;
+    let mut items = Vec::new();
+    for item in rows {
+        let (id, entity_type, entity_id, label, deleted_at, expires_at) =
+            item.map_err(|e| format!("解析回收站记录失败: {e}"))?;
+        let exp_dt = chrono::DateTime::parse_from_rfc3339(&expires_at)
+            .map(|d| d.with_timezone(&chrono::Utc))
+            .unwrap_or(now);
+        let secs_left = (exp_dt - now).num_seconds();
+        let days_remaining = if secs_left <= 0 {
+            0
+        } else {
+            (secs_left + 86399) / 86400
+        };
+        items.push(json!({
+            "id": id,
+            "entityType": entity_type,
+            "entityId": entity_id,
+            "label": label,
+            "deletedAt": deleted_at,
+            "expiresAt": expires_at,
+            "daysRemaining": days_remaining,
+            "expired": secs_left <= 0,
+            "summary": format!("{entity_type} · {entity_id}"),
+        }));
+    }
+    Ok(items)
+}
+
+pub fn restore_recycle_item_conn(conn: &Connection, id: &str) -> Result<Value, String> {
+    let key = id.trim();
+    if key.is_empty() {
+        return Err("回收站项目 ID 不能为空".into());
+    }
+    let row: Option<(String, String, String, String)> = conn
+        .query_row(
+            "SELECT entity_type, entity_id, label, payload_json FROM recycle_bin WHERE id = ?1",
+            params![key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| format!("读取回收站项目失败: {e}"))?;
+    let (entity_type, entity_id, label, payload_raw) =
+        row.ok_or_else(|| format!("回收站项目不存在: {key}"))?;
+    let payload = super::vault::unseal_json_for_conn(conn, &payload_raw);
+
+    match entity_type.as_str() {
+        "provider" => {
+            let mut rec: ProviderRecord = serde_json::from_value(payload)
+                .map_err(|e| format!("解析渠道备份数据失败: {e}"))?;
+            rec.updated_at = now_iso();
+            upsert_provider_conn(conn, &rec)?;
+        }
+        "official_account" => {
+            let mut rec: OfficialAccountRecord = serde_json::from_value(payload)
+                .map_err(|e| format!("解析官方账号备份数据失败: {e}"))?;
+            let has_active_other = list_official_accounts_conn(conn, Some(&rec.service))?
+                .into_iter()
+                .any(|a| a.is_active && a.id != rec.id);
+            if has_active_other {
+                rec.is_active = false;
+            }
+            rec.updated_at = now_iso();
+            upsert_official_account_conn(conn, &rec)?;
+        }
+        "app_instance" => {
+            let mut rec: AppInstanceRecord = serde_json::from_value(payload)
+                .map_err(|e| format!("解析多开实例备份数据失败: {e}"))?;
+            rec.last_pid = 0;
+            rec.updated_at = now_iso();
+            upsert_app_instance_conn(conn, &rec)?;
+        }
+        other => return Err(format!("暂不支持恢复的回收站类型: {other}")),
+    }
+    conn.execute("DELETE FROM recycle_bin WHERE id = ?1", params![key])
+        .map_err(|e| format!("清理已恢复的回收站记录失败: {e}"))?;
+    Ok(json!({
+        "ok": true,
+        "id": key,
+        "entityType": entity_type,
+        "entityId": entity_id,
+        "label": label,
+    }))
+}
+
+pub fn purge_recycle_bin_conn(
+    conn: &Connection,
+    id: Option<&str>,
+    expired_only: bool,
+    all: bool,
+) -> Result<Value, String> {
+    let key = id.unwrap_or("").trim();
+    let purged = if !key.is_empty() {
+        conn.execute("DELETE FROM recycle_bin WHERE id = ?1", params![key])
+            .map_err(|e| format!("清理指定回收站项目失败: {e}"))?
+    } else if expired_only {
+        let now = now_iso();
+        conn.execute(
+            "DELETE FROM recycle_bin WHERE expires_at <= ?1",
+            params![now],
+        )
+        .map_err(|e| format!("清理过期回收站项目失败: {e}"))?
+    } else if all {
+        conn.execute("DELETE FROM recycle_bin", [])
+            .map_err(|e| format!("清空回收站失败: {e}"))?
+    } else {
+        0
+    };
+    Ok(json!({
+        "ok": true,
+        "purged": purged,
+    }))
+}
+
+pub fn update_app_instance_runtime_conn(
+    conn: &Connection,
+    id: &str,
+    last_pid: i64,
+    last_started_at: &str,
+) -> Result<bool, String> {
+    let key = id.trim();
+    if key.is_empty() {
+        return Ok(false);
+    }
+    let pid = last_pid.max(0);
+    let started = last_started_at.trim();
+    let n = if started.is_empty() {
+        conn.execute(
+            "UPDATE app_instances SET last_pid = ?1 WHERE id = ?2",
+            params![pid, key],
+        )
+    } else {
+        conn.execute(
+            "UPDATE app_instances SET last_pid = ?1, last_started_at = ?2 WHERE id = ?3",
+            params![pid, started, key],
+        )
+    }
+    .map_err(|e| format!("更新多开实例运行态失败: {e}"))?;
+    Ok(n > 0)
 }
 
 #[cfg(test)]

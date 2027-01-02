@@ -11,19 +11,24 @@
 pub mod accounts;
 pub mod adapters;
 pub mod catalog;
+pub mod cli_bridge;
 pub mod db;
 pub mod deeplink;
 pub mod env_check;
+pub mod instances;
 pub mod lifecycle;
 pub mod mcp;
 pub mod presets_net;
 pub mod prompts;
+pub mod quota;
 pub mod router;
 pub mod sessions;
 pub mod skills_hub;
 pub mod snapshot;
 pub mod sync;
 pub mod terminal;
+pub mod vault;
+pub mod wsl;
 
 use self::adapters::ApplyIntent;
 use serde_json::{json, Value};
@@ -1073,6 +1078,171 @@ pub async fn switch_get_lightweight_mode() -> Result<Value, String> {
 #[tauri::command]
 pub async fn switch_set_lightweight_mode(app: AppHandle, enabled: bool) -> Result<Value, String> {
     set_lightweight_mode_state(Some(&app), enabled)
+}
+
+// === Milestone 6: 离线会话全工具用量汇总 ===
+
+#[tauri::command]
+pub async fn switch_usage_rollup_query(
+    source: Option<String>,
+    days: Option<i64>,
+    app_id: Option<String>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    db::query_usage_rollup_conn(
+        &conn,
+        days.unwrap_or(14),
+        source.as_deref().unwrap_or("auto"),
+        app_id.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub async fn switch_usage_rollup_refresh(force: Option<bool>) -> Result<Value, String> {
+    let home = default_home_dir();
+    let force_scan = force.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        let conn = db::open_default_db()?;
+        sessions::refresh_session_usage_rollup_in(&conn, &home, force_scan)
+    })
+    .await
+    .map_err(|e| format!("会话用量扫描任务中断: {e}"))?
+}
+
+// === Milestone 7: 声明式多开实例工作区与 Windows WSL2 配置同步 ===
+
+#[tauri::command]
+pub async fn switch_instances_list(app_id: Option<String>) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || instances::list_instances(app_id.as_deref()))
+        .await
+        .map_err(|e| format!("查询多开实例失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn switch_instance_save(input: instances::SaveInstanceInput) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || instances::save_instance(&input))
+        .await
+        .map_err(|e| format!("保存多开实例失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn switch_instance_delete(
+    id: String,
+    delete_profile_dir: Option<bool>,
+) -> Result<Value, String> {
+    let clean_dir = delete_profile_dir.unwrap_or(false);
+    tokio::task::spawn_blocking(move || instances::delete_instance(&id, clean_dir))
+        .await
+        .map_err(|e| format!("删除多开实例失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn switch_instance_launch(id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || instances::launch_instance(&id))
+        .await
+        .map_err(|e| format!("启动多开实例失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn switch_instance_stop(id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || instances::stop_instance(&id))
+        .await
+        .map_err(|e| format!("停止多开实例失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn switch_instance_status(id: String) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || instances::instance_status(&id))
+        .await
+        .map_err(|e| format!("查询多开实例状态失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn switch_wsl_list_distros() -> Result<Value, String> {
+    tokio::task::spawn_blocking(wsl::wsl_list_distros)
+        .await
+        .map_err(|e| format!("枚举 WSL 发行版失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn switch_wsl_plan_sync(
+    distro: String,
+    app_ids: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let apps = app_ids.unwrap_or_default();
+    tokio::task::spawn_blocking(move || wsl::wsl_plan_sync(&distro, &apps))
+        .await
+        .map_err(|e| format!("规划 WSL 同步失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn switch_wsl_apply_sync(
+    distro: String,
+    app_ids: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let apps = app_ids.unwrap_or_default();
+    tokio::task::spawn_blocking(move || wsl::wsl_apply_sync(&distro, &apps))
+        .await
+        .map_err(|e| format!("执行 WSL 同步失败: {e}"))?
+}
+
+// === Milestone 8: Vault、官方账号额度检测与 30 天回收站 ===
+
+#[tauri::command]
+pub async fn switch_accounts_refresh_quota(id: String) -> Result<Value, String> {
+    quota::refresh_account_quota(&id).await
+}
+
+#[tauri::command]
+pub async fn switch_accounts_update_meta(payload: Value) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    accounts::update_account_meta_in(&conn, &payload)
+}
+
+#[tauri::command]
+pub async fn switch_recycle_list() -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    Ok(json!({ "items": db::list_recycle_bin_conn(&conn)? }))
+}
+
+#[tauri::command]
+pub async fn switch_recycle_restore(id: String) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    db::restore_recycle_item_conn(&conn, &id)
+}
+
+#[tauri::command]
+pub async fn switch_recycle_purge(
+    id: Option<String>,
+    expired_only: Option<bool>,
+    all: Option<bool>,
+) -> Result<Value, String> {
+    let conn = db::open_default_db()?;
+    db::purge_recycle_bin_conn(
+        &conn,
+        id.as_deref(),
+        expired_only.unwrap_or(false),
+        all.unwrap_or(false),
+    )
+}
+
+// === Milestone 9: CLI 与标准 Stdio MCP 集成桥接 ===
+
+#[tauri::command]
+pub async fn switch_cli_integration_status() -> Result<Value, String> {
+    tokio::task::spawn_blocking(cli_bridge::get_cli_integration_status)
+        .await
+        .map_err(|e| format!("查询 CLI/MCP 状态失败: {e}"))?
+}
+
+#[tauri::command]
+pub async fn switch_cli_install_integration(
+    app_ids: Option<Vec<String>>,
+    allow_writes: Option<bool>,
+) -> Result<Value, String> {
+    tokio::task::spawn_blocking(move || cli_bridge::install_cli_integration(app_ids, allow_writes))
+        .await
+        .map_err(|e| format!("安装 CLI/MCP 集成失败: {e}"))?
 }
 
 #[cfg(test)]

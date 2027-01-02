@@ -230,9 +230,9 @@ test('13 类带模型工具防「串模」与 fallback 解析 + applyAppPlan 防
     assert.equal(ccFromList.model, 'model-from-list')
     assert.equal(ccFromList.env.ANTHROPIC_MODEL, 'model-from-list')
 
-    // 2. 遍历全部 13 类 provider 工具：先用 p-old 写入旧模型，再切到无模型线路 p-nomodel
+    // 2. 遍历全部带模型工具：先用 p-old 写入旧模型，再切到无模型线路 p-nomodel
     const allProviderApps = APP_CATALOG.filter(a => a.capabilities?.provider).map(a => a.id)
-    assert.equal(allProviderApps.length, 17) // 13 类工具格式共 17 个目录条目
+    assert.equal(allProviderApps.length, 18) // 共 18 个带模型切换能力目录条目（含 grok-cli）
 
     for (const appId of allProviderApps) {
       applyAppPlan(store, {

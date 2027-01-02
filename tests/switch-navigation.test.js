@@ -32,7 +32,7 @@ test('Switch-First 导航契约：默认首屏进入 /apps，5 大核心入口�
   assert.match(settings, /href="#\/media"/)
 })
 
-test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等 (84/84)', () => {
+test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等 (102/102)', () => {
   const libRs = read('src-tauri/src/lib.rs')
   const switchModRs = read('src-tauri/src/commands/switch/mod.rs')
   const switchIndexJs = read('scripts/switch/index.js')
@@ -123,11 +123,29 @@ test('Rust 桌面端与 Node Web 端声明的 switch_* 命令名完全对等 (84
     'switch_accounts_delete',
     'switch_get_lightweight_mode',
     'switch_set_lightweight_mode',
+    'switch_usage_rollup_query',
+    'switch_usage_rollup_refresh',
+    'switch_instances_list',
+    'switch_instance_save',
+    'switch_instance_delete',
+    'switch_instance_launch',
+    'switch_instance_stop',
+    'switch_instance_status',
+    'switch_wsl_list_distros',
+    'switch_wsl_plan_sync',
+    'switch_wsl_apply_sync',
+    'switch_accounts_refresh_quota',
+    'switch_accounts_update_meta',
+    'switch_recycle_list',
+    'switch_recycle_restore',
+    'switch_recycle_purge',
+    'switch_cli_integration_status',
+    'switch_cli_install_integration',
   ]
 
-  assert.equal(expectedCmds.length, 84)
+  assert.equal(expectedCmds.length, 102)
   const expectedSet = new Set(expectedCmds)
-  assert.equal(expectedSet.size, 84)
+  assert.equal(expectedSet.size, 102)
 
   for (const cmd of expectedCmds) {
     assert.ok(libRs.includes(`switch::${cmd}`), `src-tauri/src/lib.rs 未注册命令: ${cmd}`)

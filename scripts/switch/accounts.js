@@ -19,6 +19,8 @@ export const SUPPORTED_ACCOUNT_SERVICES = [
   { id: 'gemini', name: 'Google Gemini CLI 账号', hint: '~/.gemini/oauth_creds.json' },
   { id: 'copilot', name: 'GitHub Copilot CLI 账号', hint: '~/.copilot/config.json' },
   { id: 'xai', name: 'xAI Grok 官方账号', hint: '~/.grok/auth.json' },
+  { id: 'qoder', name: '阿里 Qoder CLI 账号', hint: '~/.qoder/auth.json' },
+  { id: 'zcode', name: 'ZCode CLI 官方账号', hint: '~/.zcode/auth.json' },
 ]
 
 export function serviceCredentialPath(service, homeDir = os.homedir()) {
@@ -46,6 +48,13 @@ export function serviceCredentialPath(service, homeDir = os.homedir()) {
     }
     case 'xai':
       return path.join(homeDir, '.grok', 'auth.json')
+    case 'qoder': {
+      const intl = path.join(homeDir, '.qoder', 'auth.json')
+      const cn = path.join(homeDir, '.qoder-cn', 'auth.json')
+      return (fs.existsSync(intl) || !fs.existsSync(cn)) ? intl : cn
+    }
+    case 'zcode':
+      return path.join(homeDir, '.zcode', 'auth.json')
     default:
       throw new Error(`不支持的官方账号服务类型: ${service}`)
   }
@@ -146,7 +155,7 @@ function summarizeCredentialDoc(doc) {
   return { handle, mask }
 }
 
-function sanitizeAccount(rec) {
+export function sanitizeAccount(rec) {
   const { mask } = summarizeCredentialDoc(rec.snapshotJson)
   return {
     id: rec.id,
@@ -157,6 +166,11 @@ function sanitizeAccount(rec) {
     credentialMask: mask,
     isActive: Boolean(rec.isActive),
     notes: rec.notes || '',
+    planTier: String(rec.planTier || ''),
+    tags: Array.isArray(rec.tags) ? rec.tags : [],
+    quota: rec.quota && typeof rec.quota === 'object' ? rec.quota : {},
+    quotaUpdatedAt: String(rec.quotaUpdatedAt || ''),
+    pinned: Boolean(rec.pinned),
     updatedAt: rec.updatedAt || '',
   }
 }
@@ -268,10 +282,16 @@ export function saveAccount(store, payload = {}, { homeDir = os.homedir() } = {}
     snapshotJson,
     isActive: Boolean(existing?.isActive),
     notes: String(payload?.notes || '').trim(),
+    planTier: typeof payload?.planTier === 'string' ? payload.planTier.trim() : (existing?.planTier || ''),
+    tags: Array.isArray(payload?.tags) ? payload.tags.map(v => String(v || '').trim()).filter(Boolean) : (existing?.tags || []),
+    quota: existing?.quota || {},
+    quotaUpdatedAt: existing?.quotaUpdatedAt || '',
+    pinned: typeof payload?.pinned === 'boolean' ? payload.pinned : Boolean(existing?.pinned),
     updatedAt: new Date().toISOString(),
   }
   store.upsertOfficialAccount(rec)
-  return { ok: true, account: sanitizeAccount(rec) }
+  const saved = store.getOfficialAccount(rec.id) || rec
+  return { ok: true, account: sanitizeAccount(saved) }
 }
 
 export function activateAccount(store, { id, homeDir = os.homedir() } = {}) {
@@ -305,6 +325,20 @@ export function activateAccount(store, { id, homeDir = os.homedir() } = {}) {
   }
   if (kc.warning) out.keychainWarning = kc.warning
   return out
+}
+
+export function updateAccountMeta(store, payload = {}) {
+  const id = String(payload?.id || '').trim()
+  if (!id) throw new Error('账号槽位 ID 不能为空')
+  const updated = store.updateOfficialAccountMeta(id, {
+    label: typeof payload?.label === 'string' ? payload.label : undefined,
+    planTier: typeof payload?.planTier === 'string' ? payload.planTier : undefined,
+    tags: Array.isArray(payload?.tags) ? payload.tags : undefined,
+    pinned: typeof payload?.pinned === 'boolean' ? payload.pinned : undefined,
+    notes: typeof payload?.notes === 'string' ? payload.notes : undefined,
+  })
+  if (!updated) throw new Error(`未找到官方账号槽位: ${id}`)
+  return { ok: true, account: sanitizeAccount(updated) }
 }
 
 export function deleteAccount(store, { id } = {}) {

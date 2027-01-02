@@ -7,6 +7,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { sealJsonIn, sealSecretIn, unsealJsonIn, unsealSecretIn } from './vault.js'
 
 export const DEFAULT_ROUTER_PORT = 18799
 const DB_FILE = 'switch.db'
@@ -179,9 +180,70 @@ CREATE TABLE IF NOT EXISTS official_accounts (
   snapshot_json TEXT NOT NULL DEFAULT '{}',
   is_active INTEGER NOT NULL DEFAULT 0,
   notes TEXT NOT NULL DEFAULT '',
+  plan_tier TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  quota_json TEXT NOT NULL DEFAULT '{}',
+  quota_updated_at TEXT NOT NULL DEFAULT '',
+  pinned INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_official_accounts_service ON official_accounts(service, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS recycle_bin (
+  id TEXT PRIMARY KEY,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  deleted_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recycle_bin_expires ON recycle_bin(expires_at ASC);
+
+CREATE TABLE IF NOT EXISTS session_usage_files (
+  file_path TEXT PRIMARY KEY,
+  app_id TEXT NOT NULL,
+  project TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT '',
+  mtime_ms INTEGER NOT NULL DEFAULT 0,
+  file_size INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS session_usage_daily (
+  file_path TEXT NOT NULL,
+  day TEXT NOT NULL,
+  app_id TEXT NOT NULL,
+  model_id TEXT NOT NULL DEFAULT '',
+  project TEXT NOT NULL DEFAULT '',
+  turns INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+  PRIMARY KEY (file_path, day, model_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_usage_daily_day ON session_usage_daily(day DESC, app_id);
+
+CREATE TABLE IF NOT EXISTS app_instances (
+  id TEXT PRIMARY KEY,
+  app_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  profile_dir TEXT NOT NULL,
+  provider_id TEXT NOT NULL DEFAULT '',
+  model_id TEXT NOT NULL DEFAULT '',
+  route_mode TEXT NOT NULL DEFAULT 'direct',
+  extra_args_json TEXT NOT NULL DEFAULT '[]',
+  extra_env_json TEXT NOT NULL DEFAULT '{}',
+  launch_mode TEXT NOT NULL DEFAULT 'terminal',
+  pinned INTEGER NOT NULL DEFAULT 0,
+  last_pid INTEGER NOT NULL DEFAULT 0,
+  last_started_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_app_instances_app ON app_instances(app_id, pinned DESC, updated_at DESC);
 `
 
 let _sqliteModule = undefined
@@ -408,6 +470,21 @@ export class SwitchStore {
     if (!this._tableHasColumn('app_preferences', 'installed_at')) {
       this.db.exec("ALTER TABLE app_preferences ADD COLUMN installed_at TEXT NOT NULL DEFAULT ''")
     }
+    if (!this._tableHasColumn('official_accounts', 'plan_tier')) {
+      this.db.exec("ALTER TABLE official_accounts ADD COLUMN plan_tier TEXT NOT NULL DEFAULT ''")
+    }
+    if (!this._tableHasColumn('official_accounts', 'tags_json')) {
+      this.db.exec("ALTER TABLE official_accounts ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'")
+    }
+    if (!this._tableHasColumn('official_accounts', 'quota_json')) {
+      this.db.exec("ALTER TABLE official_accounts ADD COLUMN quota_json TEXT NOT NULL DEFAULT '{}'")
+    }
+    if (!this._tableHasColumn('official_accounts', 'quota_updated_at')) {
+      this.db.exec("ALTER TABLE official_accounts ADD COLUMN quota_updated_at TEXT NOT NULL DEFAULT ''")
+    }
+    if (!this._tableHasColumn('official_accounts', 'pinned')) {
+      this.db.exec('ALTER TABLE official_accounts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0')
+    }
   }
 
   close() {
@@ -464,7 +541,7 @@ export class SwitchStore {
       protocol: r.protocol,
       baseUrl: r.base_url,
       authMode: r.auth_mode,
-      apiKey: r.api_key,
+      apiKey: unsealSecretIn(this.dir, r.api_key),
       apiKeyRef: r.api_key_ref_json ? JSON.parse(r.api_key_ref_json) : null,
       providerConfig: r.provider_config_json ? JSON.parse(r.provider_config_json) : {},
       models: r.models_json ? JSON.parse(r.models_json) : [],
@@ -500,6 +577,7 @@ export class SwitchStore {
   upsertProvider(p) {
     const mult = Number(p.costMultiplier)
     const costMultiplier = (Number.isFinite(mult) && mult >= 0) ? mult : 1.0
+    const sealedKey = sealSecretIn(this.dir, p.apiKey || '')
     this.db.prepare(
       `INSERT INTO providers (
         id, name, preset_key, protocol, base_url, auth_mode, api_key,
@@ -529,7 +607,7 @@ export class SwitchStore {
       p.protocol || 'openai-completions',
       p.baseUrl || '',
       p.authMode || 'api_key',
-      p.apiKey || '',
+      sealedKey,
       p.apiKeyRef ? JSON.stringify(p.apiKeyRef) : '',
       JSON.stringify(p.providerConfig || {}),
       JSON.stringify(p.models || []),
@@ -577,8 +655,13 @@ export class SwitchStore {
   deleteProvider(id) {
     const trimmed = String(id || '').trim()
     return this.runInTransaction(() => {
+      const prev = this.getProviderPrivate(trimmed)
+      if (prev) {
+        this.archiveToRecycleBin('provider', prev.id, prev.name, prev)
+      }
       const info = this.db.prepare('DELETE FROM providers WHERE id = ?').run(trimmed)
       this.db.prepare("UPDATE app_bindings SET active_provider_id = '' WHERE active_provider_id = ?").run(trimmed)
+      this.db.prepare("UPDATE app_instances SET provider_id = '' WHERE provider_id = ?").run(trimmed)
       const bindings = this.db.prepare('SELECT app_id, failover_chain_json FROM app_bindings').all()
       for (const b of bindings) {
         try {
@@ -1382,9 +1465,10 @@ export class SwitchStore {
     return Number(info.changes || 0) > 0
   }
 
-  queryTrafficAnalytics(days = 14) {
+  queryTrafficAnalytics(days = 14, appId = '') {
     const span = Math.min(3650, Math.max(1, Math.trunc(Number(days)) || 14))
     const cutoff = new Date(Date.now() - (span - 1) * 86400_000).toISOString().slice(0, 10)
+    const filterApp = String(appId || '').trim()
 
     const sRow = this.db.prepare(
       `SELECT
@@ -1400,8 +1484,9 @@ export class SwitchStore {
         COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
         COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
        FROM request_logs
-       WHERE substr(created_at, 1, 10) >= ?`
-    ).get(cutoff)
+       WHERE substr(created_at, 1, 10) >= ?
+         AND (? = '' OR app_id = ?)`
+    ).get(cutoff, filterApp, filterApp)
     const totalReqs = Number(sRow?.total || 0)
     const okCount = Number(sRow?.ok_count || 0)
     const errCount = Number(sRow?.err_count || 0)
@@ -1440,8 +1525,9 @@ export class SwitchStore {
               COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
        FROM request_logs
        WHERE substr(created_at, 1, 10) >= ?
+         AND (? = '' OR app_id = ?)
        GROUP BY day ORDER BY day ASC`
-    ).all(cutoff).map(r => {
+    ).all(cutoff, filterApp, filterApp).map(r => {
       const errCnt = Number(r.errs || 0)
       return {
         day: r.day,
@@ -1459,8 +1545,9 @@ export class SwitchStore {
     const byApp = this.db.prepare(
       `SELECT app_id, COUNT(*) AS reqs, COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens, COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
        FROM request_logs WHERE substr(created_at, 1, 10) >= ?
+         AND (? = '' OR app_id = ?)
        GROUP BY app_id ORDER BY cost_usd DESC, reqs DESC LIMIT 12`
-    ).all(cutoff).map(r => ({
+    ).all(cutoff, filterApp, filterApp).map(r => ({
       appId: r.app_id,
       requests: Number(r.reqs || 0),
       tokens: Number(r.tokens || 0),
@@ -1477,8 +1564,9 @@ export class SwitchStore {
               COALESCE(SUM(output_tokens), 0) AS output_tokens,
               COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
        FROM request_logs WHERE substr(created_at, 1, 10) >= ?
+         AND (? = '' OR app_id = ?)
        GROUP BY provider_id ORDER BY cost_usd DESC, reqs DESC LIMIT 12`
-    ).all(cutoff).map(r => ({
+    ).all(cutoff, filterApp, filterApp).map(r => ({
       providerId: r.provider_id,
       providerName: r.provider_name || r.provider_id,
       requests: Number(r.reqs || 0),
@@ -1501,10 +1589,11 @@ export class SwitchStore {
               COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
        FROM request_logs
        WHERE substr(created_at, 1, 10) >= ?
+         AND (? = '' OR app_id = ?)
        GROUP BY model_key
        ORDER BY cost_usd DESC, reqs DESC
        LIMIT 20`
-    ).all(cutoff).map(r => ({
+    ).all(cutoff, filterApp, filterApp).map(r => ({
       modelId: r.model_key,
       requests: Number(r.reqs || 0),
       successCount: Number(r.ok_count || 0),
@@ -1529,50 +1618,61 @@ export class SwitchStore {
     }
   }
 
-  listOfficialAccounts(service = '') {
-    const filter = String(service || '').trim()
-    const rows = this.db.prepare(
-      `SELECT id, service, label, handle, credential_path, snapshot_json, is_active, notes, updated_at
-       FROM official_accounts
-       WHERE (? = '' OR service = ?)
-       ORDER BY is_active DESC, updated_at DESC`
-    ).all(filter, filter)
-    return rows.map(r => ({
-      id: r.id,
-      service: r.service,
-      label: r.label,
-      handle: r.handle || '',
-      credentialPath: r.credential_path || '',
-      snapshotJson: safeJsonParse(r.snapshot_json, {}),
-      isActive: Boolean(r.is_active),
-      notes: r.notes || '',
-      updatedAt: r.updated_at || '',
-    }))
-  }
-
-  getOfficialAccount(id) {
-    const r = this.db.prepare(
-      `SELECT id, service, label, handle, credential_path, snapshot_json, is_active, notes, updated_at
-       FROM official_accounts WHERE id = ?`
-    ).get(String(id || '').trim())
+  _rowToOfficialAccount(r) {
     if (!r) return null
+    const tagsParsed = safeJsonParse(r.tags_json, [])
     return {
       id: r.id,
       service: r.service,
       label: r.label,
       handle: r.handle || '',
       credentialPath: r.credential_path || '',
-      snapshotJson: safeJsonParse(r.snapshot_json, {}),
+      snapshotJson: unsealJsonIn(this.dir, r.snapshot_json),
       isActive: Boolean(r.is_active),
       notes: r.notes || '',
+      planTier: String(r.plan_tier || ''),
+      tags: Array.isArray(tagsParsed) ? tagsParsed.map(v => String(v || '').trim()).filter(Boolean) : [],
+      quota: safeJsonParse(r.quota_json, {}),
+      quotaUpdatedAt: String(r.quota_updated_at || ''),
+      pinned: Number(r.pinned || 0) !== 0,
       updatedAt: r.updated_at || '',
     }
   }
 
+  listOfficialAccounts(service = '') {
+    const filter = String(service || '').trim()
+    const rows = this.db.prepare(
+      `SELECT id, service, label, handle, credential_path, snapshot_json, is_active, notes,
+              plan_tier, tags_json, quota_json, quota_updated_at, pinned, updated_at
+       FROM official_accounts
+       WHERE (? = '' OR service = ?)
+       ORDER BY pinned DESC, is_active DESC, updated_at DESC`
+    ).all(filter, filter)
+    return rows.map(r => this._rowToOfficialAccount(r))
+  }
+
+  getOfficialAccount(id) {
+    const r = this.db.prepare(
+      `SELECT id, service, label, handle, credential_path, snapshot_json, is_active, notes,
+              plan_tier, tags_json, quota_json, quota_updated_at, pinned, updated_at
+       FROM official_accounts WHERE id = ?`
+    ).get(String(id || '').trim())
+    return this._rowToOfficialAccount(r)
+  }
+
   upsertOfficialAccount(rec) {
+    const tags = Array.isArray(rec.tags) ? rec.tags.map(v => String(v || '').trim()).filter(Boolean) : []
+    const planTier = String(rec.planTier || '').trim()
+    const quotaJson = JSON.stringify(rec.quota && typeof rec.quota === 'object' ? rec.quota : {})
+    const quotaUpdatedAt = String(rec.quotaUpdatedAt || '').trim()
+    const tagsJson = JSON.stringify(tags)
+    const sealedSnapshot = sealJsonIn(this.dir, rec.snapshotJson || {})
     this.db.prepare(
-      `INSERT INTO official_accounts (id, service, label, handle, credential_path, snapshot_json, is_active, notes, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO official_accounts (
+         id, service, label, handle, credential_path, snapshot_json, is_active, notes,
+         plan_tier, tags_json, quota_json, quota_updated_at, pinned, updated_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          service = excluded.service,
          label = excluded.label,
@@ -1581,6 +1681,11 @@ export class SwitchStore {
          snapshot_json = excluded.snapshot_json,
          is_active = excluded.is_active,
          notes = excluded.notes,
+         plan_tier = CASE WHEN excluded.plan_tier != '' THEN excluded.plan_tier ELSE official_accounts.plan_tier END,
+         tags_json = CASE WHEN excluded.tags_json != '[]' THEN excluded.tags_json ELSE official_accounts.tags_json END,
+         quota_json = CASE WHEN excluded.quota_updated_at != '' THEN excluded.quota_json ELSE official_accounts.quota_json END,
+         quota_updated_at = CASE WHEN excluded.quota_updated_at != '' THEN excluded.quota_updated_at ELSE official_accounts.quota_updated_at END,
+         pinned = excluded.pinned,
          updated_at = excluded.updated_at`
     ).run(
       rec.id,
@@ -1588,11 +1693,39 @@ export class SwitchStore {
       rec.label,
       rec.handle || '',
       rec.credentialPath || '',
-      JSON.stringify(rec.snapshotJson || {}),
+      sealedSnapshot,
       rec.isActive ? 1 : 0,
       rec.notes || '',
+      planTier,
+      tagsJson,
+      quotaJson,
+      quotaUpdatedAt,
+      rec.pinned ? 1 : 0,
       rec.updatedAt || new Date().toISOString()
     )
+  }
+
+  updateOfficialAccountMeta(id, { label, planTier, tags, pinned, notes } = {}) {
+    const key = String(id || '').trim()
+    const rec = this.getOfficialAccount(key)
+    if (!rec) return null
+    if (typeof label === 'string' && label.trim()) rec.label = label.trim()
+    if (typeof planTier === 'string') rec.planTier = planTier.trim()
+    if (Array.isArray(tags)) rec.tags = tags.map(v => String(v || '').trim()).filter(Boolean)
+    if (typeof pinned === 'boolean') rec.pinned = pinned
+    if (typeof notes === 'string') rec.notes = notes.trim()
+    rec.updatedAt = new Date().toISOString()
+    this.upsertOfficialAccount(rec)
+    return this.getOfficialAccount(key)
+  }
+
+  updateOfficialAccountQuota(id, quotaObj, quotaUpdatedAt = '') {
+    const key = String(id || '').trim()
+    const ts = String(quotaUpdatedAt || '').trim() || new Date().toISOString()
+    const info = this.db.prepare(
+      'UPDATE official_accounts SET quota_json = ?, quota_updated_at = ? WHERE id = ?'
+    ).run(JSON.stringify(quotaObj || {}), ts, key)
+    return Number(info.changes || 0) > 0
   }
 
   setActiveOfficialAccount(service, activeId) {
@@ -1602,8 +1735,511 @@ export class SwitchStore {
   }
 
   deleteOfficialAccount(id) {
-    const info = this.db.prepare('DELETE FROM official_accounts WHERE id = ?').run(String(id || '').trim())
+    const key = String(id || '').trim()
+    const prev = this.getOfficialAccount(key)
+    if (prev) {
+      this.archiveToRecycleBin('official_account', prev.id, prev.label, prev)
+    }
+    const info = this.db.prepare('DELETE FROM official_accounts WHERE id = ?').run(key)
     return Number(info.changes || 0) > 0
+  }
+
+  listSessionUsageFilesMap() {
+    const map = new Map()
+    const rows = this.db.prepare('SELECT file_path, mtime_ms, file_size FROM session_usage_files').all()
+    for (const r of rows) {
+      map.set(r.file_path, { mtimeMs: Number(r.mtime_ms || 0), fileSize: Number(r.file_size || 0) })
+    }
+    return map
+  }
+
+  commitSessionUsageBatch(updates = [], removedPaths = []) {
+    if (!updates.length && !removedPaths.length) return
+    const delDaily = this.db.prepare('DELETE FROM session_usage_daily WHERE file_path = ?')
+    const delFile = this.db.prepare('DELETE FROM session_usage_files WHERE file_path = ?')
+    const upsertFile = this.db.prepare(
+      `INSERT INTO session_usage_files (file_path, app_id, project, session_id, mtime_ms, file_size, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(file_path) DO UPDATE SET
+         app_id = excluded.app_id,
+         project = excluded.project,
+         session_id = excluded.session_id,
+         mtime_ms = excluded.mtime_ms,
+         file_size = excluded.file_size,
+         updated_at = excluded.updated_at`
+    )
+    const insertDaily = this.db.prepare(
+      `INSERT INTO session_usage_daily (
+        file_path, day, app_id, model_id, project, turns,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, estimated_cost_usd
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    const now = new Date().toISOString()
+    this.runInTransaction(() => {
+      for (const fp of removedPaths) {
+        delDaily.run(fp)
+        delFile.run(fp)
+      }
+      for (const item of updates) {
+        const meta = item.meta
+        const rows = item.rows || []
+        delDaily.run(meta.filePath)
+        upsertFile.run(
+          meta.filePath,
+          meta.appId,
+          meta.project || '',
+          meta.sessionId || '',
+          Number(meta.mtimeMs || 0),
+          Number(meta.fileSize || 0),
+          meta.updatedAt || now
+        )
+        for (const row of rows) {
+          insertDaily.run(
+            meta.filePath,
+            row.day,
+            row.appId,
+            row.modelId || '',
+            row.project || '',
+            Number(row.turns || 0),
+            Number(row.inputTokens || 0),
+            Number(row.outputTokens || 0),
+            Number(row.cacheReadTokens || 0),
+            Number(row.cacheWriteTokens || 0),
+            Number(row.reasoningTokens || 0),
+            Number(row.estimatedCostUsd || 0)
+          )
+        }
+      }
+    })
+  }
+
+  queryUsageRollup({ days = 14, source = 'auto', appId = '' } = {}) {
+    const span = Math.min(3650, Math.max(1, Math.trunc(Number(days)) || 14))
+    const cutoff = new Date(Date.now() - (span - 1) * 86400_000).toISOString().slice(0, 10)
+    const heatmapCutoff = new Date(Date.now() - 364 * 86400_000).toISOString().slice(0, 10)
+    const filterApp = String(appId || '').trim()
+
+    const sessionFiles = Number(this.db.prepare('SELECT COUNT(*) AS c FROM session_usage_files').get()?.c || 0)
+    const sessionTurns = Number(this.db.prepare('SELECT COALESCE(SUM(turns), 0) AS c FROM session_usage_daily').get()?.c || 0)
+    const routerRequests = Number(this.db.prepare('SELECT COUNT(*) AS c FROM request_logs').get()?.c || 0)
+
+    const src = String(source || 'auto').trim()
+    const resolvedSource = (src === 'sessions' || src === 'router')
+      ? src
+      : (routerRequests > 0 ? 'router' : 'sessions')
+    const rollupMeta = { sessionFiles, sessionTurns, routerRequests }
+
+    if (resolvedSource === 'router') {
+      const base = this.queryTrafficAnalytics(span, filterApp)
+      const heatmap = this.db.prepare(
+        `SELECT substr(created_at, 1, 10) AS day,
+                COUNT(*) AS reqs,
+                COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) AS tot_tok,
+                COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+         FROM request_logs
+         WHERE substr(created_at, 1, 10) >= ?
+           AND (? = '' OR app_id = ?)
+         GROUP BY day ORDER BY day ASC`
+      ).all(heatmapCutoff, filterApp, filterApp).map(r => ({
+        day: r.day,
+        turns: Number(r.reqs || 0),
+        requests: Number(r.reqs || 0),
+        totalTokens: Number(r.tot_tok || 0),
+        costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
+      }))
+      return {
+        ...base,
+        resolvedSource: 'router',
+        heatmap,
+        byProject: [],
+        rollupMeta,
+      }
+    }
+
+    const sRow = this.db.prepare(
+      `SELECT
+        COALESCE(SUM(turns), 0) AS turns,
+        COUNT(DISTINCT day) AS active_days,
+        COALESCE(SUM(input_tokens), 0) AS input_tokens,
+        COALESCE(SUM(output_tokens), 0) AS output_tokens,
+        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+        COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+        COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+        COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+       FROM session_usage_daily
+       WHERE day >= ? AND (? = '' OR app_id = ?)`
+    ).get(cutoff, filterApp, filterApp)
+
+    const turns = Number(sRow?.turns || 0)
+    const inputTokens = Number(sRow?.input_tokens || 0)
+    const outputTokens = Number(sRow?.output_tokens || 0)
+    const cacheReadTokens = Number(sRow?.cache_read_tokens || 0)
+    const cacheWriteTokens = Number(sRow?.cache_write_tokens || 0)
+    const reasoningTokens = Number(sRow?.reasoning_tokens || 0)
+    const totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens + reasoningTokens
+    const cacheDenom = inputTokens + cacheReadTokens
+    const summary = {
+      requests: turns,
+      turns,
+      activeDays: Number(sRow?.active_days || 0),
+      successCount: turns,
+      errorCount: 0,
+      successRate: 100.0,
+      failoverCount: 0,
+      avgTtfbMs: 0,
+      avgTotalMs: 0,
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      reasoningTokens,
+      totalTokens,
+      cacheHitRate: cacheDenom > 0 ? Math.round((cacheReadTokens / cacheDenom) * 1000) / 10 : 0,
+      estimatedCostUsd: Math.round(Number(sRow?.cost_usd || 0) * 10000) / 10000,
+    }
+
+    const daily = this.db.prepare(
+      `SELECT day,
+              COALESCE(SUM(turns), 0) AS turns,
+              COALESCE(SUM(input_tokens), 0) AS input_tokens,
+              COALESCE(SUM(output_tokens), 0) AS output_tokens,
+              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+              COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+              COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+              COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+       FROM session_usage_daily
+       WHERE day >= ? AND (? = '' OR app_id = ?)
+       GROUP BY day ORDER BY day ASC`
+    ).all(cutoff, filterApp, filterApp).map(r => {
+      const t = Number(r.turns || 0)
+      return {
+        day: r.day,
+        requests: t,
+        turns: t,
+        errors: 0,
+        errorCount: 0,
+        inputTokens: Number(r.input_tokens || 0),
+        outputTokens: Number(r.output_tokens || 0),
+        cacheReadTokens: Number(r.cache_read_tokens || 0),
+        cacheWriteTokens: Number(r.cache_write_tokens || 0),
+        reasoningTokens: Number(r.reasoning_tokens || 0),
+        costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
+      }
+    })
+
+    const heatmap = this.db.prepare(
+      `SELECT day,
+              COALESCE(SUM(turns), 0) AS turns,
+              COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens), 0) AS tot_tok,
+              COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+       FROM session_usage_daily
+       WHERE day >= ? AND (? = '' OR app_id = ?)
+       GROUP BY day ORDER BY day ASC`
+    ).all(heatmapCutoff, filterApp, filterApp).map(r => ({
+      day: r.day,
+      turns: Number(r.turns || 0),
+      requests: Number(r.turns || 0),
+      totalTokens: Number(r.tot_tok || 0),
+      costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
+    }))
+
+    const byApp = this.db.prepare(
+      `SELECT app_id,
+              COALESCE(SUM(turns), 0) AS turns,
+              COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0) AS tokens,
+              COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+       FROM session_usage_daily
+       WHERE day >= ? AND (? = '' OR app_id = ?)
+       GROUP BY app_id
+       ORDER BY cost_usd DESC, tokens DESC
+       LIMIT 16`
+    ).all(cutoff, filterApp, filterApp).map(r => ({
+      appId: r.app_id,
+      requests: Number(r.turns || 0),
+      turns: Number(r.turns || 0),
+      tokens: Number(r.tokens || 0),
+      costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
+    }))
+
+    const byModel = this.db.prepare(
+      `SELECT COALESCE(NULLIF(TRIM(model_id), ''), 'unknown') AS model_key,
+              COALESCE(SUM(turns), 0) AS turns,
+              COALESCE(SUM(input_tokens), 0) AS input_tokens,
+              COALESCE(SUM(output_tokens), 0) AS output_tokens,
+              COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+              COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+              COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+              COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+       FROM session_usage_daily
+       WHERE day >= ? AND (? = '' OR app_id = ?)
+       GROUP BY model_key
+       ORDER BY cost_usd DESC, (input_tokens + output_tokens) DESC
+       LIMIT 24`
+    ).all(cutoff, filterApp, filterApp).map(r => {
+      const t = Number(r.turns || 0)
+      return {
+        modelId: r.model_key,
+        requests: t,
+        turns: t,
+        successCount: t,
+        inputTokens: Number(r.input_tokens || 0),
+        outputTokens: Number(r.output_tokens || 0),
+        cacheReadTokens: Number(r.cache_read_tokens || 0),
+        cacheWriteTokens: Number(r.cache_write_tokens || 0),
+        reasoningTokens: Number(r.reasoning_tokens || 0),
+        avgTtfbMs: 0,
+        costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
+      }
+    })
+
+    const byProject = this.db.prepare(
+      `SELECT COALESCE(NULLIF(TRIM(project), ''), 'unknown') AS proj_key,
+              COALESCE(SUM(turns), 0) AS turns,
+              COALESCE(SUM(input_tokens + output_tokens + reasoning_tokens), 0) AS tokens,
+              COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd
+       FROM session_usage_daily
+       WHERE day >= ? AND (? = '' OR app_id = ?)
+       GROUP BY proj_key
+       ORDER BY cost_usd DESC, tokens DESC
+       LIMIT 12`
+    ).all(cutoff, filterApp, filterApp).map(r => ({
+      project: r.proj_key,
+      turns: Number(r.turns || 0),
+      requests: Number(r.turns || 0),
+      tokens: Number(r.tokens || 0),
+      costUsd: Math.round(Number(r.cost_usd || 0) * 10000) / 10000,
+    }))
+
+    const prefs = this.getMetaJson('pricing_prefs') || { currency: 'USD', cnyRate: 7.25 }
+    return {
+      days: span,
+      resolvedSource: 'sessions',
+      summary,
+      daily,
+      heatmap,
+      byApp,
+      byProvider: [],
+      byModel,
+      byProject,
+      rollupMeta,
+      currency: prefs.currency || 'USD',
+      cnyRate: Number(prefs.cnyRate) || 7.25,
+    }
+  }
+
+  _rowToAppInstance(row) {
+    if (!row) return null
+    const extraArgsRaw = safeJsonParse(row.extra_args_json, [])
+    const extraEnvRaw = safeJsonParse(row.extra_env_json, {})
+    return {
+      id: String(row.id || ''),
+      appId: String(row.app_id || ''),
+      name: String(row.name || ''),
+      profileDir: String(row.profile_dir || ''),
+      providerId: String(row.provider_id || ''),
+      modelId: String(row.model_id || ''),
+      routeMode: String(row.route_mode || 'direct'),
+      extraArgs: Array.isArray(extraArgsRaw) ? extraArgsRaw.map(v => String(v || '')).filter(Boolean) : [],
+      extraEnv: extraEnvRaw && typeof extraEnvRaw === 'object' && !Array.isArray(extraEnvRaw) ? extraEnvRaw : {},
+      launchMode: String(row.launch_mode || 'terminal'),
+      pinned: Number(row.pinned || 0) !== 0,
+      lastPid: Number(row.last_pid || 0) || 0,
+      lastStartedAt: String(row.last_started_at || ''),
+      updatedAt: String(row.updated_at || ''),
+    }
+  }
+
+  listAppInstances(appId = '') {
+    const aid = String(appId || '').trim()
+    const rows = aid
+      ? this.db.prepare(
+        'SELECT * FROM app_instances WHERE app_id = ? ORDER BY pinned DESC, updated_at DESC, id ASC'
+      ).all(aid)
+      : this.db.prepare(
+        'SELECT * FROM app_instances ORDER BY pinned DESC, updated_at DESC, id ASC'
+      ).all()
+    return rows.map(r => this._rowToAppInstance(r))
+  }
+
+  getAppInstance(id) {
+    const key = String(id || '').trim()
+    if (!key) return null
+    const row = this.db.prepare('SELECT * FROM app_instances WHERE id = ?').get(key)
+    return this._rowToAppInstance(row)
+  }
+
+  upsertAppInstance(entry) {
+    const id = String(entry?.id || '').trim()
+    const appId = String(entry?.appId || '').trim()
+    const name = String(entry?.name || '').trim()
+    const profileDir = String(entry?.profileDir || '').trim()
+    if (!id || !appId || !name || !profileDir) {
+      throw new Error('实例记录缺少必填字段（id / appId / name / profileDir）')
+    }
+    const now = new Date().toISOString()
+    const rec = {
+      id,
+      appId,
+      name,
+      profileDir,
+      providerId: String(entry?.providerId || '').trim(),
+      modelId: String(entry?.modelId || '').trim(),
+      routeMode: ['router', 'aggregate', 'direct'].includes(String(entry?.routeMode || '').trim())
+        ? String(entry.routeMode).trim()
+        : 'direct',
+      extraArgs: Array.isArray(entry?.extraArgs) ? entry.extraArgs.map(v => String(v || '').trim()).filter(Boolean) : [],
+      extraEnv: entry?.extraEnv && typeof entry.extraEnv === 'object' && !Array.isArray(entry.extraEnv)
+        ? Object.fromEntries(Object.entries(entry.extraEnv).map(([k, v]) => [String(k).trim(), String(v ?? '')]))
+        : {},
+      launchMode: entry?.launchMode === 'gui' ? 'gui' : 'terminal',
+      pinned: Boolean(entry?.pinned),
+      lastPid: Number(entry?.lastPid || 0) || 0,
+      lastStartedAt: String(entry?.lastStartedAt || ''),
+      updatedAt: String(entry?.updatedAt || '').trim() || now,
+    }
+    this.db.prepare(
+      `INSERT INTO app_instances (
+         id, app_id, name, profile_dir, provider_id, model_id, route_mode,
+         extra_args_json, extra_env_json, launch_mode, pinned, last_pid, last_started_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         app_id = excluded.app_id,
+         name = excluded.name,
+         profile_dir = excluded.profile_dir,
+         provider_id = excluded.provider_id,
+         model_id = excluded.model_id,
+         route_mode = excluded.route_mode,
+         extra_args_json = excluded.extra_args_json,
+         extra_env_json = excluded.extra_env_json,
+         launch_mode = excluded.launch_mode,
+         pinned = excluded.pinned,
+         last_pid = excluded.last_pid,
+         last_started_at = excluded.last_started_at,
+         updated_at = excluded.updated_at`
+    ).run(
+      rec.id,
+      rec.appId,
+      rec.name,
+      rec.profileDir,
+      rec.providerId,
+      rec.modelId,
+      rec.routeMode,
+      JSON.stringify(rec.extraArgs),
+      JSON.stringify(rec.extraEnv),
+      rec.launchMode,
+      rec.pinned ? 1 : 0,
+      rec.lastPid,
+      rec.lastStartedAt,
+      rec.updatedAt,
+    )
+    return rec
+  }
+
+  deleteAppInstance(id) {
+    const key = String(id || '').trim()
+    if (!key) return false
+    const prev = this.getAppInstance(key)
+    if (prev) {
+      this.archiveToRecycleBin('app_instance', prev.id, prev.name, prev)
+    }
+    const info = this.db.prepare('DELETE FROM app_instances WHERE id = ?').run(key)
+    return info.changes > 0
+  }
+
+  archiveToRecycleBin(entityType, entityId, label, payloadObj) {
+    const id = `rec-${String(entityType || '').trim()}-${crypto.randomBytes(6).toString('hex')}`
+    const deletedMs = Date.now()
+    const deletedAt = new Date(deletedMs).toISOString()
+    const expiresAt = new Date(deletedMs + 30 * 86400 * 1000).toISOString()
+    const sealedPayload = sealJsonIn(this.dir, payloadObj || {})
+    const cleanLabel = String(label || '').trim() || String(entityId || '').trim()
+    this.db.prepare(
+      `INSERT INTO recycle_bin (id, entity_type, entity_id, label, payload_json, deleted_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, String(entityType || '').trim(), String(entityId || '').trim(), cleanLabel, sealedPayload, deletedAt, expiresAt)
+    return id
+  }
+
+  listRecycleBin() {
+    const rows = this.db.prepare(
+      `SELECT id, entity_type, entity_id, label, deleted_at, expires_at
+       FROM recycle_bin
+       ORDER BY deleted_at DESC, id ASC`
+    ).all()
+    const nowMs = Date.now()
+    return rows.map(r => {
+      const expMs = Date.parse(r.expires_at)
+      const secsLeft = Number.isFinite(expMs) ? Math.floor((expMs - nowMs) / 1000) : 0
+      const daysRemaining = secsLeft <= 0 ? 0 : Math.ceil(secsLeft / 86400)
+      return {
+        id: r.id,
+        entityType: r.entity_type,
+        entityId: r.entity_id,
+        label: r.label,
+        deletedAt: r.deleted_at,
+        expiresAt: r.expires_at,
+        daysRemaining,
+        expired: secsLeft <= 0,
+        summary: `${r.entity_type} · ${r.entity_id}`,
+      }
+    })
+  }
+
+  restoreRecycleItem(id) {
+    const key = String(id || '').trim()
+    if (!key) throw new Error('回收站项目 ID 不能为空')
+    const row = this.db.prepare(
+      'SELECT entity_type, entity_id, label, payload_json FROM recycle_bin WHERE id = ?'
+    ).get(key)
+    if (!row) throw new Error(`回收站项目不存在: ${key}`)
+    const payload = unsealJsonIn(this.dir, row.payload_json)
+    if (row.entity_type === 'provider') {
+      payload.updatedAt = new Date().toISOString()
+      this.upsertProvider(payload)
+    } else if (row.entity_type === 'official_account') {
+      const others = this.listOfficialAccounts(payload.service || '').some(a => a.isActive && a.id !== payload.id)
+      if (others) payload.isActive = false
+      payload.updatedAt = new Date().toISOString()
+      this.upsertOfficialAccount(payload)
+    } else if (row.entity_type === 'app_instance') {
+      payload.lastPid = 0
+      payload.updatedAt = new Date().toISOString()
+      this.upsertAppInstance(payload)
+    } else {
+      throw new Error(`暂不支持恢复的回收站类型: ${row.entity_type}`)
+    }
+    this.db.prepare('DELETE FROM recycle_bin WHERE id = ?').run(key)
+    return {
+      ok: true,
+      id: key,
+      entityType: row.entity_type,
+      entityId: row.entity_id,
+      label: row.label,
+    }
+  }
+
+  purgeRecycleBin({ id = '', expiredOnly = false, all = false } = {}) {
+    const key = String(id || '').trim()
+    let purged = 0
+    if (key) {
+      purged = Number(this.db.prepare('DELETE FROM recycle_bin WHERE id = ?').run(key).changes || 0)
+    } else if (expiredOnly) {
+      purged = Number(this.db.prepare('DELETE FROM recycle_bin WHERE expires_at <= ?').run(new Date().toISOString()).changes || 0)
+    } else if (all) {
+      purged = Number(this.db.prepare('DELETE FROM recycle_bin').run().changes || 0)
+    }
+    return { ok: true, purged }
+  }
+
+  updateAppInstanceRuntime(id, lastPid, lastStartedAt = '') {
+    const key = String(id || '').trim()
+    if (!key) return false
+    const pid = Math.max(0, Math.trunc(Number(lastPid || 0)))
+    const started = String(lastStartedAt || '').trim()
+    const info = started
+      ? this.db.prepare('UPDATE app_instances SET last_pid = ?, last_started_at = ? WHERE id = ?').run(pid, started, key)
+      : this.db.prepare('UPDATE app_instances SET last_pid = ? WHERE id = ?').run(pid, key)
+    return info.changes > 0
   }
 }
 

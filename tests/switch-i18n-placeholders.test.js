@@ -591,7 +591,7 @@ test('Wave 2 主题包 / 28 应用描述 / 枚举 / 品牌定位 / 缺失键契�
     requiredKeysWithPlaceholders[`sw.installSource_${srcId}`] = []
   }
 
-  assert.equal(catalog.apps.length, 28, `app-catalog.json 应用数量应为 28，当前为 ${catalog.apps.length}`)
+  assert.equal(catalog.apps.length, 32, `app-catalog.json 应用数量应为 32，当前为 ${catalog.apps.length}`)
   for (const app of catalog.apps) {
     const key = `sw.catalogDesc_${app.id}`
     requiredKeysWithPlaceholders[key] = []
@@ -608,11 +608,11 @@ test('Wave 2 主题包 / 28 应用描述 / 枚举 / 品牌定位 / 缺失键契�
     }
   }
 
-  // engagement.shareText 升级为 Switch-First 28 款工具控制中心定位
+  // engagement.shareText 升级为 Switch-First 32 款工具控制中心定位
   for (const lang of SUPPORTED_LANGS) {
     const shareText = dicts[lang]?.engagement?.shareText || ''
     assert.ok(shareText.includes('https://claw.qt.cool'), `${lang} engagement.shareText 缺少官网链接`)
-    assert.ok(shareText.includes('28'), `${lang} engagement.shareText 应体现 28 款工具统一控制中心定位`)
+    assert.ok(shareText.includes('32'), `${lang} engagement.shareText 应体现 32 款工具统一控制中心定位`)
     assert.doesNotMatch(shareText, /OpenClaw 管理面板|OpenClaw management panel|OpenClaw 管理パネル|OpenClaw 관리 패널/i)
   }
 })

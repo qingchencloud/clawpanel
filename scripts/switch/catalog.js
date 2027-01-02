@@ -221,6 +221,25 @@ function envPath(varName) {
   return v || null
 }
 
+function isIsolatedHome(homeDir) {
+  if (!homeDir) return false
+  const up = process.platform === 'win32' ? String(process.env.USERPROFILE || '').trim() : ''
+  const realHome = up || os.homedir()
+  if (!realHome) return false
+  const norm = p => path.resolve(p).replace(/[\\/]+$/, '')
+  const a = norm(homeDir)
+  const b = norm(realHome)
+  return process.platform === 'win32' ? a.toLowerCase() !== b.toLowerCase() : a !== b
+}
+
+function resolveWinAppData(homeDir, varName = 'APPDATA', subFolder = 'Roaming') {
+  if (!isIsolatedHome(homeDir)) {
+    const ev = envPath(varName)
+    if (ev) return ev
+  }
+  return path.join(homeDir, 'AppData', subFolder)
+}
+
 function expandTildePath(raw, homeDir) {
   const v = String(raw || '').trim()
   if (!v) return ''
@@ -241,7 +260,7 @@ function claudeDesktopBaseDir(homeDir) {
     return path.join(homeDir, 'Library', 'Application Support', 'Claude')
   }
   if (process.platform === 'win32') {
-    const appdata = envPath('APPDATA') || path.join(homeDir, 'AppData', 'Roaming')
+    const appdata = resolveWinAppData(homeDir, 'APPDATA', 'Roaming')
     return path.join(appdata, 'Claude')
   }
   return path.join(homeDir, '.config', 'Claude')
@@ -262,9 +281,9 @@ export function detectDesktopAppInstalled(appId, homeDir = os.homedir(), opts = 
   const isMac = platform === 'darwin'
   const isWin = platform === 'win32'
   const applicationsDir = opts.applicationsDir || '/Applications'
-  const localAppData = opts.localAppData !== undefined ? opts.localAppData : (envPath('LOCALAPPDATA') || '')
-  const programFiles = opts.programFiles !== undefined ? opts.programFiles : (envPath('ProgramFiles') || '')
-  const programFilesX86 = opts.programFilesX86 !== undefined ? opts.programFilesX86 : (envPath('ProgramFiles(x86)') || '')
+  const localAppData = opts.localAppData !== undefined ? opts.localAppData : resolveWinAppData(homeDir, 'LOCALAPPDATA', 'Local')
+  const programFiles = opts.programFiles !== undefined ? opts.programFiles : (!isIsolatedHome(homeDir) ? (envPath('ProgramFiles') || '') : '')
+  const programFilesX86 = opts.programFilesX86 !== undefined ? opts.programFilesX86 : (!isIsolatedHome(homeDir) ? (envPath('ProgramFiles(x86)') || '') : '')
 
   switch (canonicalId) {
     case 'claude-desktop':
@@ -309,7 +328,9 @@ export function detectDesktopAppInstalled(appId, homeDir = os.homedir(), opts = 
       return false
     case 'grok-build':
       if (
-        fs.existsSync(path.join(homeDir, '.grok'))
+        fs.existsSync(path.join(homeDir, '.grok', 'mcp.json'))
+        || fs.existsSync(path.join(homeDir, '.grok', 'GROK.md'))
+        || fs.existsSync(path.join(homeDir, '.grok', 'skills'))
         || fs.existsSync(path.join(homeDir, '.cursor'))
       ) {
         return true
@@ -317,6 +338,34 @@ export function detectDesktopAppInstalled(appId, homeDir = os.homedir(), opts = 
       if (isMac) return hasMacApp(applicationsDir, 'Grok Desktop.app', 'Grok Build.app', 'Grok.app', 'Cursor.app')
       if (isWin) return hasWinSubpath(localAppData, ['Programs/Grok Desktop', 'Programs/Grok Build', 'Programs/cursor'])
       return false
+    case 'trae':
+      if (
+        fs.existsSync(path.join(homeDir, '.trae'))
+        || fs.existsSync(path.join(homeDir, '.trae-cn'))
+      ) {
+        return true
+      }
+      if (isMac) return hasMacApp(applicationsDir, 'Trae.app', 'Trae CN.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/Trae', 'Programs/Trae CN'])
+      return false
+    case 'zed': {
+      const zedCfg = isWin
+        ? path.join(resolveWinAppData(homeDir, 'APPDATA', 'Roaming'), 'Zed')
+        : path.join(homeDir, '.config', 'zed')
+      if (fs.existsSync(path.join(zedCfg, 'settings.json'))) return true
+      if (isMac) return hasMacApp(applicationsDir, 'Zed.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/Zed'])
+      return false
+    }
+    case 'workbuddy-ai': {
+      const wbRoaming = isWin
+        ? path.join(resolveWinAppData(homeDir, 'APPDATA', 'Roaming'), 'WorkBuddy AI')
+        : path.join(homeDir, '.config', 'WorkBuddy AI')
+      if (fs.existsSync(path.join(homeDir, '.workbuddy-ai')) || fs.existsSync(wbRoaming)) return true
+      if (isMac) return hasMacApp(applicationsDir, 'WorkBuddy AI.app')
+      if (isWin) return hasWinSubpath(localAppData, ['Programs/WorkBuddy AI'])
+      return false
+    }
     case 'kiro':
       if (isMac) return hasMacApp(applicationsDir, 'Kiro.app')
       if (isWin) return hasWinSubpath(localAppData, ['Programs/Kiro'])
@@ -595,7 +644,7 @@ export function resolveAppPaths(
       const base = process.platform === 'darwin'
         ? path.join(homeDir, 'Library', 'Application Support', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings')
         : (process.platform === 'win32'
-          ? path.join(envPath('APPDATA') || path.join(homeDir, 'AppData', 'Roaming'), 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings')
+          ? path.join(resolveWinAppData(homeDir, 'APPDATA', 'Roaming'), 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings')
           : path.join(homeDir, '.config', 'Code', 'User', 'globalStorage', 'rooveterinaryinc.roo-cline', 'settings'))
       const dir = custom || base
       const mcpFile = path.join(dir, 'mcp_settings.json')
@@ -660,12 +709,52 @@ export function resolveAppPaths(
       const settings = path.join(dir, 'settings.json')
       return { configDir: dir, settings, primaryConfig: settings, mcpFile: path.join(dir, 'mcp.json'), promptFile: path.join(dir, 'AGENTS.md'), skillsDir: path.join(dir, 'skills'), extraSkillsDirs: [] }
     }
+    case 'trae': {
+      let dir = custom
+      if (!dir) {
+        const intlDir = path.join(homeDir, '.trae')
+        const cnDir = path.join(homeDir, '.trae-cn')
+        dir = (edition === 'cn' || (!edition && !fs.existsSync(intlDir) && fs.existsSync(cnDir)))
+          ? cnDir
+          : intlDir
+      }
+      const mcpFile = path.join(dir, 'mcp.json')
+      return { configDir: dir, primaryConfig: mcpFile, mcpFile, promptFile: path.join(dir, 'AGENTS.md'), skillsDir: path.join(dir, 'skills'), extraSkillsDirs: [] }
+    }
+    case 'zed': {
+      const defaultDir = process.platform === 'win32'
+        ? path.join(resolveWinAppData(homeDir, 'APPDATA', 'Roaming'), 'Zed')
+        : path.join(homeDir, '.config', 'zed')
+      const dir = custom || defaultDir
+      const settings = path.join(dir, 'settings.json')
+      return { configDir: dir, settings, primaryConfig: settings, mcpFile: settings, promptFile: path.join(dir, 'rules.md'), skillsDir: null, extraSkillsDirs: [] }
+    }
+    case 'grok-cli': {
+      const dir = custom || envPath('GROK_HOME') || path.join(homeDir, '.grok')
+      const configToml = path.join(dir, 'config.toml')
+      return {
+        configDir: dir,
+        configToml,
+        authJson: path.join(dir, 'auth.json'),
+        primaryConfig: configToml,
+        secondaryFile: path.join(dir, 'auth.json'),
+        mcpFile: path.join(dir, 'mcp.json'),
+        promptFile: path.join(dir, 'GROK.md'),
+        skillsDir: path.join(dir, 'skills'),
+        extraSkillsDirs: [],
+      }
+    }
+    case 'workbuddy-ai': {
+      const dir = custom || path.join(homeDir, '.workbuddy-ai')
+      const mcpFile = path.join(dir, 'mcp.json')
+      return { configDir: dir, primaryConfig: mcpFile, mcpFile, promptFile: path.join(dir, 'AGENTS.md'), skillsDir: path.join(dir, 'skills'), extraSkillsDirs: [] }
+    }
     case 'xintian-claw': {
       const dir = custom || path.join(homeDir, '.xintian-claw')
       let launchPath = ''
       let cliPath = ''
       if (process.platform === 'win32') {
-        const localAppData = envPath('LOCALAPPDATA') || path.join(homeDir, 'AppData', 'Local')
+        const localAppData = resolveWinAppData(homeDir, 'LOCALAPPDATA', 'Local')
         const primaryLaunch = path.join(localAppData, '心甜Claw', 'xintian-claw.exe')
         const altLaunch = [
           path.join(localAppData, 'Programs', '心甜Claw', 'xintian-claw.exe'),

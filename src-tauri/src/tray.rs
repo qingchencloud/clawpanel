@@ -301,8 +301,60 @@ fn build_tray_menu(app: &AppHandle) -> Result<Menu<Wry>, Box<dyn std::error::Err
         builder = builder
             .item(&status_item)
             .item(&router_start)
-            .item(&router_stop)
-            .item(&PredefinedMenuItem::separator(app)?);
+            .item(&router_stop);
+
+        if let Ok(accounts) = crate::commands::switch::db::list_official_accounts_conn(&conn, None)
+        {
+            let quota_synced: Vec<String> = accounts
+                .iter()
+                .filter_map(|a| {
+                    let sum = a
+                        .quota
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| Some(a.plan_tier.trim()).filter(|s| !s.is_empty()));
+                    sum.map(|s| format!("{}: {s}", a.label))
+                })
+                .collect();
+            if !quota_synced.is_empty() {
+                let preview = quota_synced
+                    .iter()
+                    .take(2)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let quota_item = MenuItemBuilder::with_id(
+                    "quota_cached_summary",
+                    format!("账号缓存额度 ({}) · {preview}", quota_synced.len()),
+                )
+                .enabled(false)
+                .build(app)?;
+                builder = builder.item(&quota_item);
+            }
+        }
+        builder = builder.item(&PredefinedMenuItem::separator(app)?);
+
+        if let Ok(all_insts) = crate::commands::switch::db::list_app_instances_conn(&conn, None) {
+            let pinned_insts: Vec<_> = all_insts.into_iter().filter(|i| i.pinned).collect();
+            if !pinned_insts.is_empty() {
+                let mut inst_sub = SubmenuBuilder::new(app, "置顶多开实例");
+                for inst in &pinned_insts {
+                    let item = MenuItemBuilder::with_id(
+                        format!("switch_inst_launch::{}", inst.id),
+                        format!("{} ({})", inst.name, inst.app_id),
+                    )
+                    .build(app)?;
+                    inst_sub = inst_sub.item(&item);
+                }
+                if let Ok(built_inst_sub) = inst_sub.build() {
+                    builder = builder
+                        .item(&built_inst_sub)
+                        .item(&PredefinedMenuItem::separator(app)?);
+                }
+            }
+        }
 
         let providers = crate::commands::switch::db::list_providers_private_conn(&conn)
             .unwrap_or_default()
@@ -758,6 +810,23 @@ async fn perform_tray_hot_switch(app_handle: AppHandle, app_id: String, provider
 }
 
 fn handle_menu_event(app: &AppHandle, id: &str) {
+    if let Some(inst_id) = id.strip_prefix("switch_inst_launch::") {
+        let app_handle = app.clone();
+        let target_id = inst_id.to_string();
+        tauri::async_runtime::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::commands::switch::instances::launch_instance(&target_id)
+            })
+            .await;
+            refresh_tray_menu_async(&app_handle).await;
+            let _ = app_handle.emit(
+                "switch://tray-updated",
+                serde_json::json!({ "kind": "instance", "action": "launch" }),
+            );
+        });
+        return;
+    }
+
     if let Some(rest) = id.strip_prefix("switch_hot::") {
         if let Some((app_id, provider_id)) = rest.split_once("::") {
             let app_handle = app.clone();

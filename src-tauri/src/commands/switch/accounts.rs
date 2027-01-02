@@ -6,8 +6,8 @@
 
 use super::db::{
     api_key_mask, delete_official_account_conn, get_official_account_conn,
-    list_official_accounts_conn, set_active_official_account_conn, upsert_official_account_conn,
-    OfficialAccountRecord,
+    list_official_accounts_conn, set_active_official_account_conn,
+    update_official_account_meta_conn, upsert_official_account_conn, OfficialAccountRecord,
 };
 use super::snapshot::{capture_snapshot, write_text_atomic};
 use rusqlite::Connection;
@@ -33,7 +33,9 @@ pub fn supported_services() -> Value {
         { "id": "codex", "name": "ChatGPT / Codex 官方账号", "hint": "~/.codex/auth.json" },
         { "id": "gemini", "name": "Google Gemini CLI 账号", "hint": "~/.gemini/oauth_creds.json" },
         { "id": "copilot", "name": "GitHub Copilot CLI 账号", "hint": "~/.copilot/config.json" },
-        { "id": "xai", "name": "xAI Grok 官方账号", "hint": "~/.grok/auth.json" }
+        { "id": "xai", "name": "xAI Grok 官方账号", "hint": "~/.grok/auth.json" },
+        { "id": "qoder", "name": "阿里 Qoder CLI 账号", "hint": "~/.qoder/auth.json" },
+        { "id": "zcode", "name": "ZCode CLI 官方账号", "hint": "~/.zcode/auth.json" }
     ])
 }
 
@@ -80,6 +82,16 @@ pub fn service_credential_path(service: &str, home_dir: &Path) -> Result<PathBuf
             }
         }
         "xai" => Ok(home_dir.join(".grok").join("auth.json")),
+        "qoder" => {
+            let intl = home_dir.join(".qoder").join("auth.json");
+            let cn = home_dir.join(".qoder-cn").join("auth.json");
+            if intl.is_file() || !cn.is_file() {
+                Ok(intl)
+            } else {
+                Ok(cn)
+            }
+        }
+        "zcode" => Ok(home_dir.join(".zcode").join("auth.json")),
         other => Err(format!("不支持的官方账号服务类型: {other}")),
     }
 }
@@ -211,7 +223,7 @@ fn summarize_credential_json(doc: &Value) -> (String, String) {
     (handle, mask)
 }
 
-fn sanitize_account(rec: &OfficialAccountRecord) -> Value {
+pub(crate) fn sanitize_account(rec: &OfficialAccountRecord) -> Value {
     let (_, mask) = summarize_credential_json(&rec.snapshot_json);
     json!({
         "id": rec.id,
@@ -222,6 +234,11 @@ fn sanitize_account(rec: &OfficialAccountRecord) -> Value {
         "credentialMask": mask,
         "isActive": rec.is_active,
         "notes": rec.notes,
+        "planTier": rec.plan_tier,
+        "tags": rec.tags,
+        "quota": rec.quota,
+        "quotaUpdatedAt": rec.quota_updated_at,
+        "pinned": rec.pinned,
         "updatedAt": rec.updated_at,
     })
 }
@@ -234,7 +251,9 @@ pub fn list_accounts_in(
     let rows = list_official_accounts_conn(conn, service)?;
     let accounts: Vec<Value> = rows.iter().map(sanitize_account).collect();
     let mut live_status = serde_json::Map::new();
-    for svc in ["claude", "codex", "gemini", "copilot", "xai"] {
+    for svc in [
+        "claude", "codex", "gemini", "copilot", "xai", "qoder", "zcode",
+    ] {
         if let Ok(p) = service_credential_path(svc, home_dir) {
             let live_doc = read_live_credential_doc(svc, &p);
             let exists = p.is_file() || live_doc.is_some();
@@ -318,8 +337,12 @@ pub fn capture_current_account_in(
     let clean_notes = if !notes.trim().is_empty() {
         notes.trim().to_string()
     } else {
-        matched.map(|m| m.notes).unwrap_or_default()
+        matched
+            .as_ref()
+            .map(|m| m.notes.clone())
+            .unwrap_or_default()
     };
+    let matched_ref = matched.as_ref();
     let rec = OfficialAccountRecord {
         id: id.clone(),
         service: service.to_string(),
@@ -329,11 +352,21 @@ pub fn capture_current_account_in(
         snapshot_json: doc,
         is_active: true,
         notes: clean_notes,
+        plan_tier: matched_ref.map(|m| m.plan_tier.clone()).unwrap_or_default(),
+        tags: matched_ref.map(|m| m.tags.clone()).unwrap_or_default(),
+        quota: matched_ref
+            .map(|m| m.quota.clone())
+            .unwrap_or_else(|| json!({})),
+        quota_updated_at: matched_ref
+            .map(|m| m.quota_updated_at.clone())
+            .unwrap_or_default(),
+        pinned: matched_ref.is_some_and(|m| m.pinned),
         updated_at: String::new(),
     };
     upsert_official_account_conn(conn, &rec)?;
     set_active_official_account_conn(conn, service, &id)?;
-    Ok(json!({ "ok": true, "account": sanitize_account(&rec) }))
+    let saved = get_official_account_conn(conn, &id)?.unwrap_or(rec);
+    Ok(json!({ "ok": true, "account": sanitize_account(&saved) }))
 }
 
 pub fn save_account_in(
@@ -416,8 +449,34 @@ pub fn save_account_in(
         .map(str::to_string)
         .unwrap_or(detected_handle);
 
+    let plan_tier = payload
+        .get("planTier")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .or_else(|| existing.as_ref().map(|e| e.plan_tier.clone()))
+        .unwrap_or_default();
+    let tags = payload
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .or_else(|| existing.as_ref().map(|e| e.tags.clone()))
+        .unwrap_or_default();
+    let pinned = payload
+        .get("pinned")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.pinned));
+
     let rec = OfficialAccountRecord {
-        id,
+        id: id.clone(),
         service: service.to_string(),
         label,
         handle,
@@ -425,10 +484,22 @@ pub fn save_account_in(
         snapshot_json,
         is_active: existing.as_ref().is_some_and(|e| e.is_active),
         notes,
+        plan_tier,
+        tags,
+        quota: existing
+            .as_ref()
+            .map(|e| e.quota.clone())
+            .unwrap_or_else(|| json!({})),
+        quota_updated_at: existing
+            .as_ref()
+            .map(|e| e.quota_updated_at.clone())
+            .unwrap_or_default(),
+        pinned,
         updated_at: String::new(),
     };
     upsert_official_account_conn(conn, &rec)?;
-    Ok(json!({ "ok": true, "account": sanitize_account(&rec) }))
+    let saved = get_official_account_conn(conn, &id)?.unwrap_or(rec);
+    Ok(json!({ "ok": true, "account": sanitize_account(&saved) }))
 }
 
 pub fn activate_account_in(
@@ -491,6 +562,42 @@ pub fn activate_account_in(
         out["keychainWarning"] = json!(warn);
     }
     Ok(out)
+}
+
+pub fn update_account_meta_in(conn: &Connection, payload: &Value) -> Result<Value, String> {
+    let id = payload
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if id.is_empty() {
+        return Err("账号槽位 ID 不能为空".into());
+    }
+    let label = payload.get("label").and_then(Value::as_str);
+    let plan_tier = payload.get("planTier").and_then(Value::as_str);
+    let tags: Option<Vec<String>> = payload.get("tags").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .collect()
+    });
+    let pinned = payload.get("pinned").and_then(Value::as_bool);
+    let notes = payload.get("notes").and_then(Value::as_str);
+    let updated = update_official_account_meta_conn(
+        conn,
+        id,
+        label,
+        plan_tier,
+        tags.as_deref(),
+        pinned,
+        notes,
+    )?
+    .ok_or_else(|| format!("未找到官方账号槽位: {id}"))?;
+    Ok(json!({ "ok": true, "account": sanitize_account(&updated) }))
 }
 
 pub fn delete_account_in(conn: &Connection, id: &str) -> Result<Value, String> {

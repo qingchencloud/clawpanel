@@ -134,6 +134,7 @@ export async function render() {
     isComposing: false,
     envConflicts: [],
     showEnvConflicts: false,
+    instancesByApp: new Map(),
   }
 
   page.innerHTML = `
@@ -230,16 +231,25 @@ function renderRemoteNodeBar(activeNode) {
 async function loadData(page, state) {
   const reqSeq = ++state.loadSeq
   try {
-    const [appsRes, provRes, envRes] = await Promise.all([
+    const [appsRes, provRes, envRes, instRes] = await Promise.all([
       api.switchAppsStatus(),
       api.switchProvidersList(),
       api.switchEnvScan().catch(() => ({ conflicts: [] })),
+      api.switchInstancesList().catch(() => ({ instances: [] })),
     ])
     if (reqSeq !== state.loadSeq || !page.isConnected) return
     state.apps = Array.isArray(appsRes?.apps) ? appsRes.apps : []
     state.router = appsRes?.router || null
     state.providers = Array.isArray(provRes?.providers) ? provRes.providers : []
     state.envConflicts = Array.isArray(envRes?.conflicts) ? envRes.conflicts : []
+    const byApp = new Map()
+    for (const inst of (instRes?.instances || [])) {
+      const k = inst?.appId || ''
+      if (!k) continue
+      if (!byApp.has(k)) byApp.set(k, [])
+      byApp.get(k).push(inst)
+    }
+    state.instancesByApp = byApp
     renderBody(page, state)
   } catch (err) {
     if (reqSeq !== state.loadSeq || !page.isConnected) return
@@ -659,6 +669,11 @@ function renderAppCard(app, state, installed, isRemoteNode, { index = 0, total =
           </div>
         </div>
         <div class="sw-app-head-right">
+          ${installed && app.instanceSpec?.kind ? (() => {
+            const list = state.instancesByApp.get(app.id) || []
+            const runningCount = list.filter(x => x.running).length
+            return `<button type="button" class="sw-inst-badge" data-app-instances="${esc(app.id)}" title="${esc(t('sw.instTabTitle'))}">${runningCount ? `<span class="sw-status-dot is-on"></span>` : ''}${esc(list.length ? t('sw.instCountBadge', { count: list.length }) : t('sw.instTabTitle'))}</button>`
+          })() : ''}
           ${justInstalled ? `<span class="sw-pill is-just-installed">${esc(t('sw.justInstalledBadge'))}</span>` : ''}
           ${installed ? liveBadge(app, state.router) : `<span class="sw-pill is-absent">${esc(t('sw.drawerBadgeUninstalled'))}</span>`}
           ${installed ? `
@@ -1524,6 +1539,14 @@ function bindEvents(page, state) {
       const app = state.apps.find(a => a.id === manageBtn.dataset.appManage)
       if (!app || state.busyApp === app.id) return
       await openCardDrawer(app, null, 'details')
+      return
+    }
+
+    const instBtn = e.target.closest('[data-app-instances]')
+    if (instBtn) {
+      const app = state.apps.find(a => a.id === instBtn.dataset.appInstances)
+      if (!app || state.busyApp === app.id) return
+      await openCardDrawer(app, null, 'instances')
       return
     }
 

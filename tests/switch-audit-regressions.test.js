@@ -636,20 +636,24 @@ test('P1-1: streamCheckProvider 1-Token 流式健康检查端到端验证（成�
   }
 })
 
-test('Icons & Presets 审计：29 个本地品牌图标全存在且零外链；Preset 仅保留官方通道与通用协议模板', () => {
-  // 1. 图标文件存在性与零远程 URL 审计（28 款应用 + clawpanel-official.png = 29）
+test('Icons & Presets 审计：33 个本地品牌图标全存在且零外链；Preset 仅保留官方通道与通用协议模板', () => {
+  // 1. 图标文件存在性与零远程 URL 审计（32 款应用 + clawpanel-official.png = 33）
   const iconsDir = path.join(ROOT, 'src', 'assets', 'app-icons')
   const iconsModule = fs.readFileSync(path.join(ROOT, 'src', 'lib', 'switch-app-icons.js'), 'utf8')
   const importedFiles = [...iconsModule.matchAll(/\.\.\/assets\/app-icons\/([^'"?\s]+)/g)].map(m => m[1])
-  assert.equal(importedFiles.length, 29, `期望导入 29 个本地图标，实际 ${importedFiles.length}`)
+  assert.equal(importedFiles.length, 33, `期望导入 33 个本地图标，实际 ${importedFiles.length}`)
   assert.ok(importedFiles.includes('xintian-claw.png'), '缺失 xintian-claw.png 导入')
   assert.ok(importedFiles.includes('devin-desktop.svg'), '缺失 devin-desktop.svg 导入')
+  assert.ok(importedFiles.includes('trae.svg'), '缺失 trae.svg 导入')
+  assert.ok(importedFiles.includes('zed.svg'), '缺失 zed.svg 导入')
+  assert.ok(importedFiles.includes('grok-cli.svg'), '缺失 grok-cli.svg 导入')
+  assert.ok(importedFiles.includes('workbuddy-ai.svg'), '缺失 workbuddy-ai.svg 导入')
   assert.ok(iconsModule.includes("'xintian-claw'"), 'switch-app-icons.js 缺少 xintian-claw 品牌元数据')
   assert.ok(iconsModule.includes("'devin-desktop'"), 'switch-app-icons.js 缺少 devin-desktop 品牌元数据')
   for (const file of importedFiles) {
     assert.ok(fs.existsSync(path.join(iconsDir, file)), `缺失本地图标文件: ${file}`)
   }
-  assert.equal(fs.readdirSync(iconsDir).length, 29)
+  assert.equal(fs.readdirSync(iconsDir).length, 33)
   assert.doesNotMatch(iconsModule, /https?:\/\//i, 'switch-app-icons.js 严禁包含任何远程 URL')
 
   // 2. 官方纯净预设审计（禁止旧版第三方商业推广/返佣链接）

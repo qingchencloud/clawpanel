@@ -3,6 +3,7 @@
 use super::db::{get_meta_json_conn, set_meta_json_conn};
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -269,11 +270,88 @@ pub fn save_preferred_terminal(conn: &Connection, terminal_id: &str) -> Result<V
     Ok(updated)
 }
 
+fn sanitize_terminal_env(extra_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    const BLOCKED: &[&str] = &[
+        "PATH",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "COMSPEC",
+        "PATHEXT",
+        "WINDIR",
+        "SYSTEMROOT",
+    ];
+    let mut out = BTreeMap::new();
+    for (raw_k, raw_v) in extra_env {
+        let k = raw_k.trim();
+        if k.is_empty() {
+            continue;
+        }
+        let mut chars = k.chars();
+        let valid_first = chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+        let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid_first || !valid_rest {
+            continue;
+        }
+        if BLOCKED.iter().any(|b| b.eq_ignore_ascii_case(k)) {
+            continue;
+        }
+        let clean_v: String = raw_v
+            .chars()
+            .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
+            .collect();
+        out.insert(k.to_string(), clean_v);
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn build_pwsh_env_prelude(env: &BTreeMap<String, String>, run_cmd: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (k, v) in env {
+        let escaped = v.replace('\'', "''");
+        parts.push(format!("$env:{k} = '{escaped}'"));
+    }
+    let cmd = run_cmd.trim();
+    if !cmd.is_empty() {
+        parts.push(cmd.to_string());
+    }
+    parts.join("; ")
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+pub(crate) fn build_posix_env_prelude(env: &BTreeMap<String, String>, run_cmd: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (k, v) in env {
+        let quoted = shell_quote(v);
+        parts.push(format!("export {k}={quoted}"));
+    }
+    let cmd = run_cmd.trim();
+    if !cmd.is_empty() {
+        parts.push(cmd.to_string());
+    }
+    parts.join(" && ")
+}
+
 pub fn open_terminal(
     conn: &Connection,
     terminal_id: Option<&str>,
     command: Option<&str>,
     cwd: Option<&str>,
+) -> Result<Value, String> {
+    open_terminal_with_env(conn, terminal_id, command, cwd, &BTreeMap::new())
+}
+
+pub fn open_terminal_with_env(
+    conn: &Connection,
+    terminal_id: Option<&str>,
+    command: Option<&str>,
+    cwd: Option<&str>,
+    extra_env: &BTreeMap<String, String>,
 ) -> Result<Value, String> {
     let info = list_terminals(conn)?;
     let chosen = terminal_id
@@ -289,228 +367,271 @@ pub fn open_terminal(
     }
 
     let run_cmd = command.unwrap_or("").trim();
+    let sanitized_env = sanitize_terminal_env(extra_env);
     let work_dir = cwd
         .map(str::trim)
         .filter(|s| !s.is_empty() && Path::new(s).is_dir())
         .map(str::to_string)
         .unwrap_or_else(|| default_home_dir().to_string_lossy().into_owned());
 
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+    let spawned_pid: u32 = {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+            let pwsh_script = build_pwsh_env_prelude(&sanitized_env, run_cmd);
 
-        let mut proc = match chosen.as_str() {
-            "wt" => {
-                let shell_exe = if run_cmd.is_empty() {
-                    String::new()
-                } else {
-                    resolve_windows_powershell()
-                };
-                let args = build_windows_terminal_args(&work_dir, run_cmd, &shell_exe);
-                let mut c = Command::new("wt.exe");
-                c.args(&args);
-                c.creation_flags(CREATE_NO_WINDOW);
-                c
-            }
-            "pwsh" => {
-                let exe =
-                    resolve_windows_exe("pwsh.exe").unwrap_or_else(resolve_windows_powershell);
-                let mut c = Command::new(&exe);
-                c.args(build_windows_direct_spawn_args("pwsh", run_cmd));
-                c.current_dir(&work_dir);
-                c.creation_flags(CREATE_NEW_CONSOLE);
-                c
-            }
-            "powershell" => {
-                let exe = resolve_windows_exe("powershell.exe")
-                    .unwrap_or_else(default_windows_powershell_path);
-                let mut c = Command::new(&exe);
-                c.args(build_windows_direct_spawn_args("powershell", run_cmd));
-                c.current_dir(&work_dir);
-                c.creation_flags(CREATE_NEW_CONSOLE);
-                c
-            }
-            _ => {
-                let exe = resolve_windows_exe("cmd.exe").unwrap_or_else(|| "cmd.exe".into());
-                let mut c = Command::new(&exe);
-                c.args(build_windows_direct_spawn_args("cmd", run_cmd));
-                c.current_dir(&work_dir);
-                c.creation_flags(CREATE_NEW_CONSOLE);
-                c
-            }
-        };
-        proc.spawn().map_err(|e| format!("启动终端失败: {e}"))?;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let full_shell = if run_cmd.is_empty() {
-            format!("cd {}", shell_quote(&work_dir))
-        } else {
-            format!("cd {} && {}", shell_quote(&work_dir), run_cmd)
-        };
-        match chosen.as_str() {
-            "iterm2" => {
-                let script = format!(
-                    "tell application \"iTerm\" to create window with default profile command \"{}\"",
-                    full_shell.replace('\\', "\\\\").replace('"', "\\\"")
-                );
-                Command::new("osascript")
-                    .arg("-e")
-                    .arg(script)
-                    .spawn()
-                    .map_err(|e| format!("启动 iTerm2 失败: {e}"))?;
-            }
-            "wezterm" => {
-                let mut c = Command::new("open");
-                c.args(["-a", "WezTerm", "--args", "start", "--cwd", &work_dir]);
-                if !run_cmd.is_empty() {
-                    c.args(["--", "/bin/sh", "-lc", run_cmd]);
-                }
-                c.spawn().map_err(|e| format!("启动 WezTerm 失败: {e}"))?;
-            }
-            "alacritty" => {
-                let mut c = Command::new("open");
-                c.args([
-                    "-a",
-                    "Alacritty",
-                    "--args",
-                    "--working-directory",
-                    &work_dir,
-                ]);
-                if !run_cmd.is_empty() {
-                    c.args(["-e", "/bin/sh", "-lc", &format!("{run_cmd}; exec $SHELL")]);
-                }
-                c.spawn().map_err(|e| format!("启动 Alacritty 失败: {e}"))?;
-            }
-            "kitty" => {
-                let mut c = Command::new("open");
-                c.args(["-a", "kitty", "--args", "--directory", &work_dir]);
-                if !run_cmd.is_empty() {
-                    c.args(["/bin/sh", "-lc", &format!("{run_cmd}; exec $SHELL")]);
-                }
-                c.spawn().map_err(|e| format!("启动 Kitty 失败: {e}"))?;
-            }
-            "warp" => {
-                if !run_cmd.is_empty() {
-                    let launch_dir = default_home_dir()
-                        .join(".warp")
-                        .join("launch_configurations");
-                    let _ = std::fs::create_dir_all(&launch_dir);
-                    let yaml_path = launch_dir.join("clawpanel_session.yaml");
-                    let yaml = format!(
-                        "---\nname: ClawPanel Session\nwindows:\n  - tabs:\n      - layout:\n          cwd: {}\n          commands:\n            - exec: {}\n",
-                        serde_json::to_string(&work_dir).unwrap_or_else(|_| format!("\"{work_dir}\"")),
-                        serde_json::to_string(run_cmd).unwrap_or_else(|_| format!("\"{run_cmd}\"")),
-                    );
-                    if std::fs::write(&yaml_path, yaml).is_ok()
-                        && Command::new("open")
-                            .arg("warp://launch/clawpanel_session")
-                            .spawn()
-                            .is_ok()
-                    {
-                        // 已通过 Warp Launch Configuration 启动并执行命令
+            let mut proc = match chosen.as_str() {
+                "wt" => {
+                    let shell_exe = if pwsh_script.is_empty() {
+                        String::new()
                     } else {
-                        Command::new("open")
+                        resolve_windows_powershell()
+                    };
+                    let args = build_windows_terminal_args(&work_dir, &pwsh_script, &shell_exe);
+                    let mut c = Command::new("wt.exe");
+                    c.args(&args);
+                    c.envs(&sanitized_env);
+                    c.creation_flags(CREATE_NO_WINDOW);
+                    c
+                }
+                "pwsh" => {
+                    let exe =
+                        resolve_windows_exe("pwsh.exe").unwrap_or_else(resolve_windows_powershell);
+                    let mut c = Command::new(&exe);
+                    c.args(build_windows_direct_spawn_args("pwsh", &pwsh_script));
+                    c.envs(&sanitized_env);
+                    c.current_dir(&work_dir);
+                    c.creation_flags(CREATE_NEW_CONSOLE);
+                    c
+                }
+                "powershell" => {
+                    let exe = resolve_windows_exe("powershell.exe")
+                        .unwrap_or_else(default_windows_powershell_path);
+                    let mut c = Command::new(&exe);
+                    c.args(build_windows_direct_spawn_args("powershell", &pwsh_script));
+                    c.envs(&sanitized_env);
+                    c.current_dir(&work_dir);
+                    c.creation_flags(CREATE_NEW_CONSOLE);
+                    c
+                }
+                _ => {
+                    let exe = resolve_windows_exe("cmd.exe").unwrap_or_else(|| "cmd.exe".into());
+                    let mut c = Command::new(&exe);
+                    c.args(build_windows_direct_spawn_args("cmd", run_cmd));
+                    c.envs(&sanitized_env);
+                    c.current_dir(&work_dir);
+                    c.creation_flags(CREATE_NEW_CONSOLE);
+                    c
+                }
+            };
+            let child = proc.spawn().map_err(|e| format!("启动终端失败: {e}"))?;
+            child.id()
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let posix_script = build_posix_env_prelude(&sanitized_env, run_cmd);
+            let full_shell = if posix_script.is_empty() {
+                format!("cd {}", shell_quote(&work_dir))
+            } else {
+                format!("cd {} && {}", shell_quote(&work_dir), posix_script)
+            };
+            match chosen.as_str() {
+                "iterm2" => {
+                    let script = format!(
+                        "tell application \"iTerm\" to create window with default profile command \"{}\"",
+                        full_shell.replace('\\', "\\\\").replace('"', "\\\"")
+                    );
+                    let child = Command::new("osascript")
+                        .arg("-e")
+                        .arg(script)
+                        .spawn()
+                        .map_err(|e| format!("启动 iTerm2 失败: {e}"))?;
+                    child.id()
+                }
+                "wezterm" => {
+                    let mut c = Command::new("open");
+                    c.args(["-a", "WezTerm", "--args", "start", "--cwd", &work_dir]);
+                    if !posix_script.is_empty() {
+                        c.args(["--", "/bin/sh", "-lc", &posix_script]);
+                    }
+                    c.envs(&sanitized_env);
+                    let child = c.spawn().map_err(|e| format!("启动 WezTerm 失败: {e}"))?;
+                    child.id()
+                }
+                "alacritty" => {
+                    let mut c = Command::new("open");
+                    c.args([
+                        "-a",
+                        "Alacritty",
+                        "--args",
+                        "--working-directory",
+                        &work_dir,
+                    ]);
+                    if !posix_script.is_empty() {
+                        c.args([
+                            "-e",
+                            "/bin/sh",
+                            "-lc",
+                            &format!("{posix_script}; exec $SHELL"),
+                        ]);
+                    }
+                    c.envs(&sanitized_env);
+                    let child = c.spawn().map_err(|e| format!("启动 Alacritty 失败: {e}"))?;
+                    child.id()
+                }
+                "kitty" => {
+                    let mut c = Command::new("open");
+                    c.args(["-a", "kitty", "--args", "--directory", &work_dir]);
+                    if !posix_script.is_empty() {
+                        c.args(["/bin/sh", "-lc", &format!("{posix_script}; exec $SHELL")]);
+                    }
+                    c.envs(&sanitized_env);
+                    let child = c.spawn().map_err(|e| format!("启动 Kitty 失败: {e}"))?;
+                    child.id()
+                }
+                "warp" => {
+                    let launch_cmd = if !posix_script.is_empty() {
+                        posix_script.as_str()
+                    } else {
+                        run_cmd
+                    };
+                    if !launch_cmd.is_empty() {
+                        let launch_dir = default_home_dir()
+                            .join(".warp")
+                            .join("launch_configurations");
+                        let _ = std::fs::create_dir_all(&launch_dir);
+                        let yaml_path = launch_dir.join("clawpanel_session.yaml");
+                        let yaml = format!(
+                            "---\nname: ClawPanel Session\nwindows:\n  - tabs:\n      - layout:\n          cwd: {}\n          commands:\n            - exec: {}\n",
+                            serde_json::to_string(&work_dir).unwrap_or_else(|_| format!("\"{work_dir}\"")),
+                            serde_json::to_string(launch_cmd).unwrap_or_else(|_| format!("\"{launch_cmd}\"")),
+                        );
+                        if std::fs::write(&yaml_path, yaml).is_ok() {
+                            if let Ok(child) = Command::new("open")
+                                .arg("warp://launch/clawpanel_session")
+                                .spawn()
+                            {
+                                child.id()
+                            } else {
+                                let child = Command::new("open")
+                                    .args(["-a", "Warp", &work_dir])
+                                    .envs(&sanitized_env)
+                                    .spawn()
+                                    .map_err(|e| format!("启动 Warp 失败: {e}"))?;
+                                child.id()
+                            }
+                        } else {
+                            let child = Command::new("open")
+                                .args(["-a", "Warp", &work_dir])
+                                .envs(&sanitized_env)
+                                .spawn()
+                                .map_err(|e| format!("启动 Warp 失败: {e}"))?;
+                            child.id()
+                        }
+                    } else {
+                        let child = Command::new("open")
                             .args(["-a", "Warp", &work_dir])
+                            .envs(&sanitized_env)
                             .spawn()
                             .map_err(|e| format!("启动 Warp 失败: {e}"))?;
+                        child.id()
                     }
-                } else {
-                    Command::new("open")
-                        .args(["-a", "Warp", &work_dir])
-                        .spawn()
-                        .map_err(|e| format!("启动 Warp 失败: {e}"))?;
                 }
-            }
-            _ => {
-                let script = format!(
-                    "tell application \"Terminal\" to do script \"{}\"",
-                    full_shell.replace('\\', "\\\\").replace('"', "\\\"")
-                );
-                Command::new("osascript")
-                    .arg("-e")
-                    .arg(script)
-                    .spawn()
-                    .map_err(|e| format!("启动 macOS Terminal 失败: {e}"))?;
+                _ => {
+                    let script = format!(
+                        "tell application \"Terminal\" to do script \"{}\"",
+                        full_shell.replace('\\', "\\\\").replace('"', "\\\"")
+                    );
+                    let child = Command::new("osascript")
+                        .arg("-e")
+                        .arg(script)
+                        .spawn()
+                        .map_err(|e| format!("启动 macOS Terminal 失败: {e}"))?;
+                    child.id()
+                }
             }
         }
-    }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let mut c = match chosen.as_str() {
-            "gnome-terminal" => {
-                let mut x = Command::new("gnome-terminal");
-                x.arg("--working-directory").arg(&work_dir);
-                if !run_cmd.is_empty() {
-                    x.args(["--", "sh", "-lc", &format!("{run_cmd}; exec $SHELL")]);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let posix_script = build_posix_env_prelude(&sanitized_env, run_cmd);
+            let mut c = match chosen.as_str() {
+                "gnome-terminal" => {
+                    let mut x = Command::new("gnome-terminal");
+                    x.arg("--working-directory").arg(&work_dir);
+                    if !posix_script.is_empty() {
+                        x.args(["--", "sh", "-lc", &format!("{posix_script}; exec $SHELL")]);
+                    }
+                    x
                 }
-                x
-            }
-            "konsole" => {
-                let mut x = Command::new("konsole");
-                x.arg("--workdir").arg(&work_dir);
-                if !run_cmd.is_empty() {
-                    x.args(["-e", "sh", "-lc", &format!("{run_cmd}; exec $SHELL")]);
+                "konsole" => {
+                    let mut x = Command::new("konsole");
+                    x.arg("--workdir").arg(&work_dir);
+                    if !posix_script.is_empty() {
+                        x.args(["-e", "sh", "-lc", &format!("{posix_script}; exec $SHELL")]);
+                    }
+                    x
                 }
-                x
-            }
-            "wezterm" => {
-                let mut x = Command::new("wezterm");
-                x.args(["start", "--cwd", &work_dir]);
-                if !run_cmd.is_empty() {
-                    x.args(["--", "sh", "-lc", &format!("{run_cmd}; exec $SHELL")]);
+                "wezterm" => {
+                    let mut x = Command::new("wezterm");
+                    x.args(["start", "--cwd", &work_dir]);
+                    if !posix_script.is_empty() {
+                        x.args(["--", "sh", "-lc", &format!("{posix_script}; exec $SHELL")]);
+                    }
+                    x
                 }
-                x
-            }
-            "xfce4-terminal" => {
-                let mut x = Command::new("xfce4-terminal");
-                x.arg(format!("--working-directory={work_dir}"));
-                if !run_cmd.is_empty() {
-                    x.args(["-x", "sh", "-lc", &format!("{run_cmd}; exec $SHELL")]);
+                "xfce4-terminal" => {
+                    let mut x = Command::new("xfce4-terminal");
+                    x.arg(format!("--working-directory={work_dir}"));
+                    if !posix_script.is_empty() {
+                        x.args(["-x", "sh", "-lc", &format!("{posix_script}; exec $SHELL")]);
+                    }
+                    x
                 }
-                x
-            }
-            "alacritty" => {
-                let mut x = Command::new("alacritty");
-                x.args(["--working-directory", &work_dir]);
-                if !run_cmd.is_empty() {
-                    x.args(["-e", "sh", "-lc", &format!("{run_cmd}; exec $SHELL")]);
+                "alacritty" => {
+                    let mut x = Command::new("alacritty");
+                    x.args(["--working-directory", &work_dir]);
+                    if !posix_script.is_empty() {
+                        x.args(["-e", "sh", "-lc", &format!("{posix_script}; exec $SHELL")]);
+                    }
+                    x
                 }
-                x
-            }
-            "kitty" => {
-                let mut x = Command::new("kitty");
-                x.args(["--directory", &work_dir]);
-                if !run_cmd.is_empty() {
-                    x.args(["sh", "-lc", &format!("{run_cmd}; exec $SHELL")]);
+                "kitty" => {
+                    let mut x = Command::new("kitty");
+                    x.args(["--directory", &work_dir]);
+                    if !posix_script.is_empty() {
+                        x.args(["sh", "-lc", &format!("{posix_script}; exec $SHELL")]);
+                    }
+                    x
                 }
-                x
-            }
-            other => {
-                let mut x = Command::new(other);
-                x.current_dir(&work_dir);
-                if !run_cmd.is_empty() {
-                    x.args(["-e", "sh", "-lc", &format!("{run_cmd}; exec $SHELL")]);
+                other => {
+                    let mut x = Command::new(other);
+                    x.current_dir(&work_dir);
+                    if !posix_script.is_empty() {
+                        x.args(["-e", "sh", "-lc", &format!("{posix_script}; exec $SHELL")]);
+                    }
+                    x
                 }
-                x
-            }
-        };
-        c.spawn().map_err(|e| format!("启动 Linux 终端失败: {e}"))?;
-    }
+            };
+            c.envs(&sanitized_env);
+            let child = c.spawn().map_err(|e| format!("启动 Linux 终端失败: {e}"))?;
+            child.id()
+        }
+    };
 
     Ok(json!({
         "ok": true,
         "terminal": chosen,
         "cwd": work_dir,
         "command": run_cmd,
+        "pid": spawned_pid,
     }))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(not(target_os = "windows"), test))]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -603,5 +724,29 @@ mod tests {
 
         let direct_cmd = build_windows_direct_spawn_args("cmd", "echo hello");
         assert_eq!(direct_cmd, vec!["/K", "echo hello"]);
+    }
+
+    #[test]
+    fn sanitizes_terminal_env_and_builds_preludes() {
+        let mut raw = BTreeMap::new();
+        raw.insert("CLAUDE_CONFIG_DIR".into(), "/tmp/o'neal".into());
+        raw.insert("PATH".into(), "/evil".into());
+        raw.insert("LD_PRELOAD".into(), "/evil.so".into());
+        raw.insert("BAD=KEY".into(), "1".into());
+        let safe = sanitize_terminal_env(&raw);
+        assert_eq!(safe.len(), 1);
+        assert_eq!(
+            safe.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/tmp/o'neal")
+        );
+
+        let pwsh = build_pwsh_env_prelude(&safe, "claude");
+        assert_eq!(pwsh, "$env:CLAUDE_CONFIG_DIR = '/tmp/o''neal'; claude");
+
+        let posix = build_posix_env_prelude(&safe, "claude");
+        assert_eq!(
+            posix,
+            "export CLAUDE_CONFIG_DIR='/tmp/o'\\''neal' && claude"
+        );
     }
 }

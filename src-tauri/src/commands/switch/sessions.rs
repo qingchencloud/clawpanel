@@ -7,19 +7,25 @@
 //!
 //! 安全不变量：所有详情读取与清理操作均严格校验 canonical 路径落在已知会话根目录下。
 
+use super::db::{
+    commit_session_usage_batch_conn, list_model_pricing_conn, list_session_usage_files_map_conn,
+    SessionUsageDailyRow, SessionUsageFileMeta,
+};
+use super::router::rectifier::{estimate_cost_with_multiplier, match_custom_pricing};
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 const MAX_SCAN_JSONL_LINES: usize = 5_000;
+const MAX_USAGE_JSONL_LINES: usize = 100_000;
 const MAX_DETAIL_SCAN_LINES: usize = 20_000;
 const MAX_DETAIL_MESSAGES: usize = 200;
 const MAX_JSONL_LINE_BYTES: usize = 256 * 1024;
@@ -242,16 +248,13 @@ fn sqlite_session_dbs(home_dir: &Path) -> Vec<(&'static str, &'static str, PathB
 }
 
 fn project_label_from_cwd(cwd: &str, fallback: &str) -> String {
-    let clean = cwd.trim();
-    if !clean.is_empty() {
-        if let Some(name) = Path::new(clean)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-        {
+    let trimmed = cwd.trim();
+    if !trimmed.is_empty() {
+        let clean = trimmed.trim_end_matches(['/', '\\']);
+        if let Some(name) = clean.rsplit(['/', '\\']).find(|s| !s.is_empty()) {
             return name.to_string();
         }
-        return clean.to_string();
+        return trimmed.to_string();
     }
     fallback.to_string()
 }
@@ -1385,15 +1388,1397 @@ fn read_sqlite_session_detail(home_dir: &Path, uri: &str) -> Result<Value, Strin
     Ok(json!({ "filePath": uri, "messages": messages }))
 }
 
-/// 从文件末尾反向 64KB 分块读取最近 MAX_DETAIL_MESSAGES 条会话消息，单行超过 256KB 流式跳过且避免加载整文件
-fn read_jsonl_tail_messages(file: &mut File) -> Result<Vec<Value>, String> {
+/// 从简单 `{ role, text }` 消息数组生成兜底轮次 turns（供 SQLite / 简化对话使用）
+fn build_turns_from_simple_messages(messages: &[Value]) -> Vec<Value> {
+    let mut turns: Vec<Value> = Vec::new();
+    let mut cur_user = String::new();
+    let mut cur_ts = String::new();
+    let mut cur_asst: Vec<String> = Vec::new();
+
+    let flush = |turns: &mut Vec<Value>,
+                 user_text: &mut String,
+                 ts: &mut String,
+                 asst: &mut Vec<String>| {
+        if user_text.is_empty() && asst.is_empty() {
+            return;
+        }
+        let idx = turns.len() + 1;
+        let preview: String = user_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect();
+        let assistant_text: String = asst.join("\n\n").chars().take(6000).collect();
+        turns.push(json!({
+            "index": idx,
+            "timestamp": ts.clone(),
+            "userText": user_text.chars().take(3000).collect::<String>(),
+            "userPreview": if preview.is_empty() { format!("Turn #{idx}") } else { preview },
+            "thinking": [],
+            "toolCalls": [],
+            "assistantText": assistant_text,
+            "failedCount": 0,
+            "touchedFiles": [],
+            "usage": { "inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0, "reasoningTokens": 0 },
+        }));
+        user_text.clear();
+        ts.clear();
+        asst.clear();
+    };
+
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        let text = m.get("text").and_then(Value::as_str).unwrap_or("");
+        if role == "user" {
+            flush(&mut turns, &mut cur_user, &mut cur_ts, &mut cur_asst);
+            cur_user = text.to_string();
+        } else if !text.is_empty() {
+            cur_asst.push(text.to_string());
+        }
+    }
+    flush(&mut turns, &mut cur_user, &mut cur_ts, &mut cur_asst);
+    turns
+}
+
+#[derive(Clone, Default)]
+struct UsageBucket {
+    turns: i64,
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    reasoning: i64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TokenSample {
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    reasoning: i64,
+}
+
+impl TokenSample {
+    fn is_zero(&self) -> bool {
+        self.input <= 0
+            && self.output <= 0
+            && self.cache_read <= 0
+            && self.cache_write <= 0
+            && self.reasoning <= 0
+    }
+}
+
+fn val_i64(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0)
+            .max(0),
+        _ => 0,
+    }
+}
+
+fn normalize_day_str(raw: Option<&Value>, fallback_day: &str) -> String {
+    if let Some(s) = raw.and_then(Value::as_str) {
+        let t = s.trim();
+        if t.len() >= 10 {
+            let b = &t.as_bytes()[..10];
+            if b[4] == b'-'
+                && b[7] == b'-'
+                && b[..4].iter().all(|c| c.is_ascii_digit())
+                && b[5..7].iter().all(|c| c.is_ascii_digit())
+                && b[8..10].iter().all(|c| c.is_ascii_digit())
+            {
+                return t[..10].to_string();
+            }
+        }
+    }
+    if let Some(n) = raw.and_then(Value::as_i64) {
+        let ms = if n > 10_000_000_000 { n } else { n * 1000 };
+        let iso = ms_to_iso(ms.max(0) as u64);
+        if iso.len() >= 10 {
+            return iso[..10].to_string();
+        }
+    }
+    if let Some(f) = raw.and_then(Value::as_f64) {
+        let ms = if f > 1e11 {
+            f as u64
+        } else {
+            (f * 1000.0) as u64
+        };
+        let iso = ms_to_iso(ms);
+        if iso.len() >= 10 {
+            return iso[..10].to_string();
+        }
+    }
+    fallback_day.to_string()
+}
+
+fn extract_generic_usage(u: &Value) -> Option<TokenSample> {
+    let obj = u.as_object()?;
+    let raw_in = val_i64(
+        obj.get("input_tokens")
+            .or_else(|| obj.get("prompt_tokens"))
+            .or_else(|| obj.get("inputTokens"))
+            .or_else(|| obj.get("input")),
+    );
+    let out = val_i64(
+        obj.get("output_tokens")
+            .or_else(|| obj.get("completion_tokens"))
+            .or_else(|| obj.get("outputTokens"))
+            .or_else(|| obj.get("output")),
+    );
+    let cr_direct = val_i64(
+        obj.get("cache_read_input_tokens")
+            .or_else(|| obj.get("cache_read_tokens"))
+            .or_else(|| obj.get("cached"))
+            .or_else(|| obj.get("cacheRead"))
+            .or_else(|| u.pointer("/cache/read")),
+    );
+    let cr_oai = val_i64(
+        obj.get("cached_input_tokens")
+            .or_else(|| u.pointer("/prompt_tokens_details/cached_tokens"))
+            .or_else(|| u.pointer("/input_tokens_details/cached_tokens")),
+    );
+    let cr = if cr_direct > 0 { cr_direct } else { cr_oai };
+    let cw = val_i64(
+        obj.get("cache_creation_input_tokens")
+            .or_else(|| obj.get("cache_write_tokens"))
+            .or_else(|| obj.get("cacheWrite"))
+            .or_else(|| u.pointer("/cache/write")),
+    );
+    let reas = val_i64(
+        obj.get("reasoning_tokens")
+            .or_else(|| obj.get("reasoning_output_tokens"))
+            .or_else(|| obj.get("thinking_tokens"))
+            .or_else(|| obj.get("thoughts"))
+            .or_else(|| obj.get("reasoning"))
+            .or_else(|| u.pointer("/output_tokens_details/reasoning_tokens")),
+    );
+    // OpenAI / Codex 风格的 cached_input_tokens 通常包含在 input_tokens 内，拆分以免重复计费
+    let input = if cr_oai > 0 && cr_direct == 0 && raw_in >= cr_oai {
+        raw_in - cr_oai
+    } else {
+        raw_in
+    };
+    let s = TokenSample {
+        input,
+        output: out,
+        cache_read: cr,
+        cache_write: cw,
+        reasoning: reas,
+    };
+    if s.is_zero() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn parse_jsonl_file_usage(
+    app_id: &str,
+    file_path: &Path,
+    mtime: u64,
+    pricing_rows: &[Value],
+) -> Option<(SessionUsageFileMeta, Vec<SessionUsageDailyRow>)> {
+    let mut file = File::open(file_path).ok()?;
+    let bytes = file.metadata().ok()?.len();
+    let fallback_day = ms_to_iso(mtime).chars().take(10).collect::<String>();
+    let stem = file_path.file_stem()?.to_string_lossy().to_string();
+    let raw_parent = file_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut session_id = if app_id == "kimi-code" {
+        raw_parent.clone()
+    } else {
+        stem
+    };
+    let mut cwd = String::new();
+    let mut current_model = String::new();
+    let mut codex_prev_total: Option<TokenSample> = None;
+    let mut dedup_msg_usage: HashMap<String, (String, String, TokenSample)> = HashMap::new();
+    let mut buckets: HashMap<(String, String), UsageBucket> = HashMap::new();
+    let mut seen_turns_per_day: HashMap<(String, String), i64> = HashMap::new();
+
+    for_each_bounded_jsonl_line(&mut file, MAX_USAGE_JSONL_LINES, |trimmed| {
+        if !trimmed.starts_with('{') {
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            return;
+        };
+        if let Some(sid) = v
+            .get("sessionId")
+            .or_else(|| {
+                if v.get("type").and_then(Value::as_str) == Some("session") {
+                    v.get("id")
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if v.get("type").and_then(Value::as_str) == Some("session_meta") {
+                    v.pointer("/payload/id")
+                } else {
+                    None
+                }
+            })
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            session_id = sid.to_string();
+        }
+        if cwd.is_empty() {
+            if let Some(dir) = v
+                .get("cwd")
+                .or_else(|| v.pointer("/payload/cwd"))
+                .or_else(|| v.get("workingDirectory"))
+                .or_else(|| v.get("directory"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cwd = dir.to_string();
+            }
+        }
+        if let Some(m) = v
+            .pointer("/payload/model")
+            .or_else(|| v.pointer("/payload/info/model"))
+            .or_else(|| v.pointer("/message/model"))
+            .or_else(|| v.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            current_model = m.to_string();
+        }
+        let day = normalize_day_str(
+            v.get("timestamp")
+                .or_else(|| v.get("created_at"))
+                .or_else(|| v.get("createdAt"))
+                .or_else(|| v.pointer("/payload/timestamp")),
+            &fallback_day,
+        );
+
+        let top_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if top_type == "event_msg"
+            && v.pointer("/payload/type").and_then(Value::as_str) == Some("token_count")
+        {
+            let info = v.pointer("/payload/info");
+            let total_sample = info
+                .and_then(|i| i.get("total_token_usage"))
+                .and_then(extract_generic_usage);
+            let last_sample = info
+                .and_then(|i| i.get("last_token_usage"))
+                .and_then(extract_generic_usage);
+
+            let delta = if let Some(last) = last_sample {
+                if let Some(tot) = total_sample {
+                    codex_prev_total = Some(tot);
+                }
+                Some(last)
+            } else if let Some(tot) = total_sample {
+                let d = match codex_prev_total {
+                    Some(prev)
+                        if tot.input >= prev.input
+                            && tot.output >= prev.output
+                            && tot.cache_read >= prev.cache_read =>
+                    {
+                        TokenSample {
+                            input: tot.input - prev.input,
+                            output: tot.output - prev.output,
+                            cache_read: tot.cache_read - prev.cache_read,
+                            cache_write: tot.cache_write.saturating_sub(prev.cache_write),
+                            reasoning: tot.reasoning.saturating_sub(prev.reasoning),
+                        }
+                    }
+                    _ => tot,
+                };
+                codex_prev_total = Some(tot);
+                if d.is_zero() {
+                    None
+                } else {
+                    Some(d)
+                }
+            } else {
+                None
+            };
+
+            if let Some(sample) = delta {
+                let model = info
+                    .and_then(|i| i.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&current_model)
+                    .to_string();
+                let key = (day, model);
+                let b = buckets.entry(key.clone()).or_default();
+                b.turns += 1;
+                b.input += sample.input;
+                b.output += sample.output;
+                b.cache_read += sample.cache_read;
+                b.cache_write += sample.cache_write;
+                b.reasoning += sample.reasoning;
+            }
+            return;
+        }
+
+        // Claude / OpenClaw / Pi / Qwen / Hermes JSONL
+        let msg_usage = v.pointer("/message/usage").or_else(|| v.get("usage"));
+        if let Some(u) = msg_usage {
+            if let Some(sample) = extract_generic_usage(u) {
+                let model = v
+                    .pointer("/message/model")
+                    .or_else(|| v.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&current_model)
+                    .to_string();
+                let msg_id = v
+                    .pointer("/message/id")
+                    .or_else(|| v.get("requestId"))
+                    .or_else(|| v.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(mid) = msg_id {
+                    dedup_msg_usage.insert(mid.to_string(), (day, model, sample));
+                } else {
+                    let b = buckets.entry((day, model)).or_default();
+                    b.turns += 1;
+                    b.input += sample.input;
+                    b.output += sample.output;
+                    b.cache_read += sample.cache_read;
+                    b.cache_write += sample.cache_write;
+                    b.reasoning += sample.reasoning;
+                }
+                return;
+            }
+        }
+
+        if let Some((kind, role, _)) = extract_jsonl_entry(&v) {
+            if kind != JsonlEntryKind::CodexEvent && role == "user" {
+                *seen_turns_per_day
+                    .entry((day, current_model.clone()))
+                    .or_insert(0) += 1;
+            }
+        }
+    });
+
+    for (_, (day, model, sample)) in dedup_msg_usage {
+        let b = buckets.entry((day, model)).or_default();
+        b.turns += 1;
+        b.input += sample.input;
+        b.output += sample.output;
+        b.cache_read += sample.cache_read;
+        b.cache_write += sample.cache_write;
+        b.reasoning += sample.reasoning;
+    }
+
+    if buckets.is_empty() {
+        for ((day, model), turns) in seen_turns_per_day {
+            if turns > 0 {
+                buckets.entry((day, model)).or_default().turns += turns;
+            }
+        }
+    }
+
+    let project = project_label_from_cwd(&cwd, &raw_parent);
+    let fp_str = file_path.to_string_lossy().into_owned();
+    let rows: Vec<SessionUsageDailyRow> = buckets
+        .into_iter()
+        .map(|((day, model_id), b)| {
+            let custom = match_custom_pricing(&model_id, pricing_rows);
+            let bill_output = b.output + b.reasoning;
+            let cost = estimate_cost_with_multiplier(
+                &model_id,
+                b.input.max(0),
+                bill_output.max(0),
+                b.cache_read.max(0),
+                b.cache_write.max(0),
+                custom,
+                1.0,
+            );
+            SessionUsageDailyRow {
+                file_path: fp_str.clone(),
+                day,
+                app_id: app_id.to_string(),
+                model_id,
+                project: project.clone(),
+                turns: b.turns,
+                input_tokens: b.input,
+                output_tokens: b.output,
+                cache_read_tokens: b.cache_read,
+                cache_write_tokens: b.cache_write,
+                reasoning_tokens: b.reasoning,
+                estimated_cost_usd: cost,
+            }
+        })
+        .collect();
+
+    Some((
+        SessionUsageFileMeta {
+            file_path: fp_str,
+            app_id: app_id.to_string(),
+            project,
+            session_id,
+            mtime_ms: mtime as i64,
+            file_size: bytes as i64,
+            updated_at: ms_to_iso(mtime),
+        },
+        rows,
+    ))
+}
+
+fn parse_chat_json_usage(
+    app_id: &str,
+    file_path: &Path,
+    mtime: u64,
+    bytes: u64,
+    pricing_rows: &[Value],
+) -> Option<(SessionUsageFileMeta, Vec<SessionUsageDailyRow>)> {
+    if bytes > MAX_JSON_SESSION_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(file_path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let stem = file_path.file_stem()?.to_string_lossy().to_string();
+    let session_id = v
+        .get("sessionId")
+        .or_else(|| v.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or(&stem)
+        .to_string();
+    let cwd = v
+        .get("cwd")
+        .or_else(|| v.get("workingDirectory"))
+        .or_else(|| v.get("workspacePath"))
+        .or_else(|| v.get("directory"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let fallback_proj = file_path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let fallback_day: String = ms_to_iso(mtime).chars().take(10).collect();
+    let project = project_label_from_cwd(&cwd, &fallback_proj);
+    let mut buckets: HashMap<(String, String), UsageBucket> = HashMap::new();
+
+    if let Some(arr) = v.get("messages").and_then(Value::as_array) {
+        for m in arr {
+            let usage_val = m.get("tokens").or_else(|| m.get("usage"));
+            let Some(u) = usage_val else { continue };
+            let Some(sample) = extract_generic_usage(u) else {
+                continue;
+            };
+            let day = normalize_day_str(
+                m.get("timestamp").or_else(|| m.get("createdAt")),
+                &fallback_day,
+            );
+            let model = m
+                .get("model")
+                .and_then(Value::as_str)
+                .or_else(|| v.get("model").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let b = buckets.entry((day, model)).or_default();
+            b.turns += 1;
+            b.input += sample.input;
+            b.output += sample.output;
+            b.cache_read += sample.cache_read;
+            b.cache_write += sample.cache_write;
+            b.reasoning += sample.reasoning;
+        }
+    }
+
+    let fp_str = file_path.to_string_lossy().into_owned();
+    let rows: Vec<SessionUsageDailyRow> = buckets
+        .into_iter()
+        .map(|((day, model_id), b)| {
+            let custom = match_custom_pricing(&model_id, pricing_rows);
+            let cost = estimate_cost_with_multiplier(
+                &model_id,
+                b.input.max(0),
+                (b.output + b.reasoning).max(0),
+                b.cache_read.max(0),
+                b.cache_write.max(0),
+                custom,
+                1.0,
+            );
+            SessionUsageDailyRow {
+                file_path: fp_str.clone(),
+                day,
+                app_id: app_id.to_string(),
+                model_id,
+                project: project.clone(),
+                turns: b.turns,
+                input_tokens: b.input,
+                output_tokens: b.output,
+                cache_read_tokens: b.cache_read,
+                cache_write_tokens: b.cache_write,
+                reasoning_tokens: b.reasoning,
+                estimated_cost_usd: cost,
+            }
+        })
+        .collect();
+
+    Some((
+        SessionUsageFileMeta {
+            file_path: fp_str,
+            app_id: app_id.to_string(),
+            project,
+            session_id,
+            mtime_ms: mtime as i64,
+            file_size: bytes as i64,
+            updated_at: ms_to_iso(mtime),
+        },
+        rows,
+    ))
+}
+
+fn parse_opencode_sqlite_usage(
+    db_path: &Path,
+    mtime: u64,
+    bytes: u64,
+    pricing_rows: &[Value],
+) -> Option<(SessionUsageFileMeta, Vec<SessionUsageDailyRow>)> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let fallback_day: String = ms_to_iso(mtime).chars().take(10).collect();
+    let mut stmt = conn
+        .prepare(
+            "SELECT COALESCE(m.time_created, 0), COALESCE(m.data, ''), COALESCE(s.directory, '')
+             FROM message m LEFT JOIN session s ON s.id = m.session_id
+             LIMIT 10000",
+        )
+        .ok()?;
+    let mut buckets: HashMap<(String, String), UsageBucket> = HashMap::new();
+    let mut any_proj = String::from("opencode");
+    if let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0).unwrap_or(0),
+            r.get::<_, String>(1).unwrap_or_default(),
+            r.get::<_, String>(2).unwrap_or_default(),
+        ))
+    }) {
+        for (ts_ms, data_raw, dir_raw) in rows.flatten() {
+            if !dir_raw.trim().is_empty() && any_proj == "opencode" {
+                any_proj = project_label_from_cwd(&dir_raw, "opencode");
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&data_raw) else {
+                continue;
+            };
+            let Some(tokens_val) = v.get("tokens") else {
+                continue;
+            };
+            let Some(sample) = extract_generic_usage(tokens_val) else {
+                continue;
+            };
+            let day = if ts_ms > 0 {
+                let ms = if ts_ms > 10_000_000_000 {
+                    ts_ms
+                } else {
+                    ts_ms * 1000
+                };
+                let iso = ms_to_iso(ms as u64);
+                if iso.len() >= 10 {
+                    iso[..10].to_string()
+                } else {
+                    fallback_day.clone()
+                }
+            } else {
+                fallback_day.clone()
+            };
+            let model = v
+                .get("modelID")
+                .or_else(|| v.get("model"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let b = buckets.entry((day, model)).or_default();
+            b.turns += 1;
+            b.input += sample.input;
+            b.output += sample.output;
+            b.cache_read += sample.cache_read;
+            b.cache_write += sample.cache_write;
+            b.reasoning += sample.reasoning;
+        }
+    }
+    let fp_str = format!("sqlite://{}#usage", db_path.to_string_lossy());
+    let rows: Vec<SessionUsageDailyRow> = buckets
+        .into_iter()
+        .map(|((day, model_id), b)| {
+            let custom = match_custom_pricing(&model_id, pricing_rows);
+            let cost = estimate_cost_with_multiplier(
+                &model_id,
+                b.input.max(0),
+                (b.output + b.reasoning).max(0),
+                b.cache_read.max(0),
+                b.cache_write.max(0),
+                custom,
+                1.0,
+            );
+            SessionUsageDailyRow {
+                file_path: fp_str.clone(),
+                day,
+                app_id: "opencode".into(),
+                model_id,
+                project: any_proj.clone(),
+                turns: b.turns,
+                input_tokens: b.input,
+                output_tokens: b.output,
+                cache_read_tokens: b.cache_read,
+                cache_write_tokens: b.cache_write,
+                reasoning_tokens: b.reasoning,
+                estimated_cost_usd: cost,
+            }
+        })
+        .collect();
+    Some((
+        SessionUsageFileMeta {
+            file_path: fp_str,
+            app_id: "opencode".into(),
+            project: any_proj,
+            session_id: "usage".into(),
+            mtime_ms: mtime as i64,
+            file_size: bytes as i64,
+            updated_at: ms_to_iso(mtime),
+        },
+        rows,
+    ))
+}
+
+/// 增量/全量扫描所有受支持 AI 工具的本地会话文件（`force = true` 时忽略缓存 mtime/size 重算）
+pub fn refresh_session_usage_rollup_in(
+    conn: &Connection,
+    home_dir: &Path,
+    force: bool,
+) -> Result<Value, String> {
+    let t0 = Instant::now();
+    let cached_map = list_session_usage_files_map_conn(conn)?;
+    let pricing_rows = list_model_pricing_conn(conn)?;
+
+    let mut discovered_keys: HashSet<String> = HashSet::new();
+    let mut updates: Vec<(SessionUsageFileMeta, Vec<SessionUsageDailyRow>)> = Vec::new();
+    let mut skipped_files = 0usize;
+    let mut scanned_files = 0usize;
+    let mut visited_roots: HashSet<PathBuf> = HashSet::new();
+
+    for (app_id, _app_name, kind, root) in session_roots(home_dir) {
+        if !root.is_dir() {
+            continue;
+        }
+        let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        if !visited_roots.insert(canon_root) {
+            continue;
+        }
+        if kind == RootKind::OpenCodeJson {
+            continue;
+        }
+        let ext = match kind {
+            RootKind::Gemini | RootKind::QwenGemini => "json",
+            _ => "jsonl",
+        };
+        let mut files = Vec::new();
+        collect_files(&root, ext, 5, &mut files);
+        for (p, mtime, bytes) in files {
+            if matches!(kind, RootKind::Gemini | RootKind::QwenGemini)
+                && !p
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .is_some_and(|n| n == "chats")
+            {
+                continue;
+            }
+            if kind == RootKind::OpenClawAgents
+                && !p
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .is_some_and(|n| n == "sessions")
+            {
+                continue;
+            }
+            if kind == RootKind::Kimi {
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if fname != "wire.jsonl" && fname != "context.jsonl" {
+                    continue;
+                }
+                if fname == "context.jsonl"
+                    && p.parent().is_some_and(|d| d.join("wire.jsonl").is_file())
+                {
+                    continue;
+                }
+            }
+            let fp_str = p.to_string_lossy().into_owned();
+            if !discovered_keys.insert(fp_str.clone()) {
+                continue;
+            }
+            scanned_files += 1;
+            if !force {
+                if let Some((cm, cs)) = cached_map.get(&fp_str) {
+                    if *cm == mtime as i64 && *cs == bytes as i64 {
+                        skipped_files += 1;
+                        continue;
+                    }
+                }
+            }
+            let parsed = match kind {
+                RootKind::Gemini | RootKind::QwenGemini => {
+                    parse_chat_json_usage(app_id, &p, mtime, bytes, &pricing_rows)
+                }
+                _ => parse_jsonl_file_usage(app_id, &p, mtime, &pricing_rows),
+            };
+            if let Some(pair) = parsed {
+                updates.push(pair);
+            }
+        }
+    }
+
+    let mut visited_dbs: HashSet<PathBuf> = HashSet::new();
+    for (app_id, _, db_path) in sqlite_session_dbs(home_dir) {
+        if app_id != "opencode" || !db_path.is_file() {
+            continue;
+        }
+        let canon_db = db_path.canonicalize().unwrap_or_else(|_| db_path.clone());
+        if !visited_dbs.insert(canon_db) {
+            continue;
+        }
+        if let Ok(meta) = std::fs::metadata(&db_path) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let bytes = meta.len();
+            let fp_str = format!("sqlite://{}#usage", db_path.to_string_lossy());
+            if discovered_keys.insert(fp_str.clone()) {
+                scanned_files += 1;
+                if !force {
+                    if let Some((cm, cs)) = cached_map.get(&fp_str) {
+                        if *cm == mtime as i64 && *cs == bytes as i64 {
+                            skipped_files += 1;
+                            continue;
+                        }
+                    }
+                }
+                if let Some(pair) =
+                    parse_opencode_sqlite_usage(&db_path, mtime, bytes, &pricing_rows)
+                {
+                    updates.push(pair);
+                }
+            }
+        }
+    }
+
+    let removed_paths: Vec<String> = cached_map
+        .keys()
+        .filter(|k| !discovered_keys.contains(*k))
+        .cloned()
+        .collect();
+    let updated_files = updates.len();
+    let removed_files = removed_paths.len();
+    commit_session_usage_batch_conn(conn, &updates, &removed_paths)?;
+
+    Ok(json!({
+        "ok": true,
+        "scannedFiles": scanned_files,
+        "updatedFiles": updated_files,
+        "skippedFiles": skipped_files,
+        "removedFiles": removed_files,
+        "totalFiles": discovered_keys.len(),
+        "durationMs": t0.elapsed().as_millis() as u64,
+    }))
+}
+
+#[derive(Clone)]
+struct DetailToolCall {
+    call_id: String,
+    name: String,
+    target: String,
+    ok: bool,
+    summary: String,
+}
+
+#[derive(Clone)]
+enum DetailStep {
+    Message {
+        role: String,
+        text: String,
+        timestamp: String,
+        is_kimi: bool,
+        thinking: Vec<String>,
+        tool_uses: Vec<DetailToolCall>,
+        tool_results: Vec<(String, bool, String)>,
+        usage: TokenSample,
+    },
+    CodexToolCall(DetailToolCall),
+    CodexToolResult {
+        call_id: String,
+        ok: bool,
+        summary: String,
+    },
+    CodexReasoning(String),
+    TokenSampleStep(TokenSample),
+}
+
+fn extract_tool_target(args: Option<&Value>) -> String {
+    let Some(v) = args else {
+        return String::new();
+    };
+    let obj_opt = v.as_object().cloned().or_else(|| {
+        v.as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|p| p.as_object().cloned())
+    });
+    if let Some(obj) = obj_opt {
+        for k in [
+            "file_path",
+            "path",
+            "TargetFile",
+            "target_file",
+            "AbsolutePath",
+            "command",
+            "CommandLine",
+            "url",
+            "query",
+        ] {
+            if let Some(s) = obj
+                .get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return s.chars().take(120).collect();
+            }
+        }
+    }
+    String::new()
+}
+
+fn is_file_write_tool(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "edit"
+            | "edit_file"
+            | "write_file"
+            | "write"
+            | "apply_patch"
+            | "create_file"
+    ) || low.contains("write")
+        || low.contains("edit")
+        || low.contains("patch")
+}
+
+fn extract_detail_steps(v: &Value) -> Vec<DetailStep> {
+    let mut out = Vec::new();
+    let ts = v
+        .get("timestamp")
+        .or_else(|| v.get("created_at"))
+        .or_else(|| v.get("createdAt"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let top_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+
+    if top_type == "event_msg" {
+        if v.pointer("/payload/type").and_then(Value::as_str) == Some("token_count") {
+            if let Some(s) = v
+                .pointer("/payload/info/last_token_usage")
+                .and_then(extract_generic_usage)
+            {
+                out.push(DetailStep::TokenSampleStep(s));
+            }
+        }
+        return out;
+    }
+
+    if top_type == "response_item" {
+        let ptype = v
+            .pointer("/payload/type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if ptype == "function_call" || ptype == "custom_tool_call" {
+            let name = v
+                .pointer("/payload/name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let call_id = v
+                .pointer("/payload/call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let args = v
+                .pointer("/payload/arguments")
+                .or_else(|| v.pointer("/payload/input"));
+            let target = extract_tool_target(args);
+            out.push(DetailStep::CodexToolCall(DetailToolCall {
+                call_id,
+                name,
+                target,
+                ok: true,
+                summary: String::new(),
+            }));
+            return out;
+        }
+        if ptype == "function_call_output" || ptype == "custom_tool_call_output" {
+            let call_id = v
+                .pointer("/payload/call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let raw_out = v
+                .pointer("/payload/output")
+                .map(extract_text_snippet)
+                .unwrap_or_default();
+            let low = raw_out.to_ascii_lowercase();
+            let failed = low.contains("\"error\"")
+                || low.contains("exit code 1")
+                || low.contains("exited with code 1")
+                || low.starts_with("error:");
+            out.push(DetailStep::CodexToolResult {
+                call_id,
+                ok: !failed,
+                summary: raw_out.chars().take(180).collect(),
+            });
+            return out;
+        }
+        if ptype == "reasoning" {
+            let txt = v
+                .pointer("/payload/summary")
+                .or_else(|| v.pointer("/payload/content"))
+                .map(extract_text_snippet)
+                .unwrap_or_default();
+            if !txt.is_empty() {
+                out.push(DetailStep::CodexReasoning(txt.chars().take(1200).collect()));
+            }
+            return out;
+        }
+    }
+
+    let Some((kind, role, text)) = extract_jsonl_entry(v) else {
+        // 检查仅包含 tool_result 或 thinking 块的记录
+        let content_arr = v
+            .pointer("/message/content")
+            .or_else(|| v.get("content"))
+            .and_then(Value::as_array);
+        if let Some(arr) = content_arr {
+            let mut thinking = Vec::new();
+            let mut tool_uses = Vec::new();
+            let mut tool_results = Vec::new();
+            for blk in arr {
+                let btype = blk.get("type").and_then(Value::as_str).unwrap_or("");
+                if btype == "thinking" {
+                    let th = blk
+                        .get("thinking")
+                        .or_else(|| blk.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if !th.is_empty() {
+                        thinking.push(th.chars().take(1200).collect());
+                    }
+                } else if btype == "tool_use" {
+                    let cid = blk
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let name = blk
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_string();
+                    let target = extract_tool_target(blk.get("input"));
+                    tool_uses.push(DetailToolCall {
+                        call_id: cid,
+                        name,
+                        target,
+                        ok: true,
+                        summary: String::new(),
+                    });
+                } else if btype == "tool_result" {
+                    let cid = blk
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let is_err = blk
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let sum = blk
+                        .get("content")
+                        .map(extract_text_snippet)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(180)
+                        .collect();
+                    tool_results.push((cid, !is_err, sum));
+                }
+            }
+            if !thinking.is_empty() || !tool_uses.is_empty() || !tool_results.is_empty() {
+                let msg_role = v
+                    .pointer("/message/role")
+                    .or_else(|| v.get("role"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("assistant");
+                let usage = v
+                    .pointer("/message/usage")
+                    .or_else(|| v.get("usage"))
+                    .and_then(extract_generic_usage)
+                    .unwrap_or_default();
+                out.push(DetailStep::Message {
+                    role: msg_role.to_string(),
+                    text: String::new(),
+                    timestamp: ts,
+                    is_kimi: false,
+                    thinking,
+                    tool_uses,
+                    tool_results,
+                    usage,
+                });
+            }
+        }
+        return out;
+    };
+
+    if kind == JsonlEntryKind::CodexEvent {
+        return out;
+    }
+
+    let mut thinking = Vec::new();
+    let mut tool_uses = Vec::new();
+    let mut tool_results = Vec::new();
+    let mut prose_parts: Vec<String> = Vec::new();
+    let mut has_content_arr = false;
+    if let Some(arr) = v
+        .pointer("/message/content")
+        .or_else(|| v.pointer("/payload/content"))
+        .or_else(|| v.get("content"))
+        .and_then(Value::as_array)
+    {
+        has_content_arr = true;
+        for blk in arr {
+            if let Some(s) = blk.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                prose_parts.push(s.to_string());
+                continue;
+            }
+            let btype = blk.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(btype, "thinking" | "reasoning") {
+                let th = blk
+                    .get("thinking")
+                    .or_else(|| blk.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !th.is_empty() {
+                    thinking.push(th.chars().take(1200).collect());
+                }
+            } else if btype == "tool_use" {
+                let cid = blk
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = blk
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_string();
+                let target = extract_tool_target(blk.get("input"));
+                tool_uses.push(DetailToolCall {
+                    call_id: cid,
+                    name,
+                    target,
+                    ok: true,
+                    summary: String::new(),
+                });
+            } else if btype == "tool_result" {
+                let cid = blk
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let is_err = blk
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let sum = blk
+                    .get("content")
+                    .map(extract_text_snippet)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(180)
+                    .collect();
+                tool_results.push((cid, !is_err, sum));
+            } else {
+                let pt = blk
+                    .get("text")
+                    .or_else(|| blk.get("input_text"))
+                    .or_else(|| blk.get("output_text"))
+                    .or_else(|| blk.get("content"))
+                    .map(extract_text_snippet)
+                    .unwrap_or_default();
+                if !pt.is_empty() {
+                    prose_parts.push(pt);
+                }
+            }
+        }
+    }
+    if let Some(reas_s) = v
+        .pointer("/message/reasoning_content")
+        .or_else(|| v.get("reasoning_content"))
+        .and_then(Value::as_str)
+    {
+        let t = reas_s.trim();
+        if !t.is_empty() {
+            thinking.push(t.chars().take(1200).collect());
+        }
+    }
+    let usage = v
+        .pointer("/message/usage")
+        .or_else(|| v.get("usage"))
+        .and_then(extract_generic_usage)
+        .unwrap_or_default();
+
+    let clean_text = if has_content_arr {
+        prose_parts.join(" ").trim().to_string()
+    } else {
+        text
+    };
+    out.push(DetailStep::Message {
+        role,
+        text: clean_text,
+        timestamp: ts,
+        is_kimi: kind == JsonlEntryKind::KimiPart,
+        thinking,
+        tool_uses,
+        tool_results,
+        usage,
+    });
+    out
+}
+
+fn build_turns_from_steps(steps: Vec<DetailStep>) -> Vec<Value> {
+    struct TurnAcc {
+        ts: String,
+        user_text: String,
+        thinking: Vec<String>,
+        tools: Vec<DetailToolCall>,
+        assistant_parts: Vec<String>,
+        usage: TokenSample,
+    }
+    let mut accs: Vec<TurnAcc> = Vec::new();
+    let mut current: Option<TurnAcc> = None;
+
+    fn ensure_current<'a>(cur: &'a mut Option<TurnAcc>, ts: &str) -> &'a mut TurnAcc {
+        cur.get_or_insert_with(|| TurnAcc {
+            ts: ts.to_string(),
+            user_text: String::new(),
+            thinking: Vec::new(),
+            tools: Vec::new(),
+            assistant_parts: Vec::new(),
+            usage: TokenSample::default(),
+        })
+    }
+
+    for step in steps {
+        match step {
+            DetailStep::Message {
+                role,
+                text,
+                timestamp,
+                is_kimi,
+                thinking,
+                tool_uses,
+                tool_results,
+                usage,
+            } => {
+                // 纯 tool_result 回传包（user 角色但无真实用户文本，只携工具结果）归属于当前活跃轮次
+                let is_pure_tool_result =
+                    role == "user" && text.trim().is_empty() && !tool_results.is_empty();
+                if role == "user" && !is_pure_tool_result {
+                    if let Some(prev) = current.take() {
+                        accs.push(prev);
+                    }
+                    let mut next = TurnAcc {
+                        ts: timestamp,
+                        user_text: text,
+                        thinking,
+                        tools: tool_uses,
+                        assistant_parts: Vec::new(),
+                        usage,
+                    };
+                    for (cid, ok, sum) in tool_results {
+                        if let Some(tc) = next
+                            .tools
+                            .iter_mut()
+                            .rev()
+                            .find(|t| !cid.is_empty() && t.call_id == cid)
+                        {
+                            tc.ok = ok;
+                            tc.summary = sum;
+                        }
+                    }
+                    current = Some(next);
+                } else {
+                    let cur = ensure_current(&mut current, &timestamp);
+                    if cur.ts.is_empty() && !timestamp.is_empty() {
+                        cur.ts = timestamp;
+                    }
+                    cur.thinking.extend(thinking);
+                    for tc in tool_uses {
+                        cur.tools.push(tc);
+                    }
+                    for (cid, ok, sum) in tool_results {
+                        if let Some(tc) = cur
+                            .tools
+                            .iter_mut()
+                            .rev()
+                            .find(|t| !cid.is_empty() && t.call_id == cid)
+                        {
+                            tc.ok = ok;
+                            tc.summary = sum;
+                        }
+                    }
+                    if !text.is_empty() {
+                        if is_kimi {
+                            if let Some(last) = cur.assistant_parts.last_mut() {
+                                last.push_str(&text);
+                            } else {
+                                cur.assistant_parts.push(text);
+                            }
+                        } else {
+                            cur.assistant_parts.push(text);
+                        }
+                    }
+                    cur.usage.input += usage.input;
+                    cur.usage.output += usage.output;
+                    cur.usage.cache_read += usage.cache_read;
+                    cur.usage.reasoning += usage.reasoning;
+                }
+            }
+            DetailStep::CodexToolCall(tc) => {
+                ensure_current(&mut current, "").tools.push(tc);
+            }
+            DetailStep::CodexToolResult {
+                call_id,
+                ok,
+                summary,
+            } => {
+                if let Some(cur) = current.as_mut() {
+                    if let Some(tc) = cur.tools.iter_mut().rev().find(|t| {
+                        (!call_id.is_empty() && t.call_id == call_id) || t.summary.is_empty()
+                    }) {
+                        tc.ok = ok;
+                        tc.summary = summary;
+                    }
+                }
+            }
+            DetailStep::CodexReasoning(th) => {
+                ensure_current(&mut current, "").thinking.push(th);
+            }
+            DetailStep::TokenSampleStep(s) => {
+                let cur = ensure_current(&mut current, "");
+                cur.usage.input += s.input;
+                cur.usage.output += s.output;
+                cur.usage.cache_read += s.cache_read;
+                cur.usage.reasoning += s.reasoning;
+            }
+        }
+    }
+    if let Some(last) = current {
+        accs.push(last);
+    }
+
+    accs.into_iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let idx = i + 1;
+            let clean_preview: String = extract_clean_session_title(&t.user_text)
+                .chars()
+                .take(100)
+                .collect();
+            let user_preview = if !clean_preview.is_empty() {
+                clean_preview
+            } else if !t.user_text.trim().is_empty() {
+                t.user_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect()
+            } else {
+                format!("Turn #{idx}")
+            };
+            let failed_count = t.tools.iter().filter(|tc| !tc.ok).count();
+            let mut touched: Vec<String> = Vec::new();
+            for tc in &t.tools {
+                if !tc.target.is_empty() && is_file_write_tool(&tc.name) && !touched.contains(&tc.target) {
+                    touched.push(tc.target.clone());
+                }
+            }
+            let tool_calls_json: Vec<Value> = t
+                .tools
+                .into_iter()
+                .map(|tc| {
+                    json!({
+                        "name": tc.name,
+                        "target": tc.target,
+                        "ok": tc.ok,
+                        "summary": tc.summary,
+                    })
+                })
+                .collect();
+            json!({
+                "index": idx,
+                "timestamp": t.ts,
+                "userText": t.user_text.chars().take(3000).collect::<String>(),
+                "userPreview": user_preview,
+                "thinking": t.thinking,
+                "toolCalls": tool_calls_json,
+                "assistantText": t.assistant_parts.join("\n\n").chars().take(6000).collect::<String>(),
+                "failedCount": failed_count,
+                "touchedFiles": touched,
+                "usage": {
+                    "inputTokens": t.usage.input,
+                    "outputTokens": t.usage.output,
+                    "cacheReadTokens": t.usage.cache_read,
+                    "reasoningTokens": t.usage.reasoning,
+                },
+            })
+        })
+        .collect()
+}
+
+/// 从文件末尾反向 64KB 分块读取最近 MAX_DETAIL_MESSAGES 条会话消息与结构化轮次，单行超过 256KB 流式跳过且避免加载整文件
+fn read_jsonl_tail_messages_and_turns(file: &mut File) -> Result<(Vec<Value>, Vec<Value>), String> {
     let total_len = file.metadata().map_err(|e| e.to_string())?.len();
     if total_len == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let mut primary_rev: Vec<(String, String, bool)> = Vec::new();
     let mut event_rev: Vec<(String, String)> = Vec::new();
+    let mut raw_values_rev: Vec<Value> = Vec::new();
     let mut pending_tail: Vec<u8> = Vec::new();
     let mut pending_oversized = false;
     let mut scanned_lines = 0usize;
@@ -1414,6 +2799,9 @@ fn read_jsonl_tail_messages(file: &mut File) -> Result<Vec<Value>, String> {
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
             return false;
         };
+        if raw_values_rev.len() < MAX_DETAIL_MESSAGES * 4 {
+            raw_values_rev.push(v.clone());
+        }
         let Some((kind, role, text)) = extract_jsonl_entry(&v) else {
             return false;
         };
@@ -1520,12 +2908,29 @@ fn read_jsonl_tail_messages(file: &mut File) -> Result<Vec<Value>, String> {
             })
             .collect()
     };
-    Ok(messages)
+
+    raw_values_rev.reverse();
+    let mut steps = Vec::new();
+    for v in raw_values_rev {
+        steps.extend(extract_detail_steps(&v));
+    }
+    let mut turns = build_turns_from_steps(steps);
+    if turns.is_empty() && !messages.is_empty() {
+        turns = build_turns_from_simple_messages(&messages);
+    }
+    Ok((messages, turns))
 }
 
 pub fn read_session_detail_in(home_dir: &Path, file_path: &str) -> Result<Value, String> {
     if file_path.starts_with("sqlite://") {
-        return read_sqlite_session_detail(home_dir, file_path);
+        let mut res = read_sqlite_session_detail(home_dir, file_path)?;
+        let turns = res
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|arr| build_turns_from_simple_messages(arr))
+            .unwrap_or_default();
+        res["turns"] = Value::Array(turns);
+        return Ok(res);
     }
     let canon = validate_session_file_in(home_dir, file_path)?;
     if canon
@@ -1561,12 +2966,15 @@ pub fn read_session_detail_in(home_dir: &Path, file_path: &str) -> Result<Value,
                 }
             }
         }
-        return Ok(json!({ "filePath": canon.to_string_lossy(), "messages": messages }));
+        let turns = build_turns_from_simple_messages(&messages);
+        return Ok(
+            json!({ "filePath": canon.to_string_lossy(), "messages": messages, "turns": turns }),
+        );
     }
 
     let mut file = File::open(&canon).map_err(|e| e.to_string())?;
-    let messages = read_jsonl_tail_messages(&mut file)?;
-    Ok(json!({ "filePath": canon.to_string_lossy(), "messages": messages }))
+    let (messages, turns) = read_jsonl_tail_messages_and_turns(&mut file)?;
+    Ok(json!({ "filePath": canon.to_string_lossy(), "messages": messages, "turns": turns }))
 }
 
 pub fn delete_session_in(home_dir: &Path, file_path: &str) -> Result<Value, String> {
@@ -1887,6 +3295,87 @@ mod tests {
                 "pi --session '/tmp/a\"; rm -rf /'"
             }
         );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn rolls_up_session_usage_incrementally_and_builds_structured_turns() {
+        let home = std::env::temp_dir().join(format!(
+            "clawpanel-m6-rust-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let openclaw_dir = home.join(".openclaw");
+        let claude_dir = home.join(".claude").join("projects").join("proj-rust");
+        std::fs::create_dir_all(&openclaw_dir).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let fp = claude_dir.join("turn-demo.jsonl");
+        std::fs::write(
+            &fp,
+            [
+                serde_json::json!({
+                    "sessionId": "r-1",
+                    "cwd": "/repo/proj-rust",
+                    "timestamp": format!("{today}T08:00:00Z"),
+                    "message": { "role": "user", "content": "Patch src/app.rs" }
+                })
+                .to_string(),
+                serde_json::json!({
+                    "sessionId": "r-1",
+                    "timestamp": format!("{today}T08:00:02Z"),
+                    "message": {
+                        "id": "m-stream-1",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-5",
+                        "content": [
+                            { "type": "thinking", "thinking": "Inspecting module..." },
+                            { "type": "tool_use", "id": "tu-1", "name": "edit_file", "input": { "file_path": "src/app.rs" } }
+                        ],
+                        "usage": { "input_tokens": 500, "output_tokens": 20 }
+                    }
+                })
+                .to_string(),
+                serde_json::json!({
+                    "sessionId": "r-1",
+                    "timestamp": format!("{today}T08:00:04Z"),
+                    "message": {
+                        "id": "m-stream-1",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-5",
+                        "content": [{ "type": "text", "text": "Done patching." }],
+                        "usage": { "input_tokens": 500, "output_tokens": 110, "cache_read_input_tokens": 80 }
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let conn = crate::commands::switch::db::open_db_at(&openclaw_dir).unwrap();
+        let res1 = refresh_session_usage_rollup_in(&conn, &home, false).unwrap();
+        assert_eq!(res1["updatedFiles"], 1);
+        assert_eq!(res1["skippedFiles"], 0);
+
+        let res2 = refresh_session_usage_rollup_in(&conn, &home, false).unwrap();
+        assert_eq!(res2["updatedFiles"], 0);
+        assert_eq!(res2["skippedFiles"], 1);
+
+        let q =
+            crate::commands::switch::db::query_usage_rollup_conn(&conn, 7, "auto", None).unwrap();
+        assert_eq!(q["resolvedSource"], "sessions");
+        assert_eq!(q["summary"]["inputTokens"], 500);
+        assert_eq!(q["summary"]["outputTokens"], 110);
+        assert_eq!(q["summary"]["cacheReadTokens"], 80);
+        assert!(!q["byProject"].as_array().unwrap().is_empty());
+
+        let detail = read_session_detail_in(&home, &fp.to_string_lossy()).unwrap();
+        let turns = detail["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0]["touchedFiles"][0], "src/app.rs");
 
         let _ = std::fs::remove_dir_all(&home);
     }

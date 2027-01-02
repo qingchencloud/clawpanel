@@ -1825,7 +1825,7 @@ mod tests {
             ("opencode", "opencode-ai"),
             ("pi", "@earendil-works/pi-coding-agent"),
         ];
-        assert_eq!(app_catalog().len(), 28);
+        assert_eq!(app_catalog().len(), 32);
         for meta in app_catalog() {
             assert!(
                 !meta.download_url.is_empty(),

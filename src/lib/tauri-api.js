@@ -610,7 +610,7 @@ export const api = {
     return invoke('switch_provider_save', { provider })
   },
   switchProviderDelete: (id) => {
-    invalidate('switch_providers_list', 'read_model_channels', 'switch_apps_status', 'switch_traffic_query', 'switch_traffic_analytics')
+    invalidate('switch_providers_list', 'read_model_channels', 'switch_apps_status', 'switch_traffic_query', 'switch_traffic_analytics', 'switch_recycle_list')
     return invoke('switch_provider_delete', { id })
   },
   switchProvidersProbe: (ids = null) => invoke('switch_providers_probe', { ids }),
@@ -901,8 +901,77 @@ export const api = {
     return invoke('switch_accounts_activate', { id })
   },
   switchAccountsDelete: (id) => {
-    invalidate('switch_accounts_list')
+    invalidate('switch_accounts_list', 'switch_recycle_list')
     return invoke('switch_accounts_delete', { id })
+  },
+  // Milestone 6: 离线会话全工具用量汇总（与本地路由互不混加）
+  switchUsageRollupQuery: ({ source = 'auto', days = 14, appId = '' } = {}) =>
+    cachedInvoke('switch_usage_rollup_query', {
+      source,
+      days,
+      appId: appId || null,
+    }, 3000),
+  switchUsageRollupRefresh: ({ force = false } = {}) => {
+    invalidate('switch_usage_rollup_query')
+    return invoke('switch_usage_rollup_refresh', { force: Boolean(force) })
+  },
+  // Milestone 7: 声明式多开实例与 Windows WSL2 同步
+  switchInstancesList: (appId = '') =>
+    cachedInvoke('switch_instances_list', { appId: appId || null }, 3000),
+  switchInstanceSave: (input) => {
+    invalidate('switch_instances_list', 'switch_apps_status')
+    return invoke('switch_instance_save', { input })
+  },
+  switchInstanceDelete: ({ id, deleteProfileDir = false } = {}) => {
+    invalidate('switch_instances_list', 'switch_apps_status', 'switch_recycle_list')
+    return invoke('switch_instance_delete', { id, deleteProfileDir: Boolean(deleteProfileDir) })
+  },
+  switchInstanceLaunch: (id) => {
+    invalidate('switch_instances_list')
+    return invoke('switch_instance_launch', { id })
+  },
+  switchInstanceStop: (id) => {
+    invalidate('switch_instances_list')
+    return invoke('switch_instance_stop', { id })
+  },
+  switchInstanceStatus: (id) => invoke('switch_instance_status', { id }),
+  switchWslListDistros: () => cachedInvoke('switch_wsl_list_distros', {}, 8000),
+  switchWslPlanSync: ({ distro, appIds = [] } = {}) =>
+    invoke('switch_wsl_plan_sync', { distro, appIds: Array.isArray(appIds) ? appIds : [] }),
+  switchWslApplySync: ({ distro, appIds = [] } = {}) => {
+    invalidate('switch_snapshots_list')
+    return invoke('switch_wsl_apply_sync', { distro, appIds: Array.isArray(appIds) ? appIds : [] })
+  },
+  // Milestone 8: 官方账号额度检测、元数据维护与 30 天回收站
+  switchAccountsRefreshQuota: (id) => {
+    invalidate('switch_accounts_list')
+    return invoke('switch_accounts_refresh_quota', { id })
+  },
+  switchAccountsUpdateMeta: (payload) => {
+    invalidate('switch_accounts_list')
+    return invoke('switch_accounts_update_meta', { payload })
+  },
+  switchRecycleList: () => cachedInvoke('switch_recycle_list', {}, 3000),
+  switchRecycleRestore: (id) => {
+    invalidate('switch_recycle_list', 'switch_providers_list', 'switch_accounts_list', 'switch_instances_list', 'switch_apps_status')
+    return invoke('switch_recycle_restore', { id })
+  },
+  switchRecyclePurge: ({ id = '', expiredOnly = false, all = false } = {}) => {
+    invalidate('switch_recycle_list')
+    return invoke('switch_recycle_purge', {
+      id: id || null,
+      expiredOnly: Boolean(expiredOnly),
+      all: Boolean(all),
+    })
+  },
+  // Milestone 9: CLI 与标准 Stdio MCP Server 集成
+  switchCliIntegrationStatus: () => cachedInvoke('switch_cli_integration_status', {}, 5000),
+  switchCliInstallIntegration: ({ appIds = null, allowWrites = null } = {}) => {
+    invalidate('switch_cli_integration_status', 'switch_mcp_list', 'switch_apps_status', 'switch_snapshots_list')
+    return invoke('switch_cli_install_integration', {
+      appIds: Array.isArray(appIds) ? appIds : null,
+      allowWrites: typeof allowWrites === 'boolean' ? allowWrites : null,
+    })
   },
 
   // DeepSeek Harness（回环服务；Web 与 Tauri 使用同名后端命令）

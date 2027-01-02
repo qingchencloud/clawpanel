@@ -106,7 +106,7 @@ test('M5 厂商预设目录 + 拉取模型 + 多端点测速 + 声明式余额�
   const doc = providerPresetsDoc()
   assert.equal(doc.officialChannel?.id, 'clawpanel-official')
   assert.equal(doc.presets.length, 5, `期望 5 套纯通用协议模板，实际 ${doc.presets.length}`)
-  assert.equal(doc.balanceTemplates.length, 2, `期望 2 套通用余额模板，实际 ${doc.balanceTemplates.length}`)
+  assert.equal(doc.balanceTemplates.length, 6, `期望 6 套通用余额模板，实际 ${doc.balanceTemplates.length}`)
 
   const mock = await startMockServer((req, res) => {
     if (req.url === '/v1/models') {
@@ -400,7 +400,7 @@ test('M5 Rectifier 图片降级黄金用例 + Skills ZIP 导入与 Zip-Slip 拦�
     assert.match(linuxDeploy, /PANEL_NODE_MIN_VERSION="22\.13\.0"/)
 
     const apps = detectAllApps(store, { homeDir: home, openclawDir, detectBinaries: false })
-    assert.equal(apps.length, 28)
+    assert.equal(apps.length, 32)
     for (const id of ['oh-my-pi', 'zcode', 'step-code', 'xintian-claw']) {
       assert.ok(apps.some(a => a.id === id), `应用目录缺少 ${id}`)
     }

@@ -560,7 +560,7 @@ test('Red-Team 快照、软链保护、Account 校验与 Runtime 热切换', asy
       const r2 = await rt.ensureReady()
       assert.equal(r2.store.openclawDir, dir2, 'openclawDir 变化时 ensureReady 必须切换至新 store')
       const switchNames = Object.keys(rt.handlers).filter(k => k.startsWith('switch_'))
-      assert.equal(switchNames.length, 84)
+      assert.equal(switchNames.length, 102)
     } finally {
       await rt.dispose()
     }

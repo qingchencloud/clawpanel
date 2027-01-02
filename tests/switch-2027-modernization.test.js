@@ -17,8 +17,8 @@ import { listSessions, readSessionDetail, deleteSession } from '../scripts/switc
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..')
 
-test('2027 应用目录现代化：28 款应用、Grok Build 升 Tier-1 IDE、Devin Desktop 替换 Windsurf、静默别名零报错', () => {
-  assert.equal(APP_CATALOG.length, 28)
+test('2027 应用目录现代化：32 款应用、Grok Build 升 Tier-1 IDE、Devin Desktop 替换 Windsurf、静默别名零报错', () => {
+  assert.equal(APP_CATALOG.length, 32)
   assert.equal(APP_CATALOG.some(a => a.id === 'cursor'), false)
   assert.equal(APP_CATALOG.some(a => a.id === 'windsurf'), false)
 

@@ -35,6 +35,10 @@ import grokBuildSvg from '../assets/app-icons/grok-build.svg?raw'
 import zcodePng from '../assets/app-icons/zcode.png'
 import stepCodeSvg from '../assets/app-icons/step-code.svg?raw'
 import xintianClawPng from '../assets/app-icons/xintian-claw.png'
+import traeSvg from '../assets/app-icons/trae.svg?raw'
+import zedSvg from '../assets/app-icons/zed.svg?raw'
+import grokCliSvg from '../assets/app-icons/grok-cli.svg?raw'
+import workbuddyAiSvg from '../assets/app-icons/workbuddy-ai.svg?raw'
 import clawpanelOfficialPng from '../assets/app-icons/clawpanel-official.png'
 
 const DESKTOP_CORNER_SVG = '<svg viewBox="0 0 16 16" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.8" y="2.2" width="12.4" height="8.8" rx="1.6"/><path d="M5.5 13.8h5M8 11v2.8"/></svg>'
@@ -298,6 +302,42 @@ const BRAND_META = {
     format: 'png',
     src: xintianClawPng,
     roundedImg: true,
+  },
+  trae: {
+    id: 'trae',
+    name: 'Trae',
+    color: '#10b981',
+    bg: 'rgba(16, 185, 129, 0.12)',
+    mono: false,
+    format: 'svg',
+    svg: traeSvg,
+  },
+  zed: {
+    id: 'zed',
+    name: 'Zed',
+    color: '#0891b2',
+    bg: 'rgba(113, 113, 122, 0.11)',
+    mono: true,
+    format: 'svg',
+    svg: zedSvg,
+  },
+  'grok-cli': {
+    id: 'grok-cli',
+    name: 'Grok CLI',
+    color: '#64748b',
+    bg: 'rgba(113, 113, 122, 0.11)',
+    mono: true,
+    format: 'svg',
+    svg: grokCliSvg,
+  },
+  'workbuddy-ai': {
+    id: 'workbuddy-ai',
+    name: 'WorkBuddy AI',
+    color: '#5b6cf9',
+    bg: 'rgba(91, 108, 249, 0.12)',
+    mono: false,
+    format: 'svg',
+    svg: workbuddyAiSvg,
   },
   'clawpanel-official': {
     id: 'clawpanel-official',

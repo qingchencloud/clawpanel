@@ -93,6 +93,50 @@
       "totalPath": "",
       "currency": "USD",
       "note": "声明式点分路径提取（零 eval 风险，支持 Bearer 或 x-api-key）。"
+    },
+    {
+      "id": "deepseek-balance",
+      "name": "DeepSeek 官方余额接口",
+      "method": "GET",
+      "urlTemplate": "https://api.deepseek.com/user/balance",
+      "authMode": "bearer",
+      "balancePath": "balance_infos.0.total_balance",
+      "currencyPath": "balance_infos.0.currency",
+      "currency": "CNY",
+      "note": "只读查询 DeepSeek 开放平台账面可用余额。"
+    },
+    {
+      "id": "openrouter-credits",
+      "name": "OpenRouter Credits 额度接口",
+      "method": "GET",
+      "urlTemplate": "https://openrouter.ai/api/v1/credits",
+      "authMode": "bearer",
+      "totalPath": "data.total_credits",
+      "usedPath": "data.total_usage",
+      "currency": "USD",
+      "note": "只读查询 OpenRouter 账户总额度与已消耗金额。"
+    },
+    {
+      "id": "siliconflow-balance",
+      "name": "SiliconFlow 硅基流动余额接口",
+      "method": "GET",
+      "urlTemplate": "https://api.siliconflow.cn/v1/user/info",
+      "authMode": "bearer",
+      "balancePath": "data.totalBalance",
+      "currency": "CNY",
+      "note": "只读查询 SiliconFlow 账户可用余额。"
+    },
+    {
+      "id": "newapi-user-self",
+      "name": "NewAPI / OneAPI 用户余额只读接口",
+      "method": "GET",
+      "urlTemplate": "{{origin}}/api/user/self",
+      "authMode": "bearer",
+      "balancePath": "data.quota",
+      "usedPath": "data.used_quota",
+      "usedScale": 0.000002,
+      "currency": "USD",
+      "note": "兼容大多数自建 NewAPI / OneAPI 网关余额接口。"
     }
   ]
 }

@@ -2069,7 +2069,7 @@ mod tests {
         assert_eq!(presets.len(), 5);
         assert_eq!(doc["officialChannel"]["id"], "clawpanel-official");
         let templates = doc["balanceTemplates"].as_array().unwrap();
-        assert_eq!(templates.len(), 2);
+        assert_eq!(templates.len(), 6);
 
         let sample = json!({
             "balance_infos": [{ "currency": "CNY", "total_balance": "42.75" }]

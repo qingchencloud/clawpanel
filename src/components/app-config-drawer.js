@@ -362,9 +362,16 @@ export function openAppConfigDrawer({
     const initialProviderId = binding.activeProviderId || ''
     const initialMode = binding.routeMode || (app.liveMode === 'router' ? 'router' : 'direct')
     const initDir = app.preference?.customConfigDir || ''
+    const tierInitial = app.installed && !app.capabilities?.versionManage && app.capabilities?.provider
+      ? 'provider'
+      : 'other'
+    const hasInstancesSpec = Boolean(app.instanceSpec?.kind)
+    const resolvedInitialTab = (initialTab === 'instances' && hasInstancesSpec)
+      ? 'instances'
+      : (initialTab === 'details' || tierInitial !== 'provider' ? 'details' : 'config')
     const state = {
       app,
-      activeTab: initialTab === 'details' ? 'details' : 'config', // provider 类型下：config | details
+      activeTab: resolvedInitialTab, // config | instances | details
       routeMode: initialProviderId === 'clawpanel-official' && initialMode === 'direct' ? 'router' : initialMode,
       providerId: initialProviderId,
       modelId: binding.activeModelId || app.detectedModel || '',
@@ -384,6 +391,21 @@ export function openAppConfigDrawer({
       commonSaving: false,
       compatBusy: false,
       compatResult: null,
+      instances: [],
+      instancesLoaded: false,
+      instFormOpen: false,
+      instBusy: false,
+      instDeleteDir: false,
+      instDraft: {
+        id: '',
+        name: '',
+        providerId: initialProviderId,
+        modelId: binding.activeModelId || '',
+        routeMode: initialMode || 'direct',
+        extraArgsText: '',
+        extraEnvText: '',
+        pinned: false,
+      },
       updateInfo: updateInfo || null,
       checkingUpdate: false,
       actionBusy: false,
@@ -498,6 +520,166 @@ export function openAppConfigDrawer({
         state.initialCustomConfigDir = state.customConfigDir
         state.dirDirty = false
       }
+    }
+
+    const reloadInstances = async () => {
+      if (!state.app.instanceSpec?.kind) return
+      const res = await api.switchInstancesList(state.app.id).catch(() => null)
+      if (res && !closed) {
+        state.instances = Array.isArray(res.instances) ? res.instances : []
+        state.instancesLoaded = true
+      }
+    }
+
+    const parseInstArgsText = (raw) => String(raw || '')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+
+    const parseInstEnvText = (raw) => {
+      const env = {}
+      for (const line of String(raw || '').split(/\r?\n/)) {
+        const trimmed = line.trim()
+        if (!trimmed || trimmed.startsWith('#')) continue
+        const eq = trimmed.indexOf('=')
+        if (eq <= 0) continue
+        const k = trimmed.slice(0, eq).trim()
+        const v = trimmed.slice(eq + 1).trim()
+        if (k) env[k] = v
+      }
+      return env
+    }
+
+    const formatInstEnvText = (envObj) => Object.entries(envObj || {})
+      .map(([k, v]) => `${k}=${v}`)
+      .join('\n')
+
+    const syncInstanceDraftFromDom = () => {
+      if (!state.instFormOpen) return
+      const nameEl = drawer.querySelector('#dr-inst-name')
+      if (nameEl) state.instDraft.name = nameEl.value
+      const provEl = drawer.querySelector('#dr-inst-prov')
+      if (provEl) state.instDraft.providerId = provEl.value
+      const modeEl = drawer.querySelector('#dr-inst-mode')
+      if (modeEl) state.instDraft.routeMode = modeEl.value
+      const modelEl = drawer.querySelector('#dr-inst-model')
+      if (modelEl) state.instDraft.modelId = modelEl.value
+      const argsEl = drawer.querySelector('#dr-inst-args')
+      if (argsEl) state.instDraft.extraArgsText = argsEl.value
+      const envEl = drawer.querySelector('#dr-inst-env')
+      if (envEl) state.instDraft.extraEnvText = envEl.value
+      const pinEl = drawer.querySelector('#dr-inst-pinned')
+      if (pinEl) state.instDraft.pinned = Boolean(pinEl.checked)
+    }
+
+    const renderInstancesBody = (currentApp) => {
+      const spec = currentApp.instanceSpec || {}
+      const caps = currentApp.capabilities || {}
+      const specHint = spec.kind === 'user-data-dir'
+        ? t('sw.instModeUserDataHint', { flag: spec.flag || '--user-data-dir' })
+        : t('sw.instModeEnvHint', { envVar: spec.envVar || '' })
+      return `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div style="font-size:12px;color:var(--text-secondary)">${esc(specHint)}</div>
+          <div style="display:flex;gap:6px;align-items:center">
+            <button type="button" class="btn btn-secondary btn-sm" id="dr-inst-refresh" ${state.instBusy ? 'disabled' : ''}>${esc(t('sw.refreshBtn'))}</button>
+            <button type="button" class="btn btn-primary btn-sm" id="dr-inst-new" ${state.instBusy ? 'disabled' : ''}>${esc(t('sw.instNewBtn'))}</button>
+          </div>
+        </div>
+
+        ${state.instFormOpen ? `
+          <div class="sw-inst-form">
+            <div>
+              <label class="sw-field-label">${esc(t('sw.instNameLabel'))}</label>
+              <input class="sw-input" id="dr-inst-name" value="${esc(state.instDraft.name)}" placeholder="${esc(t('sw.instNamePlaceholder'))}">
+            </div>
+            ${caps.provider ? `
+              <div class="sw-grid-2">
+                <div>
+                  <label class="sw-field-label">${esc(t('sw.instProviderLabel'))}</label>
+                  <select class="sw-select" id="dr-inst-prov">
+                    <option value="">${esc(t('sw.instProviderNone'))}</option>
+                    <option value="clawpanel-official" ${state.instDraft.providerId === 'clawpanel-official' ? 'selected' : ''}>${esc(t('sw.providerOfficialName'))}</option>
+                    ${providers.map(p => `<option value="${esc(p.id)}" ${state.instDraft.providerId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="sw-field-label">${esc(t('sw.fieldMode'))}</label>
+                  <select class="sw-select" id="dr-inst-mode">
+                    <option value="direct" ${state.instDraft.routeMode === 'direct' ? 'selected' : ''}>${esc(t('sw.drawerModeDirect'))}</option>
+                    <option value="router" ${state.instDraft.routeMode === 'router' ? 'selected' : ''}>${esc(t('sw.drawerModeRouter'))}</option>
+                    <option value="aggregate" ${state.instDraft.routeMode === 'aggregate' ? 'selected' : ''}>${esc(t('sw.drawerModeAggregate'))}</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label class="sw-field-label">${esc(t('sw.fieldModel'))}</label>
+                <input class="sw-input sw-mono" id="dr-inst-model" value="${esc(state.instDraft.modelId)}" placeholder="${esc(t('sw.drawerModelPlaceholder'))}">
+              </div>
+            ` : ''}
+            <div>
+              <label class="sw-field-label">${esc(t('sw.instArgsLabel'))}</label>
+              <input class="sw-input sw-mono" id="dr-inst-args" value="${esc(state.instDraft.extraArgsText)}" placeholder="--verbose --profile work">
+            </div>
+            <div>
+              <label class="sw-field-label">${esc(t('sw.instEnvLabel'))}</label>
+              <textarea class="sw-textarea sw-mono" id="dr-inst-env" rows="3" placeholder="HTTP_PROXY=http://127.0.0.1:7890">${esc(state.instDraft.extraEnvText)}</textarea>
+            </div>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+              <input type="checkbox" id="dr-inst-pinned" ${state.instDraft.pinned ? 'checked' : ''}>
+              <span>${esc(t('sw.instPinTray'))}</span>
+            </label>
+            <div style="display:flex;justify-content:flex-end;gap:8px">
+              <button type="button" class="btn btn-ghost btn-sm" id="dr-inst-cancel-form">${esc(t('common.cancel'))}</button>
+              <button type="button" class="btn btn-primary btn-sm" id="dr-inst-save" ${state.instBusy ? 'disabled' : ''}>${esc(t('sw.instSaveBtn'))}</button>
+            </div>
+          </div>
+        ` : ''}
+
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-secondary);cursor:pointer">
+            <input type="checkbox" id="dr-inst-del-dir" ${state.instDeleteDir ? 'checked' : ''}>
+            <span>${esc(t('sw.instAlsoDeleteDir'))}</span>
+          </label>
+        </div>
+
+        <div class="sw-inst-list">
+          ${state.instances.length ? state.instances.map(inst => {
+            const provName = inst.providerId === 'clawpanel-official'
+              ? t('sw.providerOfficialName')
+              : (providers.find(p => p.id === inst.providerId)?.name || inst.providerId)
+            return `
+              <div class="sw-inst-card ${inst.running ? 'is-running' : ''}">
+                <div class="sw-inst-head">
+                  <div style="min-width:0;flex:1">
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                      <span class="sw-status-dot ${inst.running ? 'is-on' : ''}"></span>
+                      <strong style="font-size:13px">${esc(inst.name)}</strong>
+                      <span class="sw-pill ${inst.running ? 'is-running' : ''}">${esc(inst.running ? t('sw.instRunningPid', { pid: inst.lastPid }) : t('sw.instStandby'))}</span>
+                      ${provName ? `<span class="sw-pill is-router">${esc(provName)}${inst.modelId ? ` · ${esc(inst.modelId)}` : ''}</span>` : ''}
+                    </div>
+                    <div class="sw-mono" style="font-size:11px;color:var(--text-tertiary);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(inst.profileDir)}">
+                      ${esc(inst.profileDir)}
+                    </div>
+                  </div>
+                  <button type="button" class="sw-pin-btn ${inst.pinned ? 'is-pinned' : ''}" data-inst-pin="${esc(inst.id)}" title="${esc(t('sw.instPinTray'))}">
+                    ${inst.pinned ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}
+                  </button>
+                </div>
+                <div class="sw-inst-actions">
+                  <button type="button" class="btn btn-primary btn-sm" data-inst-launch="${esc(inst.id)}" ${state.instBusy ? 'disabled' : ''}>${esc(t('sw.instLaunchBtn'))}</button>
+                  ${inst.running ? `<button type="button" class="btn btn-danger btn-sm" data-inst-stop="${esc(inst.id)}" ${state.instBusy ? 'disabled' : ''}>${esc(t('sw.instStopBtn'))}</button>` : ''}
+                  <button type="button" class="btn btn-secondary btn-sm" data-inst-edit="${esc(inst.id)}" ${state.instBusy ? 'disabled' : ''}>${esc(t('common.edit'))}</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-dr-copy="${esc(inst.profileDir)}">${esc(t('sw.drawerCopyBtn'))}</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-inst-delete="${esc(inst.id)}" ${state.instBusy ? 'disabled' : ''}>${esc(t('common.delete'))}</button>
+                </div>
+              </div>
+            `
+          }).join('') : `
+            <div class="sw-empty sw-empty-compact">${esc(state.instancesLoaded ? t('sw.instEmpty') : t('common.loading'))}</div>
+          `}
+        </div>
+      `
     }
 
     const modeHintText = mode => {
@@ -1073,6 +1255,9 @@ export function openAppConfigDrawer({
     `
 
     const renderDrawerFooter = (currentApp, tier) => {
+      if (state.activeTab === 'instances') {
+        return `<button type="button" class="btn btn-ghost btn-sm" id="dr-cancel">${esc(t('common.close'))}</button>`
+      }
       if (tier === 'provider' && state.activeTab === 'config') {
         return `
           <div style="display:flex;align-items:center;gap:6px">
@@ -1150,6 +1335,8 @@ export function openAppConfigDrawer({
         bodyHtml = renderUninstalledBody(currentApp)
       } else if (tier === 'suite') {
         bodyHtml = renderSuiteBody(currentApp, upd, latestClean)
+      } else if (state.activeTab === 'instances' && currentApp.instanceSpec?.kind) {
+        bodyHtml = renderInstancesBody(currentApp)
       } else if (tier === 'asset') {
         bodyHtml = renderDetailsAndAssetsBody(currentApp, { showLiveSection: false, showSnapshots: true })
       } else if (state.activeTab === 'details') {
@@ -1231,10 +1418,15 @@ export function openAppConfigDrawer({
           ` : ''}
         </div>
 
-        ${tier === 'provider' ? `
+        ${(tier === 'provider' || (tier === 'asset' && currentApp.instanceSpec?.kind)) ? `
           <div class="sw-drawer-tabs-bar">
             <div class="sw-tabs">
-              <button type="button" class="sw-tab ${state.activeTab === 'config' ? 'is-active' : ''}" data-dr-tab="config">${esc(t('sw.drawerTabModelConfig'))}</button>
+              ${tier === 'provider' ? `
+                <button type="button" class="sw-tab ${state.activeTab === 'config' ? 'is-active' : ''}" data-dr-tab="config">${esc(t('sw.drawerTabModelConfig'))}</button>
+              ` : ''}
+              ${currentApp.instanceSpec?.kind ? `
+                <button type="button" class="sw-tab ${state.activeTab === 'instances' ? 'is-active' : ''}" data-dr-tab="instances">${esc(t('sw.instTabTitle'))}${state.instances.length ? ` (${state.instances.length})` : ''}</button>
+              ` : ''}
               <button type="button" class="sw-tab ${state.activeTab === 'details' ? 'is-active' : ''}" data-dr-tab="details">${esc(t('sw.drawerTabDetailsLifecycle'))}</button>
             </div>
           </div>
@@ -1279,6 +1471,7 @@ export function openAppConfigDrawer({
         if (o) next.opus = o
         state.tierModels = next
       }
+      syncInstanceDraftFromDom()
     }
 
     backdrop.addEventListener('input', e => {
@@ -1302,6 +1495,8 @@ export function openAppConfigDrawer({
         } catch (err) {
           toast(err?.message || String(err), 'error')
         }
+      } else if (e.target.id === 'dr-inst-del-dir') {
+        state.instDeleteDir = Boolean(e.target.checked)
       }
     })
 
@@ -1360,6 +1555,185 @@ export function openAppConfigDrawer({
           state.activeTab = nextTab
           renderDrawer()
         }
+        return
+      }
+
+      if (e.target.closest('#dr-inst-refresh')) {
+        await reloadInstances()
+        if (!closed) renderDrawer()
+        return
+      }
+
+      if (e.target.closest('#dr-inst-new')) {
+        syncInputsFromDom()
+        state.instFormOpen = true
+        state.instDraft = {
+          id: '',
+          name: '',
+          providerId: state.providerId || '',
+          modelId: state.modelId || '',
+          routeMode: state.routeMode || 'direct',
+          extraArgsText: '',
+          extraEnvText: '',
+          pinned: false,
+        }
+        renderDrawer()
+        return
+      }
+
+      if (e.target.closest('#dr-inst-cancel-form')) {
+        state.instFormOpen = false
+        renderDrawer()
+        return
+      }
+
+      const instEditBtn = e.target.closest('[data-inst-edit]')
+      if (instEditBtn) {
+        const target = state.instances.find(i => i.id === instEditBtn.dataset.instEdit)
+        if (!target) return
+        state.instFormOpen = true
+        state.instDraft = {
+          id: target.id,
+          name: target.name,
+          providerId: target.providerId || '',
+          modelId: target.modelId || '',
+          routeMode: target.routeMode || 'direct',
+          extraArgsText: (target.extraArgs || []).join(' '),
+          extraEnvText: formatInstEnvText(target.extraEnv),
+          pinned: Boolean(target.pinned),
+        }
+        renderDrawer()
+        return
+      }
+
+      const instSaveBtn = e.target.closest('#dr-inst-save')
+      if (instSaveBtn) {
+        if (state.instBusy) return
+        syncInstanceDraftFromDom()
+        state.instBusy = true
+        await withButtonLoading(instSaveBtn, async () => {
+          try {
+            const d = state.instDraft
+            const res = await api.switchInstanceSave({
+              id: d.id,
+              appId: state.app.id,
+              name: d.name,
+              profileDir: '',
+              providerId: d.providerId,
+              modelId: d.modelId,
+              routeMode: d.routeMode,
+              extraArgs: parseInstArgsText(d.extraArgsText),
+              extraEnv: parseInstEnvText(d.extraEnvText),
+              launchMode: state.app.instanceSpec?.kind === 'user-data-dir' ? 'gui' : 'terminal',
+              pinned: Boolean(d.pinned),
+            })
+            state.instFormOpen = false
+            toast(t('sw.instSavedToast', { name: res?.instance?.name || d.name }), 'success')
+            await reloadInstances()
+            await onSaved()
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          } finally {
+            state.instBusy = false
+            if (!closed) renderDrawer()
+          }
+        })
+        return
+      }
+
+      const instLaunchBtn = e.target.closest('[data-inst-launch]')
+      if (instLaunchBtn) {
+        if (state.instBusy) return
+        const id = instLaunchBtn.dataset.instLaunch
+        const inst = state.instances.find(i => i.id === id)
+        state.instBusy = true
+        await withButtonLoading(instLaunchBtn, async () => {
+          try {
+            await api.switchInstanceLaunch(id)
+            toast(t('sw.instLaunchedToast', { name: inst?.name || id }), 'success')
+            await reloadInstances()
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          } finally {
+            state.instBusy = false
+            if (!closed) renderDrawer()
+          }
+        })
+        return
+      }
+
+      const instStopBtn = e.target.closest('[data-inst-stop]')
+      if (instStopBtn) {
+        if (state.instBusy) return
+        const id = instStopBtn.dataset.instStop
+        const inst = state.instances.find(i => i.id === id)
+        state.instBusy = true
+        await withButtonLoading(instStopBtn, async () => {
+          try {
+            await api.switchInstanceStop(id)
+            toast(t('sw.instStoppedToast', { name: inst?.name || id }), 'success')
+            await reloadInstances()
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          } finally {
+            state.instBusy = false
+            if (!closed) renderDrawer()
+          }
+        })
+        return
+      }
+
+      const instPinBtn = e.target.closest('[data-inst-pin]')
+      if (instPinBtn) {
+        const id = instPinBtn.dataset.instPin
+        const inst = state.instances.find(i => i.id === id)
+        if (!inst) return
+        await withButtonLoading(instPinBtn, async () => {
+          try {
+            await api.switchInstanceSave({
+              id: inst.id,
+              appId: inst.appId,
+              name: inst.name,
+              profileDir: inst.profileDir,
+              providerId: inst.providerId,
+              modelId: inst.modelId,
+              routeMode: inst.routeMode,
+              extraArgs: inst.extraArgs || [],
+              extraEnv: inst.extraEnv || {},
+              launchMode: inst.launchMode || 'terminal',
+              pinned: !Boolean(inst.pinned),
+            })
+            await reloadInstances()
+            await onSaved()
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          } finally {
+            if (!closed) renderDrawer()
+          }
+        }, { compact: true })
+        return
+      }
+
+      const instDelBtn = e.target.closest('[data-inst-delete]')
+      if (instDelBtn) {
+        if (state.instBusy) return
+        const id = instDelBtn.dataset.instDelete
+        const inst = state.instances.find(i => i.id === id)
+        if (!await showConfirm(t('sw.instDeleteDirConfirm', { name: inst?.name || id }))) return
+        state.instBusy = true
+        await withButtonLoading(instDelBtn, async () => {
+          try {
+            await api.switchInstanceDelete({ id, deleteProfileDir: state.instDeleteDir })
+            toast(t('sw.instDeletedToast', { name: inst?.name || id }), 'success')
+            await reloadInstances()
+            await onSaved()
+          } catch (err) {
+            toast(err?.message || String(err), 'error')
+          } finally {
+            state.instBusy = false
+            if (!closed) renderDrawer()
+          }
+        })
         return
       }
 
@@ -1816,7 +2190,8 @@ export function openAppConfigDrawer({
     Promise.all([
       api.switchSnapshotsList(app.id, 6).catch(() => null),
       app.capabilities?.provider ? api.switchGetCommonConfig(app.id).catch(() => null) : Promise.resolve(null),
-    ]).then(([snapRes, commonRes]) => {
+      app.instanceSpec?.kind ? api.switchInstancesList(app.id).catch(() => null) : Promise.resolve(null),
+    ]).then(([snapRes, commonRes, instRes]) => {
       if (closed) return
       if (snapRes) state.snapshots = Array.isArray(snapRes?.snapshots) ? snapRes.snapshots : []
       if (commonRes) {
@@ -1826,6 +2201,10 @@ export function openAppConfigDrawer({
         state.initialCommonDraftText = state.commonDraftText
         state.commonDirty = false
         state.commonLoaded = true
+      }
+      if (instRes) {
+        state.instances = Array.isArray(instRes?.instances) ? instRes.instances : []
+        state.instancesLoaded = true
       }
       renderDrawer()
     })

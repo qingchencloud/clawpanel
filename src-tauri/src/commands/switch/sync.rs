@@ -985,6 +985,7 @@ mod tests {
                 is_active: true,
                 notes: String::new(),
                 updated_at: String::new(),
+                ..Default::default()
             },
         )
         .unwrap();

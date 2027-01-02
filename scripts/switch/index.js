@@ -44,7 +44,12 @@ import {
 } from './skills-hub.js'
 import { normalizeRectifierConfig } from './rectifier.js'
 import { scanEnvConflicts, commentShellEnvLine } from './env-check.js'
-import { listSessions, readSessionDetail, deleteSession } from './sessions.js'
+import {
+  listSessions,
+  readSessionDetail,
+  deleteSession,
+  refreshSessionUsageRollup,
+} from './sessions.js'
 import { parseDeeplink, applyDeeplinkAsync } from './deeplink.js'
 import {
   exportBundle,
@@ -66,12 +71,24 @@ import {
 } from './presets-net.js'
 import { listTerminals, openTerminal, savePreferredTerminal } from './terminal.js'
 import {
+  listInstances,
+  saveInstance,
+  deleteInstance,
+  launchInstance,
+  stopInstance,
+  instanceStatus,
+} from './instances.js'
+import { wslListDistros, wslPlanSync, wslApplySync } from './wsl.js'
+import {
   listAccounts,
   captureCurrentAccount,
   saveAccount,
   activateAccount,
+  updateAccountMeta,
   deleteAccount,
 } from './accounts.js'
+import { refreshAccountQuota } from './quota.js'
+import { getCliIntegrationStatus, installCliIntegration } from './cli-bridge.js'
 import { restoreSnapshot } from './snapshot.js'
 
 export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
@@ -551,6 +568,16 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
       return store.queryTrafficAnalytics(days)
     },
 
+    async switch_usage_rollup_query({ source = 'auto', days = 14, appId = '' } = {}) {
+      const { store } = await ensureReady()
+      return store.queryUsageRollup({ days, source, appId })
+    },
+
+    async switch_usage_rollup_refresh({ force = false } = {}) {
+      const { store } = await ensureReady()
+      return refreshSessionUsageRollup(store, { force: Boolean(force) })
+    },
+
     async switch_env_scan() {
       return scanEnvConflicts()
     },
@@ -724,6 +751,85 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
 
     async switch_set_lightweight_mode() {
       return { enabled: false, supported: false }
+    },
+
+    async switch_instances_list({ appId = '' } = {}) {
+      const { store } = await ensureReady()
+      return listInstances(store, { appId })
+    },
+
+    async switch_instance_save({ input } = {}) {
+      const { store } = await ensureReady()
+      return saveInstance(store, input || {})
+    },
+
+    async switch_instance_delete({ id, deleteProfileDir = false } = {}) {
+      const { store } = await ensureReady()
+      return deleteInstance(store, { id, deleteProfileDir })
+    },
+
+    async switch_instance_launch({ id } = {}) {
+      const { store } = await ensureReady()
+      return launchInstance(store, { id })
+    },
+
+    async switch_instance_stop({ id } = {}) {
+      const { store } = await ensureReady()
+      return stopInstance(store, { id })
+    },
+
+    async switch_instance_status({ id } = {}) {
+      const { store } = await ensureReady()
+      return instanceStatus(store, { id })
+    },
+
+    async switch_wsl_list_distros() {
+      return wslListDistros()
+    },
+
+    async switch_wsl_plan_sync({ distro = '', appIds = [] } = {}) {
+      const { store } = await ensureReady()
+      return wslPlanSync(store, { distro, appIds })
+    },
+
+    async switch_wsl_apply_sync({ distro = '', appIds = [] } = {}) {
+      const { store } = await ensureReady()
+      return wslApplySync(store, { distro, appIds })
+    },
+
+    async switch_accounts_refresh_quota({ id } = {}) {
+      const { store } = await ensureReady()
+      return refreshAccountQuota(store, { id })
+    },
+
+    async switch_accounts_update_meta({ payload = {} } = {}) {
+      const { store } = await ensureReady()
+      return updateAccountMeta(store, payload)
+    },
+
+    async switch_recycle_list() {
+      const { store } = await ensureReady()
+      return { items: store.listRecycleBin() }
+    },
+
+    async switch_recycle_restore({ id } = {}) {
+      const { store } = await ensureReady()
+      return store.restoreRecycleItem(id)
+    },
+
+    async switch_recycle_purge({ id = '', expiredOnly = false, all = false } = {}) {
+      const { store } = await ensureReady()
+      return store.purgeRecycleBin({ id, expiredOnly, all })
+    },
+
+    async switch_cli_integration_status() {
+      const { store } = await ensureReady()
+      return getCliIntegrationStatus(store)
+    },
+
+    async switch_cli_install_integration({ appIds = null, allowWrites = null } = {}) {
+      const { store } = await ensureReady()
+      return installCliIntegration(store, { appIds, allowWrites })
     },
   }
 

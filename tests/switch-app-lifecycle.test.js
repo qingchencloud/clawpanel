@@ -54,8 +54,8 @@ const fakeDeps = (runStep, runner = '') => ({
   probeVersion: () => ({ binaryPath: '/fake/bin', version: '9.9.9' }),
 })
 
-test('应用目录：28 个应用均有安装方式与官方链接，仅真实 npm/pip 包可一键管理', () => {
-  assert.equal(APP_CATALOG.length, 28)
+test('应用目录：32 个应用均有安装方式与官方链接，仅真实 npm/pip 包可一键管理', () => {
+  assert.equal(APP_CATALOG.length, 32)
   for (const meta of APP_CATALOG) {
     const flags = appLifecycleFlags(meta)
     assert.ok(flags.downloadUrl, `${meta.id} 缺少 downloadUrl`)

@@ -167,7 +167,56 @@ function spawnDetached(bin, args, opts) {
   return child
 }
 
+const BLOCKED_TERMINAL_ENV = new Set([
+  'PATH',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'NODE_OPTIONS',
+  'PYTHONPATH',
+  'COMSPEC',
+  'PATHEXT',
+  'WINDIR',
+  'SYSTEMROOT',
+])
+
+function sanitizeTerminalEnv(extraEnv) {
+  if (!extraEnv || typeof extraEnv !== 'object' || Array.isArray(extraEnv)) return {}
+  const out = {}
+  for (const [rawKey, rawVal] of Object.entries(extraEnv)) {
+    const key = String(rawKey || '').trim()
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue
+    if (BLOCKED_TERMINAL_ENV.has(key.toUpperCase())) continue
+    out[key] = String(rawVal ?? '').replace(/[\0\r\n]/g, '')
+  }
+  return out
+}
+
+export function buildPwshEnvPrelude(env = {}, runCmd = '') {
+  const parts = []
+  for (const [k, v] of Object.entries(env)) {
+    parts.push(`$env:${k} = '${String(v).replace(/'/g, "''")}'`)
+  }
+  const cmd = String(runCmd || '').trim()
+  if (cmd) parts.push(cmd)
+  return parts.join('; ')
+}
+
+export function buildPosixEnvPrelude(env = {}, runCmd = '') {
+  const parts = []
+  for (const [k, v] of Object.entries(env)) {
+    parts.push(`export ${k}=${shellQuote(v)}`)
+  }
+  const cmd = String(runCmd || '').trim()
+  if (cmd) parts.push(cmd)
+  return parts.join(' && ')
+}
+
 export function openTerminal(store, { terminalId = '', command = '', cwd = '' } = {}) {
+  return openTerminalWithEnv(store, { terminalId, command, cwd, env: {} })
+}
+
+export function openTerminalWithEnv(store, { terminalId = '', command = '', cwd = '', env = {} } = {}) {
   const info = listTerminals(store)
   const chosen = String(terminalId || '').trim() || info.preferred
   if (!chosen) throw new Error('当前环境未检测到可用的桌面终端程序')
@@ -176,90 +225,97 @@ export function openTerminal(store, { terminalId = '', command = '', cwd = '' } 
   }
 
   const runCmd = String(command || '').trim()
+  const sanitizedEnv = sanitizeTerminalEnv(env)
+  const mergedEnv = Object.keys(sanitizedEnv).length ? { ...process.env, ...sanitizedEnv } : process.env
   const workDir = (String(cwd || '').trim() && fs.existsSync(cwd)) ? String(cwd).trim() : os.homedir()
-  const opts = { cwd: workDir, detached: true, stdio: 'ignore', windowsHide: true }
+  const opts = { cwd: workDir, detached: true, stdio: 'ignore', windowsHide: true, env: mergedEnv }
+  let spawned = null
 
   if (process.platform === 'win32') {
+    const pwshScript = buildPwshEnvPrelude(sanitizedEnv, runCmd)
     if (chosen === 'wt') {
-      const shellExe = runCmd ? resolveWindowsPowerShell() : ''
-      const args = buildWindowsTerminalArgs({ workDir, runCmd, shellExe })
-      spawnDetached('wt.exe', args, opts)
+      const shellExe = pwshScript ? resolveWindowsPowerShell() : ''
+      const args = buildWindowsTerminalArgs({ workDir, runCmd: pwshScript, shellExe })
+      spawned = spawnDetached('wt.exe', args, opts)
     } else if (chosen === 'pwsh' || chosen === 'powershell') {
       const exe = chosen === 'pwsh'
         ? (resolveWindowsExe('pwsh.exe') || resolveWindowsPowerShell())
         : (resolveWindowsExe('powershell.exe') || defaultWindowsPowerShellPath())
-      const spec = buildWindowsDirectSpawnSpec({ chosen, workDir, runCmd, shellExe: exe })
-      spawnDetached(spec.exe, spec.args, { cwd: spec.cwd, detached: true, stdio: 'ignore', windowsHide: false })
+      const spec = buildWindowsDirectSpawnSpec({ chosen, workDir, runCmd: pwshScript, shellExe: exe })
+      spawned = spawnDetached(spec.exe, spec.args, { cwd: spec.cwd, detached: true, stdio: 'ignore', windowsHide: false, env: mergedEnv })
     } else {
       const cmdExe = resolveWindowsExe('cmd.exe') || 'cmd.exe'
       const spec = buildWindowsDirectSpawnSpec({ chosen: 'cmd', workDir, runCmd, shellExe: cmdExe })
-      spawnDetached(spec.exe, spec.args, { cwd: spec.cwd, detached: true, stdio: 'ignore', windowsHide: false })
+      spawned = spawnDetached(spec.exe, spec.args, { cwd: spec.cwd, detached: true, stdio: 'ignore', windowsHide: false, env: mergedEnv })
     }
   } else if (process.platform === 'darwin') {
-    const full = runCmd ? `cd ${shellQuote(workDir)} && ${runCmd}` : `cd ${shellQuote(workDir)}`
+    const posixScript = buildPosixEnvPrelude(sanitizedEnv, runCmd)
+    const full = posixScript ? `cd ${shellQuote(workDir)} && ${posixScript}` : `cd ${shellQuote(workDir)}`
     if (chosen === 'iterm2') {
       const script = `tell application "iTerm" to create window with default profile command "${full.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-      spawnDetached('osascript', ['-e', script], opts)
+      spawned = spawnDetached('osascript', ['-e', script], opts)
     } else if (chosen === 'wezterm') {
       const args = ['-a', 'WezTerm', '--args', 'start', '--cwd', workDir]
-      if (runCmd) args.push('--', '/bin/sh', '-lc', runCmd)
-      spawnDetached('open', args, opts)
+      if (posixScript) args.push('--', '/bin/sh', '-lc', posixScript)
+      spawned = spawnDetached('open', args, opts)
     } else if (chosen === 'alacritty') {
       const args = ['-a', 'Alacritty', '--args', '--working-directory', workDir]
-      if (runCmd) args.push('-e', '/bin/sh', '-lc', `${runCmd}; exec $SHELL`)
-      spawnDetached('open', args, opts)
+      if (posixScript) args.push('-e', '/bin/sh', '-lc', `${posixScript}; exec $SHELL`)
+      spawned = spawnDetached('open', args, opts)
     } else if (chosen === 'kitty') {
       const args = ['-a', 'kitty', '--args', '--directory', workDir]
-      if (runCmd) args.push('/bin/sh', '-lc', `${runCmd}; exec $SHELL`)
-      spawnDetached('open', args, opts)
+      if (posixScript) args.push('/bin/sh', '-lc', `${posixScript}; exec $SHELL`)
+      spawned = spawnDetached('open', args, opts)
     } else if (chosen === 'warp') {
-      if (runCmd) {
+      const launchCmd = posixScript || runCmd
+      if (launchCmd) {
         try {
           const launchDir = path.join(os.homedir(), '.warp', 'launch_configurations')
           fs.mkdirSync(launchDir, { recursive: true })
-          const yaml = `---\nname: ClawPanel Session\nwindows:\n  - tabs:\n      - layout:\n          cwd: ${JSON.stringify(workDir)}\n          commands:\n            - exec: ${JSON.stringify(runCmd)}\n`
+          const yaml = `---\nname: ClawPanel Session\nwindows:\n  - tabs:\n      - layout:\n          cwd: ${JSON.stringify(workDir)}\n          commands:\n            - exec: ${JSON.stringify(launchCmd)}\n`
           fs.writeFileSync(path.join(launchDir, 'clawpanel_session.yaml'), yaml, 'utf8')
-          spawnDetached('open', ['warp://launch/clawpanel_session'], opts)
+          spawned = spawnDetached('open', ['warp://launch/clawpanel_session'], opts)
         } catch {
-          spawnDetached('open', ['-a', 'Warp', workDir], opts)
+          spawned = spawnDetached('open', ['-a', 'Warp', workDir], opts)
         }
       } else {
-        spawnDetached('open', ['-a', 'Warp', workDir], opts)
+        spawned = spawnDetached('open', ['-a', 'Warp', workDir], opts)
       }
     } else {
       const script = `tell application "Terminal" to do script "${full.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-      spawnDetached('osascript', ['-e', script], opts)
+      spawned = spawnDetached('osascript', ['-e', script], opts)
     }
   } else {
+    const posixScript = buildPosixEnvPrelude(sanitizedEnv, runCmd)
     if (chosen === 'gnome-terminal') {
       const args = ['--working-directory', workDir]
-      if (runCmd) args.push('--', 'sh', '-lc', `${runCmd}; exec $SHELL`)
-      spawnDetached('gnome-terminal', args, opts)
+      if (posixScript) args.push('--', 'sh', '-lc', `${posixScript}; exec $SHELL`)
+      spawned = spawnDetached('gnome-terminal', args, opts)
     } else if (chosen === 'konsole') {
       const args = ['--workdir', workDir]
-      if (runCmd) args.push('-e', 'sh', '-lc', `${runCmd}; exec $SHELL`)
-      spawnDetached('konsole', args, opts)
+      if (posixScript) args.push('-e', 'sh', '-lc', `${posixScript}; exec $SHELL`)
+      spawned = spawnDetached('konsole', args, opts)
     } else if (chosen === 'wezterm') {
       const args = ['start', '--cwd', workDir]
-      if (runCmd) args.push('--', 'sh', '-lc', `${runCmd}; exec $SHELL`)
-      spawnDetached('wezterm', args, opts)
+      if (posixScript) args.push('--', 'sh', '-lc', `${posixScript}; exec $SHELL`)
+      spawned = spawnDetached('wezterm', args, opts)
     } else if (chosen === 'xfce4-terminal') {
       const args = [`--working-directory=${workDir}`]
-      if (runCmd) args.push('-x', 'sh', '-lc', `${runCmd}; exec $SHELL`)
-      spawnDetached('xfce4-terminal', args, opts)
+      if (posixScript) args.push('-x', 'sh', '-lc', `${posixScript}; exec $SHELL`)
+      spawned = spawnDetached('xfce4-terminal', args, opts)
     } else if (chosen === 'alacritty') {
       const args = ['--working-directory', workDir]
-      if (runCmd) args.push('-e', 'sh', '-lc', `${runCmd}; exec $SHELL`)
-      spawnDetached('alacritty', args, opts)
+      if (posixScript) args.push('-e', 'sh', '-lc', `${posixScript}; exec $SHELL`)
+      spawned = spawnDetached('alacritty', args, opts)
     } else if (chosen === 'kitty') {
       const args = ['--directory', workDir]
-      if (runCmd) args.push('sh', '-lc', `${runCmd}; exec $SHELL`)
-      spawnDetached('kitty', args, opts)
+      if (posixScript) args.push('sh', '-lc', `${posixScript}; exec $SHELL`)
+      spawned = spawnDetached('kitty', args, opts)
     } else {
-      const args = runCmd ? ['-e', 'sh', '-lc', `${runCmd}; exec $SHELL`] : []
-      spawnDetached(chosen, args, opts)
+      const args = posixScript ? ['-e', 'sh', '-lc', `${posixScript}; exec $SHELL`] : []
+      spawned = spawnDetached(chosen, args, opts)
     }
   }
 
-  return { ok: true, terminal: chosen, cwd: workDir, command: runCmd }
+  return { ok: true, terminal: chosen, cwd: workDir, command: runCmd, pid: Number(spawned?.pid || 0) }
 }

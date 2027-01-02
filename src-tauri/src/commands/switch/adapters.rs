@@ -828,7 +828,7 @@ fn validate_common_snippet_value(app_id: Option<&str>, val: &Value) -> Result<Va
         if trimmed.is_empty() {
             return Ok(Value::Null);
         }
-        let is_toml_app = matches!(app_id, Some("codex" | "chatgpt" | "kimi-code"));
+        let is_toml_app = matches!(app_id, Some("codex" | "chatgpt" | "kimi-code" | "grok-cli"));
         if is_toml_app && !trimmed.starts_with('{') {
             trimmed
                 .parse::<toml_edit::DocumentMut>()
@@ -1905,6 +1905,33 @@ pub fn patch_kimi_toml(
     Ok(out)
 }
 
+/// 使用 `toml_edit` 无损更新 Grok CLI config.toml
+pub fn patch_grok_cli_toml(source: &str, base_url: &str, model_id: &str) -> Result<String, String> {
+    let mut doc = if source.trim().is_empty() {
+        toml_edit::DocumentMut::new()
+    } else {
+        source
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| format!("解析 Grok CLI config.toml 失败: {e}"))?
+    };
+    set_toml_str_preserving_decor(doc.as_table_mut(), "base_url", base_url);
+    if model_id.trim().is_empty() {
+        doc.as_table_mut().remove("model");
+    } else {
+        set_toml_str_preserving_decor(doc.as_table_mut(), "model", model_id.trim());
+    }
+    let mut out = preserve_toml_eol(source, doc.to_string());
+    let eol = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    Ok(out)
+}
+
 /// 轻量 YAML 顶级区块精准补丁（复用于 Hermes `model:` 与 MiniMax `custom_provider:`）
 fn patch_yaml_section(
     source: &str,
@@ -2205,6 +2232,21 @@ pub(crate) fn collect_native_mcp_ids(
             if let Some(p) = mcp_file.filter(|f| f.is_file()) {
                 let doc = read_json_object_best_effort(p);
                 if let Some(map) = doc.get("mcp").and_then(Value::as_object) {
+                    for (k, v) in map {
+                        if v.is_object() {
+                            let norm = normalize_asset_id(k);
+                            if !norm.is_empty() {
+                                ids.insert(norm);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "zed-json" => {
+            if let Some(p) = mcp_file.filter(|f| f.is_file()) {
+                let doc = read_json_object_best_effort(p);
+                if let Some(map) = doc.get("context_servers").and_then(Value::as_object) {
                     for (k, v) in map {
                         if v.is_object() {
                             let norm = normalize_asset_id(k);
@@ -2558,12 +2600,44 @@ pub fn detect_all_apps_in(
                     installed = true;
                 }
             }
-            "grok-build" | "claude-desktop" | "devin-desktop" | "cline" | "roo-code" | "kiro" => {
+            "grok-cli" => {
+                let p = paths.primary_config.as_ref().unwrap();
+                config_exists =
+                    p.is_file() || paths.secondary_file.as_ref().is_some_and(|s| s.is_file());
+                if let Ok(doc) = read_text_or_empty(p).parse::<toml_edit::DocumentMut>() {
+                    detected_base_url = doc
+                        .get("base_url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .into();
+                    detected_model = doc
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .into();
+                }
+            }
+            "grok-build" => {
                 config_exists = paths.mcp_file.as_ref().is_some_and(|m| m.is_file())
                     || paths.prompt_file.as_ref().is_some_and(|f| f.is_file())
-                    || ((meta.id == "grok-build"
-                        || meta.id == "devin-desktop"
-                        || meta.id == "claude-desktop")
+                    || paths
+                        .config_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(".cursor"))
+                        && paths.config_dir.exists();
+                if config_exists {
+                    installed = true;
+                }
+            }
+            "claude-desktop" | "devin-desktop" | "cline" | "roo-code" | "kiro" | "trae" | "zed"
+            | "workbuddy-ai" => {
+                config_exists = paths.mcp_file.as_ref().is_some_and(|m| m.is_file())
+                    || paths.prompt_file.as_ref().is_some_and(|f| f.is_file())
+                    || ((meta.id == "devin-desktop"
+                        || meta.id == "claude-desktop"
+                        || meta.id == "trae"
+                        || meta.id == "workbuddy-ai")
                         && paths.config_dir.exists());
                 if config_exists {
                     installed = true;
@@ -2990,6 +3064,10 @@ pub fn detect_all_apps_in(
         // 生命周期能力位与安装来源（与 Node 端同名同值）
         if let Some(obj) = item.as_object_mut() {
             obj.insert(
+                "instanceSpec".to_string(),
+                serde_json::to_value(&meta.instance_spec).unwrap_or(Value::Null),
+            );
+            obj.insert(
                 "installSource".to_string(),
                 Value::String(install_source.to_string()),
             );
@@ -3021,6 +3099,24 @@ pub fn plan_app_apply_in(
     home_dir: &Path,
     openclaw_dir: &Path,
     active_router_port: Option<u16>,
+) -> Result<ApplyPlan, String> {
+    plan_app_apply_with_custom_dir_in(
+        conn,
+        intent,
+        home_dir,
+        openclaw_dir,
+        active_router_port,
+        None,
+    )
+}
+
+pub fn plan_app_apply_with_custom_dir_in(
+    conn: &Connection,
+    intent: &ApplyIntent,
+    home_dir: &Path,
+    openclaw_dir: &Path,
+    active_router_port: Option<u16>,
+    custom_dir_override: Option<&str>,
 ) -> Result<ApplyPlan, String> {
     let app_id = canonical_app_id(&intent.app_id);
     let raw_provider_id = intent.provider_id.trim();
@@ -3069,7 +3165,22 @@ pub fn plan_app_apply_in(
         first_model_id.to_string()
     };
 
-    let pref = get_app_preference_conn(conn, app_id)?;
+    let pref = if let Some(dir) = custom_dir_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut p = get_app_preference_conn(conn, app_id)?.unwrap_or_else(|| AppPreferenceRecord {
+            app_id: app_id.to_string(),
+            visible: true,
+            pinned: false,
+            custom_config_dir: String::new(),
+            edition: String::new(),
+            sort_order: 100,
+            installed_at: String::new(),
+            updated_at: String::new(),
+        });
+        p.custom_config_dir = dir.to_string();
+        Some(p)
+    } else {
+        get_app_preference_conn(conn, app_id)?
+    };
     let common_doc = get_common_config_in(conn, Some(app_id))?;
     let common_env_pairs = collect_common_env_pairs(&common_doc, app_id);
     let resolved_paths = resolve_app_paths(app_id, home_dir, openclaw_dir, pref.as_ref())?;
@@ -3551,8 +3662,48 @@ pub fn plan_app_apply_in(
             )?;
             push_file(p, before, after, "更新 Aider .aider.conf.yml 配置".into());
         }
+        "grok-cli" => {
+            let toml_p = resolved_paths.primary_config.clone().unwrap();
+            let before_toml = read_text_or_empty(&toml_p);
+            let pre_toml = apply_common_toml_snippets(&before_toml, &common_doc, app_id)?;
+            let (base_url, api_key) = if uses_router {
+                (
+                    format!("http://127.0.0.1:{port}/app/grok-cli/v1"),
+                    router.token.clone(),
+                )
+            } else {
+                let prov = provider.as_ref().unwrap();
+                (prov.base_url.clone(), prov.api_key.clone())
+            };
+            let after_toml = patch_grok_cli_toml(&pre_toml, &base_url, &model_id)?;
+            push_file(
+                toml_p,
+                before_toml,
+                after_toml,
+                "无损更新 Grok CLI config.toml（保留原有注释与配置）".into(),
+            );
+
+            if let Some(auth_p) = resolved_paths.secondary_file.clone() {
+                let before_auth = read_text_or_empty(&auth_p);
+                let mut auth_doc = read_json_object_strict(&auth_p)?;
+                if let Some(obj) = auth_doc.as_object_mut() {
+                    obj.insert("apiKey".into(), json!(api_key));
+                }
+                let after_auth = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&auth_doc).map_err(|e| e.to_string())?
+                );
+                push_file(
+                    auth_p,
+                    before_auth,
+                    after_auth,
+                    "更新 Grok CLI auth.json API Key".into(),
+                );
+            }
+        }
         "antigravity" | "grok-build" | "claude-desktop" | "copilot-cli" | "devin-desktop"
-        | "cline" | "roo-code" | "kiro" | "codebuddy" | "factory-droid" | "xintian-claw" => {
+        | "cline" | "roo-code" | "kiro" | "codebuddy" | "factory-droid" | "trae" | "zed"
+        | "workbuddy-ai" | "xintian-claw" => {
             warnings.push(
                 "该应用的模型账号由客户端自身安全管理，ClawPanel 不篡改其登录态；请前往「共享资产」统一管理其 MCP、规则与 Skills"
                     .into(),
@@ -5208,7 +5359,7 @@ mod tests {
         );
 
         let apps = detect_all_apps_in(&conn, &home, &openclaw_dir, false).unwrap();
-        assert_eq!(apps.len(), 28);
+        assert_eq!(apps.len(), 32);
 
         let _ = std::fs::remove_dir_all(&home);
     }

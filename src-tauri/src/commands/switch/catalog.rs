@@ -36,6 +36,18 @@ pub struct AppEdition {
     pub label: String,
 }
 
+/// 多开隔离运行规范：CLI 使用环境变量目录，IDE / Electron 使用 `--user-data-dir`
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct InstanceSpec {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub env_var: String,
+    #[serde(default)]
+    pub flag: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogApp {
@@ -71,6 +83,8 @@ pub struct CatalogApp {
     pub mcp_format: String,
     #[serde(default)]
     pub editions: Vec<AppEdition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_spec: Option<InstanceSpec>,
     #[serde(default = "default_true")]
     pub default_visible: bool,
 }
@@ -391,6 +405,38 @@ fn custom_dir_of(pref: Option<&AppPreferenceRecord>, home_dir: &Path) -> Option<
         .map(|s| expand_tilde_str(s, home_dir))
 }
 
+#[cfg(target_os = "windows")]
+fn is_isolated_home(home_dir: &Path) -> bool {
+    let real_home = std::env::var("USERPROFILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    let Some(real) = real_home else {
+        return false;
+    };
+    let a = home_dir
+        .to_string_lossy()
+        .trim_end_matches(['/', '\\'])
+        .to_ascii_lowercase();
+    let b = real
+        .to_string_lossy()
+        .trim_end_matches(['/', '\\'])
+        .to_ascii_lowercase();
+    !a.is_empty() && a != b
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_win_app_data(home_dir: &Path, var_name: &str, sub: &str) -> PathBuf {
+    if !is_isolated_home(home_dir) {
+        if let Some(p) = env_path(var_name) {
+            return p;
+        }
+    }
+    home_dir.join("AppData").join(sub)
+}
+
 fn claude_desktop_base_dir(home_dir: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
@@ -401,11 +447,7 @@ fn claude_desktop_base_dir(home_dir: &Path) -> PathBuf {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Some(appdata) = env_path("APPDATA") {
-            appdata.join("Claude")
-        } else {
-            home_dir.join("AppData").join("Roaming").join("Claude")
-        }
+        resolve_win_app_data(home_dir, "APPDATA", "Roaming").join("Claude")
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -512,7 +554,9 @@ pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
             &[r"Programs\@opencode-aidesktop", r"Programs\OpenCode"],
         ),
         "grok-build" => {
-            home_dir.join(".grok").exists()
+            home_dir.join(".grok").join("mcp.json").is_file()
+                || home_dir.join(".grok").join("GROK.md").is_file()
+                || home_dir.join(".grok").join("skills").exists()
                 || home_dir.join(".cursor").exists()
                 || has_platform_desktop_app(
                     &[
@@ -527,6 +571,43 @@ pub fn detect_desktop_app_installed(app_id: &str, home_dir: &Path) -> bool {
                         r"Programs\cursor",
                     ],
                 )
+        }
+        "trae" => {
+            home_dir.join(".trae").exists()
+                || home_dir.join(".trae-cn").exists()
+                || has_platform_desktop_app(
+                    &["Trae.app", "Trae CN.app"],
+                    &[r"Programs\Trae", r"Programs\Trae CN"],
+                )
+        }
+        "zed" => {
+            let zed_cfg = {
+                #[cfg(target_os = "windows")]
+                {
+                    resolve_win_app_data(home_dir, "APPDATA", "Roaming").join("Zed")
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    home_dir.join(".config").join("zed")
+                }
+            };
+            zed_cfg.join("settings.json").is_file()
+                || has_platform_desktop_app(&["Zed.app"], &[r"Programs\Zed"])
+        }
+        "workbuddy-ai" => {
+            let wb_roaming = {
+                #[cfg(target_os = "windows")]
+                {
+                    resolve_win_app_data(home_dir, "APPDATA", "Roaming").join("WorkBuddy AI")
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    home_dir.join(".config").join("WorkBuddy AI")
+                }
+            };
+            home_dir.join(".workbuddy-ai").exists()
+                || wb_roaming.exists()
+                || has_platform_desktop_app(&["WorkBuddy AI.app"], &[r"Programs\WorkBuddy AI"])
         }
         "kiro" => has_platform_desktop_app(&["Kiro.app"], &[r"Programs\Kiro"]),
         "codebuddy" => has_platform_desktop_app(
@@ -844,8 +925,7 @@ pub fn resolve_app_paths(
                 }
                 #[cfg(target_os = "windows")]
                 {
-                    env_path("APPDATA")
-                        .unwrap_or_else(|| home_dir.join("AppData").join("Roaming"))
+                    resolve_win_app_data(home_dir, "APPDATA", "Roaming")
                         .join("Code")
                         .join("User")
                         .join("globalStorage")
@@ -984,13 +1064,82 @@ pub fn resolve_app_paths(
                 ..Default::default()
             }
         }
+        "trae" => {
+            let dir = if let Some(c) = custom {
+                c
+            } else if edition == "cn"
+                || (edition.is_empty()
+                    && !home_dir.join(".trae").exists()
+                    && home_dir.join(".trae-cn").exists())
+            {
+                home_dir.join(".trae-cn")
+            } else {
+                home_dir.join(".trae")
+            };
+            let mcp = dir.join("mcp.json");
+            ResolvedAppPaths {
+                primary_config: Some(mcp.clone()),
+                mcp_file: Some(mcp),
+                prompt_file: Some(dir.join("AGENTS.md")),
+                skills_dir: Some(dir.join("skills")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
+        "zed" => {
+            let default_dir = {
+                #[cfg(target_os = "windows")]
+                {
+                    resolve_win_app_data(home_dir, "APPDATA", "Roaming").join("Zed")
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    home_dir.join(".config").join("zed")
+                }
+            };
+            let dir = custom.unwrap_or(default_dir);
+            let settings = dir.join("settings.json");
+            ResolvedAppPaths {
+                primary_config: Some(settings.clone()),
+                mcp_file: Some(settings),
+                prompt_file: Some(dir.join("rules.md")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
+        "grok-cli" => {
+            let dir = custom
+                .or_else(|| env_path("GROK_HOME"))
+                .unwrap_or_else(|| home_dir.join(".grok"));
+            let cfg_toml = dir.join("config.toml");
+            ResolvedAppPaths {
+                primary_config: Some(cfg_toml),
+                secondary_file: Some(dir.join("auth.json")),
+                mcp_file: Some(dir.join("mcp.json")),
+                prompt_file: Some(dir.join("GROK.md")),
+                skills_dir: Some(dir.join("skills")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
+        "workbuddy-ai" => {
+            let dir = custom.unwrap_or_else(|| home_dir.join(".workbuddy-ai"));
+            let mcp = dir.join("mcp.json");
+            ResolvedAppPaths {
+                primary_config: Some(mcp.clone()),
+                mcp_file: Some(mcp),
+                prompt_file: Some(dir.join("AGENTS.md")),
+                skills_dir: Some(dir.join("skills")),
+                config_dir: dir,
+                ..Default::default()
+            }
+        }
         "xintian-claw" => {
             let dir = custom.unwrap_or_else(|| home_dir.join(".xintian-claw"));
             let (launch_path, cli_path) = {
                 #[cfg(target_os = "windows")]
                 {
-                    let local_app = env_path("LOCALAPPDATA")
-                        .unwrap_or_else(|| home_dir.join("AppData").join("Local"));
+                    let local_app = resolve_win_app_data(home_dir, "LOCALAPPDATA", "Local");
                     let primary_launch = local_app.join("心甜Claw").join("xintian-claw.exe");
                     let launch = if primary_launch.exists() {
                         primary_launch
@@ -1073,7 +1222,7 @@ mod tests {
 
     #[test]
     fn modernizes_2027_catalog_aliases_and_legacy_path_fallbacks() {
-        assert_eq!(app_catalog().len(), 28);
+        assert_eq!(app_catalog().len(), 32);
         assert!(app_catalog()
             .iter()
             .all(|a| a.id != "cursor" && a.id != "windsurf"));

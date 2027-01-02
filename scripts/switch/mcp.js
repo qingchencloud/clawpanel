@@ -242,6 +242,24 @@ function encodeOpencodeMcpEntry(rec, existing = null) {
   return out
 }
 
+function encodeZedMcpEntry(rec, existing = null) {
+  const out = existing && typeof existing === 'object' && !Array.isArray(existing)
+    ? { ...existing }
+    : {}
+  for (const k of ['command', 'args', 'env', 'url', 'headers', 'source']) delete out[k]
+  out.source = 'custom'
+  if (rec.transport === 'stdio') {
+    const cmdObj = { path: rec.command }
+    if (rec.args?.length) cmdObj.args = rec.args
+    if (rec.env && Object.keys(rec.env).length) cmdObj.env = rec.env
+    out.command = cmdObj
+  } else {
+    out.url = rec.url
+    if (rec.headers && Object.keys(rec.headers).length) out.headers = rec.headers
+  }
+  return out
+}
+
 /** 剥离 JSONC 行注释、块注释与尾随逗号（严格保留字符串字面量，不闭合注释直接报错） */
 export function stripJsonc(raw) {
   const src = String(raw || '').replace(/^\uFEFF/, '')
@@ -889,6 +907,44 @@ export function parseMcpFromFormatStrict(format, source) {
         if (rec) out.push(rec)
       }
     }
+  } else if (format === 'zed-json') {
+    const doc = parseJsoncObjectStrict(raw, 'Zed settings.json')
+    if (doc.context_servers !== undefined && doc.context_servers !== null) {
+      if (typeof doc.context_servers !== 'object' || Array.isArray(doc.context_servers)) {
+        throw new Error('Zed settings.json 中 context_servers 必须是对象')
+      }
+      for (const [k, v] of Object.entries(doc.context_servers)) {
+        if (!v || typeof v !== 'object' || Array.isArray(v)) continue
+        let cmd = ''
+        let args = []
+        let env = {}
+        if (v.command && typeof v.command === 'object' && !Array.isArray(v.command)) {
+          cmd = String(v.command.path || '').trim()
+          args = Array.isArray(v.command.args) ? v.command.args.filter(x => x !== undefined && x !== null).map(scalarToEnvString) : []
+          env = cleanStringMap(v.command.env)
+        } else if (typeof v.command === 'string') {
+          cmd = v.command.trim()
+          args = Array.isArray(v.args) ? v.args.filter(x => x !== undefined && x !== null).map(scalarToEnvString) : []
+          env = cleanStringMap(v.env)
+        }
+        const url = String(v.url || v.serverUrl || '').trim()
+        if (!cmd && !url) continue
+        out.push({
+          id: sanitizeMcpId(k),
+          name: k,
+          transport: cmd ? 'stdio' : inferRemoteTransport(v.type, url, false),
+          command: cmd,
+          args,
+          env,
+          url,
+          headers: cleanStringMap(v.headers),
+          enabledApps: [],
+          description: '',
+          tags: ['imported'],
+          updatedAt: now,
+        })
+      }
+    }
   } else if (format === 'opencode-json') {
     const doc = parseJsoncObjectStrict(raw, 'OpenCode opencode.json')
     if (doc.mcp !== undefined && doc.mcp !== null) {
@@ -1337,6 +1393,28 @@ export function renderMcpForFormat(format, source, desired, managedIds) {
     }
     const expectedDoc = { ...doc, mcp: map }
     return patchJsoncContainerSurgical(srcText, 'mcp', map, expectedDoc, 'OpenCode opencode.json')
+  }
+  if (format === 'zed-json') {
+    const doc = parseJsoncObjectStrict(srcText, 'Zed settings.json')
+    const map = doc.context_servers && typeof doc.context_servers === 'object' && !Array.isArray(doc.context_servers)
+      ? { ...doc.context_servers }
+      : {}
+    const aliasOriginals = new Map()
+    for (const key of Object.keys(map)) {
+      if (managedIds.has(key) && !desiredIds.has(key)) {
+        const sid = sanitizeMcpId(key)
+        if (desiredIds.has(sid) && !aliasOriginals.has(sid)) {
+          aliasOriginals.set(sid, map[key])
+        }
+        delete map[key]
+      }
+    }
+    for (const rec of desired) {
+      const existingObj = Object.hasOwn(map, rec.id) ? map[rec.id] : aliasOriginals.get(rec.id)
+      map[rec.id] = encodeZedMcpEntry(rec, existingObj)
+    }
+    const expectedDoc = { ...doc, context_servers: map }
+    return patchJsoncContainerSurgical(srcText, 'context_servers', map, expectedDoc, 'Zed settings.json')
   }
   if (format === 'codex-toml') {
     let workingText = srcText

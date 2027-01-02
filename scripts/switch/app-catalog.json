@@ -35,6 +35,7 @@
       "downloadUrl": "https://www.npmjs.com/package/@anthropic-ai/claude-code",
       "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": true },
       "mcpFormat": "json-mcp-servers",
+      "instanceSpec": { "kind": "env-dir", "envVar": "CLAUDE_CONFIG_DIR" },
       "defaultVisible": true
     },
     {
@@ -53,6 +54,7 @@
       "downloadUrl": "https://www.npmjs.com/package/@openai/codex",
       "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": true },
       "mcpFormat": "codex-toml",
+      "instanceSpec": { "kind": "env-dir", "envVar": "CODEX_HOME" },
       "defaultVisible": true
     },
     {
@@ -71,6 +73,7 @@
       "downloadUrl": "https://www.npmjs.com/package/@google/gemini-cli",
       "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": true },
       "mcpFormat": "gemini-json",
+      "instanceSpec": { "kind": "env-dir", "envVar": "GEMINI_CLI_HOME" },
       "defaultVisible": true
     },
     {
@@ -89,6 +92,7 @@
       "downloadUrl": "https://antigravity.google",
       "capabilities": { "provider": false, "mcp": true, "prompt": true, "skills": true, "sessions": false },
       "mcpFormat": "json-mcp-servers",
+      "instanceSpec": { "kind": "user-data-dir", "flag": "--user-data-dir" },
       "defaultVisible": true
     },
     {
@@ -125,6 +129,7 @@
       "downloadUrl": "https://x.ai",
       "capabilities": { "provider": false, "mcp": true, "prompt": true, "skills": true, "sessions": false },
       "mcpFormat": "json-mcp-servers",
+      "instanceSpec": { "kind": "user-data-dir", "flag": "--user-data-dir" },
       "defaultVisible": true
     },
     {
@@ -161,6 +166,7 @@
       "downloadUrl": "https://www.npmjs.com/package/@qwen-code/qwen-code",
       "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": true },
       "mcpFormat": "json-mcp-servers",
+      "instanceSpec": { "kind": "env-dir", "envVar": "QWEN_CODE_HOME" },
       "defaultVisible": true
     },
     {
@@ -179,6 +185,7 @@
       "downloadUrl": "https://www.kimi.com/coding",
       "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": true },
       "mcpFormat": "json-mcp-servers",
+      "instanceSpec": { "kind": "env-dir", "envVar": "KIMI_CODE_HOME" },
       "defaultVisible": true
     },
     {
@@ -256,6 +263,7 @@
       "downloadUrl": "https://www.npmjs.com/package/openclaw",
       "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": true },
       "mcpFormat": "json-mcp-servers",
+      "instanceSpec": { "kind": "env-dir", "envVar": "OPENCLAW_STATE_DIR" },
       "defaultVisible": true
     },
     {
@@ -274,6 +282,7 @@
       "downloadUrl": "https://github.com/nousresearch/hermes-agent",
       "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": true },
       "mcpFormat": "hermes-yaml",
+      "instanceSpec": { "kind": "env-dir", "envVar": "HERMES_HOME" },
       "defaultVisible": true
     },
     {
@@ -292,6 +301,7 @@
       "downloadUrl": "https://www.npmjs.com/package/opencode-ai",
       "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": true },
       "mcpFormat": "opencode-json",
+      "instanceSpec": { "kind": "env-dir", "envVar": "OPENCODE_HOME" },
       "defaultVisible": true
     },
     {
@@ -310,6 +320,7 @@
       "downloadUrl": "https://github.com/deepseek-ai/deepseek-harness",
       "capabilities": { "provider": true, "mcp": false, "prompt": false, "skills": false, "sessions": false },
       "mcpFormat": "none",
+      "instanceSpec": { "kind": "env-dir", "envVar": "DSH_HOME" },
       "defaultVisible": true
     },
     {
@@ -328,6 +339,7 @@
       "downloadUrl": "https://www.npmjs.com/package/@earendil-works/pi-coding-agent",
       "capabilities": { "provider": true, "mcp": false, "prompt": false, "skills": true, "sessions": true },
       "mcpFormat": "none",
+      "instanceSpec": { "kind": "env-dir", "envVar": "PI_CODING_AGENT_DIR" },
       "defaultVisible": true
     },
     {
@@ -346,6 +358,7 @@
       "downloadUrl": "https://cognition.ai",
       "capabilities": { "provider": false, "mcp": true, "prompt": false, "skills": true, "sessions": false },
       "mcpFormat": "json-mcp-servers",
+      "instanceSpec": { "kind": "user-data-dir", "flag": "--user-data-dir" },
       "defaultVisible": true
     },
     {
@@ -508,6 +521,84 @@
       "setupRoute": "",
       "downloadUrl": "https://www.stepfun.com",
       "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": false },
+      "mcpFormat": "json-mcp-servers",
+      "defaultVisible": true
+    },
+    {
+      "id": "trae",
+      "name": "Trae",
+      "glyph": "TR",
+      "kind": "ide",
+      "tier": 2,
+      "nativeProtocol": "openai-completions",
+      "description": "字节跳动 Trae AI IDE（国际版/国内版目录切换，统一同步 MCP / 规则 / Skills）",
+      "binary": "",
+      "installMethod": "download",
+      "installPkg": "",
+      "deepRoute": "",
+      "setupRoute": "",
+      "downloadUrl": "https://www.trae.ai",
+      "capabilities": { "provider": false, "mcp": true, "prompt": true, "skills": true, "sessions": false },
+      "mcpFormat": "json-mcp-servers",
+      "editions": [
+        { "id": "intl", "label": "国际版 (~/.trae)" },
+        { "id": "cn", "label": "国内版 (~/.trae-cn)" }
+      ],
+      "instanceSpec": { "kind": "user-data-dir", "flag": "--user-data-dir" },
+      "defaultVisible": true
+    },
+    {
+      "id": "zed",
+      "name": "Zed",
+      "glyph": "ZD",
+      "kind": "ide",
+      "tier": 2,
+      "nativeProtocol": "openai-completions",
+      "description": "Rust 高性能 Zed 编辑器（无损同步 context_servers MCP 与规则）",
+      "binary": "zed",
+      "installMethod": "download",
+      "installPkg": "",
+      "deepRoute": "",
+      "setupRoute": "",
+      "downloadUrl": "https://zed.dev/download",
+      "capabilities": { "provider": false, "mcp": true, "prompt": true, "skills": false, "sessions": false },
+      "mcpFormat": "zed-json",
+      "instanceSpec": { "kind": "user-data-dir", "flag": "--user-data-dir" },
+      "defaultVisible": true
+    },
+    {
+      "id": "grok-cli",
+      "name": "Grok CLI",
+      "glyph": "GX",
+      "kind": "cli",
+      "tier": 1,
+      "nativeProtocol": "openai-completions",
+      "description": "xAI 官方终端编程 Agent（TOML 渠道热切 / MCP / GROK.md / Skills）",
+      "binary": "grok",
+      "installMethod": "download",
+      "installPkg": "",
+      "deepRoute": "",
+      "setupRoute": "",
+      "downloadUrl": "https://x.ai",
+      "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": false },
+      "mcpFormat": "json-mcp-servers",
+      "defaultVisible": true
+    },
+    {
+      "id": "workbuddy-ai",
+      "name": "WorkBuddy AI",
+      "glyph": "WB",
+      "kind": "ide",
+      "tier": 2,
+      "nativeProtocol": "openai-completions",
+      "description": "WorkBuddy AI 独立桌面工作台（统一同步 MCP、全局规则与 Skills）",
+      "binary": "",
+      "installMethod": "download",
+      "installPkg": "",
+      "deepRoute": "",
+      "setupRoute": "",
+      "downloadUrl": "https://copilot.tencent.com",
+      "capabilities": { "provider": false, "mcp": true, "prompt": true, "skills": true, "sessions": false },
       "mcpFormat": "json-mcp-servers",
       "defaultVisible": true
     }

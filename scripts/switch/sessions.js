@@ -8,8 +8,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { estimateCostWithCache, matchCustomPricing } from './rectifier.js'
 
 const MAX_SCAN_JSONL_LINES = 5000
+const MAX_USAGE_JSONL_LINES = 100000
+const MAX_USAGE_JSONL_BYTES = 128 * 1024 * 1024
 const MAX_JSONL_LINE_BYTES = 256 * 1024
 const MAX_SCAN_JSONL_BYTES = 16 * 1024 * 1024
 const MAX_SCAN_EARLY_BYTES = 4 * 1024 * 1024
@@ -61,8 +64,15 @@ function sqliteSessionDbs(homeDir) {
 }
 
 function projectLabelFromCwd(cwd, fallback) {
-  const clean = String(cwd || '').trim()
-  if (clean) return path.basename(clean) || clean
+  const trimmed = String(cwd || '').trim()
+  if (trimmed) {
+    const clean = trimmed.replace(/[\\/]+$/g, '')
+    if (clean) {
+      const segs = clean.split(/[\\/]+/).filter(Boolean)
+      return segs[segs.length - 1] || clean
+    }
+    return trimmed
+  }
   return fallback || ''
 }
 
@@ -775,16 +785,633 @@ function pushDetailReverse(list, parsed) {
   }
 }
 
-/** 从 `.jsonl` 文件末尾倒序 64KB 分块定位最新 200 条消息，单行 >256KB 直接跳过，彻底零 OOM */
-function readJsonlTailMessages(filePath) {
+function buildTurnsFromSimpleMessages(messages = []) {
+  const turns = []
+  let curUser = ''
+  let curTs = ''
+  let curAsst = []
+  const flush = () => {
+    if (!curUser && !curAsst.length) return
+    const idx = turns.length + 1
+    const preview = truncateChars(curUser.replace(/\s+/g, ' ').trim(), 120)
+    turns.push({
+      index: idx,
+      timestamp: curTs,
+      userText: truncateChars(curUser, 3000),
+      userPreview: preview || `Turn #${idx}`,
+      thinking: [],
+      toolCalls: [],
+      assistantText: truncateChars(curAsst.join('\n\n'), 6000),
+      failedCount: 0,
+      touchedFiles: [],
+      usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0 },
+    })
+    curUser = ''
+    curTs = ''
+    curAsst = []
+  }
+  for (const m of messages) {
+    if (m.role === 'user') {
+      flush()
+      curUser = String(m.text || '')
+      curTs = String(m.timestamp || '')
+    } else if (m.text) {
+      curAsst.push(String(m.text))
+    }
+  }
+  flush()
+  return turns
+}
+
+function num0(val) {
+  const n = Number(val)
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0
+}
+
+function normalizeDayStr(raw, fallbackDay) {
+  if (typeof raw === 'string') {
+    const t = raw.trim()
+    if (/^\d{4}-\d{2}-\d{2}/.test(t)) return t.slice(0, 10)
+  } else if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    const ms = raw > 1e11 ? raw : raw * 1000
+    const d = new Date(ms)
+    if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10)
+  }
+  return fallbackDay
+}
+
+function extractGenericUsage(u) {
+  if (!u || typeof u !== 'object' || Array.isArray(u)) return null
+  const rawIn = num0(u.input_tokens ?? u.prompt_tokens ?? u.inputTokens ?? u.input)
+  const output = num0(u.output_tokens ?? u.completion_tokens ?? u.outputTokens ?? u.output)
+  const crDirect = num0(u.cache_read_input_tokens ?? u.cache_read_tokens ?? u.cached ?? u.cacheRead ?? u.cache?.read)
+  const crOai = num0(u.cached_input_tokens ?? u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens)
+  const cacheRead = crDirect > 0 ? crDirect : crOai
+  const cacheWrite = num0(u.cache_creation_input_tokens ?? u.cache_write_tokens ?? u.cacheWrite ?? u.cache?.write)
+  const reasoning = num0(u.reasoning_tokens ?? u.reasoning_output_tokens ?? u.thinking_tokens ?? u.thoughts ?? u.reasoning ?? u.output_tokens_details?.reasoning_tokens)
+  const input = (crOai > 0 && crDirect === 0 && rawIn >= crOai) ? (rawIn - crOai) : rawIn
+  if (!input && !output && !cacheRead && !cacheWrite && !reasoning) return null
+  return { input, output, cacheRead, cacheWrite, reasoning }
+}
+
+function isFileWriteToolName(name) {
+  const low = String(name || '').toLowerCase()
+  return ['write_to_file', 'replace_file_content', 'multi_replace_file_content', 'edit', 'edit_file', 'write_file', 'write', 'apply_patch', 'create_file'].includes(low)
+    || low.includes('write') || low.includes('edit') || low.includes('patch')
+}
+
+function extractToolTargetArg(argsVal) {
+  let obj = argsVal && typeof argsVal === 'object' ? argsVal : null
+  if (!obj && typeof argsVal === 'string') {
+    try {
+      const parsed = JSON.parse(argsVal)
+      if (parsed && typeof parsed === 'object') obj = parsed
+    } catch {}
+  }
+  if (!obj) return ''
+  for (const k of ['file_path', 'path', 'TargetFile', 'target_file', 'AbsolutePath', 'command', 'CommandLine', 'url', 'query']) {
+    if (typeof obj[k] === 'string' && obj[k].trim()) {
+      return truncateChars(obj[k].trim(), 120)
+    }
+  }
+  return ''
+}
+
+function extractDetailSteps(v) {
+  const out = []
+  const ts = String(v?.timestamp || v?.created_at || v?.createdAt || '')
+  const topType = String(v?.type || '')
+  if (topType === 'event_msg') {
+    if (v?.payload?.type === 'token_count') {
+      const sample = extractGenericUsage(v?.payload?.info?.last_token_usage)
+      if (sample) out.push({ kind: 'tokens', sample })
+    }
+    return out
+  }
+  if (topType === 'response_item') {
+    const pt = String(v?.payload?.type || '')
+    if (pt === 'function_call' || pt === 'custom_tool_call') {
+      out.push({
+        kind: 'codex_tool_call',
+        tool: {
+          callId: String(v?.payload?.call_id || ''),
+          name: String(v?.payload?.name || 'tool'),
+          target: extractToolTargetArg(v?.payload?.arguments ?? v?.payload?.input),
+          ok: true,
+          summary: '',
+        },
+      })
+      return out
+    }
+    if (pt === 'function_call_output' || pt === 'custom_tool_call_output') {
+      const rawOut = extractText(v?.payload?.output)
+      const low = rawOut.toLowerCase()
+      const failed = low.includes('"error"') || low.includes('exit code 1') || low.includes('exited with code 1') || low.startsWith('error:')
+      out.push({
+        kind: 'codex_tool_result',
+        callId: String(v?.payload?.call_id || ''),
+        ok: !failed,
+        summary: truncateChars(rawOut, 180),
+      })
+      return out
+    }
+    if (pt === 'reasoning') {
+      const txt = extractText(v?.payload?.summary ?? v?.payload?.content)
+      if (txt) out.push({ kind: 'codex_reasoning', text: truncateChars(txt, 1200) })
+      return out
+    }
+  }
+
+  const parsed = extractJsonlRoleAndText(v)
+  const contentArr = Array.isArray(v?.message?.content)
+    ? v.message.content
+    : (Array.isArray(v?.payload?.content) ? v.payload.content : (Array.isArray(v?.content) ? v.content : null))
+  const thinking = []
+  const toolUses = []
+  const toolResults = []
+  const proseParts = []
+  if (contentArr) {
+    for (const blk of contentArr) {
+      if (typeof blk === 'string') {
+        if (blk.trim()) proseParts.push(blk.trim())
+        continue
+      }
+      if (!blk || typeof blk !== 'object') continue
+      if (blk.type === 'thinking' || blk.type === 'reasoning') {
+        const th = String(blk.thinking || blk.text || '').trim()
+        if (th) thinking.push(truncateChars(th, 1200))
+      } else if (blk.type === 'tool_use') {
+        toolUses.push({
+          callId: String(blk.id || ''),
+          name: String(blk.name || 'tool'),
+          target: extractToolTargetArg(blk.input),
+          ok: true,
+          summary: '',
+        })
+      } else if (blk.type === 'tool_result') {
+        toolResults.push({
+          callId: String(blk.tool_use_id || ''),
+          ok: !blk.is_error,
+          summary: truncateChars(extractText(blk.content), 180),
+        })
+      } else {
+        const t = extractText(blk.text ?? blk.input_text ?? blk.output_text ?? blk.content ?? '')
+        if (t) proseParts.push(t)
+      }
+    }
+  }
+  const reasStr = String(v?.message?.reasoning_content ?? v?.reasoning_content ?? '').trim()
+  if (reasStr) thinking.push(truncateChars(reasStr, 1200))
+  const usage = extractGenericUsage(v?.message?.usage ?? v?.usage) || { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 }
+
+  if (!parsed) {
+    if (thinking.length || toolUses.length || toolResults.length) {
+      const role = String(v?.message?.role || v?.role || 'assistant')
+      out.push({ kind: 'msg', role, text: '', timestamp: ts, isKimi: false, thinking, toolUses, toolResults, usage })
+    }
+    return out
+  }
+  if (parsed.kind === 'event_msg') return out
+  const cleanText = contentArr ? proseParts.join(' ').trim() : parsed.text
+  out.push({
+    kind: 'msg',
+    role: parsed.role,
+    text: cleanText,
+    timestamp: ts,
+    isKimi: parsed.kind === 'kimi_content_part',
+    thinking,
+    toolUses,
+    toolResults,
+    usage,
+  })
+  return out
+}
+
+function buildTurnsFromSteps(steps) {
+  const accs = []
+  let current = null
+  const ensureCurrent = ts => {
+    if (!current) {
+      current = { ts: ts || '', userText: '', thinking: [], tools: [], assistantParts: [], usage: { input: 0, output: 0, cacheRead: 0, reasoning: 0 } }
+    }
+    return current
+  }
+  for (const step of steps) {
+    if (step.kind === 'msg') {
+      const isPureToolRes = step.role === 'user' && !String(step.text || '').trim() && step.toolResults.length > 0
+      if (step.role === 'user' && !isPureToolRes) {
+        if (current) accs.push(current)
+        current = {
+          ts: step.timestamp || '',
+          userText: step.text || '',
+          thinking: [...step.thinking],
+          tools: [...step.toolUses],
+          assistantParts: [],
+          usage: { input: step.usage.input, output: step.usage.output, cacheRead: step.usage.cacheRead, reasoning: step.usage.reasoning },
+        }
+        for (const tr of step.toolResults) {
+          const hit = [...current.tools].reverse().find(t => tr.callId && t.callId === tr.callId)
+          if (hit) { hit.ok = tr.ok; hit.summary = tr.summary }
+        }
+      } else {
+        const cur = ensureCurrent(step.timestamp)
+        if (!cur.ts && step.timestamp) cur.ts = step.timestamp
+        cur.thinking.push(...step.thinking)
+        cur.tools.push(...step.toolUses)
+        for (const tr of step.toolResults) {
+          const hit = [...cur.tools].reverse().find(t => tr.callId && t.callId === tr.callId)
+          if (hit) { hit.ok = tr.ok; hit.summary = tr.summary }
+        }
+        if (step.text) {
+          if (step.isKimi && cur.assistantParts.length) {
+            cur.assistantParts[cur.assistantParts.length - 1] += step.text
+          } else {
+            cur.assistantParts.push(step.text)
+          }
+        }
+        cur.usage.input += step.usage.input
+        cur.usage.output += step.usage.output
+        cur.usage.cacheRead += step.usage.cacheRead
+        cur.usage.reasoning += step.usage.reasoning
+      }
+    } else if (step.kind === 'codex_tool_call') {
+      ensureCurrent('').tools.push(step.tool)
+    } else if (step.kind === 'codex_tool_result') {
+      if (current) {
+        const hit = [...current.tools].reverse().find(t => (step.callId && t.callId === step.callId) || !t.summary)
+        if (hit) { hit.ok = step.ok; hit.summary = step.summary }
+      }
+    } else if (step.kind === 'codex_reasoning') {
+      ensureCurrent('').thinking.push(step.text)
+    } else if (step.kind === 'tokens') {
+      const cur = ensureCurrent('')
+      cur.usage.input += step.sample.input
+      cur.usage.output += step.sample.output
+      cur.usage.cacheRead += step.sample.cacheRead
+      cur.usage.reasoning += step.sample.reasoning
+    }
+  }
+  if (current) accs.push(current)
+
+  return accs.map((t, i) => {
+    const idx = i + 1
+    const cleanPrev = truncateChars(extractCleanSessionTitle(t.userText), 100)
+    const userPreview = cleanPrev || truncateChars(String(t.userText || '').replace(/\s+/g, ' ').trim(), 100) || `Turn #${idx}`
+    const failedCount = t.tools.filter(tc => !tc.ok).length
+    const touchedFiles = []
+    for (const tc of t.tools) {
+      if (tc.target && isFileWriteToolName(tc.name) && !touchedFiles.includes(tc.target)) {
+        touchedFiles.push(tc.target)
+      }
+    }
+    return {
+      index: idx,
+      timestamp: t.ts,
+      userText: truncateChars(t.userText, 3000),
+      userPreview,
+      thinking: t.thinking,
+      toolCalls: t.tools.map(tc => ({ name: tc.name, target: tc.target, ok: tc.ok, summary: tc.summary })),
+      assistantText: truncateChars(t.assistantParts.join('\n\n'), 6000),
+      failedCount,
+      touchedFiles,
+      usage: {
+        inputTokens: t.usage.input,
+        outputTokens: t.usage.output,
+        cacheReadTokens: t.usage.cacheRead,
+        reasoningTokens: t.usage.reasoning,
+      },
+    }
+  })
+}
+
+function finalizeUsageRows(buckets, filePath, appId, project, pricingRows) {
+  const rows = []
+  for (const [key, b] of buckets.entries()) {
+    const sep = key.indexOf('\u0000')
+    const day = sep >= 0 ? key.slice(0, sep) : key
+    const modelId = sep >= 0 ? key.slice(sep + 1) : ''
+    const custom = matchCustomPricing(modelId, pricingRows)
+    const estimatedCostUsd = estimateCostWithCache(
+      modelId,
+      {
+        inputTokens: b.input,
+        outputTokens: b.output + b.reasoning,
+        cacheReadTokens: b.cacheRead,
+        cacheWriteTokens: b.cacheWrite,
+      },
+      custom,
+      1.0
+    )
+    rows.push({
+      day,
+      appId,
+      modelId,
+      project,
+      turns: b.turns,
+      inputTokens: b.input,
+      outputTokens: b.output,
+      cacheReadTokens: b.cacheRead,
+      cacheWriteTokens: b.cacheWrite,
+      reasoningTokens: b.reasoning,
+      estimatedCostUsd,
+    })
+  }
+  return rows
+}
+
+function parseJsonlFileUsage(appId, filePath, mtimeMs, bytes, pricingRows) {
+  const fallbackDay = new Date(mtimeMs || Date.now()).toISOString().slice(0, 10)
+  const stem = path.basename(filePath, path.extname(filePath))
+  const rawParent = path.basename(path.dirname(filePath))
+  let sessionId = appId === 'kimi-code' ? rawParent : stem
+  let cwd = ''
+  let currentModel = ''
+  let codexPrevTotal = null
+  const dedupMsgUsage = new Map()
+  const buckets = new Map()
+  const seenUserTurns = new Map()
+  const addBucket = (day, modelId, sample, turnInc = 1) => {
+    const k = `${day}\u0000${modelId}`
+    let b = buckets.get(k)
+    if (!b) {
+      b = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 }
+      buckets.set(k, b)
+    }
+    b.turns += turnInc
+    if (sample) {
+      b.input += sample.input
+      b.output += sample.output
+      b.cacheRead += sample.cacheRead
+      b.cacheWrite += sample.cacheWrite
+      b.reasoning += sample.reasoning
+    }
+  }
+
+  const opened = forEachJsonlLineHead(filePath, {
+    maxLines: MAX_USAGE_JSONL_LINES,
+    maxBytes: MAX_USAGE_JSONL_BYTES,
+  }, line => {
+    const t = line.trim()
+    if (!t || !t.startsWith('{')) return true
+    let v
+    try { v = JSON.parse(t) } catch { return true }
+    const sid = v.sessionId || (v.type === 'session' ? v.id : '') || (v.type === 'session_meta' ? v.payload?.id : '')
+    if (typeof sid === 'string' && sid) sessionId = sid
+    if (!cwd) {
+      const dir = String(v.cwd || v.payload?.cwd || v.workingDirectory || v.directory || '').trim()
+      if (dir) cwd = dir
+    }
+    const mod = String(v.payload?.model || v.payload?.info?.model || v.message?.model || v.model || '').trim()
+    if (mod) currentModel = mod
+    const day = normalizeDayStr(v.timestamp ?? v.created_at ?? v.createdAt ?? v.payload?.timestamp, fallbackDay)
+
+    if (v.type === 'event_msg' && v.payload?.type === 'token_count') {
+      const info = v.payload?.info
+      const tot = extractGenericUsage(info?.total_token_usage)
+      const last = extractGenericUsage(info?.last_token_usage)
+      let delta = null
+      if (last) {
+        if (tot) codexPrevTotal = tot
+        delta = last
+      } else if (tot) {
+        if (codexPrevTotal && tot.input >= codexPrevTotal.input && tot.output >= codexPrevTotal.output && tot.cacheRead >= codexPrevTotal.cacheRead) {
+          delta = {
+            input: tot.input - codexPrevTotal.input,
+            output: tot.output - codexPrevTotal.output,
+            cacheRead: tot.cacheRead - codexPrevTotal.cacheRead,
+            cacheWrite: Math.max(0, tot.cacheWrite - codexPrevTotal.cacheWrite),
+            reasoning: Math.max(0, tot.reasoning - codexPrevTotal.reasoning),
+          }
+        } else {
+          delta = tot
+        }
+        codexPrevTotal = tot
+      }
+      if (delta && (delta.input || delta.output || delta.cacheRead || delta.cacheWrite || delta.reasoning)) {
+        const model = String(info?.model || currentModel || '').trim()
+        addBucket(day, model, delta, 1)
+      }
+      return true
+    }
+
+    const msgUsage = v.message?.usage ?? v.usage
+    if (msgUsage) {
+      const sample = extractGenericUsage(msgUsage)
+      if (sample) {
+        const model = String(v.message?.model || v.model || currentModel || '').trim()
+        const mid = String(v.message?.id || v.requestId || v.id || '').trim()
+        if (mid) dedupMsgUsage.set(mid, { day, model, sample })
+        else addBucket(day, model, sample, 1)
+        return true
+      }
+    }
+
+    const parsed = extractJsonlRoleAndText(v)
+    if (parsed && parsed.kind !== 'event_msg' && parsed.role === 'user') {
+      const k = `${day}\u0000${currentModel}`
+      seenUserTurns.set(k, (seenUserTurns.get(k) || 0) + 1)
+    }
+    return true
+  })
+  if (!opened) return null
+
+  for (const item of dedupMsgUsage.values()) {
+    addBucket(item.day, item.model, item.sample, 1)
+  }
+  if (!buckets.size) {
+    for (const [k, turns] of seenUserTurns.entries()) {
+      const sep = k.indexOf('\u0000')
+      if (turns > 0) addBucket(k.slice(0, sep), k.slice(sep + 1), null, turns)
+    }
+  }
+
+  const project = projectLabelFromCwd(cwd, rawParent)
+  const rows = finalizeUsageRows(buckets, filePath, appId, project, pricingRows)
+  return {
+    meta: { filePath, appId, project, sessionId, mtimeMs, fileSize: bytes, updatedAt: new Date(mtimeMs).toISOString() },
+    rows,
+  }
+}
+
+function parseChatJsonUsage(appId, filePath, mtimeMs, bytes, pricingRows) {
+  if (bytes > MAX_JSON_SESSION_BYTES) return null
+  let v
+  try { v = JSON.parse(fs.readFileSync(filePath, 'utf8')) } catch { return null }
+  const stem = path.basename(filePath, path.extname(filePath))
+  const sessionId = String(v?.sessionId || v?.id || stem)
+  const cwd = String(v?.cwd || v?.workingDirectory || v?.workspacePath || v?.directory || '').trim()
+  const fallbackProj = path.basename(path.dirname(path.dirname(filePath)))
+  const fallbackDay = new Date(mtimeMs || Date.now()).toISOString().slice(0, 10)
+  const project = projectLabelFromCwd(cwd, fallbackProj)
+  const buckets = new Map()
+  for (const m of Array.isArray(v?.messages) ? v.messages : []) {
+    const sample = extractGenericUsage(m?.tokens ?? m?.usage)
+    if (!sample) continue
+    const day = normalizeDayStr(m?.timestamp ?? m?.createdAt, fallbackDay)
+    const model = String(m?.model || v?.model || '').trim()
+    const k = `${day}\u0000${model}`
+    let b = buckets.get(k)
+    if (!b) {
+      b = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 }
+      buckets.set(k, b)
+    }
+    b.turns += 1
+    b.input += sample.input
+    b.output += sample.output
+    b.cacheRead += sample.cacheRead
+    b.cacheWrite += sample.cacheWrite
+    b.reasoning += sample.reasoning
+  }
+  const rows = finalizeUsageRows(buckets, filePath, appId, project, pricingRows)
+  return {
+    meta: { filePath, appId, project, sessionId, mtimeMs, fileSize: bytes, updatedAt: new Date(mtimeMs).toISOString() },
+    rows,
+  }
+}
+
+function parseOpenCodeSqliteUsage(dbPath, mtimeMs, bytes, pricingRows) {
+  let db
+  try { db = new DatabaseSync(dbPath, { readOnly: true }) } catch { return null }
+  const fallbackDay = new Date(mtimeMs || Date.now()).toISOString().slice(0, 10)
+  const buckets = new Map()
+  let anyProj = 'opencode'
+  try {
+    const rows = db.prepare(
+      "SELECT COALESCE(m.time_created, 0) as tc, COALESCE(m.data, '') as d, COALESCE(s.directory, '') as dir FROM message m LEFT JOIN session s ON s.id = m.session_id LIMIT 10000"
+    ).all()
+    for (const r of rows) {
+      if (r.dir && String(r.dir).trim() && anyProj === 'opencode') {
+        anyProj = projectLabelFromCwd(String(r.dir), 'opencode')
+      }
+      let parsed
+      try { parsed = JSON.parse(String(r.d || '{}')) } catch { continue }
+      const sample = extractGenericUsage(parsed?.tokens)
+      if (!sample) continue
+      const tsNum = Number(r.tc || 0)
+      const day = tsNum > 0
+        ? new Date(tsNum > 1e11 ? tsNum : tsNum * 1000).toISOString().slice(0, 10)
+        : fallbackDay
+      const model = String(parsed?.modelID || parsed?.model || '').trim()
+      const k = `${day}\u0000${model}`
+      let b = buckets.get(k)
+      if (!b) {
+        b = { turns: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 }
+        buckets.set(k, b)
+      }
+      b.turns += 1
+      b.input += sample.input
+      b.output += sample.output
+      b.cacheRead += sample.cacheRead
+      b.cacheWrite += sample.cacheWrite
+      b.reasoning += sample.reasoning
+    }
+  } catch {
+    return null
+  } finally {
+    try { db.close() } catch {}
+  }
+  const fpStr = `sqlite://${dbPath}#usage`
+  const rows = finalizeUsageRows(buckets, fpStr, 'opencode', anyProj, pricingRows)
+  return {
+    meta: { filePath: fpStr, appId: 'opencode', project: anyProj, sessionId: 'usage', mtimeMs, fileSize: bytes, updatedAt: new Date(mtimeMs).toISOString() },
+    rows,
+  }
+}
+
+/** 增量/全量扫描本机所有受支持工具会话，更新 SQLite 用量汇总（mtime+size 命中直接跳过） */
+export function refreshSessionUsageRollup(store, { homeDir = os.homedir(), force = false } = {}) {
+  const t0 = Date.now()
+  const cachedMap = store.listSessionUsageFilesMap()
+  const pricingRows = store.listModelPricing()
+  const discoveredKeys = new Set()
+  const updates = []
+  let skippedFiles = 0
+  let scannedFiles = 0
+  const visitedRoots = new Set()
+
+  for (const item of sessionRoots(homeDir)) {
+    if (item.kind === 'opencode-json' || !fs.existsSync(item.root)) continue
+    let realRoot = item.root
+    try { realRoot = fs.realpathSync(item.root) } catch {}
+    if (visitedRoots.has(realRoot)) continue
+    visitedRoots.add(realRoot)
+
+    const files = []
+    collectFiles(item.root, item.ext, 5, files)
+    for (const f of files) {
+      if ((item.kind === 'gemini' || item.kind === 'qwen-gemini') && path.basename(path.dirname(f.filePath)) !== 'chats') continue
+      if (item.kind === 'openclaw-agents' && path.basename(path.dirname(f.filePath)) !== 'sessions') continue
+      if (item.kind === 'kimi') {
+        const fname = path.basename(f.filePath)
+        if (fname !== 'wire.jsonl' && fname !== 'context.jsonl') continue
+        if (fname === 'context.jsonl' && fs.existsSync(path.join(path.dirname(f.filePath), 'wire.jsonl'))) continue
+      }
+      if (discoveredKeys.has(f.filePath)) continue
+      discoveredKeys.add(f.filePath)
+      scannedFiles++
+      const prev = cachedMap.get(f.filePath)
+      if (!force && prev && prev.mtimeMs === f.mtimeMs && prev.fileSize === f.bytes) {
+        skippedFiles++
+        continue
+      }
+      const parsed = (item.kind === 'gemini' || item.kind === 'qwen-gemini')
+        ? parseChatJsonUsage(item.appId, f.filePath, f.mtimeMs, f.bytes, pricingRows)
+        : parseJsonlFileUsage(item.appId, f.filePath, f.mtimeMs, f.bytes, pricingRows)
+      if (parsed) updates.push(parsed)
+    }
+  }
+
+  const visitedDbs = new Set()
+  for (const dbInfo of sqliteSessionDbs(homeDir)) {
+    if (dbInfo.appId !== 'opencode' || !fs.existsSync(dbInfo.dbPath)) continue
+    let realDb = dbInfo.dbPath
+    try { realDb = fs.realpathSync(dbInfo.dbPath) } catch {}
+    if (visitedDbs.has(realDb)) continue
+    visitedDbs.add(realDb)
+    try {
+      const st = fs.statSync(dbInfo.dbPath)
+      const mtimeMs = Math.round(st.mtimeMs)
+      const fpStr = `sqlite://${dbInfo.dbPath}#usage`
+      if (discoveredKeys.has(fpStr)) continue
+      discoveredKeys.add(fpStr)
+      scannedFiles++
+      const prev = cachedMap.get(fpStr)
+      if (!force && prev && prev.mtimeMs === mtimeMs && prev.fileSize === st.size) {
+        skippedFiles++
+        continue
+      }
+      const parsed = parseOpenCodeSqliteUsage(dbInfo.dbPath, mtimeMs, st.size, pricingRows)
+      if (parsed) updates.push(parsed)
+    } catch {}
+  }
+
+  const removedPaths = []
+  for (const k of cachedMap.keys()) {
+    if (!discoveredKeys.has(k)) removedPaths.push(k)
+  }
+  store.commitSessionUsageBatch(updates, removedPaths)
+  return {
+    ok: true,
+    scannedFiles,
+    updatedFiles: updates.length,
+    skippedFiles,
+    removedFiles: removedPaths.length,
+    totalFiles: discoveredKeys.size,
+    durationMs: Date.now() - t0,
+  }
+}
+
+/** 从 `.jsonl` 文件末尾倒序 64KB 分块定位最新 200 条消息与结构化轮次，单行 >256KB 直接跳过，彻底零 OOM */
+function readJsonlTailMessagesAndTurns(filePath) {
   const fd = fs.openSync(filePath, 'r')
   try {
     const stat = fs.fstatSync(fd)
     const fileSize = stat.size
-    if (fileSize <= 0) return []
+    if (fileSize <= 0) return { messages: [], turns: [] }
 
     const primaryRev = []
     const fallbackEventRev = []
+    const rawValuesRev = []
     const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES)
     let pos = fileSize
     let tail = Buffer.alloc(0)
@@ -799,6 +1426,7 @@ function readJsonlTailMessages(filePath) {
       if (!t) return
       let v
       try { v = JSON.parse(t) } catch { return }
+      if (rawValuesRev.length < MAX_DETAIL_MESSAGES * 4) rawValuesRev.push(v)
       const parsed = extractJsonlRoleAndText(v)
       if (!parsed) return
       if (parsed.kind === 'event_msg') {
@@ -859,7 +1487,14 @@ function readJsonlTailMessages(filePath) {
     const chosen = primaryRev.length ? primaryRev : fallbackEventRev
     if (chosen.length > MAX_DETAIL_MESSAGES) chosen.length = MAX_DETAIL_MESSAGES
     chosen.reverse()
-    return chosen.map(m => ({ role: m.role, text: truncateChars(m.text, 1500) }))
+    const messages = chosen.map(m => ({ role: m.role, text: truncateChars(m.text, 1500) }))
+
+    rawValuesRev.reverse()
+    const steps = []
+    for (const v of rawValuesRev) steps.push(...extractDetailSteps(v))
+    let turns = buildTurnsFromSteps(steps)
+    if (!turns.length && messages.length) turns = buildTurnsFromSimpleMessages(messages)
+    return { messages, turns }
   } finally {
     try { fs.closeSync(fd) } catch {}
   }
@@ -867,7 +1502,8 @@ function readJsonlTailMessages(filePath) {
 
 export function readSessionDetail({ homeDir = os.homedir(), filePath } = {}) {
   if (String(filePath || '').startsWith('sqlite://')) {
-    return readSqliteSessionDetail(homeDir, filePath)
+    const res = readSqliteSessionDetail(homeDir, filePath)
+    return { ...res, turns: buildTurnsFromSimpleMessages(res.messages) }
   }
   const real = validateSessionFile(homeDir, filePath)
   if (real.toLowerCase().endsWith('.json')) {
@@ -881,7 +1517,7 @@ export function readSessionDetail({ homeDir = os.homedir(), filePath } = {}) {
       const arr = v.messages
       const slice = arr.length > MAX_DETAIL_MESSAGES ? arr.slice(arr.length - MAX_DETAIL_MESSAGES) : arr
       for (const m of slice) {
-        const text = extractText(m?.content)
+        const text = extractText(m?.content ?? m?.parts ?? m?.text)
         if (text) messages.push({ role: m?.type || m?.role || 'message', text: truncateChars(text, 1500) })
       }
     } else if (typeof v?.id === 'string' && v.id) {
@@ -901,9 +1537,10 @@ export function readSessionDetail({ homeDir = os.homedir(), filePath } = {}) {
         }
       }
     }
-    return { filePath: real, messages }
+    return { filePath: real, messages, turns: buildTurnsFromSimpleMessages(messages) }
   }
-  return { filePath: real, messages: readJsonlTailMessages(real) }
+  const { messages, turns } = readJsonlTailMessagesAndTurns(real)
+  return { filePath: real, messages, turns }
 }
 
 export function deleteSession({ homeDir = os.homedir(), filePath } = {}) {

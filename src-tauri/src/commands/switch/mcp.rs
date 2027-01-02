@@ -1,8 +1,9 @@
 //! 跨工具统一 MCP 矩阵引擎（Rust 桌面端）
 //!
-//! 覆盖 5 种原生配置格式：
+//! 覆盖 6 种原生配置格式：
 //! - `json-mcp-servers`（Claude Code / Antigravity / Cursor / Claude Desktop / Qwen / Kimi / MiniMax / Copilot / Qoder / OpenClaw）
 //! - `gemini-json`（Gemini CLI，`httpUrl` 映射）
+//! - `zed-json`（Zed `settings.json` 中 `context_servers` 块，无损保留注释与字体/主题设置）
 //! - `codex-toml`（Codex CLI / ChatGPT Desktop，使用 `toml_edit` 无损保留注释）
 //! - `opencode-json`（OpenCode 原生 `mcp.<id>` schema）
 //! - `hermes-yaml`（Hermes `config.yaml` 中 `mcp_servers` 块，保留其余注释与结构）
@@ -570,6 +571,34 @@ fn encode_opencode_mcp_entry(rec: &McpServerRecord, existing: Option<&Value>) ->
     Value::Object(obj)
 }
 
+fn encode_zed_mcp_entry(rec: &McpServerRecord, existing: Option<&Value>) -> Value {
+    let mut obj = existing
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for k in ["command", "args", "env", "url", "headers", "source"] {
+        obj.remove(k);
+    }
+    obj.insert("source".into(), json!("custom"));
+    if rec.transport == "stdio" {
+        let mut cmd_obj = serde_json::Map::new();
+        cmd_obj.insert("path".into(), json!(rec.command));
+        if !rec.args.is_empty() {
+            cmd_obj.insert("args".into(), json!(rec.args));
+        }
+        if !rec.env.is_empty() {
+            cmd_obj.insert("env".into(), json!(rec.env));
+        }
+        obj.insert("command".into(), Value::Object(cmd_obj));
+    } else {
+        obj.insert("url".into(), json!(rec.url));
+        if !rec.headers.is_empty() {
+            obj.insert("headers".into(), json!(rec.headers));
+        }
+    }
+    Value::Object(obj)
+}
+
 fn build_hermes_yaml_entry(
     rec: &McpServerRecord,
     existing: Option<&serde_yaml::Mapping>,
@@ -940,6 +969,129 @@ pub fn parse_mcp_from_format_strict(
                                 out.push(rec);
                             }
                         }
+                    }
+                }
+            }
+        }
+        "zed-json" => {
+            let doc = parse_jsonc_object_strict(source, "Zed settings.json")?;
+            if let Some(mcp_val) = doc.get("context_servers") {
+                if !mcp_val.is_null() {
+                    let map = mcp_val.as_object().ok_or_else(|| {
+                        "Zed settings.json 中 context_servers 必须是对象".to_string()
+                    })?;
+                    for (k, v) in map {
+                        let Some(obj) = v.as_object() else { continue };
+                        let (cmd, args, env) = match obj.get("command") {
+                            Some(Value::Object(cmd_obj)) => {
+                                let p = cmd_obj
+                                    .get("path")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                let a = cmd_obj
+                                    .get("args")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter(|x| !x.is_null())
+                                            .map(json_value_to_env_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let e = cmd_obj
+                                    .get("env")
+                                    .and_then(Value::as_object)
+                                    .map(|m| {
+                                        m.iter()
+                                            .filter(|(ek, _)| !ek.trim().is_empty())
+                                            .map(|(ek, ev)| {
+                                                (
+                                                    ek.trim().to_string(),
+                                                    json_value_to_env_string(ev),
+                                                )
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                (p, a, e)
+                            }
+                            Some(Value::String(s)) => {
+                                let a = obj
+                                    .get("args")
+                                    .and_then(Value::as_array)
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter(|x| !x.is_null())
+                                            .map(json_value_to_env_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let e = obj
+                                    .get("env")
+                                    .and_then(Value::as_object)
+                                    .map(|m| {
+                                        m.iter()
+                                            .filter(|(ek, _)| !ek.trim().is_empty())
+                                            .map(|(ek, ev)| {
+                                                (
+                                                    ek.trim().to_string(),
+                                                    json_value_to_env_string(ev),
+                                                )
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                (s.trim().to_string(), a, e)
+                            }
+                            _ => (String::new(), Vec::new(), BTreeMap::new()),
+                        };
+                        let url = obj
+                            .get("url")
+                            .or_else(|| obj.get("serverUrl"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if cmd.is_empty() && url.is_empty() {
+                            continue;
+                        }
+                        let transport = if !cmd.is_empty() {
+                            "stdio".to_string()
+                        } else {
+                            infer_remote_transport(
+                                obj.get("type").and_then(Value::as_str),
+                                &url,
+                                false,
+                            )
+                        };
+                        let headers = obj
+                            .get("headers")
+                            .and_then(Value::as_object)
+                            .map(|m| {
+                                m.iter()
+                                    .filter(|(hk, _)| !hk.trim().is_empty())
+                                    .map(|(hk, hv)| {
+                                        (hk.trim().to_string(), json_value_to_env_string(hv))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        out.push(McpServerRecord {
+                            id: sanitize_mcp_id(k),
+                            name: k.to_string(),
+                            transport,
+                            command: cmd,
+                            args,
+                            env,
+                            url,
+                            headers,
+                            enabled_apps: Vec::new(),
+                            description: String::new(),
+                            tags: vec!["imported".into()],
+                            updated_at: now.clone(),
+                        });
                     }
                 }
             }
@@ -1723,6 +1875,40 @@ pub fn render_mcp_for_format(
             }
             doc.insert("mcp".into(), Value::Object(map.clone()));
             patch_jsonc_container_surgical(source, "mcp", &map, &doc, "OpenCode opencode.json")
+        }
+        "zed-json" => {
+            let mut doc = parse_jsonc_object_strict(source, "Zed settings.json")?;
+            let mut map = match doc.get("context_servers") {
+                None | Some(Value::Null) => serde_json::Map::new(),
+                Some(Value::Object(m)) => m.clone(),
+                _ => return Err("Zed settings.json 中 context_servers 必须是对象".into()),
+            };
+            let mut alias_entries: HashMap<String, Value> = HashMap::new();
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                let should_drop = managed_ids.contains(&key) && !desired_ids.contains(key.as_str());
+                if should_drop {
+                    let sid = sanitize_mcp_id(&key);
+                    if desired_ids.contains(sid.as_str()) {
+                        if let Some(old_val) = map.get(&key) {
+                            alias_entries.entry(sid).or_insert_with(|| old_val.clone());
+                        }
+                    }
+                    map.remove(&key);
+                }
+            }
+            for rec in desired {
+                let existing_val = map.get(&rec.id).or_else(|| alias_entries.get(&rec.id));
+                map.insert(rec.id.clone(), encode_zed_mcp_entry(rec, existing_val));
+            }
+            doc.insert("context_servers".into(), Value::Object(map.clone()));
+            patch_jsonc_container_surgical(
+                source,
+                "context_servers",
+                &map,
+                &doc,
+                "Zed settings.json",
+            )
         }
         "codex-toml" => {
             let clean = source.trim_start_matches('\u{feff}');

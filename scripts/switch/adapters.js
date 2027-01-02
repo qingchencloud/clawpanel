@@ -841,7 +841,7 @@ function validateCommonSnippetValue(appId, value) {
   if (typeof value === 'string') {
     const trimmed = value.trim()
     if (!trimmed) return null
-    const isTomlApp = appId === 'codex' || appId === 'chatgpt' || appId === 'kimi-code'
+    const isTomlApp = appId === 'codex' || appId === 'chatgpt' || appId === 'kimi-code' || appId === 'grok-cli'
     if (isTomlApp && !trimmed.startsWith('{')) {
       readSimpleToml(trimmed)
       return value
@@ -1265,6 +1265,18 @@ export function collectNativeMcpIds(meta, paths, homeDir) {
         }
       }
     }
+  } else if (meta.mcpFormat === 'zed-json') {
+    if (mcpFile && isRegularFile(mcpFile)) {
+      const doc = readJsonObjectBestEffort(mcpFile)
+      if (isPlainObject(doc.context_servers)) {
+        for (const [k, v] of Object.entries(doc.context_servers)) {
+          if (isPlainObject(v)) {
+            const norm = normalizeAssetId(k)
+            if (norm) ids.add(norm)
+          }
+        }
+      }
+    }
   } else if (meta.mcpFormat === 'hermes-yaml') {
     if (mcpFile && isRegularFile(mcpFile)) {
       const raw = readTextOrEmpty(mcpFile)
@@ -1460,11 +1472,23 @@ export function detectAllApps(store, opts = {}) {
         || fs.existsSync(path.join(paths.configDir, 'antigravity'))
       )
       if (configExists) installed = true
-    } else if (['grok-build', 'claude-desktop', 'devin-desktop', 'cline', 'roo-code', 'kiro'].includes(meta.id)) {
+    } else if (meta.id === 'grok-cli') {
+      configExists = isRegularFile(paths.primaryConfig) || Boolean(paths.secondaryFile && isRegularFile(paths.secondaryFile))
+      const toml = readSimpleToml(readTextOrEmpty(paths.primaryConfig))
+      detectedBaseUrl = String(toml.root.base_url || '')
+      detectedModel = String(toml.root.model || '')
+    } else if (meta.id === 'grok-build') {
       configExists = Boolean(
         (paths.mcpFile && isRegularFile(paths.mcpFile))
         || (paths.promptFile && isRegularFile(paths.promptFile))
-        || ((meta.id === 'grok-build' || meta.id === 'devin-desktop' || meta.id === 'claude-desktop') && fs.existsSync(paths.configDir))
+        || (path.basename(paths.configDir).toLowerCase() === '.cursor' && fs.existsSync(paths.configDir))
+      )
+      if (configExists) installed = true
+    } else if (['claude-desktop', 'devin-desktop', 'cline', 'roo-code', 'kiro', 'trae', 'zed', 'workbuddy-ai'].includes(meta.id)) {
+      configExists = Boolean(
+        (paths.mcpFile && isRegularFile(paths.mcpFile))
+        || (paths.promptFile && isRegularFile(paths.promptFile))
+        || ((meta.id === 'devin-desktop' || meta.id === 'claude-desktop' || meta.id === 'trae' || meta.id === 'workbuddy-ai') && fs.existsSync(paths.configDir))
       )
       if (configExists) installed = true
     } else if (['copilot-cli', 'codebuddy', 'factory-droid'].includes(meta.id)) {
@@ -1704,7 +1728,11 @@ export function planAppApply(store, intent, opts = {}) {
   const activePort = Number(opts.activeRouterPort) || router.port
   const firstModelId = String(provider?.models?.find(m => String(m?.id || '').trim())?.id || '').trim()
   const modelId = String(intent?.modelId || provider?.defaultModel || firstModelId || '').trim()
-  const pref = store.getAppPreference(appId)
+  const storedPref = store.getAppPreference(appId)
+  const customDirOverride = String(opts.customConfigDir || '').trim()
+  const pref = customDirOverride
+    ? { ...(storedPref || {}), appId, customConfigDir: customDirOverride }
+    : storedPref
   const commonDoc = getCommonConfig(store, appId)
   const commonEnvPairs = collectCommonEnvPairs(commonDoc, appId)
   const paths = resolveAppPaths(appId, { homeDir, openclawDir, pref })
@@ -1978,9 +2006,31 @@ export function planAppApply(store, intent, opts = {}) {
     }
     const after = filtered.length ? filtered.join(eol) + eol : ''
     pushFile(paths.primaryConfig, before, after, '更新 Aider .aider.conf.yml 配置')
+  } else if (appId === 'grok-cli') {
+    const beforeToml = readTextOrEmpty(paths.primaryConfig)
+    const preToml = applyCommonTomlSnippets(beforeToml, commonDoc, appId)
+    const baseUrl = usesRouter
+      ? `http://127.0.0.1:${activePort}/app/grok-cli/v1`
+      : provider.baseUrl
+    const apiKey = usesRouter ? router.token : provider.apiKey
+    const nextToml = patchTomlDocument(preToml, {
+      root: {
+        base_url: baseUrl,
+        model: modelId || null,
+      },
+    })
+    pushFile(paths.primaryConfig, beforeToml, nextToml, '无损更新 Grok CLI config.toml（保留原有注释与配置）')
+
+    if (paths.secondaryFile) {
+      const beforeAuth = readTextOrEmpty(paths.secondaryFile)
+      const authDoc = readJsonObjectStrict(paths.secondaryFile)
+      const nextAuth = { ...authDoc, apiKey }
+      pushFile(paths.secondaryFile, beforeAuth, JSON.stringify(nextAuth, null, 2) + '\n', '更新 Grok CLI auth.json API Key')
+    }
   } else if ([
     'antigravity', 'grok-build', 'claude-desktop', 'copilot-cli',
-    'devin-desktop', 'cline', 'roo-code', 'kiro', 'codebuddy', 'factory-droid', 'xintian-claw',
+    'devin-desktop', 'cline', 'roo-code', 'kiro', 'codebuddy', 'factory-droid',
+    'trae', 'zed', 'workbuddy-ai', 'xintian-claw',
   ].includes(appId)) {
     warnings.push('该应用的模型账号由客户端自身安全管理，ClawPanel 不篡改其登录态；请前往「共享资产」统一管理其 MCP、规则与 Skills')
   } else if (appId === 'openclaw') {

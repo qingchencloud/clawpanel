@@ -112,9 +112,9 @@ test('Claude Code / Codex / Gemini CLI 无损精准 Patch + Diff 预览 + 字节
     assert.ok(gemAfter.includes('FOO=bar'))
     assert.match(gemAfter, /GOOGLE_GEMINI_BASE_URL=http:\/\/127\.0\.0\.1:\d+\/app\/gemini-cli/)
 
-    // 4. detectAllApps 返回完整 28 个应用（Tier 1 + Tier 2 + 心甜Claw 全量）且识别出 gemini-cli 为 router 模式
+    // 4. detectAllApps 返回完整 32 个应用（Tier 1 + Tier 2 + 心甜Claw 全量）且识别出 gemini-cli 为 router 模式
     const apps = detectAllApps(store, { homeDir, openclawDir, detectBinaries: false })
-    assert.equal(apps.length, 28)
+    assert.equal(apps.length, 32)
     const gemApp = apps.find(a => a.id === 'gemini-cli')
     assert.equal(gemApp.liveMode, 'router')
     const agApp = apps.find(a => a.id === 'antigravity')

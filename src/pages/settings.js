@@ -185,6 +185,11 @@ export async function render() {
           <div class="config-section" id="switch-sync-section">
             <div id="switch-sync-bar"><div class="stat-card loading-placeholder" style="height:64px"></div></div>
           </div>
+
+          <div class="config-section" id="wsl-sync-section">
+            <div class="config-section-title">${escapeHtml(t('sw.wslSectionTitle'))}</div>
+            <div id="wsl-sync-bar"><div class="stat-card loading-placeholder" style="height:64px"></div></div>
+          </div>
         </section>
 
         <!-- 4. 受管引擎高级 -->
@@ -250,6 +255,11 @@ export async function render() {
               <a class="btn btn-secondary btn-sm" href="#/media">${t('sw.openLab')} →</a>
             </div>
           </div>
+
+          <div class="config-section" id="cli-mcp-section">
+            <div class="config-section-title">${escapeHtml(t('sw.cliMcpTitle'))}</div>
+            <div id="cli-mcp-bar"><div class="stat-card loading-placeholder" style="height:64px"></div></div>
+          </div>
         </section>
       </div>
     </div>
@@ -304,11 +314,192 @@ async function loadAll(page) {
     loadProxyConfig(page),
     loadModelProxyConfig(page),
     mountSwitchSyncPanel(page.querySelector('#switch-sync-bar')),
+    loadWslSyncSection(page),
+    loadCliMcpSection(page),
   ]
   if (isTauriRuntime()) tasks.push(loadAutostart(page), loadLightweightMode(page))
   await Promise.all(tasks)
   loadLanguageSwitcher(page)
   enhanceSwSelects(page)
+}
+
+async function loadWslSyncSection(page, force = false) {
+  const bar = page.querySelector('#wsl-sync-bar')
+  if (!bar) return
+  try {
+    if (force) invalidate('switch_wsl_list_distros')
+    const info = await api.switchWslListDistros()
+    if (!page.isConnected) return
+    if (!info?.supported) {
+      bar.innerHTML = `
+        <div class="sw-wsl-card">
+          <div style="font-size:12.5px;color:var(--text-secondary)">
+            ${escapeHtml(info?.reason || t('sw.wslUnsupported'))}
+          </div>
+        </div>
+      `
+      return
+    }
+    const distros = Array.isArray(info.distros) ? info.distros : []
+    const defaultApps = ['claude-code', 'codex', 'gemini-cli', 'opencode', 'hermes']
+    const defaultDistro = distros.find(d => d.isDefault)?.name || distros[0]?.name || ''
+
+    bar.innerHTML = `
+      <div class="sw-wsl-card">
+        <div class="sw-wsl-row">
+          <div style="min-width:190px;flex:1">
+            <label class="sw-field-label" style="margin-bottom:4px">${escapeHtml(t('sw.wslDistroLabel'))}</label>
+            <select class="sw-select" id="wsl-distro-select" ${distros.length ? '' : 'disabled'}>
+              ${distros.length
+                ? distros.map(d => `<option value="${escapeHtml(d.name)}" ${d.name === defaultDistro ? 'selected' : ''}>${escapeHtml(d.name)}${d.state ? ` (${escapeHtml(d.state)})` : ''}</option>`).join('')
+                : `<option value="">${escapeHtml(t('sw.wslNoDistros'))}</option>`}
+            </select>
+          </div>
+          <div style="display:flex;gap:8px;align-items:flex-end">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-wsl-refresh">${escapeHtml(t('sw.refreshBtn'))}</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-wsl-plan" ${distros.length ? '' : 'disabled'}>${escapeHtml(t('sw.wslPlanBtn'))}</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-wsl-apply" ${distros.length ? '' : 'disabled'}>${escapeHtml(t('sw.wslApplyBtn'))}</button>
+          </div>
+        </div>
+        <div class="sw-wsl-apps">
+          ${defaultApps.map(id => `
+            <label class="sw-wsl-app-chk">
+              <input type="checkbox" data-wsl-app="${escapeHtml(id)}" checked>
+              <span class="sw-mono">${escapeHtml(id)}</span>
+            </label>
+          `).join('')}
+        </div>
+        <div class="form-hint">${escapeHtml(t('sw.wslSafetyHint'))}</div>
+        <div id="wsl-plan-preview"></div>
+      </div>
+    `
+    enhanceSwSelects(bar)
+
+    const getPayload = () => {
+      const distro = bar.querySelector('#wsl-distro-select')?.value || ''
+      const appIds = [...bar.querySelectorAll('[data-wsl-app]:checked')].map(el => el.dataset.wslApp).filter(Boolean)
+      return { distro, appIds }
+    }
+    const renderPreview = (res) => {
+      const box = bar.querySelector('#wsl-plan-preview')
+      if (!box) return
+      const files = Array.isArray(res?.files) ? res.files : []
+      const warnings = Array.isArray(res?.warnings) ? res.warnings : []
+      if (!files.length && !warnings.length) {
+        box.innerHTML = `<div class="sw-wsl-empty">${escapeHtml(t('sw.wslNothingToSync'))}</div>`
+        return
+      }
+      box.innerHTML = `
+        ${warnings.length ? `<div class="sw-wsl-warn">${warnings.map(w => `<div>• ${escapeHtml(w)}</div>`).join('')}</div>` : ''}
+        <div class="sw-wsl-diff-list">
+          ${files.map(f => `
+            <div class="sw-wsl-diff-item">
+              <div class="sw-wsl-diff-head">
+                <span class="sw-mono" style="font-size:11.5px;font-weight:600">${escapeHtml(f.appId)}</span>
+                <span class="sw-pill ${f.changed ? 'is-router' : ''}">${escapeHtml(f.changed ? t('sw.wslChangedBadge') : t('sw.wslUnchangedBadge'))}</span>
+                <span class="sw-mono" style="font-size:11px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1" title="${escapeHtml(f.targetPath)}">${escapeHtml(f.targetPath)}</span>
+              </div>
+              ${f.diff ? `<pre class="sw-wsl-diff-pre">${escapeHtml(f.diff)}</pre>` : ''}
+            </div>
+          `).join('')}
+        </div>
+      `
+    }
+
+    bar.querySelector('#btn-wsl-refresh')?.addEventListener('click', () => loadWslSyncSection(page, true))
+    bar.querySelector('#btn-wsl-plan')?.addEventListener('click', async (ev) => {
+      const { distro, appIds } = getPayload()
+      if (!distro) return
+      await withButtonLoading(ev.currentTarget, async () => {
+        try {
+          const res = await api.switchWslPlanSync({ distro, appIds })
+          renderPreview(res)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
+    })
+    bar.querySelector('#btn-wsl-apply')?.addEventListener('click', async (ev) => {
+      const { distro, appIds } = getPayload()
+      if (!distro) return
+      await withButtonLoading(ev.currentTarget, async () => {
+        try {
+          const res = await api.switchWslApplySync({ distro, appIds })
+          renderPreview(res)
+          toast(t('sw.wslAppliedToast', { count: res?.appliedCount || 0, distro }), 'success')
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
+    })
+  } catch (err) {
+    bar.innerHTML = `<div class="sw-wsl-card" style="color:var(--text-tertiary)">${escapeHtml(err?.message || t('sw.wslUnsupported'))}</div>`
+  }
+}
+
+async function loadCliMcpSection(page) {
+  const bar = page.querySelector('#cli-mcp-bar')
+  if (!bar) return
+  try {
+    const info = await api.switchCliIntegrationStatus()
+    if (!page.isConnected) return
+    const registeredSet = new Set(Array.isArray(info?.registeredApps) ? info.registeredApps : [])
+    const targetApps = Array.isArray(info?.supportedApps) && info.supportedApps.length
+      ? info.supportedApps
+      : ['claude-code', 'codex', 'gemini-cli', 'antigravity', 'opencode']
+    bar.innerHTML = `
+      <div class="sw-wsl-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div>
+            <div style="font-size:12.5px;font-weight:600">${escapeHtml(t('sw.cliMcpSubtitle'))}</div>
+            <div class="sw-mono" style="font-size:11px;color:var(--text-tertiary);margin-top:2px">${escapeHtml(info?.cliPath || 'scripts/clawpanel-cli.mjs')}</div>
+          </div>
+          <span class="sw-pill ${info?.cliExists ? 'is-ok' : 'is-warn'}">${escapeHtml(info?.cliExists ? t('sw.cliReadyBadge') : t('sw.cliMissingBadge'))}</span>
+        </div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+          <input type="checkbox" id="cli-mcp-allow-writes" ${info?.cliAllowWrites ? 'checked' : ''}>
+          <span>${escapeHtml(t('sw.cliAllowWritesToggle'))}</span>
+        </label>
+        <div class="sw-wsl-apps">
+          ${targetApps.map(id => `
+            <label class="sw-wsl-app-chk">
+              <input type="checkbox" data-cli-mcp-app="${escapeHtml(id)}" ${(registeredSet.size ? registeredSet.has(id) : ['claude-code', 'codex', 'antigravity'].includes(id)) ? 'checked' : ''}>
+              <span class="sw-mono">${escapeHtml(id)}</span>
+            </label>
+          `).join('')}
+        </div>
+        <pre class="sw-cli-snippet">${escapeHtml(info?.mcpConfigSnippet || '')}</pre>
+        <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cli-copy-snippet">${escapeHtml(t('sw.cliCopySnippetBtn'))}</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-cli-install-mcp">${escapeHtml(t('sw.cliInstallMcpBtn'))}</button>
+        </div>
+      </div>
+    `
+
+    bar.querySelector('#btn-cli-copy-snippet')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(info?.mcpConfigSnippet || '')
+        toast(t('sw.drawerCopiedToast', { value: 'MCP Config' }), 'success')
+      } catch {
+        toast(t('sw.drawerCopyFailedToast'), 'error')
+      }
+    })
+    bar.querySelector('#btn-cli-install-mcp')?.addEventListener('click', async (ev) => {
+      const allowWrites = Boolean(bar.querySelector('#cli-mcp-allow-writes')?.checked)
+      const appIds = [...bar.querySelectorAll('[data-cli-mcp-app]:checked')].map(el => el.dataset.cliMcpApp).filter(Boolean)
+      await withButtonLoading(ev.currentTarget, async () => {
+        try {
+          await api.switchCliInstallIntegration({ appIds, allowWrites })
+          toast(t('sw.cliInstalledToast', { count: appIds.length }), 'success')
+          await loadCliMcpSection(page)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
+    })
+  } catch (err) {
+    bar.innerHTML = `<div class="sw-wsl-card" style="color:var(--text-tertiary)">${escapeHtml(err?.message || String(err))}</div>`
+  }
 }
 
 async function loadEngineAdvanced(page, container) {
