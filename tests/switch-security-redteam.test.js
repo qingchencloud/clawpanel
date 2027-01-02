@@ -848,6 +848,17 @@ test('Red-Team platform-web.js：高熵 vault.key 隔离、旧库无损迁移、
         })
         assert.equal(saved.status, 'saved')
         assert.equal(fs.existsSync(saved.path), true)
+
+        // 逃逸受信任根目录的 CLAWPANEL_PLATFORM_POSTER_SAVE_DIR 必须继续被拒绝
+        process.env.CLAWPANEL_PLATFORM_POSTER_SAVE_DIR = path.resolve(rtDir, '..', 'outside-poster')
+        await assert.rejects(() => rt.handlers.platform_save_invitation_poster({
+          epoch: poster.epoch,
+          memberId: poster.memberId,
+          revision: poster.revision,
+          template: 'warm',
+          language: 'zh',
+          pngBase64: posterPng.toString('base64'),
+        }), /platform_poster_save_unavailable/)
       } finally {
         delete process.env.CLAWPANEL_PLATFORM_POSTER_SAVE_DIR
       }

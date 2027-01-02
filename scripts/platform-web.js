@@ -553,13 +553,34 @@ function readOrCreateVaultKeySecret(vaultDir, { create = true } = {}) {
   }
 }
 
-function assertSafeDirectory(dirPath) {
+function assertSafeDirectory(dirPath, trustRoot) {
+  if (typeof dirPath !== 'string' || !dirPath || dirPath.includes('\0')) {
+    throw new Error('platform_poster_save_unavailable')
+  }
+  if (typeof trustRoot !== 'string' || !trustRoot || trustRoot.includes('\0')) {
+    throw new Error('platform_poster_save_unavailable')
+  }
   const abs = path.resolve(dirPath)
-  if (!path.isAbsolute(abs) || abs.includes('\0')) throw new Error('platform_poster_save_unavailable')
-  const parsed = path.parse(abs)
-  const rest = abs.slice(parsed.root.length).split(path.sep).filter(Boolean)
-  let cur = parsed.root
-  for (const part of rest) {
+  const rootAbs = path.resolve(trustRoot)
+  if (!path.isAbsolute(abs) || !path.isAbsolute(rootAbs)) {
+    throw new Error('platform_poster_save_unavailable')
+  }
+  if (!fs.existsSync(rootAbs)) {
+    fs.mkdirSync(rootAbs, { recursive: true, mode: 0o755 })
+  }
+  // 在受信任根边界做规范化，避免 macOS /var -> /private/var 等系统级祖先软链导致误拒
+  const realRoot = fs.realpathSync(rootAbs)
+  let rel = path.relative(rootAbs, abs)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    rel = path.relative(realRoot, abs)
+  }
+  if (!rel || rel === '.' || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('platform_poster_save_unavailable')
+  }
+  const parts = rel.split(path.sep).filter(Boolean)
+  if (parts.length === 0) throw new Error('platform_poster_save_unavailable')
+  let cur = realRoot
+  for (const part of parts) {
     if (part === '.' || part === '..') throw new Error('platform_poster_save_unavailable')
     cur = path.join(cur, part)
     if (!fs.existsSync(cur)) {
@@ -570,7 +591,7 @@ function assertSafeDirectory(dirPath) {
       throw new Error('platform_poster_save_unavailable')
     }
   }
-  return abs
+  return cur
 }
 
 function isValidPngBytes(bytes, expectedW, expectedH, maxBytes) {
@@ -2810,9 +2831,10 @@ export function createPlatformWebRuntime({
     const customSave = process.env.CLAWPANEL_PLATFORM_POSTER_SAVE_DIR
     const { baseDir } = vaultPaths()
     const targetDir = customSave
-      ? assertSafeDirectory(customSave)
-      : assertSafeDirectory(path.join(os.homedir(), 'Downloads', 'ClawPanel', 'Invitations'))
-    if (customSave && !path.resolve(targetDir).startsWith(path.resolve(baseDir) + path.sep)) {
+      ? assertSafeDirectory(customSave, baseDir)
+      : assertSafeDirectory(path.join(os.homedir(), 'Downloads', 'ClawPanel', 'Invitations'), os.homedir())
+    const realBaseDir = fs.realpathSync(path.resolve(baseDir))
+    if (customSave && !path.resolve(targetDir).startsWith(realBaseDir + path.sep)) {
       throw new Error('platform_poster_save_unavailable')
     }
     if (state.epoch !== epoch || (state.member?.member_id || state.vault?.member_id) !== member || !state.vault?.credential) {
