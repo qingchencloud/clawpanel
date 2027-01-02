@@ -147,7 +147,14 @@ async function main() {
 
   const server = http.createServer(async (req, res) => {
     // 安全收口：禁止在服务入口盲目回显任意 Origin 与 Allow-Credentials: true；
-    // /__api/* 与嵌入式路由的同源/Bearer CORS 及 OPTIONS 预检均由 _apiMiddleware 统一裁决。
+    // 普通 API OPTIONS 预检与嵌入式受管路由 OPTIONS 均交由 _apiMiddleware 按同源/Bearer/能力令牌规则裁决。
+    if (req.method === 'OPTIONS' && !isOpenCodeEmbedRequest(req.url) && !isDshEmbedRequest(req.url)) {
+      await _apiMiddleware(req, res, () => {
+        res.writeHead(204)
+        res.end()
+      })
+      return
+    }
     await _apiMiddleware(req, res, () => serveStatic(req, res, distRoot))
   })
 
