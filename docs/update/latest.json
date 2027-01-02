@@ -1,9 +1,9 @@
 {
-  "version": "1.0.0",
-  "minAppVersion": "1.0.0",
-  "hash": "sha256:2958b3fbb6f8e0d18de7a67b8a53889676854aefc8d798c793d4d29ca99a9c3c",
-  "url": "https://github.com/qingchencloud/clawpanel/releases/download/v1.0.0/frontend-hot-update-1.0.0.zip",
-  "size": 4350890,
+  "version": "1.0.1",
+  "minAppVersion": "1.0.1",
+  "hash": "sha256:da7396cb3cd4723b510e539c67df2fe8d6078194b0cb9438dd559a115032f0cd",
+  "url": "https://github.com/qingchencloud/clawpanel/releases/download/v1.0.1/frontend-hot-update-1.0.1.zip",
+  "size": 4366987,
   "changelog": "",
-  "releasedAt": "2027-01-01T20:48:31Z"
+  "releasedAt": "2027-01-02T01:48:51Z"
 }
