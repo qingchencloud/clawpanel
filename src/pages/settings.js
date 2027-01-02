@@ -1,7 +1,8 @@
 /**
  * 面板设置页面（2 栏 xtclaw 风格工作台：外观显示 / 通用与代理 / 多节点与同步 / 受管引擎高级 / 实验室）
  */
-import { api } from '../lib/tauri-api.js'
+import { api, isTauriRuntime } from '../lib/tauri-api.js'
+import { reloadCurrentRoute } from '../router.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
 import { enhanceSwSelects } from '../components/sw-select.js'
@@ -14,7 +15,6 @@ import { renderSidebar } from '../components/sidebar.js'
 import { getActiveEngineId } from '../lib/engine-manager.js'
 import { icon } from '../lib/icons.js'
 
-const isTauri = !!window.__TAURI_INTERNALS__
 const VALID_SECTIONS = new Set(['appearance', 'general', 'sync', 'engines', 'labs'])
 
 let _appearanceCleanup = null
@@ -166,7 +166,7 @@ export async function render() {
             <div id="language-bar"></div>
           </div>
 
-          ${window.__TAURI_INTERNALS__ ? `<div class="config-section" id="autostart-section">
+          ${isTauriRuntime() ? `<div class="config-section" id="autostart-section">
             <div class="config-section-title">${t('settings.autostart')}</div>
             <div id="autostart-bar"><div class="stat-card loading-placeholder" style="height:48px"></div></div>
           </div>
@@ -305,7 +305,7 @@ async function loadAll(page) {
     loadModelProxyConfig(page),
     mountSwitchSyncPanel(page.querySelector('#switch-sync-bar')),
   ]
-  if (window.__TAURI_INTERNALS__) tasks.push(loadAutostart(page), loadLightweightMode(page))
+  if (isTauriRuntime()) tasks.push(loadAutostart(page), loadLightweightMode(page))
   await Promise.all(tasks)
   loadLanguageSwitcher(page)
   enhanceSwSelects(page)
@@ -626,7 +626,7 @@ async function maybeRefreshGatewayServiceBinding() {
 }
 
 async function promptRestart(msg) {
-  if (!isTauri) { toast(msg, 'success'); return }
+  if (!isTauriRuntime()) { toast(msg, 'success'); return }
   const ok = await showConfirm(`${msg}\n\n${t('settings.restartConfirm')}`)
   if (ok) {
     toast(t('settings.restarting'), 'info')
@@ -743,8 +743,8 @@ async function handleTestProxy(page) {
     const r = await api.testProxy()
     if (resultEl) {
       resultEl.innerHTML = r.ok
-        ? `<span style="color:var(--success)">✓ ${t('settings.proxyOk', { status: r.status, ms: r.elapsed_ms, target: escapeHtml(r.target) })}</span>`
-        : `<span style="color:var(--warning)">⚠ ${t('settings.proxyWarn', { status: r.status, ms: r.elapsed_ms })}</span>`
+        ? `<span style="color:var(--success)">✓ ${escapeHtml(t('settings.proxyOk', { status: r.status, ms: r.elapsed_ms, target: r.target }))}</span>`
+        : `<span style="color:var(--warning)">⚠ ${escapeHtml(t('settings.proxyWarn', { status: r.status, ms: r.elapsed_ms }))}</span>`
     }
   } catch (e) {
     if (resultEl) resultEl.innerHTML = `<span style="color:var(--error)">✗ ${escapeHtml(String(e))}</span>`
@@ -828,11 +828,13 @@ async function loadGitPath(page) {
     const cfg = await api.readPanelConfig()
     const customValue = cfg?.gitPath || ''
     const invalidCustom = gitInfo.isCustom && !gitInfo.installed
+    const notInstalledRaw = t('setup.notInstalled')
+    const notInstalledLabel = notInstalledRaw && notInstalledRaw !== 'setup.notInstalled' ? notInstalledRaw : t('common.notInstalled')
     const statusText = gitInfo.installed
       ? `<span style="color:var(--success)">✓ ${escapeHtml(gitInfo.version || 'Git')}</span>`
       : invalidCustom
-        ? `<span style="color:var(--error)">✗ ${t('settings.gitPathInvalid')}</span>`
-        : `<span style="color:var(--error)">✗ Git ${t('setup.notInstalled')}</span>`
+        ? `<span style="color:var(--error)">✗ ${escapeHtml(t('settings.gitPathInvalid'))}</span>`
+        : `<span style="color:var(--error)">✗ Git ${escapeHtml(notInstalledLabel)}</span>`
     const pathText = gitInfo.path ? `<span style="font-size:var(--font-size-xs);opacity:0.7">${escapeHtml(gitInfo.path)}</span>` : ''
     const customBadge = gitInfo.isCustom ? `<span class="badge" style="margin-left:6px;font-size:10px">${t('settings.customBadge')}</span>` : ''
     bar.innerHTML = `
@@ -851,7 +853,7 @@ async function loadGitPath(page) {
         <div id="git-scan-results"></div>
       </div>`
   } catch (e) {
-    bar.innerHTML = `<div class="stat-card" style="padding:16px;color:var(--error)">${e}</div>`
+    bar.innerHTML = `<div class="stat-card" style="padding:16px;color:var(--error)">${escapeHtml(String(e))}</div>`
   }
 }
 
@@ -893,7 +895,7 @@ async function handleScanGitPaths(page) {
       </div>`
     ).join('')}</div>`
   } catch (e) {
-    container.innerHTML = `<div style="margin-top:10px;font-size:12px;color:var(--error)">${e}</div>`
+    container.innerHTML = `<div style="margin-top:10px;font-size:12px;color:var(--error)">${escapeHtml(String(e))}</div>`
   }
 }
 
@@ -923,7 +925,7 @@ async function loadHermesMirror(page) {
         </div>
       </div>`
   } catch (e) {
-    bar.innerHTML = `<div class="stat-card" style="padding:16px;color:var(--error)">${e}</div>`
+    bar.innerHTML = `<div class="stat-card" style="padding:16px;color:var(--error)">${escapeHtml(String(e))}</div>`
   }
 }
 
@@ -990,7 +992,7 @@ async function loadCliBinding(page) {
         html += `<div style="display:flex;align-items:center;gap:var(--space-sm);padding:6px 10px;border-radius:var(--radius-sm);border:1px solid var(--border);${isBound ? 'background:var(--bg-active);border-color:var(--accent)' : ''}">
           <div style="flex:1;min-width:0">
             <div style="font-size:var(--font-size-xs);font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(inst.path)}">${escapeHtml(inst.path)}</div>
-            <div style="font-size:11px;color:var(--text-tertiary)">${sourceLabel(inst.source)}${inst.version ? ' · v' + inst.version : ''}</div>
+            <div style="font-size:11px;color:var(--text-tertiary)">${escapeHtml(sourceLabel(inst.source))}${inst.version ? ' · v' + escapeHtml(inst.version) : ''}</div>
           </div>
           ${isBound ? '<span style="color:var(--success);font-size:var(--font-size-xs)">✓ ' + t('settings.cliBound') + '</span>' : `<button class="btn btn-secondary btn-xs" data-action="bind-cli" data-path="${escapeHtml(inst.path)}">${t('common.confirm')}</button>`}
         </div>`
@@ -1052,7 +1054,7 @@ function renderPortableDirection(toPortable) {
 async function loadPortableMigration(page) {
   const bar = page.querySelector('#portable-bar')
   if (!bar) return
-  if (!isTauri) {
+  if (!isTauriRuntime()) {
     bar.innerHTML = `<div style="color:var(--text-tertiary);font-size:var(--font-size-sm)">${t('settings.portableDesktopOnly')}</div>`
     return
   }
@@ -1224,10 +1226,7 @@ function loadLanguageSwitcher(page) {
     await setLang(select.value)
     const sidebarEl = document.getElementById('sidebar')
     if (sidebarEl) renderSidebar(sidebarEl)
-    const pageEl = page.closest('.page') || page
-    render().then(newPage => {
-      pageEl.replaceWith(newPage)
-    }).catch(() => {})
+    reloadCurrentRoute()
   }
   enhanceSwSelects(bar)
 }

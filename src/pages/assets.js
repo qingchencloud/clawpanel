@@ -86,6 +86,56 @@ function readFileAsBase64(file) {
   })
 }
 
+function tr(k, fb, p) {
+  const v = t(k, p)
+  if (v && v !== k) return v
+  let out = String(fb ?? '')
+  if (p) {
+    for (const [pk, pv] of Object.entries(p)) {
+      out = out.replace(new RegExp(`\\{${pk}\\}`, 'g'), String(pv))
+    }
+  }
+  return out
+}
+
+function renderRemoteNodeBar(activeNode) {
+  if (!activeNode || activeNode.id === 'local') return ''
+  return `
+    <div class="sw-dirty-bar" id="sw-remote-node-bar">
+      <span>${esc(t('sw.remoteNodeControlling', { name: activeNode.name, url: activeNode.url }))}</span>
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-node-back-local">${esc(t('sw.backToLocal'))}</button>
+    </div>
+  `
+}
+
+/** 若目标工具当前存在未纳管或非 UTF-8 手写提示词文件，写入前二次确认防误覆盖 */
+async function confirmPromptOverwrite(appObjs) {
+  const list = (Array.isArray(appObjs) ? appObjs : []).filter(a => a && ((a.exists && !a.matchedPresetId) || a.nonUtf8))
+  if (!list.length) return true
+  return showConfirm({
+    title: tr('sw.promptsOverwriteConfirmTitle', '确认覆盖现有全局提示词文件？'),
+    message: tr(
+      'sw.promptsOverwriteConfirmMsg',
+      '检测到「{app}」当前存在未受控的系统提示词文件：\n{path}\n继续应用将备份旧文件至快照并覆盖写入，是否确认？',
+      {
+        app: list.map(a => a.name).join('、'),
+        path: list.map(a => a.promptFile).filter(Boolean).join('\n'),
+      }
+    ),
+    variant: 'danger',
+  })
+}
+
+let _activePromptModalClose = null
+let disposeSwitchUpdatedSub = null
+
+export function cleanup() {
+  _activePromptModalClose?.(true)
+  _activePromptModalClose = null
+  disposeSwitchUpdatedSub?.()
+  disposeSwitchUpdatedSub = null
+}
+
 /** 零依赖轻量 Markdown 实时预览（仅处理标题、列表、行内代码、加粗与段落，全部先做 HTML 转义防 XSS） */
 function renderSimpleMarkdown(md) {
   const lines = String(md || '').replace(/\r\n/g, '\n').split('\n')
@@ -239,6 +289,7 @@ function getSiblingPromptApps(state, app) {
 }
 
 export async function render() {
+  cleanup()
   const page = document.createElement('div')
   page.className = 'page sw-page'
 
@@ -248,6 +299,7 @@ export async function render() {
   sessionStorage.removeItem('clawpanel_assets_prompt_app')
 
   const state = {
+    loadSeq: 0,
     tab: ['mcp', 'prompts', 'skills', 'snapshots'].includes(initialTab) ? initialTab : 'mcp',
     apps: [],
     mcpServers: [],
@@ -271,6 +323,8 @@ export async function render() {
     discoveredQuery: '',
     discoveredComposing: false,
     skillApps: [],
+    skillTargetApps: null,
+    skillShowAllTargets: false,
     skillRepos: [],
     repoBrowse: null,
     repoLoading: false,
@@ -300,12 +354,18 @@ export async function render() {
     </div>
   `
 
+  const onSwitchUpdated = () => {
+    if (page.isConnected) loadData(page, state)
+  }
+  window.addEventListener('clawpanel:switch-updated', onSwitchUpdated)
+  disposeSwitchUpdatedSub = () => window.removeEventListener('clawpanel:switch-updated', onSwitchUpdated)
   bindEvents(page, state)
   loadData(page, state)
   return page
 }
 
 async function loadData(page, state) {
+  const reqSeq = ++state.loadSeq
   try {
     const [appsRes, mcpRes, promptsRes, skillsRes, snapsRes, reposRes] = await Promise.all([
       api.switchAppsStatus(),
@@ -315,6 +375,7 @@ async function loadData(page, state) {
       api.switchSnapshotsList(state.appFilter, 60).catch(() => ({ snapshots: [] })),
       api.switchSkillsListRepos().catch(() => ({ repos: [] })),
     ])
+    if (reqSeq !== state.loadSeq || !page.isConnected) return
     state.skillRepos = Array.isArray(reposRes?.repos) ? reposRes.repos : []
     state.apps = Array.isArray(appsRes?.apps) ? appsRes.apps : []
     state.mcpServers = Array.isArray(mcpRes?.servers) ? mcpRes.servers : []
@@ -334,19 +395,27 @@ async function loadData(page, state) {
     state.skills = Array.isArray(skillsRes?.skills) ? skillsRes.skills : []
     state.discoveredSkills = Array.isArray(skillsRes?.discovered) ? skillsRes.discovered : []
     state.skillApps = Array.isArray(skillsRes?.supportedApps) ? skillsRes.supportedApps : []
+    if (state.skillTargetApps === null && state.skillApps.length) {
+      const installedSet = new Set(state.apps.filter(a => Boolean(a.installed)).map(a => a.id))
+      state.skillTargetApps = state.skillApps.filter(a => installedSet.has(a.id)).map(a => a.id)
+    }
 
     state.snapshots = Array.isArray(snapsRes?.snapshots) ? snapsRes.snapshots : []
     renderBody(page, state)
   } catch (err) {
+    if (reqSeq !== state.loadSeq || !page.isConnected) return
     const root = page.querySelector('#sw-assets-root')
     const activeNode = getActiveSwitchNode()
     if (root) {
       root.innerHTML = `
-        <div class="sw-empty">
-          <div>${esc(activeNode.id !== 'local'
-            ? t('sw.remoteNodeLoadFailed', { error: err?.message || String(err) })
-            : (err?.message || String(err)))}</div>
-          ${activeNode.id !== 'local' ? `<div style="margin-top:12px"><button type="button" class="btn btn-primary btn-sm" id="btn-node-back-local">${esc(t('sw.backToLocal'))}</button></div>` : ''}
+        <div style="display:flex;flex-direction:column;gap:14px">
+          ${renderRemoteNodeBar(activeNode)}
+          <div class="sw-empty">
+            <div>${esc(activeNode.id !== 'local'
+              ? t('sw.remoteNodeLoadFailed', { error: err?.message || String(err) })
+              : (err?.message || String(err)))}</div>
+            ${activeNode.id !== 'local' ? `<div style="margin-top:12px"><button type="button" class="btn btn-primary btn-sm" id="btn-node-back-local">${esc(t('sw.backToLocal'))}</button></div>` : ''}
+          </div>
         </div>
       `
     }
@@ -673,6 +742,9 @@ function renderPromptsTab(state) {
                 ${esc(t('sw.promptImportCurrent'))}
               </button>
             ` : ''}
+            ${selectedApp.exists && !selectedApp.matchedPresetId ? `
+              <button type="button" class="btn btn-ghost btn-sm" data-prompt-deactivate>${esc(tr('sw.promptsDeactivateBtn', '停用规则'))}</button>
+            ` : ''}
             <button type="button" class="btn btn-primary btn-sm" id="btn-prompt-new">
               + ${esc(t('sw.promptNewBtn'))}
             </button>
@@ -710,7 +782,10 @@ function renderPromptsTab(state) {
                   </div>
                   ${selectedApp ? (
                     isActiveOnSelected
-                      ? `<span class="sw-pill is-running" style="flex-shrink:0">✓ ${esc(t('sw.promptEnabledDone'))}</span>`
+                      ? `<div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+                          <span class="sw-pill is-running">✓ ${esc(t('sw.promptEnabledDone'))}</span>
+                          <button type="button" class="btn btn-ghost btn-sm" data-prompt-deactivate>${esc(tr('sw.promptsDeactivateBtn', '停用规则'))}</button>
+                        </div>`
                       : `<button type="button" class="btn btn-primary btn-sm" style="flex-shrink:0" data-prompt-enable="${esc(p.id)}">${esc(t('sw.promptEnableForApp', { app: selectedApp.name }))}</button>`
                   ) : ''}
                 </div>
@@ -807,6 +882,7 @@ function renderPromptsTab(state) {
 
 /** 打开宽敞的全局提示词编辑弹窗（挂载至 document.body，全宽编写/实时预览分段切换） */
 function openPromptEditorModal(page, state, { preset = null, template = null } = {}) {
+  _activePromptModalClose?.(true)
   const old = document.getElementById('sw-prompt-editor-overlay')
   if (old) old.remove()
 
@@ -891,16 +967,21 @@ function openPromptEditorModal(page, state, { preset = null, template = null } =
   const saveBtn = overlay.querySelector('#btn-pr-save')
   const saveApplyBtn = overlay.querySelector('#btn-pr-save-apply')
   let saving = false
+  let closed = false
 
-  const closeModal = () => {
-    if (saving) return
+  const closeModal = (force = false) => {
+    if ((saving && !force) || closed) return
+    closed = true
+    if (_activePromptModalClose === closeModal) _activePromptModalClose = null
     document.removeEventListener('keydown', onKeyDown)
     overlay.remove()
   }
+  _activePromptModalClose = closeModal
 
   const onKeyDown = e => {
     if (e.key === 'Escape') {
       e.preventDefault()
+      e.stopImmediatePropagation()
       closeModal()
     }
   }
@@ -997,6 +1078,7 @@ function openPromptEditorModal(page, state, { preset = null, template = null } =
     if (saving || !selectedApp) return
     const payload = collectPayload()
     if (!payload) return
+    if (!await confirmPromptOverwrite([selectedApp])) return
     setSavingState(true, saveApplyBtn)
     try {
       await withButtonLoading(saveApplyBtn, async () => {
@@ -1065,7 +1147,7 @@ function renderSkillsTab(state) {
         </div>
         <div class="sw-head-actions">
           <label class="btn btn-secondary btn-sm" style="cursor:pointer;margin:0">
-            ${esc(t('sw.skillsImportZip'))}
+            <span data-sw-btn-label>${esc(t('sw.skillsImportZip'))}</span>
             <input type="file" id="sk-zip-file" accept=".zip,application/zip" style="display:none">
           </label>
           <button type="button" class="btn btn-secondary btn-sm" data-go-asset="/skills">OpenClaw Skills →</button>
@@ -1172,6 +1254,39 @@ function renderSkillsTab(state) {
               </div>
             </div>
           `}
+          ${(() => {
+            const targetSet = new Set(Array.isArray(state.skillTargetApps)
+              ? state.skillTargetApps
+              : matrixApps.filter(a => installedSet.has(a.id)).map(a => a.id))
+            const primaryTargets = matrixApps.filter(a => installedSet.has(a.id) || targetSet.has(a.id))
+            const hiddenTargets = matrixApps.filter(a => !installedSet.has(a.id) && !targetSet.has(a.id))
+            const visibleTargets = (primaryTargets.length === 0 || state.skillShowAllTargets) ? matrixApps : primaryTargets
+            if (!matrixApps.length) return ''
+            return `
+              <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border-secondary)">
+                <label class="sw-field-label">${esc(t('sw.mcpEnableApps'))}</label>
+                <div class="sw-chip-row">
+                  ${visibleTargets.map(a => {
+                    const isOn = targetSet.has(a.id)
+                    const isInst = installedSet.has(a.id)
+                    return `
+                      <button type="button" class="sw-chip-toggle ${isOn ? 'is-on' : ''}" style="${!isInst && !isOn ? 'opacity:0.65' : ''}" data-sk-target-app="${esc(a.id)}">
+                        ${renderAppIcon(a.id, a.glyph, 14)}
+                        <span>${esc(a.name)}</span>
+                      </button>
+                    `
+                  }).join('')}
+                  ${primaryTargets.length > 0 && hiddenTargets.length > 0 ? `
+                    <button type="button" class="sw-chip-more" id="btn-sk-toggle-targets">
+                      ${esc(state.skillShowAllTargets
+                        ? t('sw.matrixCollapseUninstalled')
+                        : t('sw.matrixMoreUninstalled', { count: hiddenTargets.length }))}
+                    </button>
+                  ` : ''}
+                </div>
+              </div>
+            `
+          })()}
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
             <button type="button" class="btn btn-secondary btn-sm" id="btn-sk-cancel">${esc(t('common.cancel'))}</button>
             ${state.skillInstallMode !== 'github' ? `<button type="button" class="btn btn-primary btn-sm" id="btn-sk-submit">${esc(t('sw.skillsAddToCenter'))}</button>` : ''}
@@ -1306,10 +1421,15 @@ function renderBody(page, state) {
   })
   const root = page.querySelector('#sw-assets-root')
   if (!root) return
-  if (state.tab === 'mcp') root.innerHTML = renderMcpTab(state)
-  else if (state.tab === 'prompts') root.innerHTML = renderPromptsTab(state)
-  else if (state.tab === 'skills') root.innerHTML = renderSkillsTab(state)
-  else root.innerHTML = renderSnapshotsTab(state)
+  const remoteBar = renderRemoteNodeBar(getActiveSwitchNode())
+  let tabHtml = ''
+  if (state.tab === 'mcp') tabHtml = renderMcpTab(state)
+  else if (state.tab === 'prompts') tabHtml = renderPromptsTab(state)
+  else if (state.tab === 'skills') tabHtml = renderSkillsTab(state)
+  else tabHtml = renderSnapshotsTab(state)
+  root.innerHTML = remoteBar
+    ? `<div style="display:flex;flex-direction:column;gap:14px">${remoteBar}${tabHtml}</div>`
+    : tabHtml
   enhanceSwSelects(page)
 }
 
@@ -1373,10 +1493,20 @@ function bindEvents(page, state) {
       const file = e.target.files[0]
       e.target.value = ''
       const zipLabel = e.target.closest('label')
+      const installedSet = new Set(state.apps.filter(a => Boolean(a.installed)).map(a => a.id))
+      const enabledApps = Array.isArray(state.skillTargetApps)
+        ? state.skillTargetApps
+        : state.skillApps.filter(a => installedSet.has(a.id)).map(a => a.id)
+      const installMode = state.skillDistributeMode || 'symlink'
       await withButtonLoading(zipLabel, async () => {
         try {
           const zipBase64 = await readFileAsBase64(file)
-          const res = await api.switchSkillsInstallZip({ filename: file.name, zipBase64 })
+          const res = await api.switchSkillsInstallZip({
+            filename: file.name,
+            zipBase64,
+            enabledApps,
+            installMode,
+          })
           toast(t('sw.skillsZipImported', { file: file.name, count: res?.count || 0 }), 'success')
           await loadData(page, state)
         } catch (err) {
@@ -1542,10 +1672,12 @@ function bindEvents(page, state) {
       }
       await withButtonLoading(saveMcpBtn, async () => {
         try {
-          await api.switchMcpSave(payload, false)
+          // 保存即同步到全部勾选工具的配置文件，消除“中心保存但未下发”脑裂态
+          const res = await api.switchMcpSave(payload, true)
           state.editingMcp = null
-          state.mcpDirty = true
-          toast(t('sw.mcpSavedCenter'), 'success')
+          state.mcpDirty = false
+          const written = res?.sync?.filesWritten?.length ?? res?.filesWritten?.length ?? 0
+          toast(written ? t('sw.mcpSyncWritten', { count: written }) : t('sw.mcpSavedCenter'), 'success')
           await loadData(page, state)
         } catch (err) {
           toast(err?.message || String(err), 'error')
@@ -1591,16 +1723,18 @@ function bindEvents(page, state) {
             if (nextApps.has(appId)) nextApps.delete(appId)
             else nextApps.add(appId)
             const updatedApps = Array.from(nextApps)
-            await api.switchMcpSave({ ...srv, enabledApps: updatedApps }, false)
+            const res = await api.switchMcpSave({ ...srv, enabledApps: updatedApps }, true)
             srv.enabledApps = updatedApps
-            state.mcpDirty = true
+            state.mcpDirty = false
             toggleMcpBtn.classList.toggle('is-on', nextApps.has(appId))
+            const written = res?.sync?.filesWritten?.length ?? res?.filesWritten?.length ?? 0
+            if (written > 0) toast(t('sw.mcpSyncWritten', { count: written }), 'success')
           })
         } catch (err) {
           toast(err?.message || String(err), 'error')
         } finally {
           pendingMatrixSyncs--
-          if (pendingMatrixSyncs === 0) {
+          if (pendingMatrixSyncs === 0 && page.isConnected) {
             await loadData(page, state)
           }
         }
@@ -1682,6 +1816,7 @@ function bindEvents(page, state) {
       const selectedApp = ensureSelectedPromptApp(state)
       const preset = state.prompts.find(x => x.id === enablePrBtn.dataset.promptEnable)
       if (!selectedApp || !preset) return
+      if (!await confirmPromptOverwrite([selectedApp])) return
       await withButtonLoading(enablePrBtn, async () => {
         try {
           await api.switchPromptsApply({
@@ -1690,6 +1825,25 @@ function bindEvents(page, state) {
             dryRun: false,
           })
           toast(t('sw.promptEnabledToast', { app: selectedApp.name, name: preset.name }), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        }
+      })
+      return
+    }
+    const deactivatePrBtn = e.target.closest('[data-prompt-deactivate]')
+    if (deactivatePrBtn) {
+      const selectedApp = ensureSelectedPromptApp(state)
+      if (!selectedApp) return
+      await withButtonLoading(deactivatePrBtn, async () => {
+        try {
+          await api.switchPromptsApply({
+            presetId: '',
+            appIds: [selectedApp.appId],
+            dryRun: false,
+          })
+          toast(tr('sw.promptsDeactivated', '已停用 {app} 的全局提示词规则', { app: selectedApp.name }), 'success')
           await loadData(page, state)
         } catch (err) {
           toast(err?.message || String(err), 'error')
@@ -1729,6 +1883,8 @@ function bindEvents(page, state) {
         toast(t('sw.promptsNeedTarget'), 'warning')
         return
       }
+      const targetObjs = targets.map(id => state.promptLiveApps.find(a => a.appId === id)).filter(Boolean)
+      if (!await confirmPromptOverwrite(targetObjs)) return
       await withButtonLoading(syncApplyBtn, async () => {
         try {
           await api.switchPromptsApply({ presetId: preset.id, appIds: targets, dryRun: false })
@@ -1882,8 +2038,31 @@ function bindEvents(page, state) {
       })
       return
     }
+    if (e.target.closest('#btn-sk-toggle-targets')) {
+      state.skillShowAllTargets = !state.skillShowAllTargets
+      renderBody(page, state)
+      return
+    }
+    const skTargetBtn = e.target.closest('[data-sk-target-app]')
+    if (skTargetBtn) {
+      const appId = skTargetBtn.dataset.skTargetApp
+      const installedSet = new Set(state.apps.filter(a => Boolean(a.installed)).map(a => a.id))
+      const cur = new Set(Array.isArray(state.skillTargetApps)
+        ? state.skillTargetApps
+        : state.skillApps.filter(a => installedSet.has(a.id)).map(a => a.id))
+      if (cur.has(appId)) cur.delete(appId)
+      else cur.add(appId)
+      state.skillTargetApps = Array.from(cur)
+      renderBody(page, state)
+      return
+    }
     const instRepoBtn = e.target.closest('[data-install-repo-skill]')
     if (instRepoBtn) {
+      const installedSet = new Set(state.apps.filter(a => Boolean(a.installed)).map(a => a.id))
+      const enabledApps = Array.isArray(state.skillTargetApps)
+        ? state.skillTargetApps
+        : state.skillApps.filter(a => installedSet.has(a.id)).map(a => a.id)
+      const installMode = page.querySelector('#sk-install-mode')?.value || state.skillDistributeMode || 'symlink'
       await withButtonLoading(instRepoBtn, async () => {
         try {
           const res = await api.switchSkillsInstallRepoSkill({
@@ -1891,6 +2070,8 @@ function bindEvents(page, state) {
             repo: instRepoBtn.dataset.repoName,
             branch: instRepoBtn.dataset.repoBranch || 'main',
             skillDir: instRepoBtn.dataset.installRepoSkill,
+            enabledApps,
+            installMode,
           })
           toast(t('sw.skillsRepoInstalled', { slug: res?.skill?.slug || 'Skill', count: res?.filesCount || 1 }), 'success')
           await loadData(page, state)
@@ -1903,18 +2084,24 @@ function bindEvents(page, state) {
     const skSubmitBtn = e.target.closest('#btn-sk-submit')
     if (skSubmitBtn) {
       const installMode = page.querySelector('#sk-install-mode')?.value || state.skillDistributeMode || 'symlink'
+      const installedSet = new Set(state.apps.filter(a => Boolean(a.installed)).map(a => a.id))
+      const enabledApps = Array.isArray(state.skillTargetApps)
+        ? state.skillTargetApps
+        : state.skillApps.filter(a => installedSet.has(a.id)).map(a => a.id)
       let payload
       if (state.skillInstallMode === 'local') {
         payload = {
           sourceType: 'local',
           sourcePath: page.querySelector('#sk-local-path')?.value?.trim() || '',
           installMode,
+          enabledApps,
         }
       } else if (state.skillInstallMode === 'skillhub') {
         payload = {
           sourceType: 'skillhub',
           slug: page.querySelector('#sk-hub-slug')?.value?.trim() || '',
           installMode,
+          enabledApps,
         }
       } else {
         payload = {
@@ -1924,6 +2111,7 @@ function bindEvents(page, state) {
           description: page.querySelector('#sk-desc')?.value?.trim() || '',
           content: page.querySelector('#sk-content')?.value || '',
           installMode,
+          enabledApps,
         }
       }
       await withButtonLoading(skSubmitBtn, async () => {
@@ -1945,6 +2133,7 @@ function bindEvents(page, state) {
           await api.switchSkillsScanImport({
             sourcePath: adoptBtn.dataset.skillAdoptPath,
             sourceAppId: adoptBtn.dataset.skillAdoptApp || '',
+            installMode: state.skillDistributeMode || 'symlink',
           })
           toast(t('sw.skillsAdoptedToast'), 'success')
           await loadData(page, state)

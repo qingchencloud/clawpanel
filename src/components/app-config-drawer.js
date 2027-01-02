@@ -29,6 +29,26 @@ const STAR_OUTLINE_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="
 const STAR_FILLED_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>'
 const MANAGED_ENGINES = new Set(['openclaw', 'hermes', 'opencode', 'deepseek-harness', 'pi'])
 
+let _activeDrawerClose = null
+
+export function closeActiveAppConfigDrawer() {
+  if (_activeDrawerClose) {
+    try { _activeDrawerClose(null) } catch {}
+  }
+}
+
+function tr(k, fb, p) {
+  const v = t(k, p)
+  if (v && v !== k) return v
+  let out = String(fb ?? '')
+  if (p) {
+    for (const [pk, pv] of Object.entries(p)) {
+      out = out.replace(new RegExp(`\\{${pk}\\}`, 'g'), String(pv))
+    }
+  }
+  return out
+}
+
 const RECENT_INSTALLED_KEY = 'clawpanel_recent_installed_v1'
 export const RECENT_INSTALL_TTL_MS = 10 * 60 * 1000 // 10 分钟「刚刚安装」短暂置顶窗口
 
@@ -92,8 +112,9 @@ export function isWindowsHost() {
   )
 }
 
-/** 推导各工具在 WSL Linux 主目录下的默认配置子路径 */
+/** 推导各工具在 WSL Linux 主目录下的默认配置子路径（对齐 catalog.js 28 工具真实目录） */
 export function wslSubdirForApp(app) {
+  const edition = app?.preference?.edition || ''
   const map = {
     'claude-code': '.claude',
     'claude-desktop': '.config/Claude',
@@ -101,30 +122,32 @@ export function wslSubdirForApp(app) {
     chatgpt: '.codex',
     'gemini-cli': '.gemini',
     antigravity: '.gemini',
+    'grok-build': '.grok',
     cursor: '.cursor',
+    'devin-desktop': '.devin',
     windsurf: '.codeium/windsurf',
     'kimi-code': '.kimi-code',
     'qwen-code': '.qwen',
     'minimax-code': '.minimax',
     'copilot-cli': '.copilot',
-    'qoder-cli': '.qoder',
+    'qoder-cli': edition === 'cn' ? '.qoder-cn' : '.qoder',
     openclaw: '.openclaw',
     hermes: '.hermes',
     opencode: '.config/opencode',
-    'deepseek-harness': '.deepseek-harness',
-    pi: '.pi',
+    'deepseek-harness': '.openclaw/clawpanel/deepseek-harness',
+    pi: '.openclaw/clawpanel/pi/home/agent',
     'oh-my-pi': '.omp',
     cline: '.cline',
-    'roo-code': '.roo-code',
+    'roo-code': '.config/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings',
     kiro: '.kiro',
-    codebuddy: '.codebuddy',
+    codebuddy: '.workbuddy',
     'factory-droid': '.factory',
-    aider: '.aider',
-    'grok-build': '.grok',
+    aider: '',
     zcode: '.zcode',
     'step-code': '.step-code',
+    'xintian-claw': '.xintian-claw',
   }
-  if (map[app.id]) return map[app.id]
+  if (Object.prototype.hasOwnProperty.call(map, app.id)) return map[app.id]
   const raw = String(app.configDir || '').replace(/\\/g, '/')
   const homeMatch = raw.match(/\/(?:Users|home)\/[^/]+\/(.+)$/)
   if (homeMatch) return homeMatch[1].replace(/^\/+|\/+$/g, '')
@@ -334,9 +357,11 @@ export function openAppConfigDrawer({
   initialTab = 'config',
 }) {
   return new Promise(resolve => {
+    closeActiveAppConfigDrawer()
     const binding = app.binding || {}
     const initialProviderId = binding.activeProviderId || ''
     const initialMode = binding.routeMode || (app.liveMode === 'router' ? 'router' : 'direct')
+    const initDir = app.preference?.customConfigDir || ''
     const state = {
       app,
       activeTab: initialTab === 'details' ? 'details' : 'config', // provider 类型下：config | details
@@ -345,11 +370,15 @@ export function openAppConfigDrawer({
       modelId: binding.activeModelId || app.detectedModel || '',
       officialFallback: Boolean(binding.officialFallback),
       tierModels: { ...(binding.tierModels || {}) },
-      customConfigDir: app.preference?.customConfigDir || '',
+      customConfigDir: initDir,
+      initialCustomConfigDir: initDir,
+      dirDirty: false,
       snapshots: [],
       commonScope: 'app', // app | global
       commonDoc: { global: {}, apps: {}, snippet: {} },
       commonDraftText: '',
+      initialCommonDraftText: '',
+      commonDirty: false,
       commonLoaded: false,
       commonExpanded: false,
       commonSaving: false,
@@ -378,6 +407,7 @@ export function openAppConfigDrawer({
     const close = result => {
       if (closed) return
       closed = true
+      if (_activeDrawerClose === close) _activeDrawerClose = null
       offPlatform?.()
       offPlatform = null
       window.removeEventListener('clawpanel:lifecycle-progress', onLifecycleProgress)
@@ -388,6 +418,7 @@ export function openAppConfigDrawer({
       document.removeEventListener('keydown', onKey)
       resolve(result)
     }
+    _activeDrawerClose = close
 
     const renderInlineLifecycleProgress = task => {
       if (!task || (task.status !== 'running' && task.status !== 'error')) return ''
@@ -426,8 +457,12 @@ export function openAppConfigDrawer({
     }
     window.addEventListener('clawpanel:lifecycle-progress', onLifecycleProgress)
 
+    // 仅当顶层不存在模态框（Diff/确认/导入弹窗）时才由抽屉响应 Escape，避免事件穿透丢失草稿
     const onKey = e => {
-      if (e.key === 'Escape') close(null)
+      if (e.key === 'Escape') {
+        if (document.querySelector('.modal-overlay')) return
+        close(null)
+      }
     }
     document.addEventListener('keydown', onKey)
 
@@ -460,6 +495,8 @@ export function openAppConfigDrawer({
       if (hit) {
         state.app = hit
         state.customConfigDir = hit.preference?.customConfigDir || ''
+        state.initialCustomConfigDir = state.customConfigDir
+        state.dirDirty = false
       }
     }
 
@@ -529,8 +566,11 @@ export function openAppConfigDrawer({
       const latestClean = upd?.latestVersion ? String(upd.latestVersion).replace(/^v/i, '') : ''
       const cleanVer = formatVersionBadge(currentApp.version)
       const sourceText = lc.pkg ? `${lc.method === 'pip' ? 'pip' : 'npm'}: ${lc.pkg}` : t('sw.lcSourceDesktop')
-      const sourcePill = installed && currentApp.installSourceLabel
-        ? `<span class="sw-pill">${esc(currentApp.installSourceLabel)}</span>`
+      const localizedSource = currentApp.installSource
+        ? tr(`sw.installSource_${currentApp.installSource}`, currentApp.installSourceLabel || currentApp.installSource)
+        : currentApp.installSourceLabel
+      const sourcePill = installed && localizedSource
+        ? `<span class="sw-pill">${esc(localizedSource)}</span>`
         : ''
       const statusPill = !installed
         ? `<span class="sw-pill">${esc(t('sw.drawerBadgeUninstalled'))}</span>`
@@ -801,7 +841,7 @@ export function openAppConfigDrawer({
           <label class="sw-field-label">${esc(t('sw.drawerInstallOverviewTitle'))}</label>
           <div class="sw-info-card">
             <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.55">
-              ${esc(currentApp.description)}
+              ${esc(tr(`sw.catalogDesc_${currentApp.id}`, currentApp.description))}
             </div>
             <div style="font-size:12px;color:var(--text-tertiary);line-height:1.5">
               ${esc(t('sw.drawerUninstalledHint'))}
@@ -833,6 +873,41 @@ export function openAppConfigDrawer({
       `
     }
 
+    const renderAggregateSummary = currentApp => {
+      if (state.routeMode !== 'aggregate') return ''
+      const enabledPool = providers.filter(p => p.enabled !== false)
+      const chainIds = Array.isArray(currentApp.binding?.failoverChain) ? currentApp.binding.failoverChain : []
+      const chainNames = chainIds.map(pid => (
+        pid === 'clawpanel-official'
+          ? t('sw.providerOfficialName')
+          : (providers.find(p => p.id === pid)?.name || pid)
+      ))
+      const tierCount = Object.values(state.tierModels || {}).filter(Boolean).length
+      return `
+        <div class="sw-compat-panel" style="display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="sw-pill is-router">${esc(t('sw.badgeAggregate'))}</span>
+              <span class="sw-pill">${esc(t('sw.configuredProvidersCount', { count: enabledPool.length }))}</span>
+              ${tierCount ? `<span class="sw-pill is-ok">${esc(t('sw.drawerTierTitle'))}: ${tierCount}</span>` : ''}
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="dr-go-routing-tab" style="height:24px;padding:0 10px;font-size:11px">
+              ${esc(t('sw.tabRouting'))} →
+            </button>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-secondary);line-height:1.5">
+            ${esc(t('sw.drawerHintAggregate'))}
+          </div>
+          ${chainNames.length ? `
+            <div style="font-size:11.5px;color:var(--text-secondary)">
+              <strong>${esc(t('sw.foChainVisualLabel'))}:</strong>
+              <span class="sw-mono">${esc(chainNames.join(' → '))}</span>
+            </div>
+          ` : ''}
+        </div>
+      `
+    }
+
     const renderProviderConfigBody = (currentApp, account, officialBound, officialModels, isOfficialSelected, selectedProv, modelSuggestions, compatMeta, isTomlCommonApp) => `
       <div>
         <label class="sw-field-label">${esc(t('sw.fieldMode'))}</label>
@@ -845,6 +920,8 @@ export function openAppConfigDrawer({
           ${esc(modeHintText(state.routeMode))}
         </div>
       </div>
+
+      ${renderAggregateSummary(currentApp)}
 
       <div>
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
@@ -938,7 +1015,7 @@ export function openAppConfigDrawer({
               <div class="sw-compat-row">
                 <span class="sw-compat-dot ${compatDotClass(chk.status)}"></span>
                 <div style="min-width:0;flex:1">
-                  <div style="font-size:12px;font-weight:600;color:var(--text-primary)">${esc(chk.label || chk.id)}</div>
+                  <div style="font-size:12px;font-weight:600;color:var(--text-primary)">${esc(tr(`sw.compatCheck_${chk.id}`, chk.label || chk.id))}</div>
                   ${chk.detail ? `<div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;line-height:1.4">${esc(chk.detail)}</div>` : ''}
                 </div>
                 ${chk.fixAction === 'switch_to_router' ? (
@@ -1028,7 +1105,7 @@ export function openAppConfigDrawer({
             ${currentApp.deepRoute ? `<button type="button" class="btn btn-secondary btn-sm" id="dr-deep-route">${esc(t('sw.drawerOpenProductPage'))}</button>` : ''}
             <button type="button" class="btn btn-primary btn-sm" id="dr-launch"
               ${isRemoteNode || state.actionBusy || currentApp.capabilities?.launchable === false ? 'disabled' : ''}
-              title="${esc(isRemoteNode ? t('sw.remoteTerminalUnsupported') : '')}">
+              title="${esc(isRemoteNode ? tr('sw.remoteSwitchDisabledLaunch', '远程节点不支持在本地拉起客户端') : '')}">
               ${esc(t('sw.btnLaunchClient'))}
             </button>
           </div>
@@ -1102,8 +1179,8 @@ export function openAppConfigDrawer({
                   ${cleanVer ? `<span class="sw-pill sw-mono">${esc(cleanVer)}</span>` : ''}
                   ${headerStatusBadgeHtml(currentApp, tier)}
                 </div>
-                <div style="font-size:11.5px;color:var(--text-tertiary);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(currentApp.description || currentApp.configDir)}">
-                  ${esc(currentApp.description || currentApp.configDir)}
+                <div style="font-size:11.5px;color:var(--text-tertiary);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(tr(`sw.catalogDesc_${currentApp.id}`, currentApp.description) || currentApp.configDir)}">
+                  ${esc(tr(`sw.catalogDesc_${currentApp.id}`, currentApp.description) || currentApp.configDir)}
                 </div>
               </div>
             </div>
@@ -1122,7 +1199,7 @@ export function openAppConfigDrawer({
               ${isSuite ? `
                 <button type="button" class="btn btn-primary btn-sm" id="dr-launch"
                   ${isRemoteNode || state.actionBusy || currentApp.capabilities?.launchable === false ? 'disabled' : ''}
-                  title="${esc(isRemoteNode ? t('sw.remoteTerminalUnsupported') : '')}">
+                  title="${esc(isRemoteNode ? tr('sw.remoteSwitchDisabledLaunch', '远程节点不支持在本地拉起客户端') : '')}">
                   ${esc(t('sw.btnLaunchClient'))}
                 </button>
               ` : ''}
@@ -1203,6 +1280,16 @@ export function openAppConfigDrawer({
         state.tierModels = next
       }
     }
+
+    backdrop.addEventListener('input', e => {
+      if (e.target.id === 'dr-custom-dir') {
+        state.customConfigDir = e.target.value
+        state.dirDirty = e.target.value.trim() !== state.initialCustomConfigDir
+      } else if (e.target.id === 'dr-common-snippet') {
+        state.commonDraftText = e.target.value
+        state.commonDirty = e.target.value !== state.initialCommonDraftText
+      }
+    })
 
     backdrop.addEventListener('change', async e => {
       if (e.target.id === 'dr-edition') {
@@ -1312,7 +1399,7 @@ export function openAppConfigDrawer({
       const dlBtn = e.target.closest('[data-dr-download]')
       if (dlBtn) {
         const url = dlBtn.dataset.drDownload
-        if (url) openExternalUrl(url).catch(() => window.open(url, '_blank', 'noopener,noreferrer'))
+        if (url) openExternalUrl(url).catch(err => toast(err?.message || String(err), 'error'))
         return
       }
 
@@ -1320,9 +1407,12 @@ export function openAppConfigDrawer({
         const inp = drawer.querySelector('#dr-custom-dir')
         if (inp) {
           const sub = wslSubdirForApp(state.app).replace(/\//g, '\\')
-          const tpl = `\\\\wsl.localhost\\Ubuntu\\home\\<user>\\${sub}`
+          const tpl = sub
+            ? `\\\\wsl.localhost\\Ubuntu\\home\\<user>\\${sub}`
+            : '\\\\wsl.localhost\\Ubuntu\\home\\<user>'
           inp.value = tpl
           state.customConfigDir = tpl
+          state.dirDirty = tpl !== state.initialCustomConfigDir
           inp.focus()
           const startIdx = tpl.indexOf('<user>')
           if (startIdx >= 0) inp.setSelectionRange(startIdx, startIdx + 6)
@@ -1338,10 +1428,13 @@ export function openAppConfigDrawer({
         state.savingDir = true
         await withButtonLoading(saveCustomDirBtn, async () => {
           try {
+            const cleanDir = state.customConfigDir.trim()
             await api.switchAppPrefsSave({
               appId: state.app.id,
-              customConfigDir: state.customConfigDir.trim(),
+              customConfigDir: cleanDir,
             })
+            state.initialCustomConfigDir = cleanDir
+            state.dirDirty = false
             toast(t('sw.customDirSaved'), 'success')
             await refreshCurrentApp()
             await onSaved()
@@ -1467,6 +1560,12 @@ export function openAppConfigDrawer({
         await goRoute('/account')
         return
       }
+      if (e.target.closest('#dr-go-routing-tab')) {
+        sessionStorage.setItem('clawpanel_router_tab', 'routing')
+        close(null)
+        await goRoute('/router')
+        return
+      }
       if (e.target.closest('#dr-add-third') || e.target.closest('[data-dr-add-third]')) {
         close(null)
         sessionStorage.setItem('clawpanel_router_open_add', '1')
@@ -1483,6 +1582,8 @@ export function openAppConfigDrawer({
           ? state.commonDoc.global
           : (state.commonDoc.apps?.[state.app.id] ?? {})
         state.commonDraftText = formatSnippetText(raw)
+        state.initialCommonDraftText = state.commonDraftText
+        state.commonDirty = false
         renderDrawer()
         return
       }
@@ -1502,6 +1603,8 @@ export function openAppConfigDrawer({
             state.commonDoc = res || state.commonDoc
             const savedVal = state.commonScope === 'global' ? res?.global : res?.apps?.[state.app.id]
             state.commonDraftText = formatSnippetText(savedVal)
+            state.initialCommonDraftText = state.commonDraftText
+            state.commonDirty = false
             toast(t('sw.drawerCommonSaved'), 'success')
           } catch (err) {
             toast(err?.message || String(err), 'error')
@@ -1601,6 +1704,39 @@ export function openAppConfigDrawer({
         officialFallback: state.officialFallback,
       })
 
+      // 底部主按钮提交前自动落库未单独点击保存的「自定义目录」与「通用配置片段」
+      const flushPendingSideEdits = async () => {
+        const cleanDir = String(state.customConfigDir || '').trim()
+        if (state.dirDirty || cleanDir !== state.initialCustomConfigDir) {
+          await api.switchAppPrefsSave({ appId: state.app.id, customConfigDir: cleanDir })
+          state.initialCustomConfigDir = cleanDir
+          state.dirDirty = false
+        }
+        if (state.commonLoaded && (state.commonDirty || state.commonDraftText !== state.initialCommonDraftText)) {
+          const scopeAppId = state.commonScope === 'global' ? '' : state.app.id
+          const res = await api.switchSaveCommonConfig({ appId: scopeAppId, snippet: state.commonDraftText })
+          state.commonDoc = res || state.commonDoc
+          const savedVal = state.commonScope === 'global' ? res?.global : res?.apps?.[state.app.id]
+          state.commonDraftText = formatSnippetText(savedVal)
+          state.initialCommonDraftText = state.commonDraftText
+          state.commonDirty = false
+        }
+      }
+
+      const guardOfficialAccount = async () => {
+        const needsOfficial = state.providerId === 'clawpanel-official' || state.officialFallback
+        if (!needsOfficial || getPlatformAccount()?.phase === 'bound') return true
+        const goLogin = await showConfirm(
+          tr('sw.officialLoginRequiredHint', 'ClawPanel 官方通道需要先登录并绑定官方账号，是否立即前往账户页登录？'),
+          { variant: 'primary' }
+        )
+        if (goLogin) {
+          close(null)
+          await goRoute('/account')
+        }
+        return false
+      }
+
       const executeApply = async payload => {
         await api.switchAppApply(payload)
         toast(t('sw.drawerAppliedBackedUp'), 'success')
@@ -1626,8 +1762,10 @@ export function openAppConfigDrawer({
           toast(t('sw.directNeedsProvider'), 'warning')
           return
         }
+        if (!await guardOfficialAccount()) return
         state.busy = true
         try {
+          await flushPendingSideEdits()
           const payload = buildApplyPayload()
           const plan = await withButtonLoading(previewBtn, () => api.switchAppPlanApply(payload))
           const ok = await showConfigDiffModal(plan)
@@ -1653,9 +1791,11 @@ export function openAppConfigDrawer({
           toast(t('sw.directNeedsProvider'), 'warning')
           return
         }
+        if (!await guardOfficialAccount()) return
         state.busy = true
         await withButtonLoading(applyBtn, async () => {
           try {
+            await flushPendingSideEdits()
             await executeApply(buildApplyPayload())
           } catch (err) {
             toast(err?.message || String(err), 'error')
@@ -1683,6 +1823,8 @@ export function openAppConfigDrawer({
         state.commonDoc = commonRes
         const raw = state.commonScope === 'global' ? commonRes.global : (commonRes.apps?.[app.id] ?? commonRes.snippet)
         state.commonDraftText = formatSnippetText(raw)
+        state.initialCommonDraftText = state.commonDraftText
+        state.commonDirty = false
         state.commonLoaded = true
       }
       renderDrawer()

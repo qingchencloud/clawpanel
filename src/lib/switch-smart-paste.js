@@ -8,6 +8,8 @@
  * 4. 自由文本中的 https:// URL 与 sk-... / key 自动提取并推断协议类型。
  */
 
+import { getLang } from './i18n.js'
+
 function stripQuotes(v) {
   return String(v || '').trim().replace(/^['"`]|['"`]$/g, '').trim()
 }
@@ -32,7 +34,9 @@ function inferNameFromUrl(url) {
   try {
     const host = new URL(url).hostname.replace(/^api\./i, '').replace(/^www\./i, '')
     if (!host) return ''
-    if (host === '127.0.0.1' || host === 'localhost') return '本地推理服务'
+    if (host === '127.0.0.1' || host === 'localhost') {
+      return String(getLang() || '').startsWith('zh') ? '本地推理服务' : 'Local Inference'
+    }
     const parts = host.split('.')
     const label = parts.length >= 2 ? parts[parts.length - 2] : parts[0]
     return label ? `${label.charAt(0).toUpperCase()}${label.slice(1)} API` : host

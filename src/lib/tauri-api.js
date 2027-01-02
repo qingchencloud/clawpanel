@@ -73,10 +73,15 @@ async function getTauriInvoke() {
   return _invokeReady
 }
 
-// 简单缓存：避免页面切换时重复请求后端
+// 简单缓存：避免页面切换时重复请求后端；引入单调世代号防止过期飞行中读回填脏数据
 const _cache = new Map()
 const _inflight = new Map() // in-flight 请求去重，防止缓存过期后同一命令并发 spawn 多个进程
+let _cacheGen = 0
 const CACHE_TTL = 15000 // 15秒
+
+export function getCacheGeneration() {
+  return _cacheGen
+}
 
 // 网络请求日志（用于调试）
 const _requestLogs = []
@@ -112,6 +117,7 @@ function normalizeSiteLocale(locale) {
 }
 
 function cachedInvoke(cmd, args = {}, ttl = CACHE_TTL) {
+  ensureTrayUpdateListener()
   const key = cmd + JSON.stringify(args)
   const cached = _cache.get(key)
   if (cached && Date.now() - cached.ts < ttl) {
@@ -123,20 +129,24 @@ function cachedInvoke(cmd, args = {}, ttl = CACHE_TTL) {
   if (_inflight.has(key)) {
     return _inflight.get(key)
   }
+  const reqGen = _cacheGen
   const p = invoke(cmd, args).then(val => {
-    _cache.set(key, { val, ts: Date.now() })
-    _inflight.delete(key)
+    if (reqGen === _cacheGen && _inflight.get(key) === p) {
+      _cache.set(key, { val, ts: Date.now() })
+    }
+    if (_inflight.get(key) === p) _inflight.delete(key)
     return val
   }).catch(err => {
-    _inflight.delete(key)
+    if (_inflight.get(key) === p) _inflight.delete(key)
     throw err
   })
   _inflight.set(key, p)
   return p
 }
 
-// 清除指定命令的缓存（写操作后调用）
+// 清除指定命令的缓存（写操作后调用）并递增世代号
 function invalidate(...cmds) {
+  _cacheGen += 1
   if (!cmds.length) {
     _cache.clear()
     _inflight.clear()
@@ -147,6 +157,41 @@ function invalidate(...cmds) {
   }
   for (const [k] of _inflight) {
     if (cmds.some(c => k.startsWith(c))) _inflight.delete(k)
+  }
+}
+
+let _trayCacheListenerStarted = false
+function ensureTrayUpdateListener() {
+  if (_trayCacheListenerStarted || typeof window === 'undefined') return
+  const hasNativeBridge = isTauriRuntime() && typeof window.__TAURI_INTERNALS__?.transformCallback === 'function'
+  const hasWindowEvents = typeof window.addEventListener === 'function'
+  if (!hasNativeBridge && !hasWindowEvents) return
+  _trayCacheListenerStarted = true
+  if (hasNativeBridge) {
+    safeTauriListen('switch://tray-updated', () => {
+      invalidate(
+        'switch_apps_status',
+        'switch_providers_list',
+        'switch_router_status',
+        'switch_traffic_query',
+        'switch_traffic_analytics',
+        'switch_snapshots_list',
+        'read_openclaw_config',
+      )
+    }).catch(() => {})
+  }
+  if (hasWindowEvents) {
+    window.addEventListener('clawpanel:switch-updated', () => {
+      invalidate(
+        'switch_apps_status',
+        'switch_providers_list',
+        'switch_router_status',
+        'switch_traffic_query',
+        'switch_traffic_analytics',
+        'switch_snapshots_list',
+        'read_openclaw_config',
+      )
+    })
   }
 }
 
@@ -252,7 +297,7 @@ async function remoteSwitchInvoke(node, cmd, args) {
   const fetchOpts = {
     method: 'POST',
     headers,
-    credentials: 'include',
+    credentials: 'omit',
     body: JSON.stringify(args || {}),
   }
   if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
@@ -441,7 +486,7 @@ export const api = {
   // Pi：共用受管运行时，桌面 IPC / Web HTTP 提供一致的事件游标与管理接口。
   piStatus: () => cachedInvoke('pi_call', { command: 'status' }, 2000),
   piCall: (command, args = {}) => { if (command !== 'events') invalidate('pi_call'); return invoke('pi_call', { command, args }) },
-  piSyncProvider: ({ channelId, setDefault = false }) => { invalidate('pi_call'); return invoke('pi_call', { command: 'sync_provider', args: { channelId, setDefault } }) },
+  piSyncProvider: ({ channelId, setDefault = false }) => { invalidate('pi_call', 'switch_apps_status'); return invoke('pi_call', { command: 'sync_provider', args: { channelId, setDefault } }) },
   // 服务管理（状态用短缓存，操作不缓存）
   getServicesStatus: () => cachedInvoke('get_services_status', {}, 10000),
   startService: (label) => { invalidate('get_services_status'); return invoke('start_service', { label }).finally(() => invalidate('get_services_status')) },
@@ -466,9 +511,9 @@ export const api = {
   readOpenclawConfig: () => cachedInvoke('read_openclaw_config'),
   openclawGatewayOfficial: (action, args = {}) => invoke('openclaw_gateway_official', { action, args }),
   calibrateOpenclawConfig: (mode = 'inherit') => { invalidate('read_openclaw_config', 'check_installation', 'list_backups', 'get_services_status', 'get_status_summary'); return invoke('calibrate_openclaw_config', { mode }).then(r => { _debouncedReloadGateway(); return r }) },
-  writeOpenclawConfig: (config, opts = {}) => { invalidate('read_openclaw_config'); return invoke('write_openclaw_config', { config }).then(r => { if (opts.noReload !== true) _debouncedReloadGateway(); return r }) },
+  writeOpenclawConfig: (config, opts = {}) => { invalidate('read_openclaw_config', 'switch_apps_status'); return invoke('write_openclaw_config', { config }).then(r => { if (opts.noReload !== true) _debouncedReloadGateway(); return r }) },
   deleteOpenclawModelProvider: (providerKey, opts = {}) => {
-    invalidate('read_openclaw_config')
+    invalidate('read_openclaw_config', 'switch_apps_status')
     const config = { models: { providers: { [providerKey]: null } } }
     return invoke('write_openclaw_config', { config }).then(r => {
       if (opts.noReload !== true) _debouncedReloadGateway()
@@ -476,7 +521,7 @@ export const api = {
     })
   },
   readMcpConfig: () => cachedInvoke('read_mcp_config'),
-  writeMcpConfig: (config) => { invalidate('read_mcp_config'); return invoke('write_mcp_config', { config }) },
+  writeMcpConfig: (config) => { invalidate('read_mcp_config', 'switch_mcp_list', 'switch_apps_status'); return invoke('write_mcp_config', { config }) },
   reloadGateway: () => invoke('reload_gateway'),
   restartGateway: () => { invalidate('get_services_status'); return invoke('restart_gateway').finally(() => invalidate('get_services_status')) },
   doctorCheck: () => invoke('doctor_check'),
@@ -504,7 +549,7 @@ export const api = {
   // 统一模型渠道
   readModelChannels: () => cachedInvoke('read_model_channels', {}, 5000),
   writeModelChannels: (config) => {
-    invalidate('read_model_channels', 'switch_providers_list')
+    invalidate('read_model_channels', 'switch_providers_list', 'switch_apps_status')
     return invoke('write_model_channels', { config })
   },
   revealModelChannelKey: (channelId) => invoke('reveal_model_channel_key', { channelId }),
@@ -512,11 +557,11 @@ export const api = {
   // Switch-First 统一中枢（桌面 Rust 与 Web Node 同名同契约）
   switchProvidersList: () => cachedInvoke('switch_providers_list', {}, 3000),
   switchProviderSave: (provider) => {
-    invalidate('switch_providers_list', 'read_model_channels', 'switch_apps_status')
+    invalidate('switch_providers_list', 'read_model_channels', 'switch_apps_status', 'switch_traffic_query', 'switch_traffic_analytics')
     return invoke('switch_provider_save', { provider })
   },
   switchProviderDelete: (id) => {
-    invalidate('switch_providers_list', 'read_model_channels', 'switch_apps_status')
+    invalidate('switch_providers_list', 'read_model_channels', 'switch_apps_status', 'switch_traffic_query', 'switch_traffic_analytics')
     return invoke('switch_provider_delete', { id })
   },
   switchProvidersProbe: (ids = null) => invoke('switch_providers_probe', { ids }),
@@ -553,6 +598,11 @@ export const api = {
     return invoke('switch_app_check_update', { appId })
   },
   switchAppLaunch: (arg) => {
+    const activeNode = getActiveSwitchNode()
+    if (activeNode.id !== 'local') {
+      const msg = t('sw.remoteSwitchDisabledLaunch')
+      return Promise.reject(new Error(msg && msg !== 'sw.remoteSwitchDisabledLaunch' ? msg : t('sw.remoteTerminalUnsupported')))
+    }
     const appId = typeof arg === 'string' ? arg : (arg?.appId || '')
     invalidate('switch_apps_status')
     return invoke('switch_app_launch', { appId })
@@ -575,7 +625,7 @@ export const api = {
     return cachedInvoke('switch_get_common_config', { appId: appId || null }, 5000)
   },
   switchSaveCommonConfig: ({ appId = '', snippet, global, apps } = {}) => {
-    invalidate('switch_get_common_config', 'switch_apps_status')
+    invalidate('switch_get_common_config', 'switch_apps_status', 'switch_snapshots_list')
     const payload = { appId: appId || null }
     if (snippet !== undefined) payload.snippet = snippet
     if (global !== undefined) payload.global = global
@@ -601,7 +651,17 @@ export const api = {
   switchTrafficQuery: (args = {}) => cachedInvoke('switch_traffic_query', args, 2000),
   switchSnapshotsList: (appId = '', limit = 50) => cachedInvoke('switch_snapshots_list', { appId: appId || null, limit }, 3000),
   switchSnapshotRestore: (snapshotId) => {
-    invalidate('switch_snapshots_list', 'switch_apps_status', 'switch_mcp_list', 'switch_prompts_list', 'read_openclaw_config')
+    invalidate(
+      'switch_snapshots_list',
+      'switch_apps_status',
+      'switch_mcp_list',
+      'switch_prompts_list',
+      'switch_skills_list',
+      'switch_get_common_config',
+      'switch_accounts_list',
+      'switch_env_scan',
+      'read_openclaw_config',
+    )
     return invoke('switch_snapshot_restore', { snapshotId })
   },
   switchAppPrefsSave: (args) => {
@@ -628,36 +688,40 @@ export const api = {
   },
   switchPromptsList: () => cachedInvoke('switch_prompts_list', {}, 3000),
   switchPromptsSave: (preset) => {
-    invalidate('switch_prompts_list')
+    invalidate('switch_prompts_list', 'switch_apps_status')
     return invoke('switch_prompts_save', { preset })
   },
   switchPromptsDelete: (id) => {
-    invalidate('switch_prompts_list')
+    invalidate('switch_prompts_list', 'switch_apps_status')
     return invoke('switch_prompts_delete', { id })
   },
   switchPromptsApply: ({ presetId, appIds = [], dryRun = false }) => {
-    if (!dryRun) invalidate('switch_prompts_list', 'switch_snapshots_list')
+    if (!dryRun) invalidate('switch_prompts_list', 'switch_snapshots_list', 'switch_apps_status')
     return invoke('switch_prompts_apply', { presetId, appIds, dryRun })
   },
   switchPromptsImportFromApp: ({ appId, name = '' }) => {
-    invalidate('switch_prompts_list')
+    invalidate('switch_prompts_list', 'switch_apps_status')
     return invoke('switch_prompts_import_from_app', { appId, name: name || null })
   },
   switchSkillsList: () => cachedInvoke('switch_skills_list', {}, 3000),
-  switchSkillsScanImport: ({ sourcePath, sourceAppId = '' }) => {
-    invalidate('switch_skills_list', 'switch_apps_status')
-    return invoke('switch_skills_scan_import', { sourcePath, sourceAppId: sourceAppId || null })
+  switchSkillsScanImport: ({ sourcePath, sourceAppId = '', installMode = '' }) => {
+    invalidate('switch_skills_list', 'switch_apps_status', 'switch_snapshots_list')
+    const args = { sourcePath, sourceAppId: sourceAppId || null }
+    if (installMode) args.installMode = installMode
+    return invoke('switch_skills_scan_import', args)
   },
-  switchSkillsToggle: ({ slug, enabledApps }) => {
-    invalidate('switch_skills_list', 'switch_apps_status')
-    return invoke('switch_skills_toggle', { slug, enabledApps })
+  switchSkillsToggle: ({ slug, enabledApps, installMode = '' }) => {
+    invalidate('switch_skills_list', 'switch_apps_status', 'switch_snapshots_list')
+    const args = { slug, enabledApps }
+    if (installMode) args.installMode = installMode
+    return invoke('switch_skills_toggle', args)
   },
   switchSkillsInstall: (payload) => {
-    invalidate('switch_skills_list', 'switch_apps_status')
+    invalidate('switch_skills_list', 'switch_apps_status', 'switch_snapshots_list')
     return invoke('switch_skills_install', { payload })
   },
   switchSkillsDelete: (slug) => {
-    invalidate('switch_skills_list', 'switch_apps_status')
+    invalidate('switch_skills_list', 'switch_apps_status', 'switch_snapshots_list')
     return invoke('switch_skills_delete', { slug })
   },
   // Milestone 3: Rectifier / 定价分析 / 环境变量冲突 / 跨工具会话
@@ -668,11 +732,11 @@ export const api = {
   },
   switchPricingList: () => cachedInvoke('switch_pricing_list', {}, 5000),
   switchPricingSave: (args) => {
-    invalidate('switch_pricing_list', 'switch_traffic_analytics')
+    invalidate('switch_pricing_list', 'switch_traffic_analytics', 'switch_traffic_query')
     return invoke('switch_pricing_save', args)
   },
   switchPricingDelete: (modelPattern) => {
-    invalidate('switch_pricing_list', 'switch_traffic_analytics')
+    invalidate('switch_pricing_list', 'switch_traffic_analytics', 'switch_traffic_query')
     return invoke('switch_pricing_delete', { modelPattern })
   },
   switchTrafficAnalytics: (days = 14) => cachedInvoke('switch_traffic_analytics', { days }, 5000),
@@ -690,7 +754,17 @@ export const api = {
   // Milestone 4: DeepLink / 加密备份 / WebDAV 云同步
   switchDeeplinkParse: (url) => invoke('switch_deeplink_parse', { url }),
   switchDeeplinkApply: (url) => {
-    invalidate('switch_providers_list', 'switch_apps_status', 'switch_mcp_list', 'switch_prompts_list', 'switch_skills_list')
+    invalidate(
+      'switch_providers_list',
+      'switch_apps_status',
+      'switch_mcp_list',
+      'switch_prompts_list',
+      'switch_skills_list',
+      'switch_snapshots_list',
+      'switch_router_status',
+      'read_model_channels',
+      'read_openclaw_config',
+    )
     return invoke('switch_deeplink_apply', { url })
   },
   switchBundleExport: ({ passphrase = '', includeSecrets = false } = {}) => invoke('switch_bundle_export', { passphrase, includeSecrets }),
@@ -752,13 +826,17 @@ export const api = {
   },
   switchSkillsBrowseRepo: ({ owner, repo, branch = 'main', subpath = '' }) =>
     invoke('switch_skills_browse_repo', { owner, repo, branch, subpath }),
-  switchSkillsInstallRepoSkill: ({ owner, repo, branch = 'main', skillDir, enabledApps = [] }) => {
-    invalidate('switch_skills_list', 'switch_apps_status')
-    return invoke('switch_skills_install_repo_skill', { owner, repo, branch, skillDir, enabledApps })
+  switchSkillsInstallRepoSkill: ({ owner, repo, branch = 'main', skillDir, enabledApps = [], installMode = '' }) => {
+    invalidate('switch_skills_list', 'switch_apps_status', 'switch_snapshots_list')
+    const args = { owner, repo, branch, skillDir, enabledApps }
+    if (installMode) args.installMode = installMode
+    return invoke('switch_skills_install_repo_skill', args)
   },
-  switchSkillsInstallZip: ({ filename, zipBase64, enabledApps = [] }) => {
-    invalidate('switch_skills_list', 'switch_apps_status')
-    return invoke('switch_skills_install_zip', { filename, zipBase64, enabledApps })
+  switchSkillsInstallZip: ({ filename, zipBase64, enabledApps = [], installMode = '' }) => {
+    invalidate('switch_skills_list', 'switch_apps_status', 'switch_snapshots_list')
+    const args = { filename, zipBase64, enabledApps }
+    if (installMode) args.installMode = installMode
+    return invoke('switch_skills_install_zip', args)
   },
   switchAccountsList: (service = '') => cachedInvoke('switch_accounts_list', { service: service || null }, 3000),
   switchAccountsCapture: ({ service, label = '', notes = '' }) => {
@@ -808,7 +886,7 @@ export const api = {
   dshDisconnectOfficial: (epoch) => invoke('dsh_disconnect_official', { epoch }),
   dshStop: (port = 3080) => { invalidate('dsh_status'); return invoke('dsh_stop', { port }) },
   dshSyncProvider: ({ channelId, setDefault = false, port = 3080 }) => {
-    invalidate('dsh_status')
+    invalidate('dsh_status', 'switch_apps_status')
     return invoke('dsh_sync_provider', { channelId, setDefault, port })
   },
 
@@ -824,7 +902,7 @@ export const api = {
   openCodeDisconnectOfficial: (epoch) => invoke('opencode_disconnect_official', { epoch }),
   openCodeStop: (port = 4096) => { invalidate('opencode_status'); return invoke('opencode_stop', { port }) },
   openCodeSyncProvider: ({ channelId, setDefault = false }) => {
-    invalidate('opencode_status')
+    invalidate('opencode_status', 'switch_apps_status')
     return invoke('opencode_sync_provider', { channelId, setDefault })
   },
 
@@ -1205,13 +1283,16 @@ export const api = {
   hermesListProviders: () => cachedInvoke('hermes_list_providers', {}, 600000),
   hermesEnvReadUnmanaged: () => invoke('hermes_env_read_unmanaged'),
   hermesEnvSet: (key, value) => invoke('hermes_env_set', { key, value }),
-  hermesSyncProvider: ({ provider, apiKey, baseUrl = '', model = '', setDefault = false }) => invoke('hermes_sync_provider', {
-    provider,
-    apiKey,
-    baseUrl: baseUrl || null,
-    model: model || null,
-    setDefault,
-  }),
+  hermesSyncProvider: ({ provider, apiKey, baseUrl = '', model = '', setDefault = false }) => {
+    invalidate('switch_apps_status')
+    return invoke('hermes_sync_provider', {
+      provider,
+      apiKey,
+      baseUrl: baseUrl || null,
+      model: model || null,
+      setDefault,
+    })
+  },
   hermesEnvDelete: (key) => invoke('hermes_env_delete', { key }),
   hermesEnvReveal: (key) => invoke('hermes_env_reveal', { key }),
   hermesConfigRawRead: () => invoke('hermes_config_raw_read'),

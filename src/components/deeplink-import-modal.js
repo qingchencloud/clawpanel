@@ -10,6 +10,8 @@ import { withButtonLoading } from '../lib/sw-loading.js'
 import { toast } from './toast.js'
 import { enhanceSwSelects } from './sw-select.js'
 
+let _activeDeeplinkClose = null
+
 function esc(s) {
   return String(s ?? '')
     .replace(/&/g, '&amp;')
@@ -48,11 +50,17 @@ function renderPreviewHtml(parsed) {
  */
 export function showDeeplinkImportModal(initialUrl = '') {
   return new Promise(resolve => {
+    // 重入打开前先关闭旧弹窗、解绑监听并 resolve 旧 Promise
+    if (_activeDeeplinkClose) {
+      try { _activeDeeplinkClose(null) } catch {}
+    }
+
     const prev = document.getElementById('sw-deeplink-overlay')
     if (prev) prev.remove()
 
     let parsed = null
     let currentUrl = String(initialUrl || '').trim()
+    let closed = false
 
     const overlay = document.createElement('div')
     overlay.id = 'sw-deeplink-overlay'
@@ -86,11 +94,15 @@ export function showDeeplinkImportModal(initialUrl = '') {
     const onKeyDown = e => {
       if (e.key === 'Escape') {
         e.preventDefault()
+        e.stopImmediatePropagation()
         close(null)
       }
     }
 
     const close = result => {
+      if (closed) return
+      closed = true
+      if (_activeDeeplinkClose === close) _activeDeeplinkClose = null
       document.removeEventListener('keydown', onKeyDown)
       overlay.remove()
       resolve(result)
@@ -147,6 +159,7 @@ export function showDeeplinkImportModal(initialUrl = '') {
       }
     })
 
+    _activeDeeplinkClose = close
     document.addEventListener('keydown', onKeyDown)
     document.body.appendChild(overlay)
     enhanceSwSelects(overlay)

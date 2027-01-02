@@ -323,6 +323,20 @@ function dismissTask(id) {
   if (item.kind === 'lifecycle') emitLifecycleEvent()
 }
 
+function clearFinishedTasks() {
+  let removedLifecycle = false
+  for (const [id, item] of Array.from(tasks.entries())) {
+    if (item.status === 'running') continue
+    if (item.revealTimer) clearTimeout(item.revealTimer)
+    if (item.dismissTimer) clearTimeout(item.dismissTimer)
+    if (item.kind === 'lifecycle') removedLifecycle = true
+    tasks.delete(id)
+  }
+  renderDock()
+  syncTimers()
+  if (removedLifecycle) emitLifecycleEvent()
+}
+
 // === 悬浮进度浮窗 DOM 渲染 ===
 function getVisibleTasks() {
   return Array.from(tasks.values()).filter(item => item.visible)
@@ -457,6 +471,8 @@ function renderDock() {
   }
 
   const runningCount = visible.filter(i => i.status === 'running').length
+  const clearableCount = visible.filter(i => i.status !== 'running').length
+  const clearLabel = safeT('sw.clearProgressRecords', null, '清除记录')
   dockEl.innerHTML = `
     <div class="sw-pt-panel" role="region" aria-label="${esc(safeT('sw.progressDockAria', null, 'Live Progress'))}">
       <div class="sw-pt-panel-head">
@@ -466,6 +482,7 @@ function renderDock() {
           <span class="sw-pt-count sw-mono">${visible.length}</span>
         </div>
         <div class="sw-pt-panel-actions">
+          ${clearableCount > 0 ? `<button type="button" class="btn btn-ghost btn-sm sw-pt-clear-btn" data-pt-clear-finished style="height:22px;padding:0 6px;font-size:11px">${esc(clearLabel)}</button>` : ''}
           <button type="button" class="sw-pt-icon-btn" data-pt-toggle-collapse title="${esc(safeT('sw.progressCollapseBtn', null, 'Collapse'))}" aria-label="${esc(safeT('sw.progressCollapseBtn', null, 'Collapse'))}">${CHEVRON_DOWN_SVG}</button>
         </div>
       </div>
@@ -506,6 +523,11 @@ export function initProgressTray() {
   }
 
   dockEl.addEventListener('click', e => {
+    const clearFinishedBtn = e.target.closest('[data-pt-clear-finished]')
+    if (clearFinishedBtn) {
+      clearFinishedTasks()
+      return
+    }
     const collapseBtn = e.target.closest('[data-pt-toggle-collapse]')
     if (collapseBtn) {
       dockCollapsed = !dockCollapsed
@@ -534,6 +556,10 @@ export function initProgressTray() {
 // === 对外控制器 ===
 export const swProgress = {
   init: initProgressTray,
+
+  clearFinished() {
+    clearFinishedTasks()
+  },
 
   startTop(token) {
     return startTopBar(token)

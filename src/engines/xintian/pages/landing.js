@@ -9,6 +9,8 @@
  */
 import { t } from '../../../lib/i18n.js'
 import { api, openExternalUrl } from '../../../lib/tauri-api.js'
+import { navigate } from '../../../router.js'
+import { onThemeChange } from '../../../lib/theme.js'
 import { toast } from '../../../components/toast.js'
 
 const APP_ID       = 'xintian-claw'
@@ -39,6 +41,7 @@ const ICON = {
 }
 
 let _mountToken = 0
+let _offThemeChange = null
 
 function esc(s) {
   return String(s ?? '')
@@ -55,8 +58,8 @@ function normalizeVer(v) {
 
 function openSafeUrl(url) {
   if (!url) return
-  openExternalUrl(url).catch(() => {
-    try { window.open(url, '_blank', 'noopener,noreferrer') } catch (_) {}
+  openExternalUrl(url).catch(err => {
+    toast(err?.message || String(err), 'error')
   })
 }
 
@@ -420,6 +423,11 @@ export async function render() {
       <!-- 1 · Editorial Hero + Dual-Skin Preview -->
       <section class="xt-hero-section">
         <div class="xt-hero-grid" aria-hidden="true"></div>
+        <div class="xt-container" style="margin-bottom:14px">
+          <button type="button" class="xt-btn xt-btn--ghost" data-xt-action="back-hub" style="height:32px;padding:0 12px;font-size:12.5px">
+            <span>← ${esc(t('sw.backToHub'))}</span>
+          </button>
+        </div>
         <div class="xt-container xt-hero-layout">
           <div class="xt-hero-copy">
             <div id="xt-host-pill" class="xt-hero-kicker">
@@ -627,6 +635,10 @@ export async function render() {
     if (!trigger) return
     const action = trigger.dataset.xtAction
 
+    if (action === 'back-hub') {
+      navigate('/apps')
+      return
+    }
     if (action === 'download') {
       openSafeUrl(DOWNLOAD_URL)
       return
@@ -703,6 +715,21 @@ export async function render() {
     }
   })
 
+  // 订阅明暗主题实时切换，联动首屏预览窗皮肤
+  _offThemeChange?.()
+  _offThemeChange = onThemeChange(theme => {
+    if (!root.isConnected || mountToken !== _mountToken) return
+    const nextSkin = theme === 'dark' ? 'precision' : 'paper'
+    state.skin = nextSkin
+    const mockup = root.querySelector('#xt-hero-mockup')
+    if (mockup) mockup.dataset.skin = nextSkin
+    root.querySelectorAll('[data-mockup-skin]').forEach(btn => {
+      const active = btn.dataset.mockupSkin === nextSkin
+      btn.classList.toggle('is-active', active)
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false')
+    })
+  })
+
   // Non-blocking host status probe after DOM is constructed & returned
   hydrateHostStatus(root, state, mountToken)
 
@@ -711,6 +738,8 @@ export async function render() {
 
 export function cleanup() {
   _mountToken++
+  _offThemeChange?.()
+  _offThemeChange = null
 }
 
 export default { render, cleanup }

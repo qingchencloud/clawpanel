@@ -2438,11 +2438,11 @@ async function openConfigDialog(pid, page, state, accountId) {
               if (matrix[y][x]) ctx.fillRect(x * mod, y * mod, mod, mod)
             }
             const wrap = document.createElement('div')
-            wrap.style.cssText = 'text-align:center;margin:12px 0;padding:16px;background:#fff;border-radius:var(--radius-md);border:1px solid var(--border-primary)'
-            wrap.innerHTML = `<div style="font-size:var(--font-size-sm);font-weight:600;color:#000;margin-bottom:8px">${t('channels.weixinScanQr')}</div>`
+            wrap.style.cssText = 'text-align:center;margin:12px 0;padding:16px;background:var(--bg-secondary);border-radius:var(--radius-md);border:1px solid var(--border-primary)'
+            wrap.innerHTML = `<div style="font-size:var(--font-size-sm);font-weight:600;color:var(--text-primary);margin-bottom:8px">${t('channels.weixinScanQr')}</div>`
             const img = document.createElement('img')
             img.src = cvs.toDataURL()
-            img.style.cssText = 'display:block;margin:0 auto;image-rendering:pixelated;max-width:280px'
+            img.style.cssText = 'display:block;margin:0 auto;image-rendering:pixelated;max-width:280px;background:#fff;padding:6px;border-radius:6px'
             wrap.appendChild(img)
             logBox.appendChild(wrap)
           }
@@ -2462,9 +2462,9 @@ async function openConfigDialog(pid, page, state, accountId) {
               if (weixinUrlMatch && !logBox.querySelector('[data-weixin-login-link]')) {
                 const qrUrl = weixinUrlMatch[1]
                 const wrap = document.createElement('div')
-                wrap.style.cssText = 'text-align:center;margin:12px 0;padding:16px;background:#fff;border-radius:var(--radius-md);border:1px solid var(--border-primary)'
+                wrap.style.cssText = 'text-align:center;margin:12px 0;padding:16px;background:var(--bg-secondary);border-radius:var(--radius-md);border:1px solid var(--border-primary)'
                 wrap.innerHTML = `
-                  <div style="font-size:var(--font-size-sm);font-weight:600;color:#000;margin-bottom:8px">${t('channels.weixinScanQr')}</div>
+                  <div style="font-size:var(--font-size-sm);font-weight:600;color:var(--text-primary);margin-bottom:8px">${t('channels.weixinScanQr')}</div>
                   <!-- 登录链接仅在本地展示；二维码使用 CLI 输出的字符矩阵绘制，不上传到外部服务。 -->
                   <div style="margin-top:8px"><a data-weixin-login-link href="${escapeAttr(qrUrl)}" target="_blank" rel="noopener" style="color:var(--accent);font-size:var(--font-size-xs);word-break:break-all">${t('channels.weixinOpenInBrowser')}</a></div>
                 `

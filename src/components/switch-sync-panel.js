@@ -198,7 +198,7 @@ export async function mountSwitchSyncPanel(container) {
             <div style="display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap">
               <button type="button" class="btn btn-primary btn-sm" id="btn-bk-export">${esc(t('sw.backupExportBtn'))}</button>
               <label class="btn btn-secondary btn-sm" style="cursor:pointer;margin:0">
-                ${esc(t('sw.backupImportBtn'))}
+                <span data-sw-btn-label>${esc(t('sw.backupImportBtn'))}</span>
                 <input type="file" id="bk-import-file" accept=".json,application/json" style="display:none">
               </label>
             </div>
@@ -341,6 +341,8 @@ export async function mountSwitchSyncPanel(container) {
     if (wdPushBtn) {
       await withButtonLoading(wdPushBtn, async () => {
         try {
+          // 推送前先自动保存当前 WebDAV 表单配置，防止填完表单直接点推送报错
+          webdav = await api.switchWebdavConfigSave(readWebdavForm())
           await api.switchWebdavPush()
           toast(t('sw.webdavPushed'), 'success')
           await refresh()
@@ -355,6 +357,8 @@ export async function mountSwitchSyncPanel(container) {
       if (!await showConfirm(t('sw.webdavPullConfirm'))) return
       await withButtonLoading(wdPullBtn, async () => {
         try {
+          // 拉取前同样先落库表单中的地址与凭据
+          webdav = await api.switchWebdavConfigSave(readWebdavForm())
           const res = await api.switchWebdavPull()
           toast(t('sw.webdavPulled', {
             providers: res?.imported?.providers || 0,

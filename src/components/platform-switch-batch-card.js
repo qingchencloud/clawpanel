@@ -683,6 +683,13 @@ export function createPlatformSwitchBatchCard() {
     if (!disposed) draw()
   })
 
+  const onSwitchUpdated = () => {
+    if (!disposed && lastBoundKey) void refreshApps({ silent: true })
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('clawpanel:switch-updated', onSwitchUpdated)
+  }
+
   const initialAccount = getPlatformAccount()
   lastBoundKey = getBoundKey(initialAccount)
   draw()
@@ -699,6 +706,9 @@ export function createPlatformSwitchBatchCard() {
       closeAllSwSelects(false)
       element.removeEventListener('change', onChange)
       element.removeEventListener('click', onClick)
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('clawpanel:switch-updated', onSwitchUpdated)
+      }
       offAccount()
       offLang()
     },

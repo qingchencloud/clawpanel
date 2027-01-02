@@ -17,7 +17,7 @@ import { switchEngine } from '../lib/engine-manager.js'
 import { toast } from '../components/toast.js'
 import { showConfirm } from '../components/modal.js'
 import { enhanceSwSelects } from '../components/sw-select.js'
-import { appSourceLabel, formatVersionBadge, getRecentInstalledMap, isWindowsHost, openAppConfigDrawer, recordRecentInstalled, resolveAppLifecycle, runAppLifecycle, wslSubdirForApp } from '../components/app-config-drawer.js'
+import { appSourceLabel, closeActiveAppConfigDrawer, formatVersionBadge, getRecentInstalledMap, isWindowsHost, openAppConfigDrawer, recordRecentInstalled, resolveAppLifecycle, runAppLifecycle, wslSubdirForApp } from '../components/app-config-drawer.js'
 import { showDeeplinkImportModal } from '../components/deeplink-import-modal.js'
 import { swProgress } from '../components/sw-progress-tray.js'
 import { withButtonLoading } from '../lib/sw-loading.js'
@@ -31,6 +31,18 @@ function esc(s) {
     .replace(/"/g, '&quot;')
 }
 
+function tr(k, fb, p) {
+  const v = t(k, p)
+  if (v && v !== k) return v
+  let out = String(fb ?? '')
+  if (p) {
+    for (const [pk, pv] of Object.entries(p)) {
+      out = out.replace(new RegExp(`\\{${pk}\\}`, 'g'), String(pv))
+    }
+  }
+  return out
+}
+
 const SEARCH_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>'
 const TERM_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>'
 const STAR_OUTLINE_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>'
@@ -40,6 +52,8 @@ const SORT_ICON_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="non
 
 let disposeAccountSub = null
 let disposeProgressSub = null
+let disposeSwitchUpdatedSub = null
+let freshTimer = null
 
 const INSTALL_FILTER_KEY = 'clawpanel_apps_install_filter'
 const INSTALL_FILTERS = ['installed', 'uninstalled', 'all']
@@ -87,9 +101,15 @@ export function cleanup() {
   disposeAccountSub = null
   disposeProgressSub?.()
   disposeProgressSub = null
+  disposeSwitchUpdatedSub?.()
+  disposeSwitchUpdatedSub = null
+  clearTimeout(freshTimer)
+  freshTimer = null
+  closeActiveAppConfigDrawer()
 }
 
 export async function render() {
+  cleanup()
   const page = document.createElement('div')
   page.className = 'page sw-page'
 
@@ -97,6 +117,7 @@ export async function render() {
     apps: [],
     providers: [],
     router: null,
+    loadSeq: 0,
     busyApp: '',
     checkingUpdateApp: '',
     updateMap: new Map(),
@@ -148,6 +169,11 @@ export async function render() {
   }
   window.addEventListener('clawpanel:lifecycle-progress', onLifecycleProgress)
   disposeProgressSub = () => window.removeEventListener('clawpanel:lifecycle-progress', onLifecycleProgress)
+  const onSwitchUpdated = () => {
+    if (page.isConnected) loadData(page, state)
+  }
+  window.addEventListener('clawpanel:switch-updated', onSwitchUpdated)
+  disposeSwitchUpdatedSub = () => window.removeEventListener('clawpanel:switch-updated', onSwitchUpdated)
   void restorePlatformAccount().catch(() => {})
   bindEvents(page, state)
   loadData(page, state)
@@ -202,18 +228,21 @@ function renderRemoteNodeBar(activeNode) {
 }
 
 async function loadData(page, state) {
+  const reqSeq = ++state.loadSeq
   try {
     const [appsRes, provRes, envRes] = await Promise.all([
       api.switchAppsStatus(),
       api.switchProvidersList(),
       api.switchEnvScan().catch(() => ({ conflicts: [] })),
     ])
+    if (reqSeq !== state.loadSeq || !page.isConnected) return
     state.apps = Array.isArray(appsRes?.apps) ? appsRes.apps : []
     state.router = appsRes?.router || null
     state.providers = Array.isArray(provRes?.providers) ? provRes.providers : []
     state.envConflicts = Array.isArray(envRes?.conflicts) ? envRes.conflicts : []
     renderBody(page, state)
   } catch (err) {
+    if (reqSeq !== state.loadSeq || !page.isConnected) return
     const root = page.querySelector('#sw-apps-root')
     const activeNode = getActiveSwitchNode()
     if (root) {
@@ -235,7 +264,7 @@ async function loadData(page, state) {
   }
 }
 
-function liveBadge(app) {
+function liveBadge(app, router) {
   if (app.capabilities?.versionManage) {
     return app.running
       ? `<span class="sw-pill is-running"><span class="sw-status-dot is-on"></span>${esc(t('sw.badgeSuiteRunning'))}</span>`
@@ -245,6 +274,9 @@ function liveBadge(app) {
     return `<span class="sw-pill">${esc(t('sw.badgeAssetSync'))}</span>`
   }
   if (app.liveMode === 'router') {
+    if (router && router.running === false) {
+      return `<span class="sw-pill is-err">${esc(tr('sw.proxyStoppedCardBadge', '代理已停止 · 工具不可用'))}</span>`
+    }
     if (app.binding?.routeMode === 'aggregate') {
       return `<span class="sw-pill is-router">${esc(t('sw.badgeAggregate'))}</span>`
     }
@@ -375,7 +407,7 @@ function renderCatalogDrawer(state) {
                     ${caps.skills ? '<span class="sw-pill">Skills</span>' : ''}
                   </div>
                   <div class="sw-mono" style="font-size:11px;color:var(--text-tertiary);margin-top:2px;word-break:break-all">
-                    ${esc(app.configDir || app.description)}
+                    ${esc(app.configDir || tr(`sw.catalogDesc_${app.id}`, app.description))}
                   </div>
                 </div>
               </div>
@@ -567,7 +599,8 @@ function renderAppCard(app, state, installed, isRemoteNode, { index = 0, total =
         skillsNative: nativeSkillsCount,
       })}${app.mcpFile || app.configDir ? ` · ${app.mcpFile || app.configDir}` : ''}`
     : (app.mcpFile || app.configDir || '')
-  const subTitle = app.version ? `${app.version} · ${app.description}` : app.description
+  const appDesc = tr(`sw.catalogDesc_${app.id}`, app.description)
+  const subTitle = app.version ? `${app.version} · ${appDesc}` : appDesc
   const sourceLabel = appSourceLabel(app)
   const capChips = [
     supportsProvider ? t('sw.drawerCapabilityModel') : '',
@@ -605,8 +638,8 @@ function renderAppCard(app, state, installed, isRemoteNode, { index = 0, total =
             <div class="sw-app-title">${esc(app.name)}</div>
             <div class="sw-app-sub-row">
               ${installed
-                ? `<span class="sw-app-sub" title="${esc(subTitle)}">${esc(app.version || app.description)}</span>`
-                : `<span class="sw-app-sub ${lc.pkg ? 'sw-mono' : ''}" title="${esc(sourceLabel || app.description)}">${esc(sourceLabel || kindLabel(app.kind))}</span>`}
+                ? `<span class="sw-app-sub" title="${esc(subTitle)}">${esc(app.version || appDesc)}</span>`
+                : `<span class="sw-app-sub ${lc.pkg ? 'sw-mono' : ''}" title="${esc(sourceLabel || appDesc)}">${esc(sourceLabel || kindLabel(app.kind))}</span>`}
               ${showInlineUpdate ? `
                 <span class="sw-sub-sep" aria-hidden="true">·</span>
                 ${upd?.hasUpdate ? (
@@ -627,7 +660,7 @@ function renderAppCard(app, state, installed, isRemoteNode, { index = 0, total =
         </div>
         <div class="sw-app-head-right">
           ${justInstalled ? `<span class="sw-pill is-just-installed">${esc(t('sw.justInstalledBadge'))}</span>` : ''}
-          ${installed ? liveBadge(app) : `<span class="sw-pill is-absent">${esc(t('sw.drawerBadgeUninstalled'))}</span>`}
+          ${installed ? liveBadge(app, state.router) : `<span class="sw-pill is-absent">${esc(t('sw.drawerBadgeUninstalled'))}</span>`}
           ${installed ? `
             <button type="button" class="sw-pin-btn ${pinned ? 'is-pinned' : ''}" data-app-pin-toggle="${esc(app.id)}"
               title="${esc(pinned ? t('sw.unpinBtnTitle') : t('sw.pinBtnTitle'))}"
@@ -649,7 +682,7 @@ function renderAppCard(app, state, installed, isRemoteNode, { index = 0, total =
 
       ${!installed ? `
         <div class="sw-app-preview">
-          ${app.description ? `<div class="sw-app-desc" title="${esc(app.description)}">${esc(app.description)}</div>` : ''}
+          ${appDesc ? `<div class="sw-app-desc" title="${esc(appDesc)}">${esc(appDesc)}</div>` : ''}
           ${capChips.length ? `
             <div class="sw-cap-strip">
               ${capChips.map(c => `<span class="sw-cap-chip">${esc(c)}</span>`).join('')}
@@ -689,6 +722,13 @@ function renderAppCard(app, state, installed, isRemoteNode, { index = 0, total =
               `).join('')}
             </div>
           ` : ''}
+          ${app.liveMode === 'router' && state.router && state.router.running === false ? `
+            <div style="margin-top:4px">
+              <button type="button" class="btn btn-danger btn-sm" data-app-recover-proxy="${esc(app.id)}" ${state.routerBusy ? 'disabled' : ''}>
+                ${esc(tr('sw.proxyStoppedRecoverBtn', '点击一键恢复代理'))}
+              </button>
+            </div>
+          ` : ''}
         </div>
       ` : (installed ? `
         <div class="sw-asset-pills">
@@ -712,7 +752,7 @@ function renderAppCard(app, state, installed, isRemoteNode, { index = 0, total =
           ${installed && isSuite ? `
             <button type="button" class="btn btn-primary btn-sm" data-app-launch="${esc(app.id)}"
               ${isRemoteNode || busy || app.capabilities?.launchable === false ? 'disabled' : ''}
-              title="${esc(isRemoteNode ? t('sw.remoteTerminalUnsupported') : '')}">
+              title="${esc(isRemoteNode ? tr('sw.remoteSwitchDisabledLaunch', '远程节点不支持在本地拉起客户端') : '')}">
               ${esc(t('sw.btnLaunchClient'))}
             </button>
             ${app.deepRoute ? `
@@ -956,7 +996,6 @@ function renderBody(page, state) {
 
 function bindEvents(page, state) {
   // 安装成功后：记录 10 分钟「刚刚安装」置顶加权，切到「已安装」视图，平滑滚到顶部并高亮新卡片
-  let freshTimer = null
   const revealInstalled = appId => {
     recordRecentInstalled(appId)
     state.installFilter = 'installed'
@@ -964,8 +1003,9 @@ function bindEvents(page, state) {
     state.freshAppId = appId
     clearTimeout(freshTimer)
     freshTimer = setTimeout(() => {
+      freshTimer = null
       state.freshAppId = ''
-      page.querySelector('.sw-app-card.is-fresh')?.classList.remove('is-fresh')
+      if (page.isConnected) page.querySelector('.sw-app-card.is-fresh')?.classList.remove('is-fresh')
     }, 3200)
     requestAnimationFrame(() => {
       const scrollHost = document.getElementById('content')
@@ -1367,11 +1407,17 @@ function bindEvents(page, state) {
       const inp = page.querySelector(`[data-pref-dir="${CSS.escape(appId)}"]`)
       if (app && inp) {
         const sub = wslSubdirForApp(app).replace(/\//g, '\\')
-        const tpl = `\\\\wsl.localhost\\Ubuntu\\home\\<user>\\${sub}`
+        const tpl = sub
+          ? `\\\\wsl.localhost\\Ubuntu\\home\\<user>\\${sub}`
+          : '\\\\wsl.localhost\\Ubuntu\\home\\<user>'
         inp.value = tpl
         inp.focus()
         const startIdx = tpl.indexOf('<user>')
         if (startIdx >= 0) inp.setSelectionRange(startIdx, startIdx + 6)
+        // 点击即落库，避免无保存按钮导致用户以为已保存却未写入
+        api.switchAppPrefsSave({ appId, customConfigDir: tpl }).then(() => {
+          app.preference = { ...(app.preference || {}), customConfigDir: tpl }
+        }).catch(err => toast(err?.message || String(err), 'error'))
         toast(t('sw.wslPromptHint'), 'info')
       }
       return
@@ -1415,18 +1461,50 @@ function bindEvents(page, state) {
       navigate(goRoute.dataset.goRoute)
       return
     }
+    const recoverBtn = e.target.closest('[data-app-recover-proxy]')
+    if (recoverBtn && !state.routerBusy) {
+      state.routerBusy = true
+      await withButtonLoading(recoverBtn, async () => {
+        try {
+          state.router = await api.switchRouterControl({ action: 'start' })
+          toast(t('sw.routerRunning'), 'success')
+          await loadData(page, state)
+        } catch (err) {
+          toast(err?.message || String(err), 'error')
+        } finally {
+          state.routerBusy = false
+          if (page.isConnected) renderAppsGridArea(page, state)
+        }
+      })
+      return
+    }
     const routerBtn = e.target.closest('[data-router-action]')
     if (routerBtn && !state.routerBusy) {
+      const action = routerBtn.dataset.routerAction
+      if (action === 'stop') {
+        const routedApps = state.apps.filter(a => a.liveMode === 'router')
+        if (routedApps.length > 0) {
+          const ok = await showConfirm({
+            title: tr('sw.proxyStopConfirmTitle', '确认停止本地代理？'),
+            message: tr('sw.proxyStopConfirmMsg', '当前有 {count} 款工具正在依赖本地代理：{apps}。\n停止后这些工具将无法继续请求模型，直到重新启动代理。', {
+              count: routedApps.length,
+              apps: routedApps.map(a => a.name || a.id).join(', '),
+            }),
+            impact: routedApps.map(a => a.name || a.id),
+          })
+          if (!ok) return
+        }
+      }
       state.routerBusy = true
       await withButtonLoading(routerBtn, async () => {
         try {
-          state.router = await api.switchRouterControl({ action: routerBtn.dataset.routerAction })
+          state.router = await api.switchRouterControl({ action })
           toast(state.router?.running ? t('sw.routerRunning') : t('sw.routerStopped'), 'success')
         } catch (err) {
           toast(err?.message || String(err), 'error')
         } finally {
           state.routerBusy = false
-          renderBody(page, state)
+          if (page.isConnected) renderBody(page, state)
         }
       })
       return
@@ -1454,10 +1532,19 @@ function bindEvents(page, state) {
       const appId = qBtn.dataset.quickSwitchApp
       if (state.busyApp === appId) return
       const providerId = qBtn.dataset.quickSwitchProv
+      const appObj = state.apps.find(a => a.id === appId)
       let provName = t('sw.providerOfficialName')
       let modelId = ''
       if (providerId === 'clawpanel-official') {
         const account = getPlatformAccount()
+        if (account?.phase !== 'bound') {
+          const goLogin = await showConfirm(
+            tr('sw.officialLoginRequiredHint', 'ClawPanel 官方通道需要先登录并绑定官方账号，是否立即前往账户页登录？'),
+            { variant: 'primary' }
+          )
+          if (goLogin) navigate('/account')
+          return
+        }
         modelId = account?.member?.eligible_model_ids?.[0] || ''
       } else {
         const prov = state.providers.find(p => p.id === providerId)
@@ -1467,10 +1554,14 @@ function bindEvents(page, state) {
       state.busyApp = appId
       await withButtonLoading(qBtn, async () => {
         try {
-          await api.switchAppUpdateRouting({
+          // 走 switchAppApply 保证写入配置并在本地代理停止时自动拉起代理
+          await api.switchAppApply({
             appId,
-            activeProviderId: providerId,
-            activeModelId: modelId,
+            routeMode: appObj?.binding?.routeMode === 'aggregate' ? 'aggregate' : 'router',
+            providerId,
+            modelId,
+            tierModels: appObj?.binding?.tierModels || {},
+            officialFallback: Boolean(appObj?.binding?.officialFallback),
           })
           toast(t('sw.hotSwitchedTo', { name: provName }), 'success')
           await loadData(page, state)
@@ -1478,7 +1569,7 @@ function bindEvents(page, state) {
           toast(err?.message || String(err), 'error')
         } finally {
           state.busyApp = ''
-          renderAppsGridArea(page, state)
+          if (page.isConnected) renderAppsGridArea(page, state)
         }
       }, { compact: true })
       return
@@ -1530,7 +1621,7 @@ function bindEvents(page, state) {
           if (!res.canAutoUpgrade && dlUrl) {
             const wantOpen = await showConfirm(t('sw.suiteUpdateOpenConfirm', { name: appObj?.name || appId, version: latestVer }))
             if (wantOpen) {
-              await openExternalUrl(dlUrl).catch(() => window.open(dlUrl, '_blank', 'noopener,noreferrer'))
+              await openExternalUrl(dlUrl).catch(err => toast(err?.message || String(err), 'error'))
             }
           }
         } else {
@@ -1544,7 +1635,7 @@ function bindEvents(page, state) {
     if (dlBtn) {
       const url = dlBtn.dataset.appDownload
       if (url) {
-        openExternalUrl(url).catch(() => window.open(url, '_blank', 'noopener,noreferrer'))
+        openExternalUrl(url).catch(err => toast(err?.message || String(err), 'error'))
       }
       return
     }

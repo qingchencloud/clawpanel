@@ -8,6 +8,8 @@ import { t } from '../lib/i18n.js'
 import { withButtonLoading } from '../lib/sw-loading.js'
 import { toast } from './toast.js'
 
+let _activeDiffClose = null
+
 function esc(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -35,6 +37,11 @@ function renderDiffLines(diffText) {
  */
 export function showConfigDiffModal(plan, { title = '', confirmLabel = '', onConfirm = null } = {}) {
   return new Promise(resolve => {
+    // 重入打开前先强制清理旧弹窗的 keydown 监听并 resolve 旧 Promise，避免协程永久挂起
+    if (_activeDiffClose) {
+      try { _activeDiffClose(false, true) } catch {}
+    }
+
     const old = document.getElementById('sw-diff-overlay')
     if (old) old.remove()
 
@@ -82,21 +89,27 @@ export function showConfigDiffModal(plan, { title = '', confirmLabel = '', onCon
     const cancelBtn = overlay.querySelector('#sw-diff-cancel')
     const closeBtn = overlay.querySelector('#sw-diff-close')
     let confirming = false
+    let settled = false
 
     const onKeyDown = e => {
       if (e.key === 'Escape') {
         e.preventDefault()
+        e.stopImmediatePropagation()
         finish(false)
       }
     }
 
-    const finish = ok => {
-      if (confirming) return
+    const finish = (ok, force = false) => {
+      if (settled) return
+      if (confirming && !force) return
+      settled = true
+      if (_activeDiffClose === finish) _activeDiffClose = null
       document.removeEventListener('keydown', onKeyDown)
       overlay.remove()
       resolve(ok)
     }
 
+    _activeDiffClose = finish
     document.addEventListener('keydown', onKeyDown)
     document.body.appendChild(overlay)
     cancelBtn?.addEventListener('click', () => finish(false))
@@ -106,7 +119,7 @@ export function showConfigDiffModal(plan, { title = '', confirmLabel = '', onCon
         finish(true)
         return
       }
-      if (confirming) return
+      if (confirming || settled) return
       confirming = true
       if (cancelBtn) cancelBtn.disabled = true
       if (closeBtn) closeBtn.disabled = true

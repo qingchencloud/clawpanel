@@ -5,6 +5,7 @@
  * - 自动锁定按钮最小宽度，切换加载动画时杜绝水平抖动；
  * - 写入 `data-sw-busy="1"` 与 `aria-busy="true"`，防止双击重入；
  * - 自动联动全局实时进度系统（顶部 2.5px 进度条 + 超过 600ms 或传入 progressTitle 时自动浮出右下角任务卡片）；
+ * - 对包含 `<input type="file">` 的 `<label>` 按钮保护子控件不通过 `innerHTML` 销毁，仅安全插入/还原加载占位并禁用内部 input；
  * - 异步回调完成后仅在节点仍在 DOM 中时恢复原始 HTML / 禁用态，避免覆盖局部重绘。
  */
 import { swProgress } from '../components/sw-progress-tray.js'
@@ -72,6 +73,7 @@ export async function withButtonLoading(btn, fn, opts = {}) {
   }
   if (btn.dataset?.swBusy === '1') return
 
+  const hasFileInput = btn.tagName === 'LABEL' || Boolean(btn.querySelector?.('input[type="file"]'))
   const origHtml = btn.innerHTML
   const origDisabled = Boolean(btn.disabled)
   const origWidth = btn.style?.minWidth ?? ''
@@ -89,9 +91,50 @@ export async function withButtonLoading(btn, fn, opts = {}) {
   if ('disabled' in btn) btn.disabled = true
   btn.classList?.add('is-loading')
   btn.setAttribute?.('aria-busy', 'true')
-  btn.innerHTML = opts.compact === true || !labelText
-    ? SW_SPINNER_SVG
-    : `${SW_SPINNER_SVG}<span>${esc(labelText)}</span>`
+
+  // 对包含 <input type="file"> 的 <label>，禁止 innerHTML 重建以免破坏文件选择子控件
+  const fileLabelRestore = []
+  let tempSpinnerNode = null
+  const disabledInputs = []
+  if (hasFileInput) {
+    const inputs = typeof btn.querySelectorAll === 'function' ? [...btn.querySelectorAll('input')] : []
+    for (const inp of inputs) {
+      disabledInputs.push({ el: inp, prev: Boolean(inp.disabled) })
+      inp.disabled = true
+    }
+    const labelSpan = btn.querySelector?.('[data-sw-btn-label]')
+    if (labelSpan) {
+      const prevSpanHtml = labelSpan.innerHTML
+      labelSpan.innerHTML = opts.compact === true || !labelText
+        ? SW_SPINNER_SVG
+        : `<span class="sw-loading-inline" style="display:inline-flex;align-items:center;gap:6px">${SW_SPINNER_SVG}<span>${esc(labelText)}</span></span>`
+      fileLabelRestore.push(() => { labelSpan.innerHTML = prevSpanHtml })
+    } else if (typeof document !== 'undefined' && typeof btn.insertBefore === 'function' && btn.childNodes) {
+      const nonInputNodes = [...btn.childNodes].filter(node => node.nodeName !== 'INPUT')
+      for (const node of nonInputNodes) {
+        if (node.nodeType === 1) {
+          const prevDisplay = node.style?.display ?? ''
+          if (node.style) node.style.display = 'none'
+          fileLabelRestore.push(() => { if (node.style) node.style.display = prevDisplay })
+        } else if (node.nodeType === 3) {
+          const prevText = node.textContent
+          node.textContent = ''
+          fileLabelRestore.push(() => { node.textContent = prevText })
+        }
+      }
+      tempSpinnerNode = document.createElement('span')
+      tempSpinnerNode.className = 'sw-loading-inline'
+      tempSpinnerNode.style.cssText = 'display:inline-flex;align-items:center;gap:6px'
+      tempSpinnerNode.innerHTML = opts.compact === true || !labelText
+        ? SW_SPINNER_SVG
+        : `${SW_SPINNER_SVG}<span>${esc(labelText)}</span>`
+      btn.insertBefore(tempSpinnerNode, btn.firstChild || null)
+    }
+  } else {
+    btn.innerHTML = opts.compact === true || !labelText
+      ? SW_SPINNER_SVG
+      : `${SW_SPINNER_SVG}<span>${esc(labelText)}</span>`
+  }
 
   const tracker = startLinkedProgress(btn, labelText, opts)
 
@@ -113,7 +156,13 @@ export async function withButtonLoading(btn, fn, opts = {}) {
         btn.setAttribute?.('aria-busy', origAriaBusy)
       }
       if (btn.style) btn.style.minWidth = origWidth
-      btn.innerHTML = origHtml
+      if (hasFileInput) {
+        if (tempSpinnerNode?.parentNode) tempSpinnerNode.remove()
+        for (const restore of fileLabelRestore) restore()
+        for (const item of disabledInputs) item.el.disabled = item.prev
+      } else {
+        btn.innerHTML = origHtml
+      }
     }
   }
 }

@@ -45,6 +45,62 @@ function esc(s) {
     .replace(/"/g, '&quot;')
 }
 
+function tr(k, fb, p) {
+  const v = t(k, p)
+  if (v && v !== k) return v
+  let out = String(fb ?? '')
+  if (p) {
+    for (const [pk, pv] of Object.entries(p)) {
+      out = out.replace(new RegExp(`\\{${pk}\\}`, 'g'), String(pv))
+    }
+  }
+  return out
+}
+
+function renderRemoteNodeBar(activeNode) {
+  if (!activeNode || activeNode.id === 'local') return ''
+  return `
+    <div class="sw-dirty-bar" id="sw-remote-node-bar">
+      <span>${esc(t('sw.remoteNodeControlling', { name: activeNode.name, url: activeNode.url }))}</span>
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-node-back-local">${esc(t('sw.backToLocal'))}</button>
+    </div>
+  `
+}
+
+/** 防御 CSV 公式注入并对引号按 RFC 4180 转义 */
+function escapeCsvCell(val) {
+  let s = String(val ?? '')
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`
+  }
+  return `"${s.replace(/"/g, '""')}"`
+}
+
+function resetNodeScopedState(state) {
+  state.allApps = []
+  state.apps = []
+  state.providers = []
+  state.items = []
+  state.sessions = []
+  state.allSessionAppCounts = []
+  state.allSessionsTotal = 0
+  state.selectedSession = null
+  state.selectedMessages = []
+}
+
+let _activeDetailClose = null
+let _activePricingClose = null
+let disposeSwitchUpdatedSub = null
+
+export function cleanup() {
+  _activeDetailClose?.()
+  _activeDetailClose = null
+  _activePricingClose?.()
+  _activePricingClose = null
+  disposeSwitchUpdatedSub?.()
+  disposeSwitchUpdatedSub = null
+}
+
 async function copyText(text) {
   const value = String(text || '')
   if (!value) return false
@@ -114,26 +170,12 @@ function formatMoney(usd, currency = 'USD', cnyRate = 7.25) {
 }
 
 /**
- * 安全 Markdown 渲染：先保护代码块与行内代码，对正文中的原始 HTML 标签转义，
- * 再交由 renderMarkdown() 做完整语法高亮、表格、标题与列表排版，防止会话内 XML/HTML 注入。
+ * 安全 Markdown 渲染：统一交由加固后的 renderMarkdown() 处理（支持任意语言围栏与单行围栏、
+ * 全量标签转义，并在历史会话阅读器中禁用外链图片自动请求，转为安全外链文本）。
  */
 function renderSafeMarkdown(text) {
   if (!text) return ''
-  const stash = []
-  const put = raw => {
-    const idx = stash.length
-    stash.push(raw)
-    return `\x01SWMD${idx}\x01`
-  }
-  let safe = String(text)
-    .replace(/```[\s\S]*?```/g, m => put(m))
-    .replace(/`[^`\n]+`/g, m => put(m))
-  safe = safe
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-  safe = safe.replace(/\x01SWMD(\d+)\x01/g, (_, idx) => stash[Number(idx)] ?? '')
-  return renderMarkdown(safe)
+  return renderMarkdown(String(text), { allowRemoteImages: false })
 }
 
 function resolveAppName(appId, apps = []) {
@@ -391,6 +433,7 @@ function downloadText(filename, content, mime) {
 }
 
 function openTrafficDetailModal(item, providers, currency, cnyRate, onDiagnose) {
+  _activeDetailClose?.()
   const old = document.getElementById('sw-act-detail-overlay')
   if (old) old.remove()
 
@@ -481,13 +524,22 @@ function openTrafficDetailModal(item, providers, currency, cnyRate, onDiagnose) 
     </div>
   `
 
+  let closed = false
   const onKeyDown = e => {
-    if (e.key === 'Escape') { e.preventDefault(); close() }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      close()
+    }
   }
   const close = () => {
+    if (closed) return
+    closed = true
+    if (_activeDetailClose === close) _activeDetailClose = null
     document.removeEventListener('keydown', onKeyDown)
     overlay.remove()
   }
+  _activeDetailClose = close
 
   document.addEventListener('keydown', onKeyDown)
   document.body.appendChild(overlay)
@@ -502,6 +554,7 @@ function openTrafficDetailModal(item, providers, currency, cnyRate, onDiagnose) 
 
 /** 内置模型单价表与汇率设置弹窗 */
 async function openPricingModal(page, state) {
+  _activePricingClose?.()
   const old = document.getElementById('sw-pricing-modal-overlay')
   if (old) old.remove()
 
@@ -615,15 +668,24 @@ async function openPricingModal(page, state) {
     `
   }
 
+  let closed = false
   const close = () => {
+    if (closed) return
+    closed = true
+    if (_activePricingClose === close) _activePricingClose = null
     document.removeEventListener('keydown', onKeyDown)
     overlay.remove()
-    if (modalState.changed) {
+    if (modalState.changed && page.isConnected) {
       loadTraffic(page, state)
     }
   }
+  _activePricingClose = close
   const onKeyDown = e => {
-    if (e.key === 'Escape') { e.preventDefault(); close() }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      close()
+    }
   }
 
   document.addEventListener('keydown', onKeyDown)
@@ -739,11 +801,16 @@ async function openPricingModal(page, state) {
 }
 
 export async function render() {
+  cleanup()
   const page = document.createElement('div')
   page.className = 'page sw-page'
 
   const state = {
     tab: 'traffic',
+    lastNodeId: getActiveSwitchNode().id,
+    trafficSeq: 0,
+    analyticsSeq: 0,
+    sessSeq: 0,
     days: 7,
     chartMode: 'requests',
     currency: 'USD',
@@ -789,12 +856,30 @@ export async function render() {
     </div>
   `
 
+  const onSwitchUpdated = () => {
+    if (!page.isConnected) return
+    const curNodeId = getActiveSwitchNode().id
+    if (curNodeId !== state.lastNodeId) {
+      resetNodeScopedState(state)
+      state.lastNodeId = curNodeId
+    }
+    if (state.tab === 'sessions') loadSessions(page, state)
+    else loadTraffic(page, state)
+  }
+  window.addEventListener('clawpanel:switch-updated', onSwitchUpdated)
+  disposeSwitchUpdatedSub = () => window.removeEventListener('clawpanel:switch-updated', onSwitchUpdated)
   bindEvents(page, state)
   loadTraffic(page, state)
   return page
 }
 
 async function loadTraffic(page, state) {
+  const activeNode = getActiveSwitchNode()
+  if (activeNode.id !== state.lastNodeId) {
+    resetNodeScopedState(state)
+    state.lastNodeId = activeNode.id
+  }
+  const reqSeq = ++state.trafficSeq
   try {
     const [res, analyticsRes, appsRes, provRes] = await Promise.all([
       api.switchTrafficQuery({
@@ -806,6 +891,7 @@ async function loadTraffic(page, state) {
       state.allApps.length ? Promise.resolve({ apps: state.allApps }) : api.switchAppsStatus().catch(() => ({ apps: [] })),
       state.providers.length ? Promise.resolve({ providers: state.providers }) : api.switchProvidersList().catch(() => ({ providers: [] })),
     ])
+    if (reqSeq !== state.trafficSeq || !page.isConnected) return
     if (!state.allApps.length && Array.isArray(appsRes?.apps) && appsRes.apps.length) {
       state.allApps = appsRes.apps
       state.apps = appsRes.apps.filter(a => a.capabilities?.provider !== false)
@@ -822,15 +908,19 @@ async function loadTraffic(page, state) {
     }
     renderBody(page, state)
   } catch (err) {
+    if (reqSeq !== state.trafficSeq || !page.isConnected) return
     const root = page.querySelector('#sw-act-root')
-    const activeNode = getActiveSwitchNode()
+    const curNode = getActiveSwitchNode()
     if (root) {
       root.innerHTML = `
-        <div class="sw-empty">
-          <div>${esc(activeNode.id !== 'local'
-            ? t('sw.remoteNodeLoadFailed', { error: err?.message || String(err) })
-            : (err?.message || String(err)))}</div>
-          ${activeNode.id !== 'local' ? `<div style="margin-top:12px"><button type="button" class="btn btn-primary btn-sm" id="btn-node-back-local">${esc(t('sw.backToLocal'))}</button></div>` : ''}
+        <div style="display:flex;flex-direction:column;gap:14px">
+          ${renderRemoteNodeBar(curNode)}
+          <div class="sw-empty">
+            <div>${esc(curNode.id !== 'local'
+              ? t('sw.remoteNodeLoadFailed', { error: err?.message || String(err) })
+              : (err?.message || String(err)))}</div>
+            ${curNode.id !== 'local' ? `<div style="margin-top:12px"><button type="button" class="btn btn-primary btn-sm" id="btn-node-back-local">${esc(t('sw.backToLocal'))}</button></div>` : ''}
+          </div>
         </div>
       `
     }
@@ -838,20 +928,23 @@ async function loadTraffic(page, state) {
 }
 
 async function loadAnalyticsRange(page, state, days) {
+  const reqSeq = ++state.analyticsSeq
   state.days = days
   state.analyticsLoading = true
   renderBody(page, state)
   try {
     const analyticsRes = await api.switchTrafficAnalytics(days)
+    if (reqSeq !== state.analyticsSeq || !page.isConnected) return
     if (analyticsRes && state.days === days) {
       state.analytics = analyticsRes
       if (!state.currencyTouched && analyticsRes.currency) state.currency = analyticsRes.currency
       if (analyticsRes.cnyRate) state.cnyRate = Number(analyticsRes.cnyRate) || 7.25
     }
   } catch (err) {
+    if (reqSeq !== state.analyticsSeq || !page.isConnected) return
     toast(err?.message || String(err), 'error')
   } finally {
-    if (state.days === days) {
+    if (reqSeq === state.analyticsSeq && page.isConnected && state.days === days) {
       state.analyticsLoading = false
       renderBody(page, state)
     }
@@ -901,15 +994,16 @@ async function selectSessionAndLoad(page, state, session) {
   renderBody(page, state)
   try {
     const detail = await api.switchSessionsDetail(session.filePath)
+    if (!page.isConnected) return
     if (reqSeq === state.sessDetailSeq && state.selectedSession?.filePath === session.filePath) {
       state.selectedMessages = Array.isArray(detail?.messages) ? detail.messages : []
     }
   } catch (err) {
-    if (reqSeq === state.sessDetailSeq) {
+    if (reqSeq === state.sessDetailSeq && page.isConnected) {
       toast(err?.message || String(err), 'error')
     }
   } finally {
-    if (reqSeq === state.sessDetailSeq) {
+    if (reqSeq === state.sessDetailSeq && page.isConnected) {
       state.sessDetailLoading = false
       renderBody(page, state)
     }
@@ -917,19 +1011,28 @@ async function selectSessionAndLoad(page, state, session) {
 }
 
 async function loadSessions(page, state) {
+  const activeNode = getActiveSwitchNode()
+  if (activeNode.id !== state.lastNodeId) {
+    resetNodeScopedState(state)
+    state.lastNodeId = activeNode.id
+  }
+  const reqSeq = ++state.sessSeq
+  const capturedApp = state.sessApp
+  const capturedQuery = state.sessQuery
   state.sessLoading = true
   renderBody(page, state)
   try {
     const res = await api.switchSessionsList({
-      appId: state.sessApp || null,
-      query: state.sessQuery || null,
+      appId: capturedApp || null,
+      query: capturedQuery || null,
       limit: 120,
     })
+    if (reqSeq !== state.sessSeq || !page.isConnected) return
     const list = Array.isArray(res?.sessions) ? res.sessions : []
     state.sessions = list
 
-    // 无过滤条件时缓存各工具会话计数，保证点击某一工具胶囊后其余胶囊仍保留计数
-    if (!state.sessApp && !state.sessQuery) {
+    // 仅当发起请求时无过滤条件才刷新全量工具计数，避免快速筛选时互相污染
+    if (!capturedApp && !capturedQuery) {
       const counts = new Map()
       for (const s of list) {
         const cur = counts.get(s.appId) || { appId: s.appId, appName: s.appName || resolveAppName(s.appId, state.allApps), count: 0 }
@@ -940,8 +1043,10 @@ async function loadSessions(page, state) {
       state.allSessionsTotal = list.length
     }
   } catch (err) {
+    if (reqSeq !== state.sessSeq || !page.isConnected) return
     toast(err?.message || String(err), 'error')
   } finally {
+    if (reqSeq !== state.sessSeq || !page.isConnected) return
     state.sessLoading = false
     const visible = getFilteredSessions(state)
     const stillVisible = state.selectedSession && visible.some(s => s.filePath === state.selectedSession.filePath)
@@ -957,15 +1062,18 @@ async function loadSessions(page, state) {
   }
 }
 
-function renderTrafficRowsHtml(items, apps, cur, rate, logQuery) {
+function getFilteredTrafficItems(items, apps, logQuery) {
   const q = (logQuery || '').trim().toLowerCase()
-  const filtered = q
-    ? items.filter(i =>
-        `${i.appId || ''} ${resolveAppName(i.appId, apps)} ${i.providerName || ''} ${i.providerId || ''} ${i.modelId || ''} ${i.errorCode || ''} ${i.errorSummary || ''}`
-          .toLowerCase()
-          .includes(q)
-      )
-    : items
+  if (!q) return items
+  return items.filter(i =>
+    `${i.appId || ''} ${resolveAppName(i.appId, apps)} ${i.providerName || ''} ${i.providerId || ''} ${i.modelId || ''} ${i.errorCode || ''} ${i.errorSummary || ''}`
+      .toLowerCase()
+      .includes(q)
+  )
+}
+
+function renderTrafficRowsHtml(items, apps, cur, rate, logQuery) {
+  const filtered = getFilteredTrafficItems(items, apps, logQuery)
 
   if (!filtered.length) {
     return `
@@ -1389,8 +1497,9 @@ function renderSessionsTab(state) {
               <span class="sw-search-icon" aria-hidden="true">
                 <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="9" r="6"/><path d="M13.5 13.5L17 17" stroke-linecap="round"/></svg>
               </span>
-              <input class="sw-input" id="sess-search" value="${esc(state.sessQuery)}" placeholder="${esc(t('sw.sessSearchPh'))}">
+              <input class="sw-input" id="sess-search" value="${esc(state.sessQuery)}" placeholder="${esc(t('sw.sessSearchPh'))}" title="${esc(tr('sw.sessionsSearchEnterHint', '实时过滤当前列表 · 按 Enter 检索服务端全文'))}">
             </div>
+            <span style="font-size:11px;color:var(--text-tertiary);white-space:nowrap">${esc(tr('sw.sessionsSearchEnterHint', '过滤当前页 · Enter 检索服务端全文'))}</span>
             <button type="button" class="btn btn-secondary btn-sm ${state.sessLoading ? 'is-loading' : ''}" id="btn-sess-refresh" ${state.sessLoading ? 'disabled' : ''}>
               ${state.sessLoading ? `${SW_SPINNER_SVG}<span>${esc(t('common.refresh'))}</span>` : esc(t('common.refresh'))}
             </button>
@@ -1484,7 +1593,11 @@ function renderBody(page, state) {
   })
   const root = page.querySelector('#sw-act-root')
   if (!root) return
-  root.innerHTML = state.tab === 'sessions' ? renderSessionsTab(state) : renderTrafficTab(state)
+  const remoteBar = renderRemoteNodeBar(getActiveSwitchNode())
+  const tabHtml = state.tab === 'sessions' ? renderSessionsTab(state) : renderTrafficTab(state)
+  root.innerHTML = remoteBar
+    ? `<div style="display:flex;flex-direction:column;gap:14px">${remoteBar}${tabHtml}</div>`
+    : tabHtml
   enhanceSwSelects(page)
 }
 
@@ -1496,7 +1609,11 @@ function triggerDiagnose(item) {
     hint: `${item.appId} / ${item.providerName || item.providerId} / ${item.modelId} (${item.inboundProto}→${item.upstreamProto})`,
     error: enhanced,
   })
-  navigate('/assistant')
+  // 在工具台页面不强跳离开当前观测上下文；若右下角 FAB 被隐藏则给出清晰提示
+  const fabEl = document.querySelector('.ai-fab')
+  if (fabEl && fabEl.style.display === 'none') {
+    toast(t('assistant.contextSavedToast', { assistant: t('sidebar.assistant') }), 'info')
+  }
 }
 
 function bindEvents(page, state) {
@@ -1566,8 +1683,11 @@ function bindEvents(page, state) {
     if (backLocalBtn) {
       await withButtonLoading(backLocalBtn, async () => {
         setActiveSwitchNode('local')
+        resetNodeScopedState(state)
+        state.lastNodeId = 'local'
         toast(t('sw.switchedBackLocal'), 'success')
-        await loadTraffic(page, state)
+        if (state.tab === 'sessions') await loadSessions(page, state)
+        else await loadTraffic(page, state)
       })
       return
     }
@@ -1628,12 +1748,13 @@ function bindEvents(page, state) {
     const exportCsvBtn = e.target.closest('#btn-act-export-csv')
     if (exportCsvBtn) {
       await withButtonLoading(exportCsvBtn, async () => {
+        const exportRows = getFilteredTrafficItems(state.items, state.allApps, state.logQuery)
         const header = 'time,app,provider,model,inbound,upstream,status,ttfb_ms,total_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_usd'
-        const rows = state.items.map(i => [
+        const rows = exportRows.map(i => [
           i.createdAt, i.appId, i.providerName || i.providerId, i.modelId,
           i.inboundProto, i.upstreamProto, i.statusCode, i.ttfbMs, i.totalMs,
           i.inputTokens, i.outputTokens, i.cacheReadTokens || 0, i.cacheWriteTokens || 0, i.estimatedCostUsd,
-        ].map(v => JSON.stringify(v ?? '')).join(','))
+        ].map(escapeCsvCell).join(','))
         downloadText(`clawpanel-traffic-${new Date().toISOString().slice(0, 10)}.csv`, [header, ...rows].join('\n'), 'text/csv;charset=utf-8')
         toast(t('sw.actCsvExported'), 'success')
       })

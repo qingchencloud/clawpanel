@@ -10,6 +10,18 @@ import { withButtonLoading } from '../lib/sw-loading.js'
 import { t, getLang } from '../lib/i18n.js'
 
 const VAULT_DB_DISPLAY_PATH = '~/.openclaw/clawpanel/switch.db'
+let _activeSponsorClose = null
+let _aboutHashCleanup = null
+
+function cleanupAboutPage() {
+  if (_activeSponsorClose) {
+    try { _activeSponsorClose() } catch {}
+  }
+  if (_aboutHashCleanup && typeof window !== 'undefined') {
+    window.removeEventListener('hashchange', _aboutHashCleanup)
+    _aboutHashCleanup = null
+  }
+}
 
 function esc(value) {
   return String(value ?? '')
@@ -44,8 +56,16 @@ async function copyText(text) {
 }
 
 export async function render() {
+  cleanupAboutPage()
   const page = document.createElement('div')
   page.className = 'page sw-page sw-about-page'
+
+  if (typeof window !== 'undefined') {
+    _aboutHashCleanup = () => {
+      if (!page.isConnected) cleanupAboutPage()
+    }
+    window.addEventListener('hashchange', _aboutHashCleanup)
+  }
 
   const panelVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.0'
 
@@ -562,12 +582,18 @@ function renderCompany(page) {
     </div>
   `
   el.querySelector('#sponsor-qr-thumb')?.addEventListener('click', () => {
+    if (_activeSponsorClose) {
+      try { _activeSponsorClose() } catch {}
+    }
     const overlay = document.createElement('div')
+    overlay.id = 'sponsor-qr-overlay'
     overlay.className = 'modal-overlay'
+    overlay.setAttribute('role', 'dialog')
+    overlay.setAttribute('aria-modal', 'true')
     overlay.innerHTML = `
-      <div class="modal" style="max-width:360px;text-align:center">
+      <div class="modal" style="max-width:360px;text-align:center" tabindex="-1">
         <div class="modal-title">${esc(t('about.sponsorProject') || 'Sponsor This Project')}</div>
-        <img src="/images/bnbqr.jpg" alt="Sponsor QR" style="width:240px;height:240px;border-radius:8px;margin:12px auto;display:block">
+        <img src="/images/bnbqr.jpg" alt="Sponsor QR" style="width:240px;height:240px;border-radius:8px;margin:12px auto;display:block;background:#fff;padding:4px">
         <div style="font-size:var(--font-size-sm);color:var(--text-secondary);margin:8px 0">USDT · BNB Smart Chain</div>
         <code style="font-size:11px;background:var(--bg-tertiary);padding:4px 8px;border-radius:4px;user-select:all;word-break:break-all;display:block;line-height:1.6">0xbdd7ebdf2b30d873e556799711021c6671ffe88f</code>
         <div style="font-size:var(--font-size-xs);color:var(--text-tertiary);margin-top:8px">${esc(t('about.sponsorDesc') || 'Your support helps us maintain and improve this open-source project.')}</div>
@@ -576,8 +602,25 @@ function renderCompany(page) {
         </div>
       </div>
     `
+    let closed = false
+    const onKeyDown = e => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        closeModal()
+      }
+    }
+    const closeModal = () => {
+      if (closed) return
+      closed = true
+      if (_activeSponsorClose === closeModal) _activeSponsorClose = null
+      document.removeEventListener('keydown', onKeyDown)
+      overlay.remove()
+    }
+    _activeSponsorClose = closeModal
+    document.addEventListener('keydown', onKeyDown)
     document.body.appendChild(overlay)
-    overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove() })
-    overlay.querySelector('[data-action="close"]').onclick = () => overlay.remove()
+    overlay.addEventListener('click', e => { if (e.target === overlay) closeModal() })
+    overlay.querySelector('[data-action="close"]').onclick = closeModal
   })
 }

@@ -38,6 +38,54 @@ function esc(s) {
     .replace(/"/g, '&quot;')
 }
 
+function tr(k, fb, p) {
+  const v = t(k, p)
+  if (v && v !== k) return v
+  let out = String(fb ?? '')
+  if (p) {
+    for (const [pk, pv] of Object.entries(p)) {
+      out = out.replace(new RegExp(`\\{${pk}\\}`, 'g'), String(pv))
+    }
+  }
+  return out
+}
+
+function renderRemoteNodeBar(activeNode) {
+  if (!activeNode || activeNode.id === 'local') return ''
+  return `
+    <div class="sw-dirty-bar" id="sw-remote-node-bar">
+      <span>${esc(t('sw.remoteNodeControlling', { name: activeNode.name, url: activeNode.url }))}</span>
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-node-back-local">${esc(t('sw.backToLocal'))}</button>
+    </div>
+  `
+}
+
+function defaultTargetAppsForNewProvider(state) {
+  return (state.apps || [])
+    .filter(a => (a.installed || a.configExists) && Boolean(a.capabilities?.provider))
+    .map(a => a.id)
+}
+
+/** 将智能粘贴原文解析并回填到草稿对象，返回解析结果；供粘贴事件、点按钮和保存前兜底共用 */
+function applySmartPasteToDraft(draft, rawText, presetsDoc) {
+  if (!draft) return null
+  const raw = String(rawText || '')
+  const parsed = parseSmartProviderPaste(raw)
+  if (!parsed) return null
+  if (parsed.name && !String(draft.name || '').trim()) draft.name = parsed.name
+  if (parsed.baseUrl) draft.baseUrl = parsed.baseUrl
+  if (parsed.protocol) {
+    draft.protocol = parsed.protocol
+    const matchedTpl = (presetsDoc?.presets || []).find(item => item.protocol === parsed.protocol)
+    if (matchedTpl) draft.presetKey = matchedTpl.id
+  }
+  if (parsed.model) draft.defaultModel = parsed.model
+  if (parsed.apiKey) draft._typedKey = parsed.apiKey
+  draft._smartPasteRaw = raw
+  draft._smartParsedRaw = raw
+  return parsed
+}
+
 function routerApiOptions(currentProto) {
   const base = API_TYPES.filter(item => ROUTER_SUPPORTED_PROTOCOLS.has(item.value))
   const cur = String(currentProto || '').trim()
@@ -61,8 +109,10 @@ function emptyDraft() {
     providerConfig: {},
     _typedKey: '',
     _smartPasteRaw: '',
+    _smartParsedRaw: '',
     _advancedOpen: false,
     _applyTargetApps: [],
+    _targetsTouched: false,
   }
 }
 
@@ -89,8 +139,10 @@ function cloneDraftFromProvider(p) {
     providerConfig: nextConfig,
     _typedKey: '',
     _smartPasteRaw: '',
+    _smartParsedRaw: '',
     _advancedOpen: Boolean(nextConfig.endpoints?.length || nextConfig.balanceConfig?.customUrl || nextConfig.balanceConfig?.templateId === 'custom-jsonpath'),
     _applyTargetApps: [],
+    _targetsTouched: false,
   }
 }
 
@@ -125,13 +177,21 @@ function formatSnippetText(val) {
 }
 
 let disposeAccountSub = null
+let disposeSwitchUpdatedSub = null
+let activeRouterState = null
 
 export function cleanup() {
   disposeAccountSub?.()
   disposeAccountSub = null
+  disposeSwitchUpdatedSub?.()
+  disposeSwitchUpdatedSub = null
+  activeRouterState?._editorModelPicker?.destroy?.()
+  if (activeRouterState) activeRouterState._editorModelPicker = null
+  activeRouterState = null
 }
 
 export async function render() {
+  cleanup()
   const page = document.createElement('div')
   page.className = 'page sw-page'
 
@@ -139,9 +199,12 @@ export async function render() {
   if (autoOpenAdd) sessionStorage.removeItem('clawpanel_router_open_add')
   const focusPasteOnOpen = sessionStorage.getItem('clawpanel_router_focus_paste') === '1'
   if (focusPasteOnOpen) sessionStorage.removeItem('clawpanel_router_focus_paste')
+  const initialTab = sessionStorage.getItem('clawpanel_router_tab') || 'providers'
+  if (sessionStorage.getItem('clawpanel_router_tab')) sessionStorage.removeItem('clawpanel_router_tab')
 
   const state = {
-    tab: 'providers', // providers | routing | billing
+    tab: ['providers', 'routing', 'billing'].includes(initialTab) ? initialTab : 'providers', // providers | routing | billing
+    loadSeq: 0,
     router: null,
     providers: [],
     apps: [],
@@ -189,12 +252,22 @@ export async function render() {
     </div>
   `
 
+  activeRouterState = state
   disposeAccountSub?.()
   disposeAccountSub = onPlatformAccountChange(() => {
     if (!page.isConnected) return
     const heroSlot = page.querySelector('[data-sw-official-hero-slot]')
     if (heroSlot) heroSlot.innerHTML = renderOfficialHero()
   })
+  const onSwitchUpdated = () => {
+    if (!page.isConnected) return
+    // 后台热切刷新时先保留编辑器与路由草稿里的未保存输入
+    syncEditorInputsFromDom(page, state)
+    syncRoutingInputsFromDom(page, state)
+    loadAll(page, state)
+  }
+  window.addEventListener('clawpanel:switch-updated', onSwitchUpdated)
+  disposeSwitchUpdatedSub = () => window.removeEventListener('clawpanel:switch-updated', onSwitchUpdated)
   void restorePlatformAccount().catch(() => {})
   bindEvents(page, state)
   loadAll(page, state)
@@ -202,6 +275,7 @@ export async function render() {
 }
 
 async function loadAll(page, state) {
+  const reqSeq = ++state.loadSeq
   try {
     const [provRes, appsRes, rectRes, priceRes, presetsRes, accRes, commonRes] = await Promise.all([
       api.switchProvidersList(),
@@ -212,6 +286,7 @@ async function loadAll(page, state) {
       api.switchAccountsList().catch(() => ({ services: [], accounts: [], live: {} })),
       api.switchGetCommonConfig('').catch(() => null),
     ])
+    if (reqSeq !== state.loadSeq || !page.isConnected) return
     state.providers = Array.isArray(provRes?.providers) ? provRes.providers : []
     state.apps = Array.isArray(appsRes?.apps) ? appsRes.apps : []
     state.router = appsRes?.router || null
@@ -228,18 +303,32 @@ async function loadAll(page, state) {
       streamIdleTimeoutSecs: 90,
     }
     state.pricing = priceRes || { rules: [], prefs: { currency: 'USD', cnyRate: 7.25 } }
+    // 首次新增第一条线路时自动预勾选已安装工具，避免用户建完忘记切换应用
+    if (
+      state.editing
+      && !state.editing.id
+      && !state.editing._targetsTouched
+      && state.providers.length === 0
+      && (!state.editing._applyTargetApps || state.editing._applyTargetApps.length === 0)
+    ) {
+      state.editing._applyTargetApps = defaultTargetAppsForNewProvider(state)
+    }
     renderBody(page, state)
   } catch (err) {
+    if (reqSeq !== state.loadSeq || !page.isConnected) return
     const el = page.querySelector('#sw-router-body')
     const activeNode = getActiveSwitchNode()
     if (el) {
       el.innerHTML = `
-        <div class="sw-empty">
-          <div>${esc(activeNode.id !== 'local'
-            ? t('sw.remoteNodeLoadFailed', { error: err?.message || String(err) })
-            : (err?.message || String(err)))}</div>
-          <div style="margin-top:12px;display:flex;justify-content:center;gap:8px;flex-wrap:wrap">
-            ${activeNode.id !== 'local' ? `<button type="button" class="btn btn-primary btn-sm" id="btn-node-back-local">${esc(t('sw.backToLocal'))}</button>` : ''}
+        <div style="display:flex;flex-direction:column;gap:14px">
+          ${renderRemoteNodeBar(activeNode)}
+          <div class="sw-empty">
+            <div>${esc(activeNode.id !== 'local'
+              ? t('sw.remoteNodeLoadFailed', { error: err?.message || String(err) })
+              : (err?.message || String(err)))}</div>
+            <div style="margin-top:12px;display:flex;justify-content:center;gap:8px;flex-wrap:wrap">
+              ${activeNode.id !== 'local' ? `<button type="button" class="btn btn-primary btn-sm" id="btn-node-back-local">${esc(t('sw.backToLocal'))}</button>` : ''}
+            </div>
           </div>
         </div>
       `
@@ -458,16 +547,27 @@ function renderEditor(draft, state) {
         </div>
       ` : ''}
 
-      ${!draft.id ? `
-        <div class="sw-smart-paste" style="margin-bottom:14px">
+      ${(() => {
+        const smartPasteInner = `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
             <strong style="font-size:12px">${esc(t('sw.smartPasteTitle'))}</strong>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-ed-smart-parse" style="height:26px;font-size:11.5px">${esc(t('sw.smartPasteBtn'))}</button>
           </div>
           <textarea class="sw-textarea" id="ed-smart-paste" style="min-height:54px;font-size:11.5px"
             placeholder="${esc(t('sw.smartPastePlaceholder'))}">${esc(draft._smartPasteRaw || '')}</textarea>
-        </div>
-      ` : ''}
+        `
+        if (!draft.id) {
+          return `<div class="sw-smart-paste" style="margin-bottom:14px">${smartPasteInner}</div>`
+        }
+        return `
+          <details class="sw-smart-paste" style="margin-bottom:14px" ${draft._smartPasteRaw ? 'open' : ''}>
+            <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--text-secondary);user-select:none">
+              ${esc(t('sw.smartPasteTitle'))}
+            </summary>
+            <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px">${smartPasteInner}</div>
+          </details>
+        `
+      })()}
 
       ${protoTemplates.length ? `
         <div style="margin-bottom:14px">
@@ -1052,9 +1152,14 @@ function renderBody(page, state) {
   }
   const root = page.querySelector('#sw-router-body')
   if (!root) return
-  if (state.tab === 'routing') root.innerHTML = renderRoutingTab(state)
-  else if (state.tab === 'billing') root.innerHTML = renderBillingTab(state)
-  else root.innerHTML = renderProvidersTab(state)
+  const remoteBar = renderRemoteNodeBar(getActiveSwitchNode())
+  let tabHtml = ''
+  if (state.tab === 'routing') tabHtml = renderRoutingTab(state)
+  else if (state.tab === 'billing') tabHtml = renderBillingTab(state)
+  else tabHtml = renderProvidersTab(state)
+  root.innerHTML = remoteBar
+    ? `<div style="display:flex;flex-direction:column;gap:14px">${remoteBar}${tabHtml}</div>`
+    : tabHtml
 
   if (state.tab === 'providers' && state.editing) {
     const modelHost = page.querySelector('#ed-default-model-host')
@@ -1077,6 +1182,20 @@ function renderBody(page, state) {
 }
 
 function bindEvents(page, state) {
+  page.addEventListener('paste', e => {
+    if (e.target.id !== 'ed-smart-paste' || !state.editing) return
+    const clip = e.clipboardData?.getData('text') || ''
+    setTimeout(() => {
+      if (!page.isConnected || !state.editing) return
+      syncEditorInputsFromDom(page, state)
+      const raw = page.querySelector('#ed-smart-paste')?.value || clip
+      const parsed = applySmartPasteToDraft(state.editing, raw, state.presetsDoc)
+      if (!parsed) return
+      renderBody(page, state)
+      toast(t('sw.smartPasteSuccess', { protocol: parsed.protocol }), 'success')
+    }, 0)
+  })
+
   page.addEventListener('input', e => {
     if (e.target.id === 'ed-models' && state.editing) {
       syncEditorInputsFromDom(page, state)
@@ -1134,6 +1253,10 @@ function bindEvents(page, state) {
       const focusPaste = Boolean(e.target.closest('#btn-zero-smart-paste'))
       state.tab = 'providers'
       state.editing = emptyDraft()
+      // 首次新建第一条线路时预勾选已安装可接入工具
+      if (state.providers.length === 0) {
+        state.editing._applyTargetApps = defaultTargetAppsForNewProvider(state)
+      }
       state.speedResults = null
       state.detectResult = null
       state.detectingProto = false
@@ -1154,6 +1277,7 @@ function bindEvents(page, state) {
     const targetChipBtn = e.target.closest('[data-ed-target-app]')
     if (targetChipBtn && state.editing) {
       syncEditorInputsFromDom(page, state)
+      state.editing._targetsTouched = true
       const appId = targetChipBtn.dataset.edTargetApp
       const cur = new Set(Array.isArray(state.editing._applyTargetApps) ? state.editing._applyTargetApps : [])
       if (cur.has(appId)) cur.delete(appId)
@@ -1238,22 +1362,10 @@ function bindEvents(page, state) {
     if (e.target.closest('#btn-ed-smart-parse')) {
       syncEditorInputsFromDom(page, state)
       const raw = state.editing?._smartPasteRaw || page.querySelector('#ed-smart-paste')?.value || ''
-      const parsed = parseSmartProviderPaste(raw)
+      const parsed = applySmartPasteToDraft(state.editing, raw, state.presetsDoc)
       if (!parsed) {
         toast(t('sw.smartPasteUnrecognized'), 'warning')
         return
-      }
-      if (state.editing) {
-        if (parsed.name && !String(state.editing.name || '').trim()) state.editing.name = parsed.name
-        if (parsed.baseUrl) state.editing.baseUrl = parsed.baseUrl
-        if (parsed.protocol) {
-          state.editing.protocol = parsed.protocol
-          const matchedTpl = (state.presetsDoc?.presets || []).find(item => item.protocol === parsed.protocol)
-          if (matchedTpl) state.editing.presetKey = matchedTpl.id
-        }
-        if (parsed.model) state.editing.defaultModel = parsed.model
-        if (parsed.apiKey) state.editing._typedKey = parsed.apiKey
-        state.editing._smartPasteRaw = raw
       }
       renderBody(page, state)
       toast(t('sw.smartPasteSuccess', { protocol: parsed.protocol }), 'success')
@@ -1363,6 +1475,10 @@ function bindEvents(page, state) {
       syncEditorInputsFromDom(page, state)
       const draft = state.editing
       if (!draft) return
+      // 用户粘贴后未先点解析就直接点保存时自动补解析
+      if (String(draft._smartPasteRaw || '').trim() && draft._smartParsedRaw !== draft._smartPasteRaw) {
+        applySmartPasteToDraft(draft, draft._smartPasteRaw, state.presetsDoc)
+      }
       const name = String(draft.name || '').trim()
       const baseUrl = String(draft.baseUrl || '').trim()
       const protocol = draft.protocol || 'openai-completions'
@@ -1573,9 +1689,25 @@ function bindEvents(page, state) {
 
     const rctrl = e.target.closest('[data-rctrl]')
     if (rctrl) {
+      const action = rctrl.dataset.rctrl
+      if (action === 'stop') {
+        const usingRouter = state.apps.filter(a => a.liveMode === 'router')
+        if (usingRouter.length) {
+          const ok = await showConfirm({
+            title: tr('sw.proxyStopConfirmTitle', '确认停止本地代理？'),
+            message: tr(
+              'sw.proxyStopConfirmMsg',
+              '当前有 {count} 款工具正在依赖本地代理：{apps}。\n停止后这些工具将无法发起模型请求，直到重新启动代理。',
+              { count: usingRouter.length, apps: usingRouter.map(a => a.name).join('、') }
+            ),
+            variant: 'danger',
+          })
+          if (!ok) return
+        }
+      }
       await withButtonLoading(rctrl, async () => {
         try {
-          state.router = await api.switchRouterControl({ action: rctrl.dataset.rctrl })
+          state.router = await api.switchRouterControl({ action })
           toast(state.router?.running ? t('sw.routerRunning') : t('sw.routerStopped'), 'success')
           renderBody(page, state)
         } catch (err) {
@@ -1602,12 +1734,45 @@ function bindEvents(page, state) {
         toast(t('sw.rtInvalidCooldown'), 'error')
         return
       }
+      const prevPort = Number(state.router?.configuredPort || state.router?.port || 18799)
       await withButtonLoading(rtSaveBtn, async () => {
         try {
           const autoStart = Boolean(page.querySelector('#rt-autostart')?.checked)
           const action = state.router?.running ? 'restart' : 'status'
           state.router = await api.switchRouterControl({ action, port, failoverThreshold, cooldownSecs, autoStart })
           toast(t('sw.rtSaved'), 'success')
+          if (port !== prevPort) {
+            const boundRouterApps = state.apps.filter(a =>
+              a.liveMode === 'router' || String(a.detectedBaseUrl || '').includes(`:${prevPort}`)
+            )
+            if (boundRouterApps.length) {
+              const rewrite = await showConfirm(
+                tr(
+                  'sw.portChangedRewriteHint',
+                  '代理端口已修改为 {port}，是否立即重写并同步 {count} 款代理模式工具的本地配置？',
+                  { count: boundRouterApps.length, port }
+                ),
+                { variant: 'primary' }
+              )
+              if (rewrite) {
+                for (const appObj of boundRouterApps) {
+                  const providerId = appObj.binding?.activeProviderId || ''
+                  if (!providerId) continue
+                  const prov = state.providers.find(p => p.id === providerId)
+                  await api.switchAppApply({
+                    appId: appObj.id,
+                    routeMode: appObj.binding?.routeMode === 'aggregate' ? 'aggregate' : 'router',
+                    providerId,
+                    modelId: prov?.defaultModel || '',
+                    tierModels: appObj.binding?.tierModels || {},
+                    officialFallback: Boolean(appObj.binding?.officialFallback),
+                  })
+                }
+                await loadAll(page, state)
+                return
+              }
+            }
+          }
           renderBody(page, state)
         } catch (err) {
           toast(err?.message || String(err), 'error')
@@ -1680,6 +1845,18 @@ function bindEvents(page, state) {
       const appId = state.selectedAppId
       const appObj = state.apps.find(a => a.id === appId)
       const curBinding = appObj?.binding || {}
+      const usesOfficial = curBinding.activeProviderId === 'clawpanel-official' || Boolean(curBinding.officialFallback)
+      if (usesOfficial) {
+        const account = getPlatformAccount()
+        if (account?.phase !== 'bound') {
+          const goLogin = await showConfirm(
+            tr('sw.officialLoginRequiredHint', 'ClawPanel 官方通道需要先登录并绑定官方账号，是否立即前往账户页登录？'),
+            { variant: 'primary' }
+          )
+          if (goLogin) navigate('/account')
+          return
+        }
+      }
       await withButtonLoading(foSaveBtn, async () => {
         try {
           await api.switchAppUpdateRouting({
@@ -1690,6 +1867,37 @@ function bindEvents(page, state) {
             failoverEnabled: curBinding.failoverEnabled !== false,
             officialFallback: Boolean(curBinding.officialFallback),
           })
+          // 选定了主用线路时立即写入本地配置并确保代理处于运行状态
+          if (curBinding.activeProviderId) {
+            const prov = state.providers.find(p => p.id === curBinding.activeProviderId)
+            const hasRouterFeatures = Boolean(
+              curBinding.activeProviderId === 'clawpanel-official'
+              || curBinding.officialFallback
+              || (Array.isArray(curBinding.failoverChain) && curBinding.failoverChain.length > 0)
+              || (curBinding.tierModels && Object.keys(curBinding.tierModels).length > 0)
+              || appObj?.binding?.routeMode === 'aggregate'
+              || appObj?.liveMode === 'router'
+              || (prov && appObj?.nativeProtocol && prov.protocol !== appObj.nativeProtocol)
+            )
+            const routeMode = appObj?.binding?.routeMode === 'aggregate'
+              ? 'aggregate'
+              : (hasRouterFeatures ? 'router' : 'direct')
+            const account = getPlatformAccount()
+            const modelId = curBinding.activeProviderId === 'clawpanel-official'
+              ? (account?.member?.eligible_model_ids?.[0] || '')
+              : (prov?.defaultModel || '')
+            await api.switchAppApply({
+              appId,
+              routeMode,
+              providerId: curBinding.activeProviderId,
+              modelId,
+              tierModels: curBinding.tierModels || {},
+              officialFallback: Boolean(curBinding.officialFallback),
+            })
+            if (routeMode !== 'direct' && !state.router?.running) {
+              await api.switchRouterControl({ action: 'start' }).catch(() => {})
+            }
+          }
           toast(t('sw.routingSaved'), 'success')
           await loadAll(page, state)
         } catch (err) {
