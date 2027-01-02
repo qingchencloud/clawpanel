@@ -304,10 +304,13 @@ export function initTheme() {
   if (savedPackId && getThemePackById(savedPackId)) {
     _activePackId = savedPackId
   } else if (savedLegacyTheme === 'dark') {
-    // Legacy dark users without a pack get Linear Precision (dark default)
+    // 老版本深色用户默认迁入极简精密（深色默认）
+    _activePackId = DEFAULT_DARK_PACK_ID
+  } else if (!savedLegacyTheme && !savedModePref && getSystemMode() === 'dark') {
+    // 全新安装且系统处于深色模式时直接对齐深色默认包，彻底消除首屏黑白闪烁
     _activePackId = DEFAULT_DARK_PACK_ID
   } else {
-    // New users & legacy light users start on warm Paper Ink
+    // 新用户（浅色系统）与老版本浅色用户默认启用温润纸墨
     _activePackId = DEFAULT_LIGHT_PACK_ID
   }
 

@@ -1,15 +1,65 @@
 /**
  * 引擎管理器
- * 管理多引擎（OpenClaw / Hermes Agent / ...）的注册、切换和状态
+ * 管理多引擎（OpenClaw / Hermes Agent / ...）的注册、切换与 URL 单一事实源状态对齐
  */
 import { api, invalidate } from './tauri-api.js'
-import { registerRoute, setDefaultRoute } from '../router.js'
+import { registerRoute } from '../router.js'
+import { currentRoutePath, isSwitchHubRoute } from './hub-routes.js'
 
-const _engines = {}
+const _engines = Object.create(null)
 let _activeEngine = null
 let _listeners = []
 let _needsInitialEngineChoice = false
 let _engineSetupDeferred = false
+const _bootPromises = new Map()
+
+/**
+ * 纯函数：由路由路径推导所属受管引擎 ID（URL 单一事实源）
+ * - `/h` / `/h/*` -> 'hermes'
+ * - `/dsh` / `/dsh/*` -> 'deepseek-harness'
+ * - `/opencode` / `/opencode/*` -> 'opencode'
+ * - `/pi` / `/pi/*` -> 'pi'
+ * - Switch Hub 主路由（`/apps`, `/router`, `/assets`, `/activity`, `/settings`, `/account`, `/about`, `/x/landing` 等）与 `/glossary` -> null
+ * - 其余非 Hub 深度管理路由（`/dashboard`, `/services`, `/models`, `/gateway`, `/chat`, `/agents`, `/memory`, `/cron`, `/logs`, `/channels`, `/security`, `/skills`, `/dreaming`, `/communication`, `/setup`, `/config`, `/instances` 等）-> 'openclaw'
+ * @param {string} route
+ * @returns {string | null}
+ */
+export function resolveEngineIdByRoute(route) {
+  const clean = currentRoutePath(route)
+  if (clean === '/h' || clean.startsWith('/h/')) return 'hermes'
+  if (clean === '/dsh' || clean.startsWith('/dsh/')) return 'deepseek-harness'
+  if (clean === '/opencode' || clean.startsWith('/opencode/')) return 'opencode'
+  if (clean === '/pi' || clean.startsWith('/pi/')) return 'pi'
+  if (isSwitchHubRoute(clean) || clean === '/glossary') return null
+  return 'openclaw'
+}
+
+/** 同步设置 body[data-active-engine]，避免 Hub 路由残留其他引擎专属样式（如 Hermes 编辑室侧栏） */
+function syncBodyActiveEngine(route, activeEngineId) {
+  if (typeof document === 'undefined' || !document.body) return
+  const clean = currentRoutePath(route)
+  if (isSwitchHubRoute(clean)) {
+    document.body.dataset.activeEngine = 'hub'
+    return
+  }
+  document.body.dataset.activeEngine = activeEngineId || 'openclaw'
+}
+
+/** 后台启动受管引擎（带去重与 10 秒超时保护，不阻塞页面首帧渲染） */
+function bootEngineSafe(engine) {
+  if (!engine?.boot) return Promise.resolve()
+  if (_bootPromises.has(engine.id)) return _bootPromises.get(engine.id)
+  const p = Promise.race([
+    Promise.resolve().then(() => engine.boot()),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('engine boot timeout')), 10000)),
+  ]).catch((e) => {
+    console.warn('[engine-manager] boot 失败或超时:', e)
+  }).finally(() => {
+    _bootPromises.delete(engine.id)
+  })
+  _bootPromises.set(engine.id, p)
+  return p
+}
 
 /** 注册引擎 */
 export function registerEngine(engine) {
@@ -56,10 +106,10 @@ export function onEngineChange(fn) {
 }
 
 /**
- * 初始化引擎管理器：读取 clawpanel.json 中的 engineMode，激活对应引擎
+ * 初始化引擎管理器：优先按当前 URL 推导引擎，其次读取 clawpanel.json 中的 engineMode
  * 在 main.js boot() 中调用
  */
-export async function initEngineManager() {
+export async function initEngineManager(initialRoute = '') {
   let mode = 'openclaw'
   _engineSetupDeferred = false
   let hasChoice = false
@@ -78,7 +128,15 @@ export async function initEngineManager() {
   // 单纯有 engineMode 但没有 engineSetupChoice（旧版本/历史数据）依然视为未选择，
   // 这样 OpenClaw 没装好的情况下能走到选择页，而不是被默认拉到 /setup。
   _needsInitialEngineChoice = !hasChoice
-  await activateEngine(mode, false)
+
+  const route = initialRoute || (typeof window !== 'undefined' ? window.location.hash : '')
+  const routeEngineId = resolveEngineIdByRoute(route)
+  if (routeEngineId && _engines[routeEngineId]) {
+    mode = routeEngineId
+  }
+
+  await activateEngine(mode, { boot: false })
+  syncBodyActiveEngine(route, mode)
 }
 
 export async function applyEngineSelection({ activeEngineId = 'openclaw', enabledEngineIds = [], deferred = false, choice = '', engineMode = '' } = {}) {
@@ -96,17 +154,7 @@ export async function applyEngineSelection({ activeEngineId = 'openclaw', enable
   await api.writePanelConfig(cfg)
   _needsInitialEngineChoice = false
   _engineSetupDeferred = !!deferred
-  await activateEngine(mode, false)
-  if (_activeEngine?.boot) {
-    try {
-      await Promise.race([
-        _activeEngine.boot(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('engine boot timeout')), 10000))
-      ])
-    } catch (e) {
-      console.warn('[engine-manager] boot 失败或超时:', e)
-    }
-  }
+  await activateEngine(mode, { boot: true })
 }
 
 export async function adoptActiveEngineSelection({ enabledEngineIds = [], choice = '' } = {}) {
@@ -127,15 +175,25 @@ export async function adoptActiveEngineSelection({ enabledEngineIds = [], choice
 }
 
 /**
- * 激活指定引擎（注册路由 + 启动）
+ * 激活指定引擎（注册路由 + 同步更新活跃引擎与通知；不篡改全局 defaultRoute，也不写盘 clawpanel.json）
  * @param {string} id 引擎 ID
- * @param {boolean} persist 是否写入 clawpanel.json
+ * @param {boolean | { boot?: boolean, route?: string }} [options]
  */
-export async function activateEngine(id, persist = true) {
+export async function activateEngine(id, options = false) {
   const engine = _engines[id]
   if (!engine) {
     console.error(`[engine-manager] 未知引擎: ${id}`)
-    return
+    return false
+  }
+
+  const opts = typeof options === 'object' && options !== null ? options : {}
+  const shouldBoot = opts.boot === true || options === true
+  const routeHint = opts.route ?? (typeof window !== 'undefined' ? window.location.hash : '')
+  const alreadyActive = _activeEngine?.id === id
+
+  if (alreadyActive) {
+    syncBodyActiveEngine(routeHint, engine.id)
+    return true
   }
 
   // 清理旧引擎 + 重置 API 缓存与 in-flight，避免旧引擎 pending 请求阻塞新引擎页面
@@ -148,64 +206,61 @@ export async function activateEngine(id, persist = true) {
 
   _activeEngine = engine
 
-  // 给 <body> 设置 data-active-engine 属性，供全局组件（sidebar 等）做
-  // 引擎级样式切换（e.g. Hermes 激活时 sidebar 套 editorial luxury 主题）
-  try { document.body.dataset.activeEngine = engine.id } catch {}
+  // 设置 body[data-active-engine]，仅在受管引擎深度视图生效；Switch Hub 视图保持 'hub' 不受引擎样式污染
+  syncBodyActiveEngine(routeHint, engine.id)
 
   // 晴辰助手是全局工作区，进入时不切换当前引擎。
   registerRoute('/assistant', () => import('../pages/assistant.js'))
-  // 注册引擎路由 + 设置默认路由
+  // 注册引擎路由（禁止覆盖全局 setDefaultRoute('/apps')）
   const routes = engine.getRoutes()
   for (const r of routes) {
     registerRoute(r.path, r.loader)
   }
-  if (engine.getDefaultRoute) {
-    setDefaultRoute(engine.getDefaultRoute())
-  }
 
-  // 切换时启动新引擎（检测安装状态等），初始化由 main.js 处理
-  if (persist && engine.boot) {
-    try {
-      await Promise.race([
-        engine.boot(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('engine boot timeout')), 10000))
-      ])
-    } catch (e) {
-      console.warn('[engine-manager] boot 失败或超时:', e)
-    }
-  }
-
-  // 持久化到 clawpanel.json
-  if (persist) {
-    try {
-      const cfg = await api.readPanelConfig()
-      let dirty = false
-      if (cfg.engineMode !== id) {
-        cfg.engineMode = id
-        dirty = true
-      }
-      // 通过侧栏切换器走到这里时，也补一个 engineSetupChoice，避免下次启动
-      // 又被判定为“未选择”。已有值（例如 'both'/'later'）则保留不覆盖。
-      if (!cfg.engineSetupChoice) {
-        cfg.engineSetupChoice = id
-        dirty = true
-      }
-      if (dirty) await api.writePanelConfig(cfg)
-      _needsInitialEngineChoice = false
-      _engineSetupDeferred = false
-    } catch (e) {
-      console.warn('[engine-manager] 保存 engineMode 失败:', e)
-    }
-  }
-
-  // 通知监听者
+  // 先同步通知监听者（立即对齐侧边栏与横幅），再异步探测状态
   _listeners.forEach(fn => { try { fn(engine) } catch {} })
+
+  if (shouldBoot && engine.boot) {
+    await bootEngineSafe(engine)
+  }
+
+  return true
 }
 
 /**
- * 切换引擎（带 UI 跳转）
+ * 按当前 URL 路由幂等同步激活引擎、body[data-active-engine] 与后台轮询。
+ * 供 hashchange / 浏览器前进后退 / 刷新 / 深度向导跳转时统一调用。
+ * @param {string} [route]
+ */
+export function syncEngineByRoute(route) {
+  const targetRoute = route ?? (typeof window !== 'undefined' ? window.location.hash : '')
+  const targetId = resolveEngineIdByRoute(targetRoute)
+  if (!targetId) {
+    // Hub 视图与共享页面不篡改当前 _activeEngine（保留 /assistant 等语义上下文），仅同步 body 属性隔离引擎皮肤
+    syncBodyActiveEngine(targetRoute, _activeEngine?.id || 'openclaw')
+    return _activeEngine
+  }
+  const engine = _engines[targetId]
+  if (!engine) {
+    syncBodyActiveEngine(targetRoute, _activeEngine?.id || 'openclaw')
+    return _activeEngine
+  }
+  if (_activeEngine?.id === targetId) {
+    syncBodyActiveEngine(targetRoute, targetId)
+    return engine
+  }
+  // activateEngine 会在首个 await 前同步完成 _activeEngine、body 属性、路由与 _listeners 通知
+  void activateEngine(targetId, { boot: true, route: targetRoute })
+  return engine
+}
+
+/**
+ * 切换引擎（不写盘 clawpanel.json，避免仅进入深度视图就改动用户配置文件）
  */
 export async function switchEngine(id) {
-  if (_activeEngine?.id === id) return
-  await activateEngine(id, true)
+  if (_activeEngine?.id === id) {
+    syncBodyActiveEngine(typeof window !== 'undefined' ? window.location.hash : '', id)
+    return
+  }
+  await activateEngine(id, { boot: true })
 }

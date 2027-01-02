@@ -392,7 +392,7 @@
 
 .ast-send-btn {
   background: var(--accent);
-  color: white;
+  color: var(--text-inverse, #fff);
   border: none;
   border-radius: var(--radius-sm);
   width: 36px;
@@ -497,7 +497,7 @@
 .ast-guide-badge {
   flex-shrink: 0;
   background: var(--accent);
-  color: #fff;
+  color: var(--text-inverse, #fff);
   font-size: 11px;
   font-weight: 600;
   padding: 2px 8px;

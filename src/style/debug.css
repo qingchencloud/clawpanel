@@ -29,15 +29,15 @@
   border-bottom: none;
 }
 
-/* 状态概览卡片 */
-.config-section {
+/* 状态概览卡片（限定作用域，避免污染全局 pages.css 的 .config-section 卡片样式） */
+.debug-page .config-section {
   background: var(--bg-secondary);
   border-radius: 6px;
   padding: 12px;
   margin-bottom: 12px;
 }
 
-.config-section-title {
+.debug-page .config-section-title {
   font-size: 14px;
   font-weight: 600;
   color: var(--text-primary);

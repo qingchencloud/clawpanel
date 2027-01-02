@@ -8,7 +8,7 @@
  * - 在输入框按 `Enter` 立即确认自定义模型 ID 并触发 `onChange(val)`。
  */
 import { closeAllSwSelects } from './sw-select.js'
-import { t } from '../lib/i18n.js'
+import { t, getLang } from '../lib/i18n.js'
 
 const FAV_STORAGE_KEY = 'clawpanel_fav_models_v1'
 
@@ -16,8 +16,8 @@ const CHEVRON_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none"
 const SEARCH_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>'
 
 const FAMILY_DEFS = [
-  { id: 'all', label: '全部' },
-  { id: 'fav', label: '★ 常用' },
+  { id: 'all', labelKey: 'sw.modelPickerAll', zh: '全部', en: 'All' },
+  { id: 'fav', labelKey: 'sw.modelPickerFavorites', zh: '★ 常用', en: '★ Favorites' },
   { id: 'claude', label: 'Claude' },
   { id: 'gpt', label: 'GPT / o' },
   { id: 'gemini', label: 'Gemini' },
@@ -25,7 +25,7 @@ const FAMILY_DEFS = [
   { id: 'qwen', label: 'Qwen' },
   { id: 'kimi', label: 'Kimi' },
   { id: 'grok', label: 'Grok' },
-  { id: 'other', label: '其他' },
+  { id: 'other', labelKey: 'sw.modelPickerOther', zh: '其他', en: 'Other' },
 ]
 
 let activePickerClose = null
@@ -36,6 +36,15 @@ function esc(s) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function isZhLocale() {
+  try {
+    return String(getLang() || '').toLowerCase().startsWith('zh')
+  } catch {
+    return false
+  }
 }
 
 function safeT(key, fallback) {
@@ -45,6 +54,12 @@ function safeT(key, fallback) {
   } catch {
     return fallback
   }
+}
+
+function resolveFamilyLabel(def) {
+  if (def.label) return def.label
+  const fb = isZhLocale() ? def.zh : def.en
+  return safeT(def.labelKey, fb)
 }
 
 function readFavorites() {
@@ -332,7 +347,7 @@ export function mountModelPicker(hostEl, options = {}) {
       familiesEl.innerHTML = visibleFamilies.map(f => `
         <button type="button"
           class="sw-mpicker-family ${activeFamily === f.id ? 'is-active' : ''}"
-          data-mp-family="${esc(f.id)}">${esc(f.label)}</button>
+          data-mp-family="${esc(f.id)}">${esc(resolveFamilyLabel(f))}</button>
       `).join('')
 
       const q = query.trim().toLowerCase()
@@ -350,18 +365,21 @@ export function mountModelPicker(hostEl, options = {}) {
       }
 
       if (!displayed.length) {
-        const emptyText = ordered.length
-          ? safeT('common.noData', '暂无匹配模型')
-          : safeT('common.noData', '暂无预设模型，可直接在上方输入框键入后按 Enter')
+        const emptyText = safeT('common.noData', isZhLocale() ? '暂无匹配模型' : 'No matching models')
         listEl.innerHTML = `<div class="sw-cselect-empty">${esc(emptyText)}</div>`
         return
       }
+
+      const reasonLabel = safeT('sw.modelPickerReasoning', isZhLocale() ? '推理' : 'Reasoning')
+      const unfavLabel = safeT('sw.modelPickerUnfavorite', isZhLocale() ? '取消收藏' : 'Remove favorite')
+      const favLabel = safeT('sw.modelPickerFavorite', isZhLocale() ? '收藏常用' : 'Add to favorites')
 
       listEl.innerHTML = displayed.map((m, pos) => {
         const isFav = favs.has(m.id)
         const isSelected = m.id === currentValue
         const isActive = pos === activeIdx
         const showSubName = m.name && m.name.toLowerCase() !== m.id.toLowerCase()
+        const starTip = isFav ? unfavLabel : favLabel
         return `
           <div class="sw-mpicker-item ${isSelected ? 'is-selected' : ''} ${isActive ? 'is-active' : ''}"
             role="option"
@@ -371,15 +389,15 @@ export function mountModelPicker(hostEl, options = {}) {
               <div class="sw-mpicker-item-top">
                 <span class="sw-mpicker-item-id sw-mono">${esc(m.id)}</span>
                 ${m.contextBadge ? `<span class="sw-mpicker-badge sw-mono">${esc(m.contextBadge)}</span>` : ''}
-                ${m.reasoning ? `<span class="sw-mpicker-badge is-reason">推理</span>` : ''}
+                ${m.reasoning ? `<span class="sw-mpicker-badge is-reason">${esc(reasonLabel)}</span>` : ''}
               </div>
               ${showSubName ? `<div class="sw-mpicker-item-name">${esc(m.name)}</div>` : ''}
             </div>
             <button type="button"
               class="sw-mpicker-star ${isFav ? 'is-fav' : ''}"
               data-mp-star="${esc(m.id)}"
-              aria-label="${isFav ? '取消收藏' : '收藏常用'}"
-              title="${isFav ? '取消收藏' : '收藏常用'}">${isFav ? '★' : '☆'}</button>
+              aria-label="${esc(starTip)}"
+              title="${esc(starTip)}">${isFav ? '★' : '☆'}</button>
           </div>
         `
       }).join('')

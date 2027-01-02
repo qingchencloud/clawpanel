@@ -11,9 +11,11 @@ export const SWITCH_HUB_ROUTES = new Set([
   '/x/landing', '/engine-select',
 ])
 
-/** 当前 hash 对应的路由路径（去掉 `#` 与查询串；空 hash 视为默认首屏 `/apps`）。 */
-export function currentRoutePath(hash = window.location.hash) {
-  return (String(hash || '').replace(/^#/, '') || '/apps').split('?')[0]
+/** 当前 hash 对应的路由路径（去掉 `#` 与查询串；空 hash 与 `/` 视为默认首屏 `/apps`）。 */
+export function currentRoutePath(hash = typeof window !== 'undefined' ? window.location.hash : '') {
+  const raw = String(hash || '').replace(/^#/, '').split('?')[0].trim()
+  if (!raw || raw === '/') return '/apps'
+  return raw.length > 1 ? raw.replace(/\/+$/, '') : raw
 }
 
 export function isSwitchHubRoute(route = currentRoutePath()) {

@@ -11,6 +11,15 @@ const BOT_ICON = '<svg viewBox="0 0 24 24"><path d="M12 8V4H8"/><rect x="5" y="8
 
 const POS_KEY = 'clawpanel-fab-pos'
 const ENABLE_AI_FAB = true
+// 在全部受管引擎聊天与工作区路由隐藏全局 FAB，避免遮挡发送按钮
+const AI_FAB_HIDDEN_ROUTES = new Set([
+  '/chat',
+  '/h/chat',
+  '/h/group-chat',
+  '/dsh/workspace',
+  '/opencode/workspace',
+  '/pi/workspace',
+])
 
 // ── 页面上下文收集器注册表 ──
 const _contextProviders = {}
@@ -187,10 +196,10 @@ function createFab() {
     window.location.hash = '#/assistant'
   }
 
-  // ── 路由变化时隐藏/显示（聊天页与所有 Switch Hub 页面隐藏：侧边栏已有入口，且避免遮挡卡片操作） ──
+  // ── 路由变化时隐藏/显示（全部聊天/工作区与 Switch Hub 页面隐藏，避免遮挡发送键与卡片操作） ──
   function updateVisibility() {
     const route = getCurrentRoute()
-    fab.style.display = route === '/chat' || isSwitchHubRoute(route) ? 'none' : 'flex'
+    fab.style.display = AI_FAB_HIDDEN_ROUTES.has(route) || isSwitchHubRoute(route) ? 'none' : 'flex'
   }
 
   window.addEventListener('hashchange', updateVisibility)

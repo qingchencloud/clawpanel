@@ -12,14 +12,16 @@ import { t, getLang, setLang, getAvailableLangs } from '../lib/i18n.js'
 import { isFeatureAvailable } from '../lib/feature-gates.js'
 import { getKernelSnapshot, recommendedIsNewer } from '../lib/kernel.js'
 import { triggerKernelUpgrade } from '../lib/kernel-upgrade.js'
-import { getActiveEngine, getActiveEngineId } from '../lib/engine-manager.js'
+import { getActiveEngine, getActiveEngineId, resolveEngineIdByRoute } from '../lib/engine-manager.js'
 
 const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0'
+const SIDEBAR_COLLAPSE_KEY = 'clawpanel-sidebar-collapsed'
 
 let _sidebarAccountEl = null
 let _offSidebarAccount = null
 let _offThemeChange = null
 let _dockTooltipEl = null
+let _windowResizeBound = false
 
 function _sidebarPlatformCopy(account = getPlatformAccount()) {
   if (account?.phase === 'bound' && account?.member) {
@@ -208,8 +210,50 @@ const ICONS = {
 
 let _delegated = false
 
+function _isSidebarCollapsedPref() {
+  try {
+    return localStorage.getItem(SIDEBAR_COLLAPSE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function _isRailCollapsibleLayout() {
+  const navLayout = document.documentElement.dataset.navLayout || 'left_rail'
+  const isMobile = Boolean(window.matchMedia?.('(max-width: 768px)').matches)
+  return !isMobile && (navLayout === 'left_rail' || navLayout === 'floating_island')
+}
+
+function _syncSidebarCollapseState(el) {
+  const collapsible = _isRailCollapsibleLayout()
+  const collapsed = collapsible && _isSidebarCollapsedPref()
+  document.documentElement.dataset.sidebarCollapsed = collapsed ? 'true' : 'false'
+  if (el) el.classList.toggle('sidebar-collapsed', collapsed)
+}
+
+function _syncTopBarScrollState(el) {
+  if (!el?.isConnected) return
+  const nav = el.querySelector('.sidebar-nav')
+  if (!nav) return
+  const isTopBar = document.documentElement.dataset.navLayout === 'top_bar'
+    && !window.matchMedia?.('(max-width: 768px)').matches
+  if (!isTopBar) {
+    nav.classList.remove('can-scroll-left', 'can-scroll-right')
+    el.classList.remove('can-scroll-left', 'can-scroll-right')
+    return
+  }
+  const canLeft = nav.scrollLeft > 4
+  const canRight = nav.scrollLeft + nav.clientWidth < nav.scrollWidth - 4
+  nav.classList.toggle('can-scroll-left', canLeft)
+  nav.classList.toggle('can-scroll-right', canRight)
+  el.classList.toggle('can-scroll-left', canLeft)
+  el.classList.toggle('can-scroll-right', canRight)
+}
+
 function _showDockTooltip(target) {
-  if (document.documentElement.dataset.navLayout !== 'compact_dock') return
+  const isDock = document.documentElement.dataset.navLayout === 'compact_dock'
+  const isCollapsedRail = _isRailCollapsibleLayout() && _isSidebarCollapsedPref()
+  if (!isDock && !isCollapsedRail) return
   if (window.matchMedia?.('(max-width: 768px)').matches) return
   const text = target?.getAttribute?.('data-tooltip')
   if (!text) return
@@ -251,6 +295,10 @@ export function renderSidebar(el) {
 
   const engine = getActiveEngine()
   const inHubMode = SWITCH_HUB_ROUTES.has(current) || isSwitchHubRoute(current)
+  const collapseLabel = _escSidebar(t('sidebar.collapse'))
+  const collapseIcon = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>'
+  const backArrowIcon = '<svg class="sidebar-back-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>'
+  const backTooltip = engine?.name ? `${t('sw.backToHub')} · ${engine.name}` : t('sw.backToHub')
 
   let html = `
     <div class="sidebar-header">
@@ -258,10 +306,12 @@ export function renderSidebar(el) {
         <img src="/images/logo.png" alt="ClawPanel">
       </div>
       <span class="sidebar-title">ClawPanel</span>
+      <button type="button" class="sidebar-rail-toggle" id="btn-sidebar-collapse" title="${collapseLabel}" data-tooltip="${collapseLabel}" aria-label="${collapseLabel}">${collapseIcon}</button>
       <button class="sidebar-close-btn" id="btn-sidebar-close" title="${_escSidebar(t('sidebar.closeMenu'))}">&times;</button>
     </div>
     <div id="sidebar-portable-badge">${_renderPortableBadge()}</div>
-    ${inHubMode ? '' : `<button type="button" class="sidebar-deep-back" id="btn-back-to-hub" title="${_escSidebar(t('sw.backToHub'))}" data-tooltip="${_escSidebar(t('sw.backToHub'))}"><span>← ${_escSidebar(t('sw.backToHub'))}</span><span style="opacity:0.75">${_escSidebar(engine?.name || '')}</span></button>`}
+    ${inHubMode ? '' : `<button type="button" class="sidebar-deep-back" id="btn-back-to-hub" title="${_escSidebar(backTooltip)}" data-tooltip="${_escSidebar(backTooltip)}" aria-label="${_escSidebar(backTooltip)}">${backArrowIcon}<span class="sidebar-back-label">${_escSidebar(t('sw.backToHub'))}</span><span class="sidebar-back-engine">${_escSidebar(engine?.name || '')}</span></button>`}
+    <button type="button" class="topbar-scroll-btn topbar-scroll-prev" id="btn-topbar-scroll-prev" aria-hidden="true" tabindex="-1"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button>
     <nav class="sidebar-nav">
   `
 
@@ -288,7 +338,7 @@ export function renderSidebar(el) {
     html += '</div>'
   }
 
-  html += '</nav>'
+  html += '</nav><button type="button" class="topbar-scroll-btn topbar-scroll-next" id="btn-topbar-scroll-next" aria-hidden="true" tabindex="-1"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></button>'
 
   // 工具栏图标
   const isDark = getTheme() === 'dark'
@@ -354,6 +404,30 @@ export function renderSidebar(el) {
 
   el.innerHTML = html
   _sidebarAccountEl = el
+  _syncSidebarCollapseState(el)
+  const navEl = el.querySelector('.sidebar-nav')
+  if (navEl) {
+    navEl.addEventListener('scroll', () => _syncTopBarScrollState(el), { passive: true })
+  }
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => {
+      if (document.documentElement.dataset.navLayout === 'top_bar') {
+        try {
+          el.querySelector('.nav-item.active')?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' })
+        } catch {}
+      }
+      _syncTopBarScrollState(el)
+    })
+  }
+  if (typeof window !== 'undefined' && !_windowResizeBound) {
+    _windowResizeBound = true
+    window.addEventListener('resize', () => {
+      if (_sidebarAccountEl?.isConnected) {
+        _syncSidebarCollapseState(_sidebarAccountEl)
+        _syncTopBarScrollState(_sidebarAccountEl)
+      }
+    })
+  }
   if (typeof window !== 'undefined' && !_offSidebarAccount) {
     _offSidebarAccount = onPlatformAccountChange(() => {
       if (_sidebarAccountEl) updateSidebarAccount(_sidebarAccountEl)
@@ -364,6 +438,8 @@ export function renderSidebar(el) {
   if (typeof window !== 'undefined' && !_offThemeChange) {
     _offThemeChange = onThemeChange(() => {
       if (_sidebarAccountEl?.isConnected) {
+        _syncSidebarCollapseState(_sidebarAccountEl)
+        _syncTopBarScrollState(_sidebarAccountEl)
         const btn = _sidebarAccountEl.querySelector('#btn-theme-toggle')
         if (btn) {
           const dark = getTheme() === 'dark'
@@ -387,6 +463,18 @@ export function renderSidebar(el) {
   if (!_delegated) {
     _delegated = true
 
+    el.addEventListener('wheel', (e) => {
+      if (document.documentElement.dataset.navLayout !== 'top_bar') return
+      if (window.matchMedia?.('(max-width: 768px)').matches) return
+      const nav = e.target.closest('.sidebar-nav')
+      if (!nav || nav.scrollWidth <= nav.clientWidth + 2) return
+      if (Math.abs(e.deltaY) >= Math.abs(e.deltaX) && e.deltaY !== 0) {
+        nav.scrollLeft += e.deltaY
+        e.preventDefault()
+        _syncTopBarScrollState(el)
+      }
+    }, { passive: false })
+
     el.addEventListener('mouseover', (e) => {
       const target = e.target.closest('[data-tooltip]')
       if (target && el.contains(target)) _showDockTooltip(target)
@@ -400,6 +488,23 @@ export function renderSidebar(el) {
     el.addEventListener('focusout', _hideDockTooltip)
 
     el.addEventListener('click', async (e) => {
+      if (e.target.closest('#btn-sidebar-collapse')) {
+        if (_isRailCollapsibleLayout()) {
+          const next = !_isSidebarCollapsedPref()
+          try { localStorage.setItem(SIDEBAR_COLLAPSE_KEY, next ? '1' : '0') } catch {}
+          _syncSidebarCollapseState(el)
+          _hideDockTooltip()
+        }
+        return
+      }
+      if (e.target.closest('#btn-topbar-scroll-prev')) {
+        el.querySelector('.sidebar-nav')?.scrollBy?.({ left: -200, behavior: 'smooth' })
+        return
+      }
+      if (e.target.closest('#btn-topbar-scroll-next')) {
+        el.querySelector('.sidebar-nav')?.scrollBy?.({ left: 200, behavior: 'smooth' })
+        return
+      }
       if (e.target.closest('#btn-back-to-hub')) {
         navigate('/apps')
         _closeMobileSidebar()
@@ -524,8 +629,9 @@ function _isRunningGatewayBelowTarget(snap) {
 
 function _ensureKernelPolicyInfo(el, currentRoute) {
   if (isSwitchHubRoute(currentRoute)) return
+  if (getActiveEngineId() !== 'openclaw' || resolveEngineIdByRoute(currentRoute) !== 'openclaw') return
   const snap = getKernelSnapshot()
-  if (getActiveEngineId() !== 'openclaw' || !snap?.version) return
+  if (!snap?.version) return
   const now = Date.now()
   if (_kernelPolicyLoading) return
   if (_kernelPolicyInfo && now - _kernelPolicyFetchedAt < KERNEL_POLICY_TTL) return
@@ -543,7 +649,7 @@ function _ensureKernelPolicyInfo(el, currentRoute) {
 
 function _renderKernelUpgradeHint(currentRoute) {
   if (isSwitchHubRoute(currentRoute)) return ''
-  if (getActiveEngineId() !== 'openclaw') return ''
+  if (getActiveEngineId() !== 'openclaw' || resolveEngineIdByRoute(currentRoute) !== 'openclaw') return ''
   if (sessionStorage.getItem(SS_DISMISSED_KERNEL_UPGRADE) === '1') return ''
 
   const snap = getKernelSnapshot()
@@ -556,13 +662,16 @@ function _renderKernelUpgradeHint(currentRoute) {
 
   const fromLabel = snap.versionLabel || snap.version
   const toLabel = _kernelPolicyTarget(snap)
+  const hintTitle = t('kernel.upgradeHint.title')
+  const hintMeta = t('kernel.upgradeHint.subtitle', { from: fromLabel, to: toLabel })
+  const hintTooltip = `${hintTitle} · ${hintMeta}`
 
   return `
-    <div class="kernel-upgrade-hint" id="kernel-upgrade-hint" role="button" tabindex="0">
+    <div class="kernel-upgrade-hint" id="kernel-upgrade-hint" role="button" tabindex="0" title="${_escSidebar(hintTooltip)}" data-tooltip="${_escSidebar(hintTooltip)}">
       <div class="kernel-upgrade-hint-icon">${sparkIcon}</div>
       <div class="kernel-upgrade-hint-body">
-        <div class="kernel-upgrade-hint-title">${_escSidebar(t('kernel.upgradeHint.title'))}</div>
-        <div class="kernel-upgrade-hint-meta">${_escSidebar(t('kernel.upgradeHint.subtitle', { from: fromLabel, to: toLabel }))}</div>
+        <div class="kernel-upgrade-hint-title">${_escSidebar(hintTitle)}</div>
+        <div class="kernel-upgrade-hint-meta">${_escSidebar(hintMeta)}</div>
       </div>
       <div class="kernel-upgrade-hint-arrow">${arrowIcon}</div>
       <button class="kernel-upgrade-hint-dismiss" id="btn-kernel-upgrade-dismiss" title="${_escSidebar(t('kernel.upgradeHint.dismissTooltip'))}" aria-label="${_escSidebar(t('kernel.upgradeHint.dismissTooltip'))}">×</button>

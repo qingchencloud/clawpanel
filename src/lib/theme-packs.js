@@ -544,11 +544,13 @@ export const BUILTIN_THEME_PACKS = Object.freeze([
 const BUILTIN_ID_SET = new Set(BUILTIN_THEME_PACKS.map((p) => p.id))
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/
-const RGB_COLOR_RE = /^rgba?\(\s*\d{1,3}(?:\.\d+)?%?\s*(?:,\s*|\s+)\d{1,3}(?:\.\d+)?%?\s*(?:,\s*|\s+)\d{1,3}(?:\.\d+)?%?(?:\s*(?:,|\/)\s*(?:0|1|0?\.\d+|\d{1,3}%))?\s*\)$/i
-const HSL_COLOR_RE = /^hsla?\(\s*\d{1,3}(?:\.\d+)?(?:deg|rad|turn)?\s*(?:,\s*|\s+)\d{1,3}(?:\.\d+)?%\s*(?:,\s*|\s+)\d{1,3}(?:\.\d+)?%(?:\s*(?:,|\/)\s*(?:0|1|0?\.\d+|\d{1,3}%))?\s*\)$/i
+const RGB_COLOR_RE = /^rgba?\(\s*([^)]+)\s*\)$/i
+const HSL_COLOR_RE = /^hsla?\(\s*([^)]+)\s*\)$/i
 const PACK_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}$/
 const PX_VALUE_RE = /^\d{1,2}(\.\d+)?px$/
 const TRACKING_RE = /^-?\d+(\.\d+)?(em|px)$/
+// 纯字体族名称字符白名单：阻断圆括号/冒号/斜杠等 CSS 函数（如 var() / image-set() / url()）
+const SAFE_FONT_STACK_RE = /^[a-zA-Z0-9\s,"'_\-.\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+$/
 
 const FORBIDDEN_SNIPPETS = [
   '<script',
@@ -556,6 +558,7 @@ const FORBIDDEN_SNIPPETS = [
   'javascript:',
   'expression(',
   'url(',
+  'image-set(',
   '@import',
   'behavior:',
   'data:text/html',
@@ -569,62 +572,257 @@ function hasForbiddenMarkupOrCss(value) {
   return false
 }
 
-export function isValidCssColor(raw) {
-  if (typeof raw !== 'string') return false
-  const trimmed = raw.trim()
-  if (!trimmed || trimmed.length > 64) return false
-  if (HEX_COLOR_RE.test(trimmed)) {
-    const hexLen = trimmed.length - 1
-    return hexLen === 3 || hexLen === 4 || hexLen === 6 || hexLen === 8
-  }
-  return RGB_COLOR_RE.test(trimmed) || HSL_COLOR_RE.test(trimmed)
+function clampByte(n) {
+  return Math.max(0, Math.min(255, Math.round(n)))
 }
 
-export function normalizeColor(raw) {
-  const trimmed = String(raw || '').trim()
-  if (HEX_COLOR_RE.test(trimmed)) {
-    const clean = trimmed.slice(1).toUpperCase()
-    if (clean.length === 3) {
-      return `#${clean[0]}${clean[0]}${clean[1]}${clean[1]}${clean[2]}${clean[2]}`
-    }
-    return `#${clean}`
-  }
-  return trimmed
+function clampUnit(n) {
+  return Math.max(0, Math.min(1, n))
 }
 
-function hexToRgb(hex) {
-  if (!/^#[0-9A-F]{6}$/i.test(hex)) return null
-  const clean = hex.slice(1)
+function parseRgbChannel(token) {
+  const raw = String(token || '').trim()
+  if (/^\d+(?:\.\d+)?%$/.test(raw)) {
+    const pct = Number(raw.slice(0, -1))
+    return Number.isFinite(pct) && pct >= 0 && pct <= 100 ? clampByte((pct / 100) * 255) : null
+  }
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const num = Number(raw)
+    return Number.isFinite(num) && num >= 0 && num <= 255 ? clampByte(num) : null
+  }
+  return null
+}
+
+function parseAlphaToken(token) {
+  if (token === undefined || token === null || token === '') return 1
+  const raw = String(token).trim()
+  if (/^\d+(?:\.\d+)?%$/.test(raw)) {
+    const pct = Number(raw.slice(0, -1))
+    return Number.isFinite(pct) && pct >= 0 && pct <= 100 ? clampUnit(pct / 100) : null
+  }
+  if (/^(?:0|1|0?\.\d+|1\.0+)$/.test(raw)) {
+    const num = Number(raw)
+    return Number.isFinite(num) && num >= 0 && num <= 1 ? clampUnit(num) : null
+  }
+  return null
+}
+
+function parseHueDegrees(token) {
+  const raw = String(token || '').trim().toLowerCase()
+  const m = raw.match(/^(-?\d+(?:\.\d+)?)(deg|rad|turn)?$/)
+  if (!m) return null
+  const num = Number(m[1])
+  if (!Number.isFinite(num)) return null
+  const unit = m[2] || 'deg'
+  if (unit === 'rad') return (num * 180) / Math.PI
+  if (unit === 'turn') return num * 360
+  return num
+}
+
+function parsePercentage(token) {
+  const raw = String(token || '').trim()
+  if (!/^\d+(?:\.\d+)?%$/.test(raw)) return null
+  const val = Number(raw.slice(0, -1))
+  return Number.isFinite(val) && val >= 0 && val <= 100 ? val : null
+}
+
+function hslToRgb(hDeg, sPct, lPct) {
+  const h = (((hDeg % 360) + 360) % 360) / 360
+  const s = Math.max(0, Math.min(100, sPct)) / 100
+  const l = Math.max(0, Math.min(100, lPct)) / 100
+  if (s === 0) {
+    const v = clampByte(l * 255)
+    return [v, v, v]
+  }
+  const hue2rgb = (p, q, t) => {
+    let x = t
+    if (x < 0) x += 1
+    if (x > 1) x -= 1
+    if (x < 1 / 6) return p + (q - p) * 6 * x
+    if (x < 1 / 2) return q
+    if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6
+    return p
+  }
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s
+  const p = 2 * l - q
   return [
-    parseInt(clean.slice(0, 2), 16),
-    parseInt(clean.slice(2, 4), 16),
-    parseInt(clean.slice(4, 6), 16),
+    clampByte(hue2rgb(p, q, h + 1 / 3) * 255),
+    clampByte(hue2rgb(p, q, h) * 255),
+    clampByte(hue2rgb(p, q, h - 1 / 3) * 255),
   ]
 }
 
-export function relativeLuminance(hex) {
-  const rgb = hexToRgb(hex)
-  if (!rgb) return null
-  const [r, g, b] = rgb.map((ch) => {
+function splitCssColorArgs(body) {
+  const text = String(body || '').trim()
+  if (!text) return null
+  if (text.includes(',')) {
+    const parts = text.split(',').map((s) => s.trim())
+    if (parts.length !== 3 && parts.length !== 4) return null
+    return { channels: parts.slice(0, 3), alpha: parts[3] }
+  }
+  const slashIdx = text.indexOf('/')
+  const left = slashIdx >= 0 ? text.slice(0, slashIdx).trim() : text
+  const right = slashIdx >= 0 ? text.slice(slashIdx + 1).trim() : undefined
+  if (slashIdx >= 0 && !right) return null
+  const channels = left.split(/\s+/).filter(Boolean)
+  if (channels.length !== 3) return null
+  return { channels, alpha: right }
+}
+
+/**
+ * 统一解析任意合法 CSS 颜色（#RGB / #RGBA / #RRGGBB / #RRGGBBAA / rgb() / rgba() / hsl() / hsla()）为 RGBA 对象。
+ * @param {string} raw
+ * @returns {{ r: number, g: number, b: number, a: number } | null}
+ */
+export function parseCssColorToRgba(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 64) return null
+
+  if (HEX_COLOR_RE.test(trimmed)) {
+    const clean = trimmed.slice(1)
+    if (clean.length === 3 || clean.length === 4) {
+      const r = parseInt(clean[0] + clean[0], 16)
+      const g = parseInt(clean[1] + clean[1], 16)
+      const b = parseInt(clean[2] + clean[2], 16)
+      const a = clean.length === 4 ? parseInt(clean[3] + clean[3], 16) / 255 : 1
+      return { r, g, b, a }
+    }
+    if (clean.length === 6 || clean.length === 8) {
+      const r = parseInt(clean.slice(0, 2), 16)
+      const g = parseInt(clean.slice(2, 4), 16)
+      const b = parseInt(clean.slice(4, 6), 16)
+      const a = clean.length === 8 ? parseInt(clean.slice(6, 8), 16) / 255 : 1
+      return { r, g, b, a }
+    }
+    return null
+  }
+
+  const rgbMatch = trimmed.match(RGB_COLOR_RE)
+  if (rgbMatch) {
+    const parsed = splitCssColorArgs(rgbMatch[1])
+    if (!parsed) return null
+    const r = parseRgbChannel(parsed.channels[0])
+    const g = parseRgbChannel(parsed.channels[1])
+    const b = parseRgbChannel(parsed.channels[2])
+    const a = parseAlphaToken(parsed.alpha)
+    if (r === null || g === null || b === null || a === null) return null
+    return { r, g, b, a }
+  }
+
+  const hslMatch = trimmed.match(HSL_COLOR_RE)
+  if (hslMatch) {
+    const parsed = splitCssColorArgs(hslMatch[1])
+    if (!parsed) return null
+    const h = parseHueDegrees(parsed.channels[0])
+    const s = parsePercentage(parsed.channels[1])
+    const l = parsePercentage(parsed.channels[2])
+    const a = parseAlphaToken(parsed.alpha)
+    if (h === null || s === null || l === null || a === null) return null
+    const [r, g, b] = hslToRgb(h, s, l)
+    return { r, g, b, a }
+  }
+
+  return null
+}
+
+function formatHexByte(n) {
+  return clampByte(n).toString(16).toUpperCase().padStart(2, '0')
+}
+
+function compositeOver(fg, bg) {
+  const a = clampUnit(fg.a)
+  const bgA = clampUnit(bg?.a ?? 1)
+  if (a >= 0.999) return { r: fg.r, g: fg.g, b: fg.b, a: 1 }
+  return {
+    r: fg.r * a + (bg?.r ?? 255) * bgA * (1 - a),
+    g: fg.g * a + (bg?.g ?? 255) * bgA * (1 - a),
+    b: fg.b * a + (bg?.b ?? 255) * bgA * (1 - a),
+    a: 1,
+  }
+}
+
+export function isValidCssColor(raw) {
+  return parseCssColorToRgba(raw) !== null
+}
+
+export function normalizeColor(raw) {
+  const rgba = parseCssColorToRgba(raw)
+  if (!rgba) return String(raw || '').trim()
+  if (rgba.a >= 0.999) {
+    return `#${formatHexByte(rgba.r)}${formatHexByte(rgba.g)}${formatHexByte(rgba.b)}`
+  }
+  const alphaStr = Number(rgba.a.toFixed(3)).toString()
+  return `rgba(${rgba.r}, ${rgba.g}, ${rgba.b}, ${alphaStr})`
+}
+
+export function relativeLuminance(color, backdropColor = null) {
+  const rgba = parseCssColorToRgba(color)
+  if (!rgba) return null
+  const bgRgba = backdropColor ? parseCssColorToRgba(backdropColor) : { r: 255, g: 255, b: 255, a: 1 }
+  const solid = rgba.a < 0.999 ? compositeOver(rgba, bgRgba || { r: 255, g: 255, b: 255, a: 1 }) : rgba
+  const [r, g, b] = [solid.r, solid.g, solid.b].map((ch) => {
     const s = ch / 255
     return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
   })
   return 0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-export function computeContrastRatio(hexA, hexB) {
-  const l1 = relativeLuminance(hexA)
-  const l2 = relativeLuminance(hexB)
+export function computeContrastRatio(bgColor, fgColor, fallbackBackdrop = '#FFFFFF') {
+  const bgRgba = parseCssColorToRgba(bgColor)
+  const fgRgba = parseCssColorToRgba(fgColor)
+  if (!bgRgba || !fgRgba) return null
+  const base = parseCssColorToRgba(fallbackBackdrop) || { r: 255, g: 255, b: 255, a: 1 }
+  const solidBg = compositeOver(bgRgba, base)
+  const solidFg = compositeOver(fgRgba, solidBg)
+  const l1 = relativeLuminance(`rgb(${Math.round(solidBg.r)}, ${Math.round(solidBg.g)}, ${Math.round(solidBg.b)})`)
+  const l2 = relativeLuminance(`rgb(${Math.round(solidFg.r)}, ${Math.round(solidFg.g)}, ${Math.round(solidFg.b)})`)
   if (l1 === null || l2 === null) return null
   const lighter = Math.max(l1, l2)
   const darker = Math.min(l1, l2)
   return (lighter + 0.05) / (darker + 0.05)
 }
 
-export function suggestReadableInk(bgHex) {
-  const lum = relativeLuminance(normalizeColor(bgHex))
-  if (lum === null) return '#FFFFFF'
-  return lum > 0.36 ? '#111113' : '#F4F4F5'
+export function suggestReadableInk(bgColor, fallbackBackdrop = '#FFFFFF') {
+  const cDark = computeContrastRatio(bgColor, '#111113', fallbackBackdrop)
+  const cLight = computeContrastRatio(bgColor, '#FFFFFF', fallbackBackdrop)
+  if (cDark === null || cLight === null) return '#FFFFFF'
+  return cDark >= cLight ? '#111113' : '#FFFFFF'
+}
+
+/**
+ * 获取本地化后的主题包展示元数据（按 pack.id 映射 sw.themePack_*，缺失时安全回退原字段）
+ */
+export function getLocalizedThemePackMeta(pack, translateFn) {
+  if (!pack || typeof pack !== 'object') {
+    return { name: '', tag: '', badge: '', description: '', author: '' }
+  }
+  const safeT = (key, fallback) => {
+    if (typeof translateFn !== 'function' || !key) return fallback
+    try {
+      const val = translateFn(key)
+      return val && val !== key ? val : fallback
+    } catch {
+      return fallback
+    }
+  }
+  const isBuiltin = BUILTIN_ID_SET.has(pack.id)
+  if (!isBuiltin) {
+    return {
+      name: pack.name || '',
+      tag: pack.tag || safeT('sw.themePackCustomBadge', 'Custom'),
+      badge: pack.badge || pack.name || '',
+      description: pack.description || pack.name || '',
+      author: pack.author || 'Custom',
+    }
+  }
+  return {
+    name: safeT(`sw.themePack_${pack.id}_name`, pack.name),
+    tag: safeT(`sw.themePack_${pack.id}_tag`, pack.tag),
+    badge: safeT(`sw.themePack_${pack.id}_badge`, pack.badge || pack.name),
+    description: safeT(`sw.themePack_${pack.id}_desc`, pack.description),
+    author: safeT('sw.themePackOfficialAuthor', pack.author),
+  }
 }
 
 function sanitizeSafeText(raw, maxLen) {
@@ -640,7 +838,7 @@ function sanitizeFontStack(raw, fallback) {
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim()
   if (trimmed.length > 240 || hasForbiddenMarkupOrCss(trimmed)) return null
-  if (/[;{}<>`\\]/.test(trimmed)) return null
+  if (!SAFE_FONT_STACK_RE.test(trimmed)) return null
   return trimmed
 }
 
@@ -649,20 +847,37 @@ function validateModePalette(raw, label, warnings) {
     return `${label} palette must be an object`
   }
   const fields = ['sidebar', 'canvas', 'elevated', 'subtle', 'hairline', 'ink1', 'ink2', 'ink3', 'brand']
+  const opaqueFields = new Set(['sidebar', 'canvas', 'elevated', 'ink1', 'brand'])
   const out = {}
   for (const field of fields) {
     const val = raw[field]
-    if (!isValidCssColor(val)) {
+    const rgba = parseCssColorToRgba(val)
+    if (!rgba) {
       return `${label} palette has invalid color for "${field}"`
+    }
+    if (opaqueFields.has(field) && rgba.a < 0.8) {
+      return `${label} palette "${field}" must be opaque (alpha >= 0.8)`
+    }
+    if (!opaqueFields.has(field) && field !== 'hairline' && rgba.a < 0.4) {
+      return `${label} palette "${field}" cannot be transparent`
+    }
+    if (field === 'hairline' && rgba.a <= 0) {
+      return `${label} palette "hairline" cannot be fully transparent`
     }
     out[field] = normalizeColor(val)
   }
   out.ctaMode = raw.ctaMode === 'accent' ? 'accent' : 'ink'
 
-  const ratio = computeContrastRatio(out.canvas, out.ink1)
-  if (ratio !== null && ratio < 4.5) {
-    warnings.push(`${label} contrast adjusted (${ratio.toFixed(1)}:1 -> high readability)`)
-    out.ink1 = suggestReadableInk(out.canvas)
+  const backdrop = label === 'dark' ? '#101113' : '#FAF9F5'
+  const canvasRatio = computeContrastRatio(out.canvas, out.ink1, backdrop)
+  const elevatedRatio = computeContrastRatio(out.elevated, out.ink1, backdrop)
+  if ((canvasRatio !== null && canvasRatio < 4.5) || (elevatedRatio !== null && elevatedRatio < 4.5)) {
+    const worst = Math.min(canvasRatio ?? 21, elevatedRatio ?? 21)
+    warnings.push(`${label} contrast adjusted (${worst.toFixed(1)}:1 -> high readability)`)
+    out.ink1 = suggestReadableInk(out.canvas, backdrop)
+    if ((computeContrastRatio(out.elevated, out.ink1, backdrop) ?? 21) < 4.5) {
+      out.ink1 = suggestReadableInk(out.elevated, backdrop)
+    }
   }
   return out
 }

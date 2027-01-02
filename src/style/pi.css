@@ -113,7 +113,7 @@
 .pi-model-picker > svg { flex-shrink: 0; }
 .pi-model-picker select { min-width: 0; width: 100%; max-width: 260px; text-overflow: ellipsis; border: 0; background: transparent; color: var(--text-primary); font-size: 11px; cursor: pointer; padding: 6px 2px; }
 .pi-model-picker option { background: var(--bg-secondary); color: var(--text-primary); }
-.pi-send { margin-left: auto; width: 34px; height: 34px; border-radius: 9px; border: 0; color: #fff; background: var(--accent); display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.pi-send { margin-left: auto; width: 34px; height: 34px; border-radius: 9px; border: 0; color: var(--text-inverse, #fff); background: var(--accent); display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .pi-send:hover { background: var(--accent-hover); }
 .pi-composer-hint { display: flex; justify-content: space-between; gap: 12px; color: var(--text-secondary); font-size: 10px; padding: 10px 2px 0; }
 .pi-composer-hint span { display: inline-flex; align-items: center; gap: 4px; }

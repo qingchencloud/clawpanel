@@ -123,13 +123,14 @@
 .sidebar-platform-account span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .sidebar-platform-account svg { flex-shrink:0; }
 .sidebar-platform-account:hover { color:var(--text-primary); border-color:var(--border-focus); }
-.sidebar-platform-account .sidebar-platform-copy { display:grid; gap:2px; }
-.sidebar-platform-copy strong { font-size:12px; font-weight:500; }
-.sidebar-platform-copy small { font-size:11px; color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; }
+.sidebar-platform-account .sidebar-platform-copy { display:grid; gap:2px; min-width:0; flex:1; }
+.sidebar-platform-copy strong { font-size:12px; font-weight:500; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.sidebar-platform-copy small { font-size:11px; color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 :where(.lang-options)>button.lang-option { width:100%; border:0; background:transparent; color:inherit; font-family:inherit; text-align:left; }
 .lang-option:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
-#sidebar.sidebar-collapsed .sidebar-platform-account { justify-content:center; padding:10px; }
-#sidebar.sidebar-collapsed .sidebar-platform-account span { display:none; }
+#sidebar.sidebar-collapsed .sidebar-platform-account { justify-content:center; padding:0; }
+#sidebar.sidebar-collapsed .sidebar-platform-account .sidebar-platform-copy,
+#sidebar.sidebar-collapsed .sidebar-invitation-entry span { display:none; }
 .ast-platform-controls { display:flex; gap:10px; flex-wrap:wrap; align-items:center; padding:10px 20px; border-bottom:1px solid var(--border-primary); font-size:12px; background:var(--bg-secondary); }
 .ast-platform-controls label { display:flex; gap:6px; align-items:center; }
 .ast-platform-controls .form-input { width:auto; max-width:260px; padding:5px 8px; font-size:12px; }

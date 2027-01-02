@@ -73,7 +73,7 @@
 .sw-page .btn-accent,
 .sw-drawer .btn-accent {
   background: var(--accent);
-  color: #ffffff;
+  color: var(--text-inverse, #ffffff);
   border: 1px solid transparent;
   font-weight: 550;
 }
@@ -3418,7 +3418,8 @@
   position: fixed;
   right: 20px;
   bottom: 84px;
-  z-index: 14500;
+  /* 低于 .sw-drawer-backdrop (1200) 与 .modal-overlay (9000)，避免遮挡右侧抽屉与确认弹窗 */
+  z-index: 1150;
   width: min(376px, calc(100vw - 28px));
   pointer-events: none;
   opacity: 0;

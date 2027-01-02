@@ -5,33 +5,101 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ClawPanel</title>
   <link rel="icon" href="/favicon.ico">
-  <!-- 首帧同步主题态，消除冷蓝闪烁 -->
+  <!-- 首帧同步主题包、导航布局与真实画布底色，彻底消除冷白/黑白闪烁 -->
   <script>
     (function () {
       try {
+        var PACK_META = {
+          paper_ink:        { defaultMode: 'light', nav: 'left_rail',       lightBg: '#FAF9F5', lightFg: '#141413', lightSide: '#F2EFE9', darkBg: '#181715', darkFg: '#FAF9F5', darkSide: '#131210' },
+          linear_precision: { defaultMode: 'dark',  nav: 'left_rail',       lightBg: '#FBFBFC', lightFg: '#0F1115', lightSide: '#F4F5F7', darkBg: '#101113', darkFg: '#F7F8F8', darkSide: '#0B0C0E' },
+          apple_clarity:    { defaultMode: 'light', nav: 'floating_island', lightBg: '#FFFFFF', lightFg: '#1D1D1F', lightSide: '#ECECEF', darkBg: '#1C1C1E', darkFg: '#F5F5F7', darkSide: '#0E0E10' },
+          raycast_cockpit:  { defaultMode: 'dark',  nav: 'left_rail',       lightBg: '#F7F7F8', lightFg: '#111214', lightSide: '#EFEFF1', darkBg: '#0D0E10', darkFg: '#F4F4F6', darkSide: '#07080A' },
+          forest_sage:      { defaultMode: 'light', nav: 'left_rail',       lightBg: '#F4F7F4', lightFg: '#15241C', lightSide: '#EAF0EC', darkBg: '#101814', darkFg: '#ECF5F0', darkSide: '#0B110E' },
+          swiss_poster:     { defaultMode: 'light', nav: 'top_bar',         lightBg: '#FFFFFF', lightFg: '#000000', lightSide: '#FAFAFA', darkBg: '#060606', darkFg: '#FFFFFF', darkSide: '#000000' },
+          indigo_atelier:   { defaultMode: 'dark',  nav: 'left_rail',       lightBg: '#F7F9FD', lightFg: '#141B34', lightSide: '#EFF2F9', darkBg: '#101322', darkFg: '#F1F4FF', darkSide: '#0B0D18' },
+          warm_atelier:     { defaultMode: 'light', nav: 'compact_dock',    lightBg: '#F7F2EA', lightFg: '#281C14', lightSide: '#EDE5DA', darkBg: '#1A1512', darkFg: '#F7EFE6', darkSide: '#14100D' }
+        };
+        var savedPackId = localStorage.getItem('clawpanel-theme-pack');
+        var savedModePref = localStorage.getItem('clawpanel-theme-mode-pref');
         var savedTheme = localStorage.getItem('clawpanel-theme');
-        if (savedTheme === 'dark' || savedTheme === 'light') {
-          document.documentElement.dataset.theme = savedTheme;
+        var savedCollapsed = localStorage.getItem('clawpanel-sidebar-collapsed');
+        var sysDark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+
+        var meta = savedPackId && PACK_META[savedPackId] ? PACK_META[savedPackId] : null;
+        if (!meta && savedPackId) {
+          try {
+            var customRaw = localStorage.getItem('clawpanel_custom_theme_packs_v1');
+            if (customRaw) {
+              var customArr = JSON.parse(customRaw);
+              if (Array.isArray(customArr)) {
+                for (var i = 0; i < customArr.length; i++) {
+                  var item = customArr[i];
+                  if (item && item.id === savedPackId && item.light && item.dark) {
+                    meta = {
+                      defaultMode: item.defaultMode === 'dark' ? 'dark' : 'light',
+                      nav: (item.layout && item.layout.nav) || 'left_rail',
+                      lightBg: item.light.canvas || '#FAF9F5',
+                      lightFg: item.light.ink1 || '#141413',
+                      lightSide: item.light.sidebar || '#F2EFE9',
+                      darkBg: item.dark.canvas || '#101113',
+                      darkFg: item.dark.ink1 || '#F7F8F8',
+                      darkSide: item.dark.sidebar || '#0B0C0E'
+                    };
+                    break;
+                  }
+                }
+              }
+            }
+          } catch (_) {}
         }
+
+        var packId = meta ? savedPackId : (savedTheme === 'dark' || (!savedTheme && !savedModePref && sysDark) ? 'linear_precision' : 'paper_ink');
+        if (!meta) meta = PACK_META[packId];
+
+        var mode = meta.defaultMode === 'dark' ? 'dark' : 'light';
+        if (savedModePref === 'light' || savedModePref === 'dark') {
+          mode = savedModePref;
+        } else if (savedModePref === 'system') {
+          mode = sysDark ? 'dark' : 'light';
+        } else if (!savedPackId && (savedTheme === 'dark' || savedTheme === 'light')) {
+          mode = savedTheme;
+        }
+
+        var bg = mode === 'dark' ? meta.darkBg : meta.lightBg;
+        var fg = mode === 'dark' ? meta.darkFg : meta.lightFg;
+        var side = mode === 'dark' ? meta.darkSide : meta.lightSide;
+        var html = document.documentElement;
+        html.dataset.theme = mode;
+        html.dataset.themePack = packId;
+        html.dataset.navLayout = meta.nav;
+        var isMobile = !!(window.matchMedia && window.matchMedia('(max-width: 768px)').matches);
+        if (!isMobile && (meta.nav === 'left_rail' || meta.nav === 'floating_island') && savedCollapsed === '1') {
+          html.dataset.sidebarCollapsed = 'true';
+        }
+        html.style.backgroundColor = bg;
+        html.style.setProperty('--bg-primary', bg);
+        html.style.setProperty('--bg-sidebar', side);
+        html.style.setProperty('--splash-bg', bg);
+        html.style.setProperty('--splash-fg', fg);
       } catch (_) {}
     })();
   </script>
   <!-- 样式由 main.js 通过 Vite 统一加载 -->
   <style>
-    /* Splash · Switch-First Boot Manifest · 零依赖、内联渲染、与温润纸墨 / 极简精密首帧无缝衔接 */
+    /* Splash · Switch-First Boot Manifest · 零依赖、内联渲染、与激活主题包首帧无缝衔接 */
     #splash {
       position: fixed; inset: 0; z-index: 99999;
       display: flex; align-items: center; justify-content: center;
       overflow: hidden;
-      background: #FAF9F5; color: #141413;
+      background: var(--splash-bg, #FAF9F5); color: var(--splash-fg, #141413);
       font-family: "Inter", ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif;
       transition: opacity .4s ease, visibility .4s ease;
       animation: sp-fade-in .38s ease;
     }
     @keyframes sp-fade-in { from { opacity: 0; } to { opacity: 1; } }
-    html[data-theme="dark"] #splash { background: #101113; color: #F7F8F8; }
+    html[data-theme="dark"] #splash { background: var(--splash-bg, #101113); color: var(--splash-fg, #F7F8F8); }
     @media (prefers-color-scheme: dark) {
-      html:not([data-theme="light"]) #splash { background: #101113; color: #F7F8F8; }
+      html:not([data-theme]) #splash { background: #101113; color: #F7F8F8; }
     }
     #splash.hide { opacity: 0; visibility: hidden; pointer-events: none; }
     #splash [hidden] { display: none !important; }
@@ -367,7 +435,7 @@
   </div>
   <script>
   (function () {
-    // ─── i18n strings (splash 自带迷你 i18n，与应用 localStorage('clawpanel_lang') 共享) ───
+    // ─── i18n strings (splash 自带迷你 i18n，覆盖 11 国语言，与应用 localStorage('clawpanel_lang') 共享) ───
     var STRINGS = {
       'zh-CN': {
         'version': 'AI 工具台',
@@ -390,6 +458,27 @@
         'btn.webview2': '检查 WebView2',
         'btn.site': '访问官网'
       },
+      'zh-TW': {
+        'version': 'AI 工具台',
+        'step.frontend': '前端模組已就緒',
+        'step.store': '本機設定庫與智慧路由',
+        'step.workbench': 'AI 工具台已就緒',
+        'step.preparing': '正在準備工作空間…',
+        'phase.boot': '啟動',
+        'status.boot': '正在載入工作空間資源，請稍候…',
+        'footer.left': '啟動 · SWITCH WORKBENCH',
+        'phase.slow': '正在喚醒前端資源',
+        'status.slow': '這次啟動比平時稍久，系統仍在等待資源回應… ({s}s)',
+        'diag.slow': '<strong>您可以繼續等待。</strong> 若長時間停留在此畫面，通常與 WebView2 執行環境、安裝完整性或安全軟體攔截有關。',
+        'phase.init': '正在初始化工作空間',
+        'status.init': '前端資源已就緒，正在連線本機設定庫與工具台… ({s}s)',
+        'phase.timeout': '啟動仍未完成',
+        'status.timeout': '應用等待時間較長，建議重新整理重試；若反覆出現，請檢查執行環境。',
+        'diag.timeout': '<strong>可嘗試的處理方式</strong> · 重新整理視窗、重啟 ClawPanel、檢查 WebView2 Runtime，或前往官網下載最新版本。',
+        'btn.reload': '重新整理',
+        'btn.webview2': '檢查 WebView2',
+        'btn.site': '前往官網'
+      },
       'en': {
         'version': 'AI Workbench',
         'step.frontend': 'Frontend modules ready',
@@ -410,15 +499,190 @@
         'btn.reload': 'Reload',
         'btn.webview2': 'Check WebView2',
         'btn.site': 'Website'
+      },
+      'ja': {
+        'version': 'AI ワークベンチ',
+        'step.frontend': 'フロントエンド準備完了',
+        'step.store': 'ローカル設定ストア・スマートルーター',
+        'step.workbench': 'AI ワークベンチ準備完了',
+        'step.preparing': 'ワークスペースを準備中…',
+        'phase.boot': '起動',
+        'status.boot': 'ワークスペースリソースを読み込んでいます…',
+        'footer.left': '起動 · SWITCH WORKBENCH',
+        'phase.slow': '起動に時間がかかっています',
+        'status.slow': '通常より時間がかかっています… ({s}s)',
+        'diag.slow': '<strong>このままお待ちいただけます。</strong> 長時間進むない場合は WebView2 ランタイムやセキュリティソフトの干渉を確認してください。',
+        'phase.init': 'ワークスペース初期化中',
+        'status.init': 'ローカル設定ストアと接続中… ({s}s)',
+        'phase.timeout': '起動が完了しませんでした',
+        'status.timeout': '応答に時間がかかっています。再読み込みをお試しください。',
+        'diag.timeout': '<strong>対処方法</strong> · 画面の再読み込み、ClawPanel の再起動、WebView2 Runtime の確認をお試しください。',
+        'btn.reload': '再読み込み',
+        'btn.webview2': 'WebView2 を確認',
+        'btn.site': '公式サイト'
+      },
+      'ko': {
+        'version': 'AI 워크벤치',
+        'step.frontend': '프런트엔드 모듈 준비 완료',
+        'step.store': '로컬 설정 저장소 및 스마트 라우터',
+        'step.workbench': 'AI 워크벤치 준비 완료',
+        'step.preparing': '작업 공간 준비 중…',
+        'phase.boot': '시작',
+        'status.boot': '작업 공간 리소스를 불러오는 중…',
+        'footer.left': '시작 · SWITCH WORKBENCH',
+        'phase.slow': '프런트엔드 깨우는 중',
+        'status.slow': '평소보다 시작이 조금 오래 걸리고 있습니다… ({s}s)',
+        'diag.slow': '<strong>계속 기다리셔도 됩니다.</strong> 오래 멈춰 있으면 WebView2 런타임이나 보안 프로그램을 확인하세요.',
+        'phase.init': '작업 공간 초기화 중',
+        'status.init': '로컬 설정 저장소와 워크벤치 연결 중… ({s}s)',
+        'phase.timeout': '시작이 완료되지 않았습니다',
+        'status.timeout': '응답이 지연되고 있습니다. 새로고침 후 다시 시도하세요.',
+        'diag.timeout': '<strong>해결 방법</strong> · 창 새로고침, ClawPanel 재시작 또는 WebView2 Runtime을 확인하세요.',
+        'btn.reload': '새로고침',
+        'btn.webview2': 'WebView2 확인',
+        'btn.site': '공식 사이트'
+      },
+      'vi': {
+        'version': 'Bàn làm việc AI',
+        'step.frontend': 'Mô-đun giao diện đã sẵn sàng',
+        'step.store': 'Kho cấu hình cục bộ & định tuyến thông minh',
+        'step.workbench': 'Bàn làm việc AI đã sẵn sàng',
+        'step.preparing': 'Đang chuẩn bị không gian làm việc…',
+        'phase.boot': 'KHỞI ĐỘNG',
+        'status.boot': 'Đang tải tài nguyên không gian làm việc…',
+        'footer.left': 'KHỞI ĐỘNG · SWITCH WORKBENCH',
+        'phase.slow': 'Đang đánh thức giao diện',
+        'status.slow': 'Quá trình khởi động lâu hơn bình thường… ({s}s)',
+        'diag.slow': '<strong>Bạn có thể chờ thêm.</strong> Nếu dừng lâu, hãy kiểm tra WebView2 Runtime hoặc phần mềm bảo mật.',
+        'phase.init': 'Đang khởi tạo không gian làm việc',
+        'status.init': 'Đang kết nối kho cấu hình cục bộ… ({s}s)',
+        'phase.timeout': 'Khởi động chưa hoàn tất',
+        'status.timeout': 'Ứng dụng chờ quá lâu. Vui lòng tải lại.',
+        'diag.timeout': '<strong>Thử khắc phục</strong> · Tải lại cửa sổ, khởi động lại ClawPanel hoặc kiểm tra WebView2 Runtime.',
+        'btn.reload': 'Tải lại',
+        'btn.webview2': 'Kiểm tra WebView2',
+        'btn.site': 'Trang web'
+      },
+      'es': {
+        'version': 'Mesa de trabajo IA',
+        'step.frontend': 'Módulos de interfaz listos',
+        'step.store': 'Almacén local y enrutador inteligente',
+        'step.workbench': 'Mesa de trabajo IA lista',
+        'step.preparing': 'Preparando espacio de trabajo…',
+        'phase.boot': 'INICIO',
+        'status.boot': 'Cargando recursos del espacio de trabajo…',
+        'footer.left': 'INICIO · SWITCH WORKBENCH',
+        'phase.slow': 'Iniciando la interfaz',
+        'status.slow': 'El arranque está tardando más de lo habitual… ({s}s)',
+        'diag.slow': '<strong>Puedes seguir esperando.</strong> Si se detiene aquí, revisa WebView2 Runtime o el software de seguridad.',
+        'phase.init': 'Inicializando espacio de trabajo',
+        'status.init': 'Conectando almacén local y mesa de trabajo… ({s}s)',
+        'phase.timeout': 'El inicio no se completó',
+        'status.timeout': 'La aplicación lleva tiempo esperando. Intenta recargar.',
+        'diag.timeout': '<strong>Qué intentar</strong> · Recarga la ventana, reinicia ClawPanel o verifica WebView2 Runtime.',
+        'btn.reload': 'Recargar',
+        'btn.webview2': 'Comprobar WebView2',
+        'btn.site': 'Sitio web'
+      },
+      'pt': {
+        'version': 'Bancada IA',
+        'step.frontend': 'Módulos de interface prontos',
+        'step.store': 'Armazenamento local e roteador inteligente',
+        'step.workbench': 'Bancada IA pronta',
+        'step.preparing': 'Preparando espaço de trabalho…',
+        'phase.boot': 'INICIALIZAÇÃO',
+        'status.boot': 'Carregando recursos do espaço de trabalho…',
+        'footer.left': 'INÍCIO · SWITCH WORKBENCH',
+        'phase.slow': 'Despertando o frontend',
+        'status.slow': 'Esta inicialização está demorando mais que o normal… ({s}s)',
+        'diag.slow': '<strong>Você pode continuar aguardando.</strong> Se permanecer aqui, verifique o WebView2 Runtime ou antivírus.',
+        'phase.init': 'Inicializando espaço de trabalho',
+        'status.init': 'Conectando armazenamento local e bancada… ({s}s)',
+        'phase.timeout': 'A inicialização não foi concluída',
+        'status.timeout': 'O app demorou para responder. Tente recarregar.',
+        'diag.timeout': '<strong>O que tentar</strong> · Recarregue a janela, reinicie o ClawPanel ou verifique o WebView2 Runtime.',
+        'btn.reload': 'Recarregar',
+        'btn.webview2': 'Verificar WebView2',
+        'btn.site': 'Site oficial'
+      },
+      'ru': {
+        'version': 'ИИ-станция',
+        'step.frontend': 'Модули интерфейса готовы',
+        'step.store': 'Локальное хранилище и умный роутер',
+        'step.workbench': 'ИИ-станция готова',
+        'step.preparing': 'Подготовка рабочего пространства…',
+        'phase.boot': 'ЗАПУСК',
+        'status.boot': 'Загрузка ресурсов рабочего пространства…',
+        'footer.left': 'ЗАПУСК · SWITCH WORKBENCH',
+        'phase.slow': 'Пробуждение интерфейса',
+        'status.slow': 'Запуск занимает немного больше времени, чем обычно… ({s}s)',
+        'diag.slow': '<strong>Можно подождать.</strong> Если загрузка зависла, проверьте WebView2 Runtime или антивирус.',
+        'phase.init': 'Инициализация рабочего пространства',
+        'status.init': 'Подключение локального хранилища… ({s}s)',
+        'phase.timeout': 'Запуск не завершился',
+        'status.timeout': 'Ожидание длится слишком долго. Попробуйте обновить окно.',
+        'diag.timeout': '<strong>Что можно сделать</strong> · Обновите окно, перезапустите ClawPanel или проверьте WebView2 Runtime.',
+        'btn.reload': 'Обновить',
+        'btn.webview2': 'Проверить WebView2',
+        'btn.site': 'Сайт'
+      },
+      'fr': {
+        'version': 'Atelier IA',
+        'step.frontend': 'Modules frontend prêts',
+        'step.store': 'Configuration locale et routeur intelligent',
+        'step.workbench': 'Atelier IA prêt',
+        'step.preparing': 'Préparation de l’espace de travail…',
+        'phase.boot': 'DÉMARRAGE',
+        'status.boot': 'Chargement des ressources de l’espace de travail…',
+        'footer.left': 'DÉMARRAGE · SWITCH WORKBENCH',
+        'phase.slow': 'Réveil de l’interface',
+        'status.slow': 'Le démarrage prend un peu plus de temps que prévu… ({s}s)',
+        'diag.slow': '<strong>Vous pouvez patienter.</strong> Si cela bloque, vérifiez WebView2 Runtime ou votre logiciel de sécurité.',
+        'phase.init': 'Initialisation de l’espace de travail',
+        'status.init': 'Connexion à la configuration locale… ({s}s)',
+        'phase.timeout': 'Le démarrage n’a pas abouti',
+        'status.timeout': 'L’application attend depuis un moment. Essayez d’actualiser.',
+        'diag.timeout': '<strong>Pistes à essayer</strong> · actualisez cette fenêtre, redémarrez ClawPanel ou vérifiez WebView2 Runtime.',
+        'btn.reload': 'Actualiser',
+        'btn.webview2': 'Vérifier WebView2',
+        'btn.site': 'Site web'
+      },
+      'de': {
+        'version': 'KI-Werkbank',
+        'step.frontend': 'Frontend-Module bereit',
+        'step.store': 'Lokaler Konfigspeicher & Smart-Router',
+        'step.workbench': 'KI-Werkbank bereit',
+        'step.preparing': 'Arbeitsbereich wird vorbereitet…',
+        'phase.boot': 'START',
+        'status.boot': 'Arbeitsbereich-Ressourcen werden geladen…',
+        'footer.left': 'START · SWITCH WORKBENCH',
+        'phase.slow': 'Frontend wird gestartet',
+        'status.slow': 'Dieser Start dauert etwas länger als üblich… ({s}s)',
+        'diag.slow': '<strong>Sie können weiter warten.</strong> Bei längerem Stillstand prüfen Sie bitte WebView2 Runtime oder Sicherheitssoftware.',
+        'phase.init': 'Arbeitsbereich wird initialisiert',
+        'status.init': 'Verbindung zu lokalem Speicher und Werkbank… ({s}s)',
+        'phase.timeout': 'Start nicht abgeschlossen',
+        'status.timeout': 'Die App wartet bereits länger. Bitte neu laden.',
+        'diag.timeout': '<strong>Mögliche Schritte</strong> · Fenster neu laden, ClawPanel neu starten oder WebView2 Runtime prüfen.',
+        'btn.reload': 'Neu laden',
+        'btn.webview2': 'WebView2 prüfen',
+        'btn.site': 'Website'
       }
     };
 
     function pickLang() {
       try {
         var saved = localStorage.getItem('clawpanel_lang');
-        if (saved && STRINGS[saved]) return saved;
+        if (saved) {
+          if (STRINGS[saved]) return saved;
+          return saved.toLowerCase().indexOf('zh') === 0 ? 'zh-CN' : 'en';
+        }
         var nav = (navigator.language || '').toLowerCase();
-        if (nav.indexOf('en') === 0) return 'en';
+        if (nav === 'zh-tw' || nav === 'zh-hk' || nav === 'zh-hant') return 'zh-TW';
+        if (nav.indexOf('zh') === 0) return 'zh-CN';
+        var base = nav.split('-')[0];
+        if (STRINGS[base]) return base;
+        return 'en';
       } catch (_) {}
       return 'zh-CN';
     }
@@ -438,7 +702,9 @@
       }
       var btns = document.querySelectorAll('#sp-lang button');
       for (var j = 0; j < btns.length; j++) {
-        btns[j].classList.toggle('is-on', btns[j].getAttribute('data-lang') === lang);
+        var bLang = btns[j].getAttribute('data-lang');
+        var isOn = bLang === 'zh-CN' ? lang.indexOf('zh') === 0 : (bLang === lang || (bLang === 'en' && lang.indexOf('zh') !== 0));
+        btns[j].classList.toggle('is-on', isOn);
       }
       if (window._splashLastState) window._setSplashState.apply(null, window._splashLastState);
     }

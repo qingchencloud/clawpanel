@@ -5,7 +5,7 @@
 // 标记 JS 模块已加载（供 index.html 多阶段启动检测使用）
 window._jsLoaded = true
 
-import { registerRoute, initRouter, navigate, setDefaultRoute, getCurrentRoute, reloadCurrentRoute } from './router.js'
+import { registerRoute, initRouter, navigate, setDefaultRoute, setBeforeRoute, getCurrentRoute } from './router.js'
 import { renderSidebar, updateSidebarAccount, openMobileSidebar } from './components/sidebar.js'
 import { initTheme } from './lib/theme.js'
 import { detectOpenclawStatus, isOpenclawReady, isUpgrading, isGatewayRunning, isGatewayForeign, onGatewayChange, startGatewayPoll, onGuardianGiveUp, resetAutoRestart, loadActiveInstance, getActiveInstance, onInstanceChange } from './lib/app-state.js'
@@ -21,8 +21,8 @@ import { renderMarkdown } from './lib/markdown.js'
 import { initFeatureGates } from './lib/feature-gates.js'
 import { onKernelChange } from './lib/kernel.js'
 import { showFloorBlocker, hideFloorBlocker } from './components/floor-blocker.js'
-import { isSwitchHubRoute } from './lib/hub-routes.js'
-import { registerEngine, initEngineManager, getActiveEngine, getActiveEngineId, needsInitialEngineChoice, isEngineSetupDeferred, adoptActiveEngineSelection, onEngineChange } from './lib/engine-manager.js'
+import { currentRoutePath, isSwitchHubRoute } from './lib/hub-routes.js'
+import { registerEngine, initEngineManager, getActiveEngine, getActiveEngineId, needsInitialEngineChoice, isEngineSetupDeferred, adoptActiveEngineSelection, onEngineChange, resolveEngineIdByRoute, syncEngineByRoute } from './lib/engine-manager.js'
 import { initSiteMessageCenter, refreshSiteMessageCenter } from './components/site-message-center.js'
 import { initProgressTray } from './components/sw-progress-tray.js'
 import openclawEngine from './engines/openclaw/index.js'
@@ -58,7 +58,12 @@ const i18nReady = initI18n()
 
 /** HTML 转义，防止 XSS 注入 */
 function escapeHtml(str) {
-  return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }
 
 function sanitizeReleaseNotesHtml(html) {
@@ -216,7 +221,13 @@ function formatInstallerMeta(asset) {
   return parts.join(' · ')
 }
 
+let _cleanupInstallerUpdateModal = null
+
 function showInstallerUpdateModal({ panelInfo, latest, installedVersion }) {
+  if (_cleanupInstallerUpdateModal) {
+    try { _cleanupInstallerUpdateModal() } catch {}
+    _cleanupInstallerUpdateModal = null
+  }
   const old = document.getElementById('installer-update-overlay')
   if (old) old.remove()
 
@@ -236,7 +247,7 @@ function showInstallerUpdateModal({ panelInfo, latest, installedVersion }) {
   overlay.setAttribute('aria-modal', 'true')
   overlay.innerHTML = `
     <div class="modal installer-update-modal" tabindex="-1">
-      <button class="installer-update-close" id="btn-installer-update-close" title="${t('common.close')}">&times;</button>
+      <button class="installer-update-close" id="btn-installer-update-close" title="${escapeHtml(t('common.close'))}">&times;</button>
       <div class="installer-update-head">
         <div class="installer-update-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -246,64 +257,78 @@ function showInstallerUpdateModal({ panelInfo, latest, installedVersion }) {
           </svg>
         </div>
         <div class="installer-update-title-wrap">
-          <div class="installer-update-kicker">${t('about.installerUpdateKicker')}</div>
-          <div class="installer-update-title">${t('about.versionAvailable', { version: latest })}</div>
-          <div class="installer-update-subtitle">${t('about.installerUpdateSubtitle')}</div>
+          <div class="installer-update-kicker">${escapeHtml(t('about.installerUpdateKicker'))}</div>
+          <div class="installer-update-title">${escapeHtml(t('about.versionAvailable', { version: latest }))}</div>
+          <div class="installer-update-subtitle">${escapeHtml(t('about.installerUpdateSubtitle'))}</div>
         </div>
       </div>
 
       <div class="installer-update-grid">
         <div class="installer-update-version-card">
-          <span>${t('about.currentAppVersion')}</span>
+          <span>${escapeHtml(t('about.currentAppVersion'))}</span>
           <strong>v${escapeHtml(installedVersion || APP_VERSION)}</strong>
         </div>
         <div class="installer-update-version-card installer-update-version-card-new">
-          <span>${t('about.latestAppVersion')}</span>
+          <span>${escapeHtml(t('about.latestAppVersion'))}</span>
           <strong>v${escapeHtml(latest)}</strong>
         </div>
       </div>
 
       <div class="installer-update-asset">
-        <div class="installer-update-asset-label">${t('about.recommendedInstaller')}</div>
+        <div class="installer-update-asset-label">${escapeHtml(t('about.recommendedInstaller'))}</div>
         <div class="installer-update-asset-name">${escapeHtml(assetName)}</div>
         ${assetMeta ? `<div class="installer-update-asset-meta">${escapeHtml(assetMeta)}</div>` : ''}
       </div>
 
       <div class="installer-update-steps">
-        <div class="installer-update-section-title">${t('about.installerStepsTitle')}</div>
+        <div class="installer-update-section-title">${escapeHtml(t('about.installerStepsTitle'))}</div>
         <ol>
-          <li>${t('about.installerStepDownload')}</li>
-          <li>${t(getInstallerStepKey(asset))}</li>
-          <li>${t('about.installerStepRestart')}</li>
+          <li>${escapeHtml(t('about.installerStepDownload'))}</li>
+          <li>${escapeHtml(t(getInstallerStepKey(asset)))}</li>
+          <li>${escapeHtml(t('about.installerStepRestart'))}</li>
         </ol>
       </div>
 
       ${changelog ? `
         <div class="installer-update-notes">
-          <div class="installer-update-section-title">${t('about.releaseNotes')}</div>
+          <div class="installer-update-section-title">${escapeHtml(t('about.releaseNotes'))}</div>
           <div class="installer-update-release-text installer-update-release-markdown">${renderReleaseNotesMarkdown(changelog)}</div>
         </div>
       ` : ''}
 
       <div class="installer-update-actions">
-        <button class="btn btn-secondary btn-sm" id="btn-installer-update-later">${t('about.remindLater')}</button>
-        <button class="btn btn-secondary btn-sm" id="btn-installer-update-ignore">${t('about.dismissVersion')}</button>
-        <a class="btn btn-secondary btn-sm" id="btn-installer-update-github" href="${escapeHtml(githubUrl)}" target="_blank" rel="noopener">${t('about.downloadFromGitHub')}</a>
-        <a class="btn btn-primary btn-sm" id="btn-installer-update-download" href="${escapeHtml(downloadUrl)}" target="_blank" rel="noopener">${t('about.downloadRecommendedInstaller')}</a>
+        <button class="btn btn-secondary btn-sm" id="btn-installer-update-later">${escapeHtml(t('about.remindLater'))}</button>
+        <button class="btn btn-secondary btn-sm" id="btn-installer-update-ignore">${escapeHtml(t('about.dismissVersion'))}</button>
+        <a class="btn btn-secondary btn-sm" id="btn-installer-update-github" href="${escapeHtml(githubUrl)}" target="_blank" rel="noopener">${escapeHtml(t('about.downloadFromGitHub'))}</a>
+        <a class="btn btn-primary btn-sm" id="btn-installer-update-download" href="${escapeHtml(downloadUrl)}" target="_blank" rel="noopener">${escapeHtml(t('about.downloadRecommendedInstaller'))}</a>
       </div>
     </div>
   `
 
+  const onDocKeyDown = (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      closeForSession()
+    }
+  }
+  const cleanup = () => {
+    document.removeEventListener('keydown', onDocKeyDown, true)
+    overlay.remove()
+    if (_cleanupInstallerUpdateModal === cleanup) _cleanupInstallerUpdateModal = null
+  }
   const closeForSession = () => {
     if (sessionKey) sessionStorage.setItem(sessionKey, '1')
-    overlay.remove()
+    cleanup()
   }
   const ignoreVersion = () => {
     if (versionKey) localStorage.setItem('clawpanel_update_dismissed', versionKey)
-    overlay.remove()
+    cleanup()
   }
+  _cleanupInstallerUpdateModal = cleanup
 
   document.body.appendChild(overlay)
+  document.addEventListener('keydown', onDocKeyDown, true)
   overlay.querySelector('#btn-installer-update-close')?.addEventListener('click', closeForSession)
   overlay.querySelector('#btn-installer-update-later')?.addEventListener('click', closeForSession)
   overlay.querySelector('#btn-installer-update-ignore')?.addEventListener('click', ignoreVersion)
@@ -311,9 +336,6 @@ function showInstallerUpdateModal({ panelInfo, latest, installedVersion }) {
   overlay.querySelector('#btn-installer-update-github')?.addEventListener('click', closeForSession)
   overlay.addEventListener('click', (event) => {
     if (event.target === overlay) closeForSession()
-  })
-  overlay.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') closeForSession()
   })
   const modal = overlay.querySelector('.installer-update-modal')
   if (modal) {
@@ -345,15 +367,21 @@ async function checkAuth() {
       // mustChangePassword 标记，不能只依赖标记）
       const isDefaultPw = cfg.accessPassword === '123456' || !!cfg.mustChangePassword
       const defaultPw = isDefaultPw ? cfg.accessPassword : null
-      return { ok: false, defaultPw }
+      return { ok: false, defaultPw, mustChangePassword: isDefaultPw }
     } catch { return { ok: true } }
   }
-  // Web 模式
+  // Web 模式：后端已取消回传 defaultPassword 明文，改由 mustChangePassword 驱动强制改密交互
   try {
     const resp = await fetch('/__api/auth_check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
     const data = await resp.json()
-    if (!data.required || data.authenticated) return { ok: true }
-    return { ok: false, defaultPw: data.defaultPassword || null }
+    if (!data.required) return { ok: true }
+    if (data.authenticated) {
+      if (data.mustChangePassword) {
+        return { ok: false, defaultPw: null, mustChangePassword: true, forceChangeOnly: true }
+      }
+      return { ok: true }
+    }
+    return { ok: false, defaultPw: null, mustChangePassword: Boolean(data.mustChangePassword) }
   } catch { return { ok: true } }
 }
 
@@ -376,11 +404,11 @@ function showBackendDownOverlay() {
   const health = getBackendHealth()
   const versionMismatch = !!health?.ok && health?.compatible === false
   const backendVersion = health?.backendVersion || t('common.unknown')
-  const title = versionMismatch ? t('common.backendMismatchTitle') : t('common.backendDownTitle')
-  const desc = versionMismatch
+  const title = escapeHtml(versionMismatch ? t('common.backendMismatchTitle') : t('common.backendDownTitle'))
+  const desc = escapeHtml(versionMismatch
     ? t('common.backendMismatchDesc', { frontendVersion: APP_VERSION, backendVersion })
-    : t('common.backendDownDesc')
-  const hint = versionMismatch ? t('common.backendMismatchHint') : t('common.backendDownHint')
+    : t('common.backendDownDesc'))
+  const hint = escapeHtml(versionMismatch ? t('common.backendMismatchHint') : t('common.backendDownHint'))
   const overlay = document.createElement('div')
   overlay.id = 'backend-down-overlay'
   overlay.innerHTML = `
@@ -392,18 +420,18 @@ function showBackendDownOverlay() {
         <span style="font-size:12px;color:var(--text-tertiary)">${hint}</span>
       </div>
       <div style="background:var(--bg-tertiary);border-radius:var(--radius-md,8px);padding:14px 18px;margin:16px 0;text-align:left;font-family:var(--font-mono,monospace);font-size:12px;line-height:1.8;user-select:all;color:var(--text-secondary)">
-        <div style="color:var(--text-tertiary);margin-bottom:4px"># ${t('common.devMode')}</div>
+        <div style="color:var(--text-tertiary);margin-bottom:4px"># ${escapeHtml(t('common.devMode'))}</div>
         npm run dev<br>
-        <div style="color:var(--text-tertiary);margin-top:8px;margin-bottom:4px"># ${t('common.prodMode')}</div>
+        <div style="color:var(--text-tertiary);margin-top:8px;margin-bottom:4px"># ${escapeHtml(t('common.prodMode'))}</div>
         npm run serve
       </div>
       <button class="login-btn" id="btn-backend-retry" style="margin-top:8px">
-        <span id="backend-retry-text">${t('common.checkAgain')}</span>
+        <span id="backend-retry-text">${escapeHtml(t('common.checkAgain'))}</span>
       </button>
       <div id="backend-retry-status" style="font-size:12px;color:var(--text-tertiary);margin-top:12px"></div>
-      <div style="margin-top:16px;font-size:11px;color:#aaa">
-        <a href="https://claw.qt.cool" target="_blank" rel="noopener" style="color:#aaa;text-decoration:none">claw.qt.cool</a>
-        <span style="margin:0 6px">&middot;</span>v${APP_VERSION}
+      <div style="margin-top:16px;font-size:11px;color:var(--text-tertiary)">
+        <a href="https://claw.qt.cool" target="_blank" rel="noopener" style="color:var(--text-tertiary);text-decoration:none">claw.qt.cool</a>
+        <span style="margin:0 6px">&middot;</span>v${escapeHtml(APP_VERSION)}
       </div>
     </div>
   `
@@ -480,68 +508,181 @@ function renderLoginLanguageSwitch() {
   `
 }
 
-function showLoginOverlay(defaultPw) {
+function validateLocalNewPassword(pw) {
+  if (!pw || pw.length < 6) return t('security.pwMin6')
+  if (pw.length > 64) return t('security.pwMax64')
+  if (/^\d+$/.test(pw)) return t('security.pwNoDigitOnly')
+  return ''
+}
+
+function showLoginOverlay(defaultPw, authOpts = {}) {
   const hasDefault = !!defaultPw
+  const mustChange = !!authOpts.mustChangePassword
+  const forceChangeOnly = !!authOpts.forceChangeOnly
+  const oldOld = document.getElementById('login-overlay')
+  if (oldOld) oldOld.remove()
+
   const overlay = document.createElement('div')
   overlay.id = 'login-overlay'
   let _captcha = _loginFailCount >= CAPTCHA_THRESHOLD ? _genCaptcha() : null
-  const securityLabel = t('sidebar.security')
+  const securityLabel = escapeHtml(t('sidebar.security'))
   const accessPasswordField = '<code>accessPassword</code>'
   const resetPath = '<code>~/.openclaw/clawpanel.json</code>'
-  overlay.innerHTML = `
-    <div class="login-card">
-      <div class="login-topbar">
-        <div class="login-brand">
-          <span class="login-brand-mark"><img src="/images/logo.png" alt="" aria-hidden="true"></span>
-          <div class="login-brand-copy">
-            <span class="login-brand-kicker">claw.qt.cool</span>
-            <span class="login-title">ClawPanel</span>
+
+  const renderCardFrame = (copyHtml, formHtml, extraHtml = '') => {
+    overlay.innerHTML = `
+      <div class="login-card">
+        <div class="login-topbar">
+          <div class="login-brand">
+            <span class="login-brand-mark"><img src="/images/logo.png" alt="" aria-hidden="true"></span>
+            <div class="login-brand-copy">
+              <span class="login-brand-kicker">claw.qt.cool</span>
+              <span class="login-title">ClawPanel</span>
+            </div>
           </div>
+          ${renderLoginLanguageSwitch()}
         </div>
-        ${renderLoginLanguageSwitch()}
+        <div class="login-copy">${copyHtml}</div>
+        ${formHtml}
+        ${extraHtml}
+        <div class="login-footer">
+          <a href="https://claw.qt.cool" target="_blank" rel="noopener">claw.qt.cool</a>
+          <span>v${escapeHtml(APP_VERSION)}</span>
+        </div>
       </div>
-      <div class="login-copy">
-        <div class="login-heading">${hasDefault ? t('security.firstLoginHint') : (isTauri ? t('security.appLocked') : t('security.loginPrompt'))}</div>
-        ${hasDefault
-          ? `<div class="login-security-note">${statusIcon('warn', 14)}<span>${t('security.firstLoginChangeHint', { security: securityLabel })}</span></div>`
-          : `<div class="login-desc">${t('security.accessPasswordPlaceholder')}</div>`}
+    `
+  }
+
+  const loginHeading = hasDefault
+    ? escapeHtml(t('security.firstLoginHint'))
+    : (isTauri ? escapeHtml(t('security.appLocked')) : escapeHtml(t('security.loginPrompt')))
+  const loginNote = hasDefault
+    ? `<div class="login-security-note">${statusIcon('warn', 14)}<span>${t('security.firstLoginChangeHint', { security: securityLabel })}</span></div>`
+    : (mustChange
+        ? `<div class="login-security-note">${statusIcon('warn', 14)}<span>${escapeHtml(t('common.defaultPasswordBanner'))}</span></div>`
+        : `<div class="login-desc">${escapeHtml(t('security.accessPasswordPlaceholder'))}</div>`)
+
+  renderCardFrame(
+    `<div class="login-heading">${loginHeading}</div>${loginNote}`,
+    `<form id="login-form">
+      <div class="login-field">
+        <input class="login-input" type="${hasDefault ? 'text' : 'password'}" id="login-pw" placeholder="${escapeHtml(t('security.accessPasswordPlaceholder'))}" autocomplete="current-password" autofocus value="${hasDefault ? escapeHtml(defaultPw) : ''}" />
       </div>
-      <form id="login-form">
-        <div class="login-field">
-          <input class="login-input" type="${hasDefault ? 'text' : 'password'}" id="login-pw" placeholder="${t('security.accessPasswordPlaceholder')}" autocomplete="current-password" autofocus value="${hasDefault ? defaultPw : ''}" />
-        </div>
-        <div id="login-captcha" class="login-captcha" style="display:${_captcha ? 'block' : 'none'}">
-          <div class="login-captcha-label">${t('security.captchaPrompt')}<strong id="captcha-q">${_captcha ? _captcha.q : ''}</strong></div>
-          <input class="login-input login-captcha-input" type="number" id="login-captcha-input" placeholder="${t('security.captchaPlaceholder')}" />
-        </div>
-        <button class="login-btn" type="submit">${t('security.loginAction')}</button>
-        <div class="login-error" id="login-error"></div>
-      </form>
-      ${!hasDefault ? `<details class="login-forgot">
-        <summary>${t('security.forgotPassword')}</summary>
-        <div class="login-forgot-body">
-          ${isTauri
-            ? `${t('security.resetPasswordLocal', { field: accessPasswordField })}<br>${resetPath}`
-            : `${t('security.resetPasswordRemote', { field: accessPasswordField })}<br>${resetPath}`
-          }
-        </div>
-      </details>` : ''}
-      <div class="login-footer">
-        <a href="https://claw.qt.cool" target="_blank" rel="noopener">claw.qt.cool</a>
-        <span>v${APP_VERSION}</span>
+      <div id="login-captcha" class="login-captcha" style="display:${_captcha ? 'block' : 'none'}">
+        <div class="login-captcha-label">${escapeHtml(t('security.captchaPrompt'))}<strong id="captcha-q">${_captcha ? escapeHtml(_captcha.q) : ''}</strong></div>
+        <input class="login-input login-captcha-input" type="number" id="login-captcha-input" placeholder="${escapeHtml(t('security.captchaPlaceholder'))}" />
       </div>
-    </div>
-  `
+      <button class="login-btn" type="submit">${escapeHtml(t('security.loginAction'))}</button>
+      <div class="login-error" id="login-error"></div>
+    </form>`,
+    !hasDefault ? `<details class="login-forgot">
+      <summary>${escapeHtml(t('security.forgotPassword'))}</summary>
+      <div class="login-forgot-body">
+        ${isTauri
+          ? `${t('security.resetPasswordLocal', { field: accessPasswordField })}<br>${resetPath}`
+          : `${t('security.resetPasswordRemote', { field: accessPasswordField })}<br>${resetPath}`
+        }
+      </div>
+    </details>` : ''
+  )
   document.body.appendChild(overlay)
   _hideSplash()
 
   return new Promise((resolve) => {
-    overlay.querySelector('#login-lang-select')?.addEventListener('change', async (event) => {
-      const next = event.target.value
-      if (!next || next === getLang()) return
-      await setLang(next)
+    const finishOverlay = () => {
+      overlay.classList.add('hide')
+      setTimeout(() => overlay.remove(), 400)
+      resolve()
+    }
+
+    const bindLangSwitch = (onReloadView) => {
+      overlay.querySelector('#login-lang-select')?.addEventListener('change', async (event) => {
+        const next = event.target.value
+        if (!next || next === getLang()) return
+        await setLang(next)
+        onReloadView()
+      })
+    }
+
+    const enterForceChangeStep = (knownCurrentPw = '') => {
+      const needOldInput = !knownCurrentPw
+      renderCardFrame(
+        `<div class="login-heading">${escapeHtml(t('security.changePassword'))}</div>
+         <div class="login-security-note">${statusIcon('warn', 14)}<span>${escapeHtml(t('common.defaultPasswordBanner'))}</span></div>`,
+        `<form id="login-change-pw-form">
+          ${needOldInput ? `<div class="login-field" style="margin-bottom:10px">
+            <input class="login-input" type="password" id="login-old-pw" placeholder="${escapeHtml(t('security.currentPasswordPlaceholder'))}" autocomplete="current-password" autofocus />
+          </div>` : ''}
+          <div class="login-field" style="margin-bottom:10px">
+            <input class="login-input" type="password" id="login-new-pw" placeholder="${escapeHtml(t('security.newPasswordPlaceholder'))}" autocomplete="new-password" ${needOldInput ? '' : 'autofocus'} />
+          </div>
+          <div class="login-field">
+            <input class="login-input" type="password" id="login-confirm-pw" placeholder="${escapeHtml(t('security.confirmPasswordPlaceholder'))}" autocomplete="new-password" />
+          </div>
+          <button class="login-btn" type="submit">${escapeHtml(t('security.confirmChange'))}</button>
+          <div class="login-error" id="login-error"></div>
+        </form>`
+      )
+      bindLangSwitch(() => enterForceChangeStep(knownCurrentPw))
+      overlay.querySelector('#login-change-pw-form')?.addEventListener('submit', async (ev) => {
+        ev.preventDefault()
+        const oldPassword = needOldInput ? (overlay.querySelector('#login-old-pw')?.value || '') : knownCurrentPw
+        const newPassword = overlay.querySelector('#login-new-pw')?.value || ''
+        const confirmPassword = overlay.querySelector('#login-confirm-pw')?.value || ''
+        const btn = overlay.querySelector('.login-btn')
+        const errEl = overlay.querySelector('#login-error')
+        errEl.textContent = ''
+
+        if (!oldPassword) {
+          errEl.textContent = t('security.wrongPassword')
+          return
+        }
+        const weakErr = validateLocalNewPassword(newPassword)
+        if (weakErr) {
+          errEl.textContent = weakErr
+          return
+        }
+        if (newPassword !== confirmPassword) {
+          errEl.textContent = t('security.passwordMismatch')
+          return
+        }
+        if (newPassword === oldPassword) {
+          errEl.textContent = t('security.pwSameAsOld')
+          return
+        }
+        btn.disabled = true
+        btn.textContent = t('security.submitting')
+        try {
+          const resp = await fetch('/__api/auth_change_password', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ oldPassword, newPassword }),
+          })
+          const resData = await resp.json().catch(() => ({}))
+          if (!resp.ok) {
+            errEl.textContent = resData.error || t('security.operationFailed')
+            btn.disabled = false
+            btn.textContent = t('security.confirmChange')
+            return
+          }
+          sessionStorage.removeItem('clawpanel_must_change_pw')
+          finishOverlay()
+        } catch (err) {
+          errEl.textContent = `${t('common.networkError')}: ${err.message || err}`
+          btn.disabled = false
+          btn.textContent = t('security.confirmChange')
+        }
+      })
+    }
+
+    if (forceChangeOnly && !isTauri) {
+      enterForceChangeStep('')
+      return
+    }
+
+    bindLangSwitch(() => {
       overlay.remove()
-      showLoginOverlay(defaultPw).then(resolve)
+      showLoginOverlay(defaultPw, authOpts).then(resolve)
     })
 
     overlay.querySelector('#login-form').addEventListener('submit', async (e) => {
@@ -592,12 +733,10 @@ function showLoginOverlay(defaultPw) {
               body: JSON.stringify({ password: pw }),
             })
           } catch {}
-          overlay.classList.add('hide')
-          setTimeout(() => overlay.remove(), 400)
-          if (cfg.accessPassword === '123456') {
+          if (cfg.accessPassword === '123456' || cfg.mustChangePassword) {
             sessionStorage.setItem('clawpanel_must_change_pw', '1')
           }
-          resolve()
+          finishOverlay()
         } else {
           // Web 模式：调后端
           const resp = await fetch('/__api/auth_login', {
@@ -618,12 +757,12 @@ function showLoginOverlay(defaultPw) {
             btn.textContent = t('security.loginAction')
             return
           }
-          overlay.classList.add('hide')
-          setTimeout(() => overlay.remove(), 400)
-          if (data.mustChangePassword || data.defaultPassword === '123456') {
-            sessionStorage.setItem('clawpanel_must_change_pw', '1')
+          if (data.mustChangePassword) {
+            // 后端在 mustChangePassword=true 时会以 403 拦截除白名单外所有接口，登录成功后即刻引导改密
+            enterForceChangeStep(pw)
+            return
           }
-          resolve()
+          finishOverlay()
         }
       } catch (err) {
         errEl.textContent = `${t('common.networkError')}: ${err.message || err}`
@@ -670,8 +809,8 @@ async function boot() {
   registerRoute('/account', () => import('./pages/account.js'))
   registerRoute('/x/landing', () => import('./engines/xintian/pages/landing.js'))
 
-  // 初始化引擎管理器：保留既有受管运行时状态同步
-  await initEngineManager()
+  // 初始化引擎管理器：优先按当前 URL 对齐引擎状态，保留受管运行时状态同步
+  await initEngineManager(currentRoutePath())
 
   // Switch-First 默认首屏统一进入工具台（不再强制拦截 /engine-select）
   setDefaultRoute('/apps')
@@ -679,14 +818,19 @@ async function boot() {
   // 订阅内核版本变化：低于硬地板时弹出全屏拦截，恢复后自动隐藏；
   // 同时刷新 sidebar 以反映 "内核可升级" 提示卡片状态。
   // 触发时机：Gateway 握手成功 / 重连后版本变化 / 引擎切换 / 路由变化
-  // 拦截层可见性是派生状态：低于地板 ∧ 未选择只读 ∧ 不在 Switch Hub 工作台（工作台与引擎内核无关）
+  // 拦截层可见性是派生状态：低于地板 ∧ 未选择只读 ∧ 处于 OpenClaw 非 Hub 深度页面
   let _readonlyModeActive = false
   let _kernelSnap = null
+  const isOpenclawDeepView = (route = currentRoutePath()) => (
+    getActiveEngineId() === 'openclaw'
+    && resolveEngineIdByRoute(route) === 'openclaw'
+    && !isSwitchHubRoute(route)
+  )
   const syncFloorBlocker = () => {
     const snap = _kernelSnap
     if (!snap?.version) return // 还未拿到版本，保持当前状态不变
     if (snap.aboveFloor) _readonlyModeActive = false
-    if (!snap.aboveFloor && !_readonlyModeActive && !isSwitchHubRoute()) {
+    if (!snap.aboveFloor && !_readonlyModeActive && isOpenclawDeepView()) {
       showFloorBlocker({
         currentVersion: snap.version,
         floor: snap.floor,
@@ -710,10 +854,18 @@ async function boot() {
     }
   })
 
+  // 每次路由渲染前同步对齐多引擎状态机与 FloorBlocker（覆盖点击安装向导、前进/后退与链接直达）
+  setBeforeRoute((routePath) => {
+    syncEngineByRoute(routePath)
+    syncFloorBlocker()
+  })
+
   initProgressTray()
   renderSidebar(sidebar)
   initRouter(content)
   window.addEventListener('hashchange', () => {
+    syncEngineByRoute(currentRoutePath())
+    syncFloorBlocker()
     if (sidebar) renderSidebar(sidebar)
   })
   // 官网离线或系统凭据库不可用均不阻塞本地工作区。
@@ -733,10 +885,16 @@ async function boot() {
         const { openDeeplinkImportModal } = await import('./components/deeplink-import-modal.js')
         const res = await openDeeplinkImportModal(url)
         if (res) {
-          invalidate('switch_providers_list', 'switch_apps_status', 'switch_mcp_list', 'switch_prompts_list', 'switch_skills_list')
-          if (['/apps', '/router', '/assets'].includes(getCurrentRoute())) {
-            reloadCurrentRoute()
-          }
+          invalidate(
+            'switch_providers_list',
+            'switch_apps_status',
+            'switch_router_status',
+            'switch_mcp_list',
+            'switch_prompts_list',
+            'switch_skills_list',
+            'switch_snapshots_list',
+          )
+          window.dispatchEvent(new CustomEvent('clawpanel:switch-updated', { detail: { source: 'deeplink' } }))
         }
       } catch (err) {
         console.warn('[main] openIncomingDeeplink 失败:', err)
@@ -745,19 +903,28 @@ async function boot() {
 
     let trayRefreshTimer = null
     const scheduleSwitchRefresh = () => {
-      invalidate('switch_apps_status', 'switch_providers_list', 'switch_router_status', 'switch_traffic_query', 'switch_snapshots_list')
+      invalidate(
+        'switch_apps_status',
+        'switch_providers_list',
+        'switch_router_status',
+        'switch_traffic_query',
+        'switch_traffic_analytics',
+        'switch_snapshots_list',
+        'read_openclaw_config',
+      )
       clearTimeout(trayRefreshTimer)
       trayRefreshTimer = setTimeout(() => {
-        if (['/apps', '/router', '/assets', '/activity'].includes(getCurrentRoute())) {
-          reloadCurrentRoute()
-        }
+        // 派发增量刷新事件，避免销毁用户填写中的表单
+        window.dispatchEvent(new CustomEvent('clawpanel:switch-updated', { detail: { source: 'tray' } }))
       }, 120)
     }
 
     safeTauriListen('switch://deeplink', e => {
       openIncomingDeeplink(e?.payload ?? e)
     }).then(async () => {
-      const pending = await api.takePendingDeeplinks().catch(() => [])
+      const pending = typeof api.takePendingDeeplinks === 'function'
+        ? await api.takePendingDeeplinks().catch(() => [])
+        : []
       for (const url of Array.isArray(pending) ? pending : []) {
         await openIncomingDeeplink(url)
       }
@@ -839,6 +1006,81 @@ async function boot() {
   // --- 引擎状态监听管理 ---
   let _engineStateUnsub = null
   let _engineReadyUnsub = null
+  let _openclawInstanceLoaded = false
+  let _openclawRuntimeHooksBound = false
+  let _openclawTaskEventsBound = false
+
+  function ensureOpenclawRuntimeHooks(engine) {
+    if (!engine || engine.id !== 'openclaw') return
+    if (!_openclawInstanceLoaded) {
+      _openclawInstanceLoaded = true
+      void loadActiveInstance().catch(() => {})
+    }
+    if (engine.isReady() && !_openclawRuntimeHooksBound) {
+      _openclawRuntimeHooksBound = true
+      if (isGatewayRunning()) {
+        autoConnectWebSocket()
+      }
+      onGatewayChange((running) => {
+        if (getActiveEngineId() !== 'openclaw') return
+        if (running) {
+          autoConnectWebSocket()
+          setTimeout(tryShowEngagement, 5000)
+        } else {
+          wsClient.disconnect()
+        }
+      })
+      if (isTauriRuntime()) {
+        import('@tauri-apps/api/event').then(async ({ listen }) => {
+          await listen('guardian-event', (e) => {
+            if (e.payload?.kind === 'give_up') showGuardianRecovery()
+            else if (e.payload?.kind === 'auto_fix_start') toast(t('dashboard.fixing'), 'info')
+            else if (e.payload?.kind === 'auto_fix_retry') toast(t('dashboard.fixDoneRestarting'), 'info')
+            else if (e.payload?.kind === 'auto_fix_success') toast(t('dashboard.fixDoneRestarted'), 'success')
+            else if (e.payload?.kind === 'auto_fix_failure') toast(String(e.payload?.message || t('dashboard.fixDoneRestartFail')).slice(0, 240), 'error')
+          })
+        }).catch(() => {})
+        api.guardianStatus().then(status => {
+          if (status?.giveUp) showGuardianRecovery()
+        }).catch(() => {})
+      } else {
+        onGuardianGiveUp(() => {
+          showGuardianRecovery()
+        })
+      }
+      onInstanceChange(async () => {
+        wsClient.disconnect()
+        await detectOpenclawStatus()
+        if (isGatewayRunning()) autoConnectWebSocket()
+      })
+    }
+    if (isTauriRuntime() && !_openclawTaskEventsBound) {
+      _openclawTaskEventsBound = true
+      import('@tauri-apps/api/event').then(async ({ listen }) => {
+        const refreshAfterTask = async () => {
+          const { invalidate } = await import('./lib/tauri-api.js')
+          invalidate('check_installation', 'get_services_status', 'get_version_info')
+          await detectOpenclawStatus()
+          renderSidebar(sidebar)
+          if (getActiveEngineId() !== 'openclaw') return
+          if (isOpenclawReady() && window.location.hash === '#/setup') {
+            navigate('/dashboard')
+          }
+          // 保持全局默认首屏 /apps，仅当用户正停留在 /dashboard 且 OpenClaw 被卸载时跳回 /setup
+          if (!isOpenclawReady() && !isUpgrading()) {
+            const current = currentRoutePath()
+            if (current === '/dashboard') {
+              navigate('/setup')
+            }
+          }
+          window.dispatchEvent(new CustomEvent('openclaw:runtime-changed'))
+        }
+        await listen('upgrade-done', refreshAfterTask)
+        await listen('upgrade-error', refreshAfterTask)
+      }).catch(() => {})
+    }
+  }
+
   function bindEngineListeners(engine) {
     // 清理旧监听
     if (_engineStateUnsub) { _engineStateUnsub(); _engineStateUnsub = null }
@@ -848,17 +1090,28 @@ async function boot() {
       _engineStateUnsub = engine.onStateChange(() => renderSidebar(sidebar))
     }
     if (engine.onReadyChange) {
-      _engineReadyUnsub = engine.onReadyChange(() => renderSidebar(sidebar))
+      _engineReadyUnsub = engine.onReadyChange(() => {
+        renderSidebar(sidebar)
+        ensureOpenclawRuntimeHooks(engine)
+      })
     }
   }
 
-  // 引擎切换时：重新绑定状态监听 + 刷新侧边栏
+  // 引擎切换时：重新绑定状态监听 + 刷新侧边栏 + 隐藏/同步非当前引擎横幅与拦截层
   onEngineChange((engine) => {
     bindEngineListeners(engine)
+    syncFloorBlocker()
+    ensureOpenclawRuntimeHooks(engine)
     renderSidebar(sidebar)
   })
 
-  ensureWebSession.then(() => getActiveEngineId() === 'openclaw' ? loadActiveInstance() : Promise.resolve()).then(async () => {
+  ensureWebSession.then(() => {
+    if (getActiveEngineId() === 'openclaw') {
+      _openclawInstanceLoaded = true
+      return loadActiveInstance()
+    }
+    return Promise.resolve()
+  }).then(async () => {
     const engine = getActiveEngine()
     if (!engine) return
 
@@ -880,7 +1133,7 @@ async function boot() {
     renderSidebar(sidebar)
 
     // 监听引擎状态变化（如 setup 完成后 ready 变为 true），自动刷新侧边栏
-    bindEngineListeners(engine)
+    bindEngineListeners(getActiveEngine() || engine)
 
     if (needsInitialEngineChoice() && engine.isReady()) {
       await adoptActiveEngineSelection({ choice: 'auto-detected' })
@@ -893,87 +1146,11 @@ async function boot() {
       navigate('/apps')
     }
 
-    if (engine.isReady()) {
-      // Gateway 横幅（所有引擎均注册，update() 内部按引擎判断显隐）
-      setupGatewayBanner()
+    // Gateway 横幅（始终挂载一次，内部按当前路由与引擎实时判断显隐）
+    setupGatewayBanner()
 
-      // === OpenClaw 专属逻辑（WebSocket、Guardian 守护等） ===
-      if (getActiveEngineId() === 'openclaw') {
-        // 自动连接 WebSocket（如果 Gateway 正在运行）
-        if (isGatewayRunning()) {
-          autoConnectWebSocket()
-        }
-
-        // 监听 Gateway 状态变化，自动连接/断开 WebSocket
-        onGatewayChange((running) => {
-          if (running) {
-            autoConnectWebSocket()
-            // 正向时机：Gateway 启动成功，延迟弹社区引导
-            setTimeout(tryShowEngagement, 5000)
-          } else {
-            wsClient.disconnect()
-          }
-        })
-
-        // 守护放弃时，弹出恢复选项
-        if (isTauriRuntime()) {
-          import('@tauri-apps/api/event').then(async ({ listen }) => {
-            await listen('guardian-event', (e) => {
-              if (e.payload?.kind === 'give_up') showGuardianRecovery()
-              else if (e.payload?.kind === 'auto_fix_start') toast(t('dashboard.fixing'), 'info')
-              else if (e.payload?.kind === 'auto_fix_retry') toast(t('dashboard.fixDoneRestarting'), 'info')
-              else if (e.payload?.kind === 'auto_fix_success') toast(t('dashboard.fixDoneRestarted'), 'success')
-              else if (e.payload?.kind === 'auto_fix_failure') toast(String(e.payload?.message || t('dashboard.fixDoneRestartFail')).slice(0, 240), 'error')
-            })
-          }).catch(() => {})
-          api.guardianStatus().then(status => {
-            if (status?.giveUp) showGuardianRecovery()
-          }).catch(() => {})
-        } else {
-          onGuardianGiveUp(() => {
-            showGuardianRecovery()
-          })
-        }
-
-        // 实例切换时，重连 WebSocket + 重新检测状态
-        onInstanceChange(async () => {
-          wsClient.disconnect()
-          await detectOpenclawStatus()
-          if (isGatewayRunning()) autoConnectWebSocket()
-        })
-      }
-    }
-
-    // 全局监听后台任务完成/失败事件，自动刷新安装状态和侧边栏（仅 OpenClaw）
-    if (isTauriRuntime() && getActiveEngineId() === 'openclaw') {
-      import('@tauri-apps/api/event').then(async ({ listen }) => {
-        const refreshAfterTask = async () => {
-          // 清除 API 缓存，确保拿到最新状态
-          const { invalidate } = await import('./lib/tauri-api.js')
-          invalidate('check_installation', 'get_services_status', 'get_version_info')
-          await detectOpenclawStatus()
-          renderSidebar(sidebar)
-          // 如果安装完成后变为就绪，跳转到仪表盘
-          if (isOpenclawReady() && window.location.hash === '#/setup') {
-            navigate('/dashboard')
-          }
-          // 如果卸载后变为未就绪，把默认路由指向 setup；
-          // 但只有停留在依赖 CLI 的页面（仪表盘）才主动跳转，
-          // 避免安装失败事件把用户从诊断/设置等页面反复拽回安装页、
-          // 或在 setup 页上重复 navigate 导致页面反复重建重新检测
-          if (!isOpenclawReady() && !isUpgrading()) {
-            setDefaultRoute('/setup')
-            const current = window.location.hash.replace(/^#/, '')
-            if (current === '/dashboard' || current === '' || current === '/') {
-              navigate('/setup')
-            }
-          }
-          window.dispatchEvent(new CustomEvent('openclaw:runtime-changed'))
-        }
-        await listen('upgrade-done', refreshAfterTask)
-        await listen('upgrade-error', refreshAfterTask)
-      }).catch(() => {})
-    }
+    // 若当前激活且已就绪的是 OpenClaw，则绑定其专属运行时钩子
+    ensureOpenclawRuntimeHooks(getActiveEngine() || engine)
   })
 }
 
@@ -1196,9 +1373,12 @@ function setupGatewayBanner() {
   onEngineChange(() => update(isGatewayRunning(), isGatewayForeign()))
 }
 
-/** OpenClaw Gateway 横幅（含守护恢复）只属于 OpenClaw 深度页，绝不覆盖 Switch Hub 工作台 */
+/** OpenClaw Gateway 横幅（含守护恢复）只属于 OpenClaw 深度页，绝不覆盖 Switch Hub 与其他引擎工作台 */
 function canShowGatewayBanner() {
-  return getActiveEngineId() === 'openclaw' && !isSwitchHubRoute()
+  const route = currentRoutePath()
+  return getActiveEngineId() === 'openclaw'
+    && resolveEngineIdByRoute(route) === 'openclaw'
+    && !isSwitchHubRoute(route)
 }
 
 function showGuardianRecovery() {
@@ -1362,7 +1542,7 @@ function startAnnouncementChecker() {
   }
 
   const auth = await checkAuth()
-  if (!auth.ok) await showLoginOverlay(auth.defaultPw)
+  if (!auth.ok) await showLoginOverlay(auth.defaultPw, auth)
   try {
     await boot()
     window._bootDone = true
@@ -1371,14 +1551,17 @@ function startAnnouncementChecker() {
     console.error('[main] boot() 失败:', bootErr)
     _hideSplash()
     const app = document.getElementById('app')
-    if (app) app.innerHTML = `
-      <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;padding:20px;text-align:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif">
+    if (app) {
+      app.innerHTML = `
+      <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;padding:20px;text-align:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg-primary);color:var(--text-primary)">
         <div style="font-size:48px;margin-bottom:16px">⚠️</div>
-        <div style="font-size:18px;font-weight:600;margin-bottom:8px;color:#18181b">${t('common.pageLoadFailed')}</div>
-        <div style="font-size:13px;color:#71717a;max-width:400px;line-height:1.6;margin-bottom:16px">${String(bootErr?.message || bootErr).replace(/</g,'&lt;')}</div>
-        <button onclick="location.reload()" style="padding:8px 20px;border-radius:8px;border:none;background:#6366f1;color:#fff;font-size:13px;cursor:pointer">${t('common.reloadRetry')}</button>
-        <div style="margin-top:24px;font-size:11px;color:#a1a1aa">${t('common.pageLoadFailedHint')}<br><a href="https://github.com/qingchencloud/clawpanel/issues" target="_blank" style="color:#6366f1">GitHub Issues</a></div>
+        <div style="font-size:18px;font-weight:600;margin-bottom:8px;color:var(--text-primary)">${escapeHtml(t('common.pageLoadFailed'))}</div>
+        <div style="font-size:13px;color:var(--text-secondary);max-width:400px;line-height:1.6;margin-bottom:16px">${escapeHtml(String(bootErr?.message || bootErr))}</div>
+        <button type="button" id="btn-boot-reload" style="padding:8px 20px;border-radius:8px;border:none;background:var(--accent, #6366f1);color:var(--text-inverse, #fff);font-size:13px;cursor:pointer">${escapeHtml(t('common.reloadRetry'))}</button>
+        <div style="margin-top:24px;font-size:11px;color:var(--text-tertiary)">${escapeHtml(t('common.pageLoadFailedHint'))}<br><a href="https://github.com/qingchencloud/clawpanel/issues" target="_blank" rel="noopener noreferrer" style="color:var(--accent, #6366f1)">GitHub Issues</a></div>
       </div>`
+      app.querySelector('#btn-boot-reload')?.addEventListener('click', () => location.reload())
+    }
   }
   initSiteMessageCenter({
     fetcher: () => api.checkSiteAnnouncements(getLang()),

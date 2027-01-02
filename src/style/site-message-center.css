@@ -142,7 +142,7 @@
 }
 .site-message-tab.active small {
   background: var(--accent);
-  color: #fff;
+  color: var(--text-inverse, #fff);
 }
 .site-message-close {
   width: 34px;

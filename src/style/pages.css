@@ -658,7 +658,7 @@
   gap: 12px;
   padding: 8px 20px;
   background: var(--accent);
-  color: #fff;
+  color: var(--text-inverse, #fff);
   font-size: 13px;
   box-shadow: 0 2px 8px rgba(0,0,0,0.15);
   animation: task-bar-slide-in 0.3s ease;
@@ -667,14 +667,14 @@
   flex: 1;
 }
 .upgrade-task-bar .btn {
-  color: #fff;
-  border-color: rgba(255,255,255,0.3);
-  background: rgba(255,255,255,0.15);
+  color: var(--text-inverse, #fff);
+  border-color: color-mix(in srgb, var(--text-inverse, #fff) 32%, transparent);
+  background: color-mix(in srgb, var(--text-inverse, #fff) 16%, transparent);
   font-size: 12px;
   padding: 2px 10px;
 }
 .upgrade-task-bar .btn:hover {
-  background: rgba(255,255,255,0.25);
+  background: color-mix(in srgb, var(--text-inverse, #fff) 26%, transparent);
 }
 .upgrade-task-bar .btn-ghost {
   background: none;
@@ -736,7 +736,7 @@
 
 .gw-option-card.selected .gw-option-icon {
   background: var(--accent);
-  color: white;
+  color: var(--text-inverse, #fff);
 }
 
 .gw-option-icon svg {
@@ -1874,7 +1874,7 @@
 }
 .hermes-phase.active .hermes-phase-dot {
   background: var(--accent);
-  color: #fff;
+  color: var(--text-inverse, #fff);
   border-color: var(--accent);
 }
 .hermes-phase.done .hermes-phase-dot {
@@ -2561,9 +2561,9 @@
 }
 .hermes-chat-bubble.user {
   background: var(--accent);
-  color: #fff;
+  color: var(--text-inverse, #fff);
   border-bottom-right-radius: 6px;
-  box-shadow: 0 1px 3px rgba(99,102,241,0.2);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--accent) 20%, transparent);
 }
 .hermes-chat-bubble.assistant {
   background: var(--bg-tertiary);

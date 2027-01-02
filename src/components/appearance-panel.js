@@ -14,17 +14,34 @@ import {
   setThemeModePreference,
   setThemePack,
 } from '../lib/theme.js'
-import { isBuiltinThemePack } from '../lib/theme-packs.js'
+import {
+  getLocalizedThemePackMeta,
+  isBuiltinThemePack,
+  isValidCssColor,
+  normalizeColor,
+} from '../lib/theme-packs.js'
 import { t } from '../lib/i18n.js'
 import { toast } from './toast.js'
 import { showConfirm } from './modal.js'
 
 function esc(str) {
-  return String(str || '')
+  return String(str ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+/** 严格过滤内联 style 中的色值与圆角长度，防止畸形主题 JSON 注入属性 */
+function safeCssColor(raw, fallback) {
+  if (isValidCssColor(raw)) return esc(normalizeColor(raw))
+  return esc(fallback)
+}
+
+function safeCssPx(raw, fallback) {
+  const val = String(raw || '').trim()
+  return /^\d{1,2}(\.\d+)?px$/.test(val) ? esc(val) : esc(fallback)
 }
 
 const ICONS = {
@@ -49,18 +66,21 @@ function resolveNavLabel(nav) {
 
 function buildMiniCanvasAtmosphere(pack, pal, previewMode) {
   const pattern = pack.atmosphere?.pattern || 'none'
+  const canvas = safeCssColor(pal.canvas, '#FFFFFF')
+  const brand = safeCssColor(pal.brand, '#CC6A3D')
+  const hairline = safeCssColor(pal.hairline, '#E5E5E5')
   if (pattern === 'radial_wash') {
     const alpha = previewMode === 'dark' ? '26%' : '18%'
-    return `background-color:${pal.canvas};background-image:radial-gradient(92px 46px at 50% 0%, color-mix(in srgb, ${pal.brand} ${alpha}, transparent), transparent 78%);`
+    return `background-color:${canvas};background-image:radial-gradient(92px 46px at 50% 0%, color-mix(in srgb, ${brand} ${alpha}, transparent), transparent 78%);`
   }
   if (pattern === 'dot_grid') {
-    return `background-color:${pal.canvas};background-image:radial-gradient(${pal.hairline} 0.9px, transparent 0.9px);background-size:8px 8px;`
+    return `background-color:${canvas};background-image:radial-gradient(${hairline} 0.9px, transparent 0.9px);background-size:8px 8px;`
   }
   if (pattern === 'paper_grain') {
     const alpha = previewMode === 'dark' ? '14%' : '10%'
-    return `background-color:${pal.canvas};background-image:radial-gradient(88px 42px at 50% 10%, color-mix(in srgb, ${pal.brand} ${alpha}, transparent), transparent 80%);`
+    return `background-color:${canvas};background-image:radial-gradient(88px 42px at 50% 10%, color-mix(in srgb, ${brand} ${alpha}, transparent), transparent 80%);`
   }
-  return `background-color:${pal.canvas};`
+  return `background-color:${canvas};`
 }
 
 function renderPackMiniature(pack, effectiveMode) {
@@ -70,42 +90,49 @@ function renderPackMiniature(pack, effectiveMode) {
   const isTop = nav === 'top_bar'
   const isDock = nav === 'compact_dock'
   const isIsland = nav === 'floating_island'
-  const ctaColor = pal.ctaMode === 'accent' ? pal.brand : pal.ink1
-  const controlRadius = pack.radius?.control || '7px'
+
+  const cSidebar = safeCssColor(pal.sidebar, '#F2EFE9')
+  const cElevated = safeCssColor(pal.elevated, '#FFFFFF')
+  const cHairline = safeCssColor(pal.hairline, '#E6DFD8')
+  const cInk1 = safeCssColor(pal.ink1, '#141413')
+  const cInk3 = safeCssColor(pal.ink3, '#7A776F')
+  const cBrand = safeCssColor(pal.brand, '#CC6A3D')
+  const ctaColor = pal.ctaMode === 'accent' ? cBrand : cInk1
+  const controlRadius = safeCssPx(pack.radius?.control, '7px')
   const canvasStyle = buildMiniCanvasAtmosphere(pack, pal, previewMode)
 
   const topBarHtml = isTop
-    ? `<div class="theme-mini-topbar" style="background:${pal.sidebar};border-bottom:1px solid ${pal.hairline}">
+    ? `<div class="theme-mini-topbar" style="background:${cSidebar};border-bottom:1px solid ${cHairline}">
         <div class="theme-mini-topbar-left">
-          <span style="width:6px;height:6px;border-radius:2px;background:${pal.brand};display:inline-block"></span>
-          <span class="theme-mini-line" style="width:16px;height:3px;background:${pal.ink1};opacity:0.8"></span>
+          <span style="width:6px;height:6px;border-radius:2px;background:${cBrand};display:inline-block"></span>
+          <span class="theme-mini-line" style="width:16px;height:3px;background:${cInk1};opacity:0.8"></span>
         </div>
         <div class="theme-mini-topbar-right">
-          <span class="theme-mini-line" style="width:14px;height:3px;background:${pal.brand};opacity:0.9"></span>
-          <span class="theme-mini-line" style="width:12px;height:3px;background:${pal.ink3};opacity:0.5"></span>
-          <span class="theme-mini-line" style="width:12px;height:3px;background:${pal.ink3};opacity:0.45"></span>
+          <span class="theme-mini-line" style="width:14px;height:3px;background:${cBrand};opacity:0.9"></span>
+          <span class="theme-mini-line" style="width:12px;height:3px;background:${cInk3};opacity:0.5"></span>
+          <span class="theme-mini-line" style="width:12px;height:3px;background:${cInk3};opacity:0.45"></span>
         </div>
       </div>`
     : ''
 
   const railHtml = isTop
     ? ''
-    : `<div class="theme-mini-rail" style="width:${isDock ? '16%' : '29%'};padding:${isDock ? '7px 2px' : '7px 6px'};align-items:${isDock ? 'center' : 'stretch'};background:${isIsland ? pal.elevated : pal.sidebar};border-radius:${isIsland ? '5px' : '0'};${isIsland ? `border:1px solid ${pal.hairline};` : `border-right:1px solid ${pal.hairline};`}">
-        <span class="theme-mini-line" style="width:${isDock ? '7px' : '78%'};background:${pal.brand};opacity:0.9"></span>
-        <span class="theme-mini-line" style="width:${isDock ? '7px' : '62%'};background:${pal.ink1};opacity:0.7"></span>
-        <span class="theme-mini-line" style="width:${isDock ? '7px' : '54%'};background:${pal.ink3};opacity:0.5"></span>
-        <span class="theme-mini-line" style="width:${isDock ? '7px' : '68%'};background:${pal.ink3};opacity:0.38"></span>
+    : `<div class="theme-mini-rail" style="width:${isDock ? '16%' : '29%'};padding:${isDock ? '7px 2px' : '7px 6px'};align-items:${isDock ? 'center' : 'stretch'};background:${isIsland ? cElevated : cSidebar};border-radius:${isIsland ? '5px' : '0'};${isIsland ? `border:1px solid ${cHairline};` : `border-right:1px solid ${cHairline};`}">
+        <span class="theme-mini-line" style="width:${isDock ? '7px' : '78%'};background:${cBrand};opacity:0.9"></span>
+        <span class="theme-mini-line" style="width:${isDock ? '7px' : '62%'};background:${cInk1};opacity:0.7"></span>
+        <span class="theme-mini-line" style="width:${isDock ? '7px' : '54%'};background:${cInk3};opacity:0.5"></span>
+        <span class="theme-mini-line" style="width:${isDock ? '7px' : '68%'};background:${cInk3};opacity:0.38"></span>
       </div>`
 
   return `
-    <div class="theme-mini" aria-hidden="true" style="background:${pal.sidebar};border-color:${pal.hairline};padding:${isIsland ? '4px' : '0'};gap:${isIsland ? '4px' : '0'}">
+    <div class="theme-mini" aria-hidden="true" style="background:${cSidebar};border-color:${cHairline};padding:${isIsland ? '4px' : '0'};gap:${isIsland ? '4px' : '0'}">
       ${topBarHtml}
       <div class="theme-mini-body" style="gap:${isIsland ? '4px' : '0'}">
         ${railHtml}
-        <div class="theme-mini-canvas" style="${canvasStyle}border-radius:${isIsland ? '5px' : '0'};${isIsland ? `border:1px solid ${pal.hairline};` : ''}">
-          <span class="theme-mini-line" style="width:58%;height:4.5px;background:${pal.ink1}"></span>
-          <div class="theme-mini-composer" style="background:${pal.elevated};border-color:${pal.hairline};border-radius:${controlRadius}">
-            <span class="theme-mini-dot" style="background:${pal.brand}"></span>
+        <div class="theme-mini-canvas" style="${canvasStyle}border-radius:${isIsland ? '5px' : '0'};${isIsland ? `border:1px solid ${cHairline};` : ''}">
+          <span class="theme-mini-line" style="width:58%;height:4.5px;background:${cInk1}"></span>
+          <div class="theme-mini-composer" style="background:${cElevated};border-color:${cHairline};border-radius:${controlRadius}">
+            <span class="theme-mini-dot" style="background:${cBrand}"></span>
             <span class="theme-mini-cta" style="background:${ctaColor}"></span>
           </div>
         </div>
@@ -126,13 +153,14 @@ export function mountAppearancePanel(container) {
     const packs = getAllThemePacks()
     const activePackId = getActivePackId()
     const activePack = getActivePack()
+    const activeMeta = getLocalizedThemePackMeta(activePack, t)
     const effectiveMode = getTheme()
     const modePref = getThemeModePreference()
 
     const modeLabel = effectiveMode === 'dark' ? t('settings.modeDark') : t('settings.modeLight')
     const navLabel = resolveNavLabel(activePack.layout?.nav)
     const activeSummary = t('settings.activeThemeMeta', {
-      name: activePack.name,
+      name: activeMeta.name,
       mode: modeLabel,
       layout: navLabel,
     })
@@ -169,17 +197,20 @@ export function mountAppearancePanel(container) {
             ${packs.map((pack) => {
               const selected = pack.id === activePackId
               const isCustom = !isBuiltinThemePack(pack.id)
+              const meta = getLocalizedThemePackMeta(pack, t)
+              const fallbackCustomTag = t('settings.themeCustomBadge')
+              const tagLabel = meta.tag || (fallbackCustomTag !== 'settings.themeCustomBadge' ? fallbackCustomTag : 'Custom')
               return `
                 <div class="theme-pack-card${selected ? ' is-selected' : ''}" data-pack-id="${esc(pack.id)}">
                   ${selected ? `<span class="theme-pack-check" aria-hidden="true">${ICONS.check}</span>` : ''}
-                  ${isCustom ? `<button type="button" class="theme-pack-delete-btn" data-delete-pack="${esc(pack.id)}" data-delete-name="${esc(pack.name)}" title="${esc(t('common.delete'))}" aria-label="${esc(t('common.delete'))} ${esc(pack.name)}">${ICONS.x}</button>` : ''}
+                  ${isCustom ? `<button type="button" class="theme-pack-delete-btn" data-delete-pack="${esc(pack.id)}" data-delete-name="${esc(meta.name)}" title="${esc(t('common.delete'))}" aria-label="${esc(t('common.delete'))} ${esc(meta.name)}">${ICONS.x}</button>` : ''}
                   <button type="button" class="theme-pack-card-btn" data-select-pack="${esc(pack.id)}" aria-pressed="${selected}">
                     ${renderPackMiniature(pack, effectiveMode)}
                     <div class="theme-pack-meta">
-                      <span class="theme-pack-name" title="${esc(pack.name)}">${esc(pack.name)}</span>
-                      <span class="theme-pack-tag">${esc(pack.tag || t('settings.themeCustomBadge'))}</span>
+                      <span class="theme-pack-name" title="${esc(meta.name)}">${esc(meta.name)}</span>
+                      <span class="theme-pack-tag">${esc(tagLabel)}</span>
                     </div>
-                    <div class="theme-pack-desc" title="${esc(pack.description)}">${esc(pack.description)}</div>
+                    <div class="theme-pack-desc" title="${esc(meta.description)}">${esc(meta.description)}</div>
                   </button>
                 </div>
               `
@@ -233,7 +264,9 @@ export function mountAppearancePanel(container) {
     if (selectBtn) {
       const id = selectBtn.dataset.selectPack
       if (id) {
+        // 切换主题包时重置明暗偏好为跟随主题默认，呈现该主题包的原生默认明暗配色
         setThemePack(id, {
+          mode: 'auto',
           animate: true,
           origin: { x: e.clientX, y: e.clientY },
         })

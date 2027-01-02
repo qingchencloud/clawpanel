@@ -3,21 +3,28 @@
  */
 import { t } from './lib/i18n.js'
 
-const routes = {}
-const _moduleCache = {}
+const routes = Object.create(null)
+const _moduleCache = Object.create(null)
 let _contentEl = null
 let _loadId = 0
 let _currentCleanup = null
 let _initialized = false
+let _beforeRouteHook = null
 
 let _defaultRoute = '/dashboard'
 
 export function registerRoute(path, loader) {
+  if (!path || path === '__proto__' || path === 'constructor' || path === 'prototype') return
   routes[path] = loader
 }
 
 export function setDefaultRoute(path) {
   _defaultRoute = path
+}
+
+/** 注册路由前置钩子（在加载/渲染目标页面前同步执行，用于对齐引擎状态） */
+export function setBeforeRoute(fn) {
+  _beforeRouteHook = typeof fn === 'function' ? fn : null
 }
 
 export function navigate(path) {
@@ -41,6 +48,10 @@ export function initRouter(contentEl) {
 async function loadRoute() {
   const hash = window.location.hash.slice(1) || _defaultRoute
   const routePath = hash.split('?')[0]
+  // 在加载页面模块前先执行前置钩子，确保多引擎状态机与侧边栏同步就绪
+  if (_beforeRouteHook) {
+    try { _beforeRouteHook(routePath, hash) } catch (_) {}
+  }
   const loader = routes[routePath]
   if (!loader || !_contentEl) return
 
@@ -138,7 +149,6 @@ function withTimeout(promise, ms, msg) {
 }
 
 function showLoadError(container, hash, error) {
-  const name = hash.replace('/', '') || 'unknown'
   container.innerHTML = `
     <div class="page-loader">
       <div style="color:var(--error,#ef4444);margin-bottom:12px">
@@ -146,13 +156,17 @@ function showLoadError(container, hash, error) {
       </div>
       <div class="page-loader-text" style="color:var(--text-primary)">${escHtml(t('common.pageLoadFailed'))}</div>
       <div style="color:var(--text-tertiary);font-size:12px;margin:8px 0 16px;max-width:400px;word-break:break-all">${escHtml(String(error?.message || error))}</div>
-      <button onclick="location.hash='${hash}';location.reload()" style="padding:6px 20px;border-radius:6px;border:1px solid var(--border);background:var(--bg-secondary);color:var(--text-primary);cursor:pointer;font-size:13px">${escHtml(t('common.reloadRetry'))}</button>
+      <button type="button" id="btn-router-retry" style="padding:6px 20px;border-radius:6px;border:1px solid var(--border);background:var(--bg-secondary);color:var(--text-primary);cursor:pointer;font-size:13px">${escHtml(t('common.reloadRetry'))}</button>
     </div>
   `
+  container.querySelector('#btn-router-retry')?.addEventListener('click', () => {
+    window.location.hash = hash
+    window.location.reload()
+  })
 }
 
 function escHtml(s) {
-  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
 }
 
 export function getCurrentRoute() {

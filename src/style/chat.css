@@ -578,7 +578,7 @@
 
 .msg-user .msg-bubble {
   background: var(--accent);
-  color: #fff;
+  color: var(--text-inverse, #fff);
   border-bottom-right-radius: 4px;
 }
 
@@ -832,7 +832,7 @@
   border-radius: var(--radius-md, 8px);
   border: none;
   background: var(--accent);
-  color: #fff;
+  color: var(--text-inverse, #fff);
   cursor: pointer;
   display: flex;
   align-items: center;

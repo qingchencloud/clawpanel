@@ -4,30 +4,31 @@
   position: fixed;
   bottom: 24px;
   right: 24px;
-  z-index: 9000;
+  /* 低于所有弹窗与抽屉遮罩（docker-dialog 1000 / engage 1100 / drawer 1200 / modal 9000） */
+  z-index: 880;
   width: 48px;
   height: 48px;
   border-radius: 50%;
   background: var(--accent);
-  color: #fff;
+  color: var(--text-inverse, #ffffff);
   border: none;
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 4px 14px rgba(99, 102, 241, 0.35);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 34%, transparent);
   transition: transform 0.2s, box-shadow 0.2s;
   touch-action: none; /* 拖动时禁止浏览器默认手势 */
   user-select: none;
 }
 .ai-fab:hover {
   transform: scale(1.08);
-  box-shadow: 0 6px 20px rgba(99, 102, 241, 0.45);
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--accent) 44%, transparent);
 }
 .ai-fab.dragging {
   opacity: 0.85;
   transform: scale(1.12);
-  box-shadow: 0 8px 24px rgba(99, 102, 241, 0.5);
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--accent) 48%, transparent);
   cursor: grabbing;
 }
 .ai-fab svg {
@@ -51,7 +52,7 @@
   height: 12px;
   border-radius: 50%;
   background: var(--error, #ef4444);
-  border: 2px solid #fff;
+  border: 2px solid var(--bg-primary, #fff);
   animation: fab-pulse 1.5s ease-in-out infinite;
 }
 @keyframes fab-pulse {

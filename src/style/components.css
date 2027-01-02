@@ -938,7 +938,7 @@ mark {
   padding: 24px;
   background:
     radial-gradient(circle at 42% 24%, color-mix(in srgb, var(--accent, #6366f1) 8%, transparent), transparent 34%),
-    linear-gradient(180deg, color-mix(in srgb, var(--bg-primary, #f8f9fb) 92%, #fff), var(--bg-primary, #f8f9fb));
+    linear-gradient(180deg, color-mix(in srgb, var(--bg-primary, #f8f9fb) 94%, var(--bg-secondary, #fff)), var(--bg-primary, #f8f9fb));
   transition: opacity 0.4s ease;
 }
 #login-overlay.hide { opacity: 0; pointer-events: none; }
@@ -959,7 +959,19 @@ mark {
   inset: 1px;
   border-radius: 17px;
   pointer-events: none;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.74);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+[data-theme="dark"] #login-overlay {
+  background:
+    radial-gradient(circle at 42% 24%, color-mix(in srgb, var(--accent, #7582e8) 12%, transparent), transparent 38%),
+    var(--bg-primary, #101113);
+}
+[data-theme="dark"] .login-card {
+  background: var(--bg-secondary, #17181b);
+  box-shadow: 0 24px 72px rgba(0, 0, 0, 0.56);
+}
+[data-theme="dark"] .login-card::before {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 .login-topbar {
   position: relative;
@@ -1060,7 +1072,7 @@ mark {
 }
 .login-lang-switch:focus-within {
   border-color: var(--primary, #6366f1);
-  box-shadow: 0 0 0 3px rgba(99,102,241,0.12);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary, #6366f1) 14%, transparent);
 }
 .login-card .login-logo {
   width: 42px; height: 42px; margin: 0 auto 14px;
@@ -1119,7 +1131,7 @@ mark {
   border: 1px solid var(--border-primary, #e4e4e7);
   border-radius: 10px;
   outline: none;
-  background: color-mix(in srgb, var(--bg-secondary, #f4f4f5) 76%, #fff);
+  background: var(--bg-tertiary, #f4f4f5);
   color: var(--text-primary, #18181b);
   font-size: 16px;
   line-height: 42px;
@@ -1127,8 +1139,8 @@ mark {
 }
 .login-card .login-input:focus {
   border-color: var(--primary, #6366f1);
-  box-shadow: 0 0 0 3px rgba(99,102,241,0.12);
-  background: var(--bg-card, #fff);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary, #6366f1) 14%, transparent);
+  background: var(--bg-card, var(--bg-secondary));
 }
 .login-captcha {
   margin-top: 10px;
@@ -1154,7 +1166,7 @@ mark {
   border: none;
   border-radius: 10px;
   background: var(--primary, #6366f1);
-  color: #fff;
+  color: var(--text-inverse, #fff);
   cursor: pointer;
   font-size: 14px;
   font-weight: 680;
