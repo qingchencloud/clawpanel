@@ -1347,12 +1347,14 @@ export function createPlatformWebRuntime({
         resp = await customFetch(url.toString(), {
           method: upperMethod,
           headers,
-          body: upperMethod !== 'GET' && bodyBuf != null ? bodyBuf : undefined,
+          // 传入独立 ArrayBuffer 副本，避免 Node 25 undici 复用或重试时触发 slab Buffer detached 异常
+          body: upperMethod !== 'GET' && bodyBuf != null ? Uint8Array.from(bodyBuf) : undefined,
           redirect: 'manual',
           signal: signal || AbortSignal.timeout(120_000),
         })
       } catch (err) {
         if (err?.name === 'AbortError' && signal?.aborted) throw err
+        if (err instanceof TypeError && /detached ArrayBuffer/i.test(String(err.message || ''))) throw err
         throw new Error('platform_offline')
       }
 

@@ -14,7 +14,22 @@ let _selectedAgentId = null // null = default (main)
 
 function esc(str) {
   if (!str) return ''
-  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+/** 仅放行显式 http/https 且无内嵌认证凭据的外部链接 */
+function safeHttpUrl(raw) {
+  if (!raw) return ''
+  try {
+    const u = new URL(String(raw).trim())
+    if ((u.protocol === 'http:' || u.protocol === 'https:') && !u.username && !u.password) return u.href
+  } catch {}
+  return ''
 }
 
 export async function render() {
@@ -229,11 +244,18 @@ function renderSkillCard(skill, status) {
     }
   }
 
+  const safeHomepage = safeHttpUrl(skill.homepage)
+  const homepageHtml = skill.homepage
+    ? (safeHomepage
+        ? ` · <a href="${esc(safeHomepage)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${esc(skill.homepage)}</a>`
+        : ` · <span>${esc(skill.homepage)}</span>`)
+    : ''
+
   return `
     <div class="clawhub-item skill-card-item" data-name="${esc(name)}" data-desc="${esc(desc)}">
       <div class="clawhub-item-main">
-        <div class="clawhub-item-title">${emoji} ${esc(name)}</div>
-        <div class="clawhub-item-meta">${esc(source)}${skill.homepage ? ` · <a href="${esc(skill.homepage)}" target="_blank" rel="noopener" style="color:var(--accent)">${esc(skill.homepage)}</a>` : ''}</div>
+        <div class="clawhub-item-title">${esc(emoji)} ${esc(name)}</div>
+        <div class="clawhub-item-meta">${esc(source)}${homepageHtml}</div>
         <div class="clawhub-item-desc">${esc(desc)}</div>
         ${missingHtml}
         ${installHtml}

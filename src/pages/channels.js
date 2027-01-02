@@ -2,7 +2,7 @@
  * 消息渠道管理
  * 渠道列表 + Agent 对接（多绑定、独立配置、渠道测试）
  */
-import { api, invalidate, safeTauriListen } from '../lib/tauri-api.js'
+import { api, invalidate, openExternalUrl as openSafeExternalUrl, safeTauriListen } from '../lib/tauri-api.js'
 import { toast } from '../components/toast.js'
 import { humanizeError } from '../lib/humanize-error.js'
 import { buildChannelPluginSpec, channelPluginHostVersion } from '../lib/channel-plugin-spec.js'
@@ -1903,7 +1903,7 @@ async function openAddAgentBindingModal(agentId, page, state) {
 
 function openExternalUrl(href) {
   if (!href) return
-  import('@tauri-apps/plugin-shell').then(({ open }) => open(href)).catch(() => window.open(href, '_blank'))
+  openSafeExternalUrl(href).catch(() => {})
 }
 
 function getManualCommandSpecs(pid, reg) {

@@ -157,7 +157,7 @@ fn write_claude_keychain_macos(doc: &Value) -> (bool, Option<String>) {
                 }
             }
         }
-        return (false, None);
+        (false, None)
     }
     #[cfg(not(target_os = "macos"))]
     {

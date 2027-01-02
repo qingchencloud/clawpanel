@@ -255,7 +255,7 @@ test('Sessions 多格式：SQLite 存在时早退、Codex 去重、Kimi ContentP
     fs.mkdirSync(piDir, { recursive: true })
     const evilFile = process.platform === 'win32'
       ? path.join(piDir, 'bad$var.jsonl')
-      : path.join(piDir, 'bad";rm -rf /.jsonl')
+      : path.join(piDir, 'bad";rm -rf tmp.jsonl')
     fs.writeFileSync(evilFile, '{"type":"session","id":"pi-safe"}\n{"role":"user","content":"hi"}\n')
     const piList = listSessions({ appId: 'pi', homeDir })
     assert.equal(piList.count, 1)
