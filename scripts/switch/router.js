@@ -10,6 +10,7 @@
  * - 翻译后执行 Rectifier、伪 200 拦截与 HalfOpen 探针 try/finally 防死锁；
  * - 全量元数据写入 `switch.db` 的 `request_logs`（不记录对话正文）。
  */
+import crypto from 'node:crypto'
 import http from 'node:http'
 import { CircuitBreakerRegistry, isFailoverStatus } from './circuit-breaker.js'
 import {
@@ -19,8 +20,15 @@ import {
   detectFake200InSseChunk,
   matchCustomPricing,
   estimateCostWithCache,
+  isExplicitNonThinkingModel,
+  sanitizeErrorText,
 } from './rectifier.js'
-import { proxyAwareFetch, resolveOfficialProvider, resolveProviderApiKey } from './presets-net.js'
+import {
+  proxyAwareFetch,
+  resolveOfficialProvider,
+  resolveProviderApiKey,
+  validateOutboundUrl,
+} from './presets-net.js'
 import { ensurePlatformWebForDir, getPlatformWebForDir } from '../platform-web.js'
 import {
   resolveMappedModel,
@@ -132,6 +140,123 @@ function parseInboundRoute(rawUrl) {
   return { kind: 'unknown', appId, rest, url }
 }
 
+function constantTimeTokenEq(expected, actual) {
+  if (!expected || !actual) return false
+  const a = crypto.createHash('sha256').update(String(expected), 'utf8').digest()
+  const b = crypto.createHash('sha256').update(String(actual), 'utf8').digest()
+  return crypto.timingSafeEqual(a, b)
+}
+
+function isValidLoopbackHost(hostHeader) {
+  const s = String(hostHeader || '').trim()
+  if (!s || /[\s@/?#]/.test(s)) return false
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']')
+    if (end < 0) return false
+    const inner = s.slice(1, end)
+    if (inner !== '::1') return false
+    const rest = s.slice(end + 1)
+    if (!rest) return true
+    if (!rest.startsWith(':')) return false
+    const port = Number(rest.slice(1))
+    return Number.isInteger(port) && port >= 1 && port <= 65535
+  }
+  const colonIdx = s.indexOf(':')
+  let hostPart = s
+  if (colonIdx >= 0) {
+    const portStr = s.slice(colonIdx + 1)
+    if (portStr.includes(':') || !/^\d+$/.test(portStr)) return false
+    const port = Number(portStr)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false
+    hostPart = s.slice(0, colonIdx)
+  }
+  return hostPart === '127.0.0.1' || hostPart.toLowerCase() === 'localhost'
+}
+
+/** 校验本地请求入口安全门禁：合法回环 Host + 拦截浏览器 Origin 与 Fetch Metadata 跨站头 */
+function checkRequestSecurity(req, isHealth) {
+  const hostHeader = req.headers.host
+  if (!hostHeader || Array.isArray(hostHeader) || String(hostHeader).includes(',') || !isValidLoopbackHost(hostHeader)) {
+    return {
+      status: 403,
+      code: 'host_denied',
+      message: 'Non-loopback Host header is not allowed on local router',
+    }
+  }
+  if (req.headers.origin) {
+    return {
+      status: 403,
+      code: 'origin_denied',
+      message: 'Browser origin is not allowed on local router',
+    }
+  }
+  const sfs = req.headers['sec-fetch-site']
+  if (sfs && (!isHealth || String(sfs).trim().toLowerCase() !== 'none')) {
+    return {
+      status: 403,
+      code: 'cross_site_denied',
+      message: 'Browser cross-site request is not allowed on local router',
+    }
+  }
+  const sfm = req.headers['sec-fetch-mode']
+  if (sfm) {
+    const mode = String(sfm).trim().toLowerCase()
+    // Node.js undici fetch() 会自动附带 Sec-Fetch-Mode: cors（无 Origin 与 Sec-Fetch-Site），
+    // 仅放行 cors，真实浏览器的 cors 请求会被 Origin / Sec-Fetch-Site / Sec-Fetch-Dest 拦截
+    const allowedMode = isHealth ? (mode === 'navigate' || mode === 'cors') : mode === 'cors'
+    if (!allowedMode) {
+      return {
+        status: 403,
+        code: 'browser_fetch_denied',
+        message: 'Browser fetch request is not allowed on local router',
+      }
+    }
+  }
+  if (!isHealth && req.headers['sec-fetch-dest']) {
+    return {
+      status: 403,
+      code: 'browser_fetch_denied',
+      message: 'Browser fetch request is not allowed on local router',
+    }
+  }
+  return null
+}
+
+/** 检查流式首包窥探是否已接收到至少一个完整有效载荷（跳过 : keepalive 注释行与空行） */
+function hasCompleteFirstSsePayload(probeText) {
+  const trimmed = String(probeText || '').trimStart()
+  if (!trimmed) return false
+  if (trimmed.startsWith('{')) {
+    try {
+      JSON.parse(trimmed)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const dataLines = []
+  for (const seg of String(probeText || '').split('\n')) {
+    const line = seg.replace(/\r$/, '')
+    if (!line.trim()) {
+      if (dataLines.length > 0) return true
+      continue
+    }
+    if (line.startsWith(':')) continue
+    const ls = line.trimStart()
+    if (ls.startsWith('data:')) {
+      const rest = ls.slice(5)
+      dataLines.push(rest.startsWith(' ') ? rest.slice(1) : rest)
+      const joined = dataLines.join('\n').trim()
+      if (joined === '[DONE]') return true
+      try {
+        JSON.parse(joined)
+        return true
+      } catch {}
+    }
+  }
+  return false
+}
+
 function mergeBetaHeader(existing, incoming) {
   const parts = []
   const seen = new Set()
@@ -150,6 +275,23 @@ function mergeBetaHeader(existing, incoming) {
   return parts.length ? parts.join(',') : ''
 }
 
+function filterInboundAnthropicBeta(incoming, resolvedApiKey, authMode, targetModel, thinkingEnabled) {
+  if (!incoming) return ''
+  const allowOauth = String(resolvedApiKey || '').startsWith('sk-ant-oat')
+    || String(authMode || '').toLowerCase() === 'oauth'
+  const allowThinking = Boolean(thinkingEnabled) && !isExplicitNonThinkingModel(targetModel)
+  const kept = []
+  for (const raw of String(incoming).split(',')) {
+    const t = raw.trim()
+    if (!t) continue
+    const low = t.toLowerCase()
+    if (low.startsWith('oauth-') && !allowOauth) continue
+    if (!allowThinking && (low.includes('interleaved-thinking') || low.includes('thinking'))) continue
+    kept.push(t)
+  }
+  return kept.join(',')
+}
+
 function buildUpstreamRequest(
   provider,
   rawProtocol,
@@ -159,6 +301,10 @@ function buildUpstreamRequest(
   payloadObj,
   { stream = false } = {}
 ) {
+  const cleanKey = String(resolvedApiKey || '').trim()
+  if (/[\r\n]/.test(cleanKey)) {
+    throw new Error('API Key 包含非法换行控制字符')
+  }
   const base = String(provider.baseUrl || '').replace(/\/+$/, '')
   const headers = { 'content-type': 'application/json' }
   if (provider.providerConfig?.headers && typeof provider.providerConfig.headers === 'object') {
@@ -166,31 +312,45 @@ function buildUpstreamRequest(
       if (typeof v === 'string') headers[k.toLowerCase()] = v
     }
   }
-  for (const betaKey of ['anthropic-beta', 'openai-beta']) {
-    const merged = mergeBetaHeader(headers[betaKey], inboundHeaders?.[betaKey])
-    if (merged) headers[betaKey] = merged
+  const thinkingEnabled = Boolean(
+    payloadObj?.thinking?.type === 'enabled' || payloadObj?.thinking?.type === 'adaptive'
+  )
+  if (targetProtocol === 'anthropic-messages') {
+    const filteredBeta = filterInboundAnthropicBeta(
+      inboundHeaders?.['anthropic-beta'],
+      cleanKey,
+      provider.authMode,
+      payloadObj?.model || provider.defaultModel || '',
+      thinkingEnabled
+    )
+    const merged = mergeBetaHeader(headers['anthropic-beta'], filteredBeta)
+    if (merged) headers['anthropic-beta'] = merged
+  } else if (targetProtocol === 'openai-completions' || targetProtocol === 'openai-responses') {
+    const merged = mergeBetaHeader(headers['openai-beta'], inboundHeaders?.['openai-beta'])
+    if (merged) headers['openai-beta'] = merged
   }
 
   let url
   if (targetProtocol === 'anthropic-messages') {
     url = base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`
-    if (resolvedApiKey) headers['x-api-key'] = resolvedApiKey
+    if (cleanKey) headers['x-api-key'] = cleanKey
     headers['anthropic-version'] = headers['anthropic-version'] || '2023-06-01'
   } else if (targetProtocol === 'openai-responses') {
     url = `${base}/responses`
-    if (resolvedApiKey) {
-      if (rawProtocol === 'azure-openai-responses') headers['api-key'] = resolvedApiKey
-      else headers.authorization = `Bearer ${resolvedApiKey}`
+    if (cleanKey) {
+      if (rawProtocol === 'azure-openai-responses') headers['api-key'] = cleanKey
+      else headers.authorization = `Bearer ${cleanKey}`
     }
   } else if (targetProtocol === 'google-generative-ai') {
+    // 禁止通过 URL 查询参数 ?key= 传递 Gemini 密钥，改用请求头防日志/错误回显泄露
     const action = stream ? 'streamGenerateContent?alt=sse' : 'generateContent'
-    const sep = action.includes('?') ? '&' : '?'
-    const keyPart = resolvedApiKey ? `${sep}key=${encodeURIComponent(resolvedApiKey)}` : ''
-    url = `${base}/models/${encodeURIComponent(payloadObj.model || provider.defaultModel || '')}:${action}${keyPart}`
+    url = `${base}/models/${encodeURIComponent(payloadObj.model || provider.defaultModel || '')}:${action}`
+    if (cleanKey) headers['x-goog-api-key'] = cleanKey
   } else {
     url = `${base}/chat/completions`
-    if (resolvedApiKey) headers.authorization = `Bearer ${resolvedApiKey}`
+    if (cleanKey) headers.authorization = `Bearer ${cleanKey}`
   }
+  validateOutboundUrl(url)
   const sendBody = targetProtocol === 'google-generative-ai'
     ? (() => { const copy = { ...payloadObj }; delete copy.model; return copy })()
     : payloadObj
@@ -326,6 +486,7 @@ export class LocalRouter {
     const srv = this.server
     this.server = null
     this.running = false
+    srv.closeAllConnections?.()
     await new Promise(resolve => srv.close(() => resolve()))
     return this.getStatus()
   }
@@ -398,15 +559,25 @@ export class LocalRouter {
 
   async _handleRequest(req, res) {
     const route = parseInboundRoute(req.url)
-    if (req.headers.origin) {
-      return sendJson(res, 403, { error: { code: 'origin_denied', message: 'Browser origin is not allowed on local router' } })
+    const secErr = checkRequestSecurity(req, route.kind === 'health')
+    if (secErr) {
+      return sendJson(res, secErr.status, { error: { code: secErr.code, message: secErr.message } })
     }
     if (route.kind === 'health') {
       return sendJson(res, 200, { ok: true, port: this.port, app: 'clawpanel-switch-router' })
     }
-    const settings = this.store.getRouterSettings()
+    let settings
+    try {
+      settings = this.store.getRouterSettings()
+    } catch {
+      return sendJson(res, 503, { error: { code: 'auth_unavailable', message: 'Local router auth configuration is unavailable' } })
+    }
+    const expectedToken = String(settings?.token || '').trim()
+    if (!expectedToken) {
+      return sendJson(res, 401, { error: { code: 'auth_unconfigured', message: 'Local router token is not configured' } })
+    }
     const clientToken = extractClientToken(req, route.url)
-    if (settings.token && clientToken !== settings.token) {
+    if (!constantTimeTokenEq(expectedToken, clientToken)) {
       return sendJson(res, 401, { error: { code: 'unauthorized', message: 'Invalid local router token' } })
     }
 
@@ -450,72 +621,121 @@ export class LocalRouter {
       })
     }
 
-    const rawBuf = await readBodyBuffer(req)
-    let incomingBody
-    try {
-      incomingBody = JSON.parse(rawBuf.toString('utf8'))
-    } catch {
-      return sendJson(res, 400, { error: { code: 'invalid_json', message: 'Request body must be valid JSON' } })
+    // 从接到请求体起全程保持单个 res.once('close') 绑定到当前 AbortController 与流读取器，避免中间超时/转站漏抓断流
+    let clientAborted = Boolean(res.destroyed || res.closed || res.socket?.destroyed)
+    let currentAttemptAbort = null
+    let currentStreamReader = null
+    const onRequestClose = () => {
+      if (!res.writableFinished) {
+        clientAborted = true
+        try { currentAttemptAbort?.abort() } catch {}
+        try { currentStreamReader?.cancel().catch(() => {}) } catch {}
+      }
     }
+    res.once('close', onRequestClose)
 
-    const inboundProto = route.protocol
-    const rectifierCfg = normalizeRectifierConfig(this.store.getMetaJson('router_rectifier'))
-    const isStream = inboundProto === 'google-generative-ai'
-      ? Boolean(route.streamFromPath)
-      : Boolean(incomingBody.stream)
-    const requestedModel = route.modelFromPath || incomingBody.model || ''
-    const { effectiveModel, orderedCandidates } = (isAggregate && requestedModel)
-      ? selectAggregateCandidates(requestedModel, candidates, binding)
-      : { effectiveModel: requestedModel, orderedCandidates: candidates }
-    const startedAt = Date.now()
-
-    const available = orderedCandidates.filter(p => this.breakers.canAttempt(p.id))
-    const allOpenForced = available.length === 0
-    const attemptList = available.length ? available : [orderedCandidates[0]]
-
-    const firstByteMs = rectifierCfg.firstByteTimeoutSecs * 1000
-    const streamIdleMs = rectifierCfg.streamIdleTimeoutSecs * 1000
-    const primaryIsOfficial = binding?.activeProviderId === OFFICIAL_PROVIDER_ID
-    const officialFallbackEnabled = Boolean(binding?.officialFallback)
-
-    let lastStatus = 502
-    let lastErrorCode = 'upstream_unavailable'
-    let lastErrorMsg = 'All upstream providers failed'
-    let lastProvider = attemptList[0]
-    let lastUpstreamProto = attemptList[0].protocol
-
-    for (let idx = 0; idx < attemptList.length; idx++) {
-      const provider = attemptList[idx]
-      const isFailover = idx > 0
-      const isOfficial = provider.id === OFFICIAL_PROVIDER_ID
-      const isOfficialFallbackHit = isOfficial && (isFailover || (!primaryIsOfficial && officialFallbackEnabled))
-      const rawProto = provider.protocol || 'openai-completions'
-      const upstreamProto = mapWireProtocol(rawProto)
-      const nextIsOfficialFallback = attemptList[idx + 1]?.id === OFFICIAL_PROVIDER_ID && officialFallbackEnabled
-      const canFailoverNext = (idx + 1 < attemptList.length) && (binding?.failoverEnabled !== false || nextIsOfficialFallback)
-
-      let mappedModel = resolveMappedModel(effectiveModel, binding, provider)
-      if (isOfficial) mappedModel = rewriteOfficialModel(mappedModel, binding, provider)
-      lastProvider = provider
-      lastUpstreamProto = upstreamProto
-
-      let settled = allOpenForced
+    try {
+      const rawBuf = await readBodyBuffer(req)
+      if (clientAborted) {
+        if (!res.writableEnded) res.end()
+        return
+      }
+      let incomingBody
       try {
-        const usePlatformDpop = isOfficial && provider.authMode === 'platform_dpop' && provider._platformWeb
-        let resolvedKey = ''
-        if (!usePlatformDpop) {
-          try {
-            resolvedKey = resolveProviderApiKey(provider, this.store?.openclawDir || '')
-          } catch (err) {
-            lastStatus = 502
-            lastErrorCode = 'secret_ref_unresolved'
-            lastErrorMsg = String(err?.message || err).slice(0, 240)
-            this.breakers.recordFailure(provider.id, { error: lastErrorMsg })
-            settled = true
-            if (canFailoverNext) continue
-            break
-          }
+        incomingBody = JSON.parse(rawBuf.toString('utf8'))
+      } catch {
+        return sendJson(res, 400, { error: { code: 'invalid_json', message: 'Request body must be valid JSON' } })
+      }
+
+      const inboundProto = route.protocol
+      const rectifierCfg = normalizeRectifierConfig(this.store.getMetaJson('router_rectifier'))
+      const isStream = inboundProto === 'google-generative-ai'
+        ? Boolean(route.streamFromPath)
+        : Boolean(incomingBody.stream)
+      const requestedModel = route.modelFromPath || incomingBody.model || ''
+      const { effectiveModel, orderedCandidates } = (isAggregate && requestedModel)
+        ? selectAggregateCandidates(requestedModel, candidates, binding)
+        : { effectiveModel: requestedModel, orderedCandidates: candidates }
+      const startedAt = Date.now()
+
+      const candidateIds = orderedCandidates.map(p => p.id)
+      const anyProbeInFlight = this.breakers.hasAnyProbeInFlight(candidateIds)
+      const anyEligible = orderedCandidates.some(p => this.breakers.peekCanAttempt(p.id))
+      let allOpenForced = false
+      let attemptList
+      if (!anyEligible) {
+        // 只要仍有候选正处于半开试探在途，严禁 allOpenForced 放行并发击穿打向上游
+        if (anyProbeInFlight) {
+          return sendJson(res, 503, {
+            error: { code: 'circuit_open', message: '上游线路正在半开试探恢复中，请稍后重试' },
+          })
         }
+        allOpenForced = true
+        attemptList = [orderedCandidates[0]]
+      } else {
+        attemptList = orderedCandidates
+      }
+
+      const firstByteMs = rectifierCfg.firstByteTimeoutSecs * 1000
+      // 非流式慢推理给予独立长超时（至少 180s），避免误判首包超时触发 Failover 双扣费
+      const nonStreamMs = Math.max(firstByteMs, 180_000)
+      const attemptTimeoutMs = isStream ? firstByteMs : nonStreamMs
+      const streamIdleMs = rectifierCfg.streamIdleTimeoutSecs * 1000
+      const primaryIsOfficial = binding?.activeProviderId === OFFICIAL_PROVIDER_ID
+      const officialFallbackEnabled = Boolean(binding?.officialFallback)
+
+      let lastStatus = 502
+      let lastErrorCode = 'upstream_unavailable'
+      let lastErrorMsg = 'All upstream providers failed'
+      let lastProvider = attemptList[0]
+      let lastUpstreamProto = attemptList[0].protocol
+      let attemptedCount = 0
+
+      for (let idx = 0; idx < attemptList.length; idx++) {
+        if (clientAborted || res.destroyed || res.closed || res.socket?.destroyed) {
+          clientAborted = true
+          break
+        }
+        const provider = attemptList[idx]
+        // 惰性单站抢锁：仅对当前实际尝试的这一站申请探针租约，不误占备站 HalfOpen 锁
+        let leaseId = 0
+        if (!allOpenForced) {
+          const acq = this.breakers.tryAcquireAttempt(provider.id)
+          if (!acq.allowed) continue
+          leaseId = acq.leaseId || 0
+        }
+        attemptedCount += 1
+
+        const isFailover = idx > 0
+        const isOfficial = provider.id === OFFICIAL_PROVIDER_ID
+        const isOfficialFallbackHit = isOfficial && (isFailover || (!primaryIsOfficial && officialFallbackEnabled))
+        const rawProto = provider.protocol || 'openai-completions'
+        const upstreamProto = mapWireProtocol(rawProto)
+        const hasRemainingOfficial = attemptList.slice(idx + 1).some(n => n.id === OFFICIAL_PROVIDER_ID)
+        const canFailoverNext = (idx + 1 < attemptList.length) && (binding?.failoverEnabled !== false || (officialFallbackEnabled && hasRemainingOfficial))
+
+        let mappedModel = resolveMappedModel(effectiveModel, binding, provider)
+        if (isOfficial) mappedModel = rewriteOfficialModel(mappedModel, binding, provider)
+        lastProvider = provider
+        lastUpstreamProto = upstreamProto
+
+        let settled = allOpenForced
+        try {
+          const usePlatformDpop = isOfficial && provider.authMode === 'platform_dpop' && provider._platformWeb
+          let resolvedKey = ''
+          if (!usePlatformDpop) {
+            try {
+              resolvedKey = String(resolveProviderApiKey(provider, this.store?.openclawDir || '') || '').trim()
+            } catch (err) {
+              lastStatus = 502
+              lastErrorCode = 'secret_ref_unresolved'
+              lastErrorMsg = sanitizeErrorText(err?.message || err).slice(0, 240)
+              this.breakers.recordFailure(provider.id, { error: lastErrorMsg })
+              settled = true
+              if (canFailoverNext) continue
+              break
+            }
+          }
 
         const passthrough = inboundProto === upstreamProto
         const useLiveSseTranslation = !passthrough && isStream
@@ -538,9 +758,9 @@ export class LocalRouter {
 
         const attemptStart = Date.now()
         const fetchAbort = new AbortController()
-        const firstByteTimer = setTimeout(() => fetchAbort.abort(), firstByteMs)
-        const onPreDisconnect = () => fetchAbort.abort()
-        res.on('close', onPreDisconnect)
+        currentAttemptAbort = fetchAbort
+        if (clientAborted) fetchAbort.abort()
+        const firstByteTimer = setTimeout(() => fetchAbort.abort(), attemptTimeoutMs)
 
         let upstreamResp
         try {
@@ -550,45 +770,59 @@ export class LocalRouter {
               signal: fetchAbort.signal,
               fetchFn: (url, init) => proxyAwareFetch(this.store, url, {
                 ...init,
-                connectTimeoutMs: Math.min(firstByteMs, 15000),
+                connectTimeoutMs: Math.min(attemptTimeoutMs, 15000),
               }),
             })
           } else {
-            const upstreamReq = buildUpstreamRequest(
-              provider,
-              rawProto,
-              upstreamProto,
-              resolvedKey,
-              req.headers,
-              upstreamPayload,
-              { stream: isStream }
-            )
+            let upstreamReq
+            try {
+              upstreamReq = buildUpstreamRequest(
+                provider,
+                rawProto,
+                upstreamProto,
+                resolvedKey,
+                req.headers,
+                upstreamPayload,
+                { stream: isStream }
+              )
+            } catch (reqErr) {
+              clearTimeout(firstByteTimer)
+              lastStatus = 400
+              lastErrorCode = 'invalid_upstream_request'
+              lastErrorMsg = sanitizeErrorText(reqErr?.message || reqErr).slice(0, 240)
+              this.breakers.recordFailure(provider.id, { error: lastErrorMsg })
+              settled = true
+              if (canFailoverNext) continue
+              break
+            }
             upstreamResp = await proxyAwareFetch(this.store, upstreamReq.url, {
               method: 'POST',
               headers: upstreamReq.headers,
               body: upstreamReq.body,
               signal: fetchAbort.signal,
-              connectTimeoutMs: Math.min(firstByteMs, 15000),
+              connectTimeoutMs: Math.min(attemptTimeoutMs, 15000),
             })
           }
         } catch (err) {
           clearTimeout(firstByteTimer)
-          res.off('close', onPreDisconnect)
-          if (res.destroyed || req.destroyed) {
-            // 客户端提前断开连接：释放探针但不算上游错误
+          if (clientAborted || res.destroyed || res.closed || res.socket?.destroyed) {
+            clientAborted = true
             break
           }
           const isTimeout = err?.name === 'AbortError'
           lastStatus = isTimeout ? 504 : 502
           lastErrorCode = isTimeout ? 'first_byte_timeout' : 'connect_error'
-          lastErrorMsg = isTimeout ? `上游首字节响应超时 (${rectifierCfg.firstByteTimeoutSecs}s)` : String(err?.message || err).slice(0, 240)
+          lastErrorMsg = isTimeout
+            ? (isStream
+              ? `上游首字节响应超时 (${Math.round(attemptTimeoutMs / 1000)}s)`
+              : `上游非流式推理超时 (${Math.round(attemptTimeoutMs / 1000)}s)`)
+            : sanitizeErrorText(err?.message || err).slice(0, 240)
           this.breakers.recordFailure(provider.id, { error: lastErrorMsg })
           settled = true
           if (canFailoverNext) continue
           break
         }
         clearTimeout(firstByteTimer)
-        res.off('close', onPreDisconnect)
 
         const ttfbMs = Date.now() - attemptStart
 
@@ -596,7 +830,7 @@ export class LocalRouter {
           const errText = await upstreamResp.text().catch(() => '')
           lastStatus = upstreamResp.status
           lastErrorCode = `http_${upstreamResp.status}`
-          lastErrorMsg = errText.slice(0, 300) || `HTTP ${upstreamResp.status}`
+          lastErrorMsg = sanitizeErrorText(errText).slice(0, 300) || `HTTP ${upstreamResp.status}`
           if (isFailoverStatus(upstreamResp.status)) {
             this.breakers.recordFailure(provider.id, {
               immediateOpen: upstreamResp.status === 401 || upstreamResp.status === 403,
@@ -638,41 +872,60 @@ export class LocalRouter {
         const ct = upstreamResp.headers.get('content-type') || ''
         const isJsonResp = ct.toLowerCase().includes('application/json')
 
-        // 流式分支：先窥探首包检测伪 200 错误，再提交 recordSuccess() 与 HTTP 200 响应头
+        // 流式分支：先窥探首包（跳过 : keepalive 注释）检测伪 200 错误，再提交 recordSuccess() 与 HTTP 200 响应头
         if (isStream && !isJsonResp && upstreamResp.body) {
           const reader = upstreamResp.body.getReader()
+          currentStreamReader = reader
           const firstChunks = []
           const probeDecoder = new TextDecoder()
           let probeText = ''
           let streamErr = null
 
           while (true) {
+            if (clientAborted) {
+              streamErr = { clientAborted: true }
+              break
+            }
             let chunkRes
             try {
               chunkRes = await readChunkWithTimeout(reader, firstByteMs)
             } catch (err) {
+              if (clientAborted) {
+                streamErr = { clientAborted: true }
+                break
+              }
               const isTimeout = err?.code === 'TIMEOUT'
               streamErr = {
                 status: isTimeout ? 504 : 502,
                 code: isTimeout ? 'first_byte_timeout' : 'stream_error',
-                message: isTimeout ? `上游流式首包超时 (${rectifierCfg.firstByteTimeoutSecs}s)` : String(err?.message || err),
+                message: isTimeout
+                  ? `上游流式首包超时 (${rectifierCfg.firstByteTimeoutSecs}s)`
+                  : sanitizeErrorText(err?.message || err),
               }
               break
             }
             if (chunkRes.done) {
+              if (clientAborted) {
+                streamErr = { clientAborted: true }
+                break
+              }
               if (!firstChunks.length) {
                 streamErr = { status: 502, code: 'empty_stream', message: '上游返回空流式响应' }
+              } else if (rectifierCfg.enabled && rectifierCfg.detectFake200Error) {
+                const fakeErr = detectFake200InSseChunk(probeText)
+                if (fakeErr) {
+                  streamErr = { status: 502, code: 'fake_200_error', message: fakeErr }
+                }
               }
               break
             }
             if (!chunkRes.value?.length) continue
             firstChunks.push(chunkRes.value)
-            if (probeText.length < 16384) {
+            if (probeText.length < 32768) {
               probeText += probeDecoder.decode(chunkRes.value, { stream: true })
             }
-            const trimmed = probeText.trimStart()
-            if (trimmed.startsWith('{') && probeText.length < 16384) {
-              try { JSON.parse(trimmed) } catch { continue }
+            if (!hasCompleteFirstSsePayload(probeText) && probeText.length < 32768) {
+              continue
             }
             if (rectifierCfg.enabled && rectifierCfg.detectFake200Error) {
               const fakeErr = detectFake200InSseChunk(probeText)
@@ -683,11 +936,17 @@ export class LocalRouter {
             break
           }
 
+          if (streamErr?.clientAborted) {
+            reader.cancel().catch(() => {})
+            currentStreamReader = null
+            break
+          }
           if (streamErr) {
             reader.cancel().catch(() => {})
+            currentStreamReader = null
             lastStatus = streamErr.status
             lastErrorCode = streamErr.code
-            lastErrorMsg = streamErr.message
+            lastErrorMsg = sanitizeErrorText(streamErr.message).slice(0, 300)
             this.breakers.recordFailure(provider.id, { error: lastErrorMsg })
             settled = true
             if (canFailoverNext) continue
@@ -720,15 +979,6 @@ export class LocalRouter {
             ...metaHeaders,
           })
 
-          let clientAborted = false
-          const onClientClose = () => {
-            if (!res.writableEnded) {
-              clientAborted = true
-              reader.cancel().catch(() => {})
-            }
-          }
-          res.on('close', onClientClose)
-
           let midErrCode = ''
           let midErrMsg = ''
           const sniffer = passthrough ? new SseUsageSniffer(inboundProto) : null
@@ -736,11 +986,16 @@ export class LocalRouter {
 
           try {
             for (const c of firstChunks) {
+              if (clientAborted) break
               if (passthrough) {
                 sniffer.pushBytes(c)
                 res.write(c)
               } else {
                 for (const frame of translator.pushBytes(c)) res.write(frame)
+                if (translator.streamError && !midErrCode) {
+                  midErrCode = 'stream_error'
+                  midErrMsg = sanitizeErrorText(translator.streamError).slice(0, 240)
+                }
               }
             }
             while (!clientAborted) {
@@ -751,19 +1006,29 @@ export class LocalRouter {
                 res.write(value)
               } else {
                 for (const frame of translator.pushBytes(value)) res.write(frame)
+                if (translator.streamError && !midErrCode) {
+                  midErrCode = 'stream_error'
+                  midErrMsg = sanitizeErrorText(translator.streamError).slice(0, 240)
+                }
               }
             }
             if (!clientAborted && !passthrough) {
               for (const frame of translator.finish()) res.write(frame)
+              if (translator.streamError && !midErrCode) {
+                midErrCode = 'stream_error'
+                midErrMsg = sanitizeErrorText(translator.streamError).slice(0, 240)
+              }
             }
           } catch (err) {
             if (!clientAborted) {
               const isTimeout = err?.code === 'TIMEOUT'
               midErrCode = isTimeout ? 'stream_idle_timeout' : 'stream_error'
-              midErrMsg = isTimeout ? `流式空闲超时 (${rectifierCfg.streamIdleTimeoutSecs}s)` : String(err?.message || err).slice(0, 240)
+              midErrMsg = isTimeout
+                ? `流式空闲超时 (${rectifierCfg.streamIdleTimeoutSecs}s)`
+                : sanitizeErrorText(err?.message || err).slice(0, 240)
             }
           } finally {
-            res.off('close', onClientClose)
+            currentStreamReader = null
             if (sniffer) sniffer.finish()
             if (!res.writableEnded) res.end()
             const usage = passthrough ? sniffer.usage : translator.usage
@@ -790,17 +1055,18 @@ export class LocalRouter {
           return
         }
 
-        // 非流式直通 / 流式收到 JSON 错体 / 跨协议单次响应
+        // 非流式直通 / 流式收到 JSON 错体 / 跨协议单次响应（非流式按长超时守护）
         let respText = ''
-        const bodyTimer = setTimeout(() => fetchAbort.abort(), firstByteMs)
+        const bodyTimer = setTimeout(() => fetchAbort.abort(), attemptTimeoutMs)
         try {
           respText = await upstreamResp.text()
         } catch (err) {
           clearTimeout(bodyTimer)
+          if (clientAborted) break
           const isTimeout = err?.name === 'AbortError'
           lastStatus = isTimeout ? 504 : 502
           lastErrorCode = isTimeout ? 'body_timeout' : 'read_body_error'
-          lastErrorMsg = isTimeout ? '读取上游响应正文超时' : String(err?.message || err).slice(0, 240)
+          lastErrorMsg = isTimeout ? '读取上游响应正文超时' : sanitizeErrorText(err?.message || err).slice(0, 240)
           this.breakers.recordFailure(provider.id, { error: lastErrorMsg })
           settled = true
           if (canFailoverNext) continue
@@ -913,58 +1179,102 @@ export class LocalRouter {
           isOfficialFallback: isOfficialFallbackHit,
         }, provider)
         return
-      } finally {
-        if (!settled) this.breakers.releaseProbe(provider.id)
+        } finally {
+          if (!settled && leaseId > 0) this.breakers.releaseProbe(provider.id, leaseId)
+          currentAttemptAbort = null
+        }
       }
-    }
 
-    // 全部候选连接失败
-    const lastIsOfficialFb = lastProvider.id === OFFICIAL_PROVIDER_ID && !primaryIsOfficial
-    this._recordTrafficLog({
-      appId: route.appId,
-      providerId: lastProvider.id,
-      providerName: lastProvider.name,
-      modelId: requestedModel,
-      inboundProto,
-      upstreamProto: lastUpstreamProto,
-      statusCode: lastStatus,
-      ttfbMs: Date.now() - startedAt,
-      totalMs: Date.now() - startedAt,
-      isFailover: attemptList.length > 1,
-      isOfficialFallback: lastIsOfficialFb,
-      errorCode: lastErrorCode,
-      errorSummary: lastErrorMsg,
-    }, lastProvider)
-    sendJson(res, lastStatus, { error: { code: lastErrorCode, message: lastErrorMsg } })
+      if (clientAborted) {
+        if (!res.writableEnded) res.end()
+        return
+      }
+      if (attemptedCount === 0) {
+        return sendJson(res, 503, {
+          error: { code: 'circuit_open', message: '所有候选线路正处于半开试探保护或不可用状态，请稍后重试' },
+        })
+      }
+
+      lastErrorMsg = sanitizeErrorText(lastErrorMsg)
+      // 全部候选连接失败
+      const lastIsOfficialFb = lastProvider.id === OFFICIAL_PROVIDER_ID && !primaryIsOfficial
+      this._recordTrafficLog({
+        appId: route.appId,
+        providerId: lastProvider.id,
+        providerName: lastProvider.name,
+        modelId: requestedModel,
+        inboundProto,
+        upstreamProto: lastUpstreamProto,
+        statusCode: lastStatus,
+        ttfbMs: Date.now() - startedAt,
+        totalMs: Date.now() - startedAt,
+        isFailover: attemptList.length > 1,
+        isOfficialFallback: lastIsOfficialFb,
+        errorCode: lastErrorCode,
+        errorSummary: lastErrorMsg,
+      }, lastProvider)
+      sendJson(res, lastStatus, { error: { code: lastErrorCode, message: lastErrorMsg } })
+    } finally {
+      res.off('close', onRequestClose)
+    }
   }
 }
 
-/** 聚合模式模型路由解析：支持 tierModels 映射，精确匹配后不追加不匹配渠道 */
+function appendOfficialFallbackIfEnabled(list, candidates, binding) {
+  if (binding?.officialFallback && !list.some(p => p.id === OFFICIAL_PROVIDER_ID)) {
+    const off = candidates.find(p => p.id === OFFICIAL_PROVIDER_ID)
+    if (off) return [...list, off]
+  }
+  return list
+}
+
+function providerDeclaresModel(p, modelLow) {
+  if (!modelLow) return false
+  if (String(p.defaultModel || '').toLowerCase() === modelLow) return true
+  return Array.isArray(p.models) && p.models.some(m => {
+    const id = typeof m === 'string' ? m : m?.id
+    return String(id || '').toLowerCase() === modelLow
+  })
+}
+
+/** 聚合模式模型路由解析：优先完整模型名匹配（避免误拆带 / 模型名），命中后保留 officialFallback */
 function selectAggregateCandidates(requestedModel, candidates, binding = null) {
-  const slashIdx = String(requestedModel || '').indexOf('/')
+  const reqStr = String(requestedModel || '')
+  const reqLow = reqStr.trim().toLowerCase()
+  const fullExact = candidates.filter(p => providerDeclaresModel(p, reqLow))
+  if (fullExact.length) {
+    return {
+      effectiveModel: reqStr,
+      orderedCandidates: appendOfficialFallbackIfEnabled(fullExact, candidates, binding),
+    }
+  }
+
+  const slashIdx = reqStr.indexOf('/')
   if (slashIdx > 0) {
-    const pid = requestedModel.slice(0, slashIdx)
+    const pid = reqStr.slice(0, slashIdx)
+    const realModel = reqStr.slice(slashIdx + 1)
+    const realLow = realModel.trim().toLowerCase()
     const idx = candidates.findIndex(p => p.id === pid)
     if (idx >= 0) {
-      return {
-        effectiveModel: requestedModel.slice(slashIdx + 1),
-        orderedCandidates: [candidates[idx]],
+      const p = candidates[idx]
+      if (!Array.isArray(p.models) || !p.models.length || providerDeclaresModel(p, realLow)) {
+        return {
+          effectiveModel: realModel,
+          orderedCandidates: appendOfficialFallbackIfEnabled([p], candidates, binding),
+        }
       }
     }
   }
-  const mappedTarget = resolveMappedModel(requestedModel, binding, null)
-  const reqLow = String(requestedModel || '').trim().toLowerCase()
+
+  const mappedTarget = resolveMappedModel(reqStr, binding, null)
   const mapLow = String(mappedTarget || '').trim().toLowerCase()
-  const exact = candidates.filter(p => {
-    const defLow = String(p.defaultModel || '').toLowerCase()
-    const match = id => {
-      const low = String(id || '').toLowerCase()
-      return low === reqLow || (mapLow && low === mapLow)
-    }
-    return match(defLow) || (Array.isArray(p.models) && p.models.some(m => match(typeof m === 'string' ? m : m?.id)))
-  })
+  const exact = candidates.filter(p => (
+    providerDeclaresModel(p, reqLow) || (mapLow && providerDeclaresModel(p, mapLow))
+  ))
   return {
-    effectiveModel: requestedModel,
-    orderedCandidates: exact.length ? exact : candidates,
+    effectiveModel: reqStr,
+    orderedCandidates: exact.length
+      ? appendOfficialFallbackIfEnabled(exact, candidates, binding)
+      : candidates,
   }
 }

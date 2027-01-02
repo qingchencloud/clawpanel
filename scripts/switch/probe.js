@@ -3,7 +3,8 @@
  */
 
 import { proxyAwareFetch, resolveOfficialProvider, resolveProviderApiKey, validateOutboundUrl } from './presets-net.js'
-import { detectFake200InSseChunk } from './rectifier.js'
+import { detectFake200InSseChunk, sanitizeErrorText } from './rectifier.js'
+import { ensurePlatformWebForDir, getPlatformWebForDir } from '../platform-web.js'
 
 function mapWireProtocol(raw) {
   if (raw === 'anthropic-messages') return 'anthropic-messages'
@@ -12,6 +13,13 @@ function mapWireProtocol(raw) {
   }
   if (raw === 'google-generative-ai') return 'google-generative-ai'
   return 'openai-completions'
+}
+
+function resolveOfficialWithVault(store, platformWeb = null) {
+  const fromPanel = resolveOfficialProvider(store)
+  if (fromPanel) return fromPanel
+  const pw = platformWeb || getPlatformWebForDir(store?.openclawDir) || ensurePlatformWebForDir(store?.openclawDir)
+  return pw?.getOfficialRouterProvider?.() || null
 }
 
 export async function probeProvider(provider, { timeoutMs = 8000, store = null } = {}) {
@@ -23,17 +31,18 @@ export async function probeProvider(provider, { timeoutMs = 8000, store = null }
   try {
     validateOutboundUrl(baseUrl)
   } catch (err) {
-    return { id: provider.id, ok: false, latencyMs: 0, httpStatus: 0, error: err.message }
+    return { id: provider.id, ok: false, latencyMs: 0, httpStatus: 0, error: sanitizeErrorText(err.message) }
   }
   let apiKey = ''
   try {
-    apiKey = resolveProviderApiKey(provider, store?.openclawDir || '')
+    apiKey = String(resolveProviderApiKey(provider, store?.openclawDir || '') || '').trim()
   } catch (err) {
-    return { id: provider.id, ok: false, latencyMs: 0, httpStatus: 0, error: err.message }
+    return { id: provider.id, ok: false, latencyMs: 0, httpStatus: 0, error: sanitizeErrorText(err.message) }
   }
 
   const rawProto = provider.protocol || 'openai-completions'
   const proto = mapWireProtocol(rawProto)
+  // Gemini 统一采用 x-goog-api-key 请求头传参，严禁在 URL 拼接 ?key= 明文密钥
   let url = `${baseUrl}/models`
   const headers = { accept: 'application/json' }
   if (proto === 'anthropic-messages') {
@@ -41,11 +50,17 @@ export async function probeProvider(provider, { timeoutMs = 8000, store = null }
     headers['anthropic-version'] = '2023-06-01'
     if (apiKey) headers['x-api-key'] = apiKey
   } else if (proto === 'google-generative-ai') {
-    url = apiKey ? `${baseUrl}/models?key=${encodeURIComponent(apiKey)}` : `${baseUrl}/models`
+    if (apiKey) headers['x-goog-api-key'] = apiKey
   } else if (rawProto === 'azure-openai-responses') {
     if (apiKey) headers['api-key'] = apiKey
   } else if (apiKey) {
     headers.authorization = `Bearer ${apiKey}`
+  }
+
+  try {
+    validateOutboundUrl(url)
+  } catch (err) {
+    return { id: provider.id, ok: false, latencyMs: 0, httpStatus: 0, error: sanitizeErrorText(err.message) }
   }
 
   const controller = new AbortController()
@@ -62,7 +77,7 @@ export async function probeProvider(provider, { timeoutMs = 8000, store = null }
       ok: false,
       latencyMs: Date.now() - start,
       httpStatus: 0,
-      error: err?.name === 'AbortError' ? '连接超时' : String(err?.message || err).slice(0, 160),
+      error: err?.name === 'AbortError' ? '连接超时' : sanitizeErrorText(String(err?.message || err)).slice(0, 160),
     }
   } finally {
     clearTimeout(timer)
@@ -118,13 +133,13 @@ function extractStreamPreview(protocol, text) {
   return { valid: sawEvent, preview: preview.slice(0, 120) }
 }
 
-/** 真实 1-Token 流式健康检查（支持 4 协议、协议别名、SecretRef、出站代理与官网通道） */
-export async function streamCheckProvider(store, { providerId, modelId = '' } = {}) {
+/** 真实 1-Token 流式健康检查（支持 4 协议、协议别名、SecretRef、出站代理与官网 DPoP 通道） */
+export async function streamCheckProvider(store, { providerId, modelId = '', platformWeb = null } = {}) {
   const pid = String(providerId || '').trim()
   if (!pid) throw new Error('providerId 不能为空')
 
   const provider = pid === 'clawpanel-official'
-    ? resolveOfficialProvider(store)
+    ? resolveOfficialWithVault(store, platformWeb)
     : store.getProviderPrivate(pid)
   if (!provider) throw new Error(`未找到线路: ${pid}`)
 
@@ -135,10 +150,11 @@ export async function streamCheckProvider(store, { providerId, modelId = '' } = 
   try {
     validateOutboundUrl(base)
   } catch (err) {
-    return { ok: false, providerId: pid, protocol: provider.protocol, modelId: '', statusCode: 0, ttfbMs: 0, totalMs: 0, preview: '', error: err.message }
+    return { ok: false, providerId: pid, protocol: provider.protocol, modelId: '', statusCode: 0, ttfbMs: 0, totalMs: 0, preview: '', error: sanitizeErrorText(err.message) }
   }
 
-  const apiKey = resolveProviderApiKey(provider, store?.openclawDir || '')
+  const usePlatformDpop = pid === 'clawpanel-official' && provider.authMode === 'platform_dpop' && provider._platformWeb
+  const apiKey = usePlatformDpop ? '' : String(resolveProviderApiKey(provider, store?.openclawDir || '') || '').trim()
   let targetModel = String(modelId || '').trim()
     || String(provider.defaultModel || '').trim()
     || String(provider.models?.[0]?.id || '').trim()
@@ -163,13 +179,17 @@ export async function streamCheckProvider(store, { providerId, modelId = '' } = 
     body = { model: targetModel, input: 'hi', max_output_tokens: 16, stream: true }
   } else if (wireProto === 'google-generative-ai') {
     const enc = encodeURIComponent(targetModel)
-    url = apiKey
-      ? `${base}/models/${enc}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`
-      : `${base}/models/${enc}:streamGenerateContent?alt=sse`
+    url = `${base}/models/${enc}:streamGenerateContent?alt=sse`
     body = { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: 1 } }
   } else {
     url = `${base}/chat/completions`
     body = { model: targetModel, max_tokens: 1, stream: true, messages: [{ role: 'user', content: 'hi' }] }
+  }
+
+  try {
+    validateOutboundUrl(url)
+  } catch (err) {
+    return { ok: false, providerId: pid, protocol: rawProto, modelId: targetModel, statusCode: 0, ttfbMs: 0, totalMs: 0, preview: '', error: sanitizeErrorText(err.message) }
   }
 
   const headers = {
@@ -184,9 +204,11 @@ export async function streamCheckProvider(store, { providerId, modelId = '' } = 
   if (wireProto === 'anthropic-messages') {
     headers['anthropic-version'] = headers['anthropic-version'] || '2023-06-01'
     if (apiKey) headers['x-api-key'] = apiKey
+  } else if (wireProto === 'google-generative-ai') {
+    if (apiKey) headers['x-goog-api-key'] = apiKey
   } else if (rawProto === 'azure-openai-responses') {
     if (apiKey) headers['api-key'] = apiKey
-  } else if (wireProto !== 'google-generative-ai' && apiKey) {
+  } else if (apiKey) {
     headers.authorization = `Bearer ${apiKey}`
   }
 
@@ -194,16 +216,23 @@ export async function streamCheckProvider(store, { providerId, modelId = '' } = 
   const timer = setTimeout(() => controller.abort(), 20000)
   const started = Date.now()
   try {
-    const resp = await proxyAwareFetch(store, url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    })
+    const resp = usePlatformDpop
+      ? await provider._platformWeb.dispatchOfficialChat(body, {
+        runtime: 'openclaw',
+        signal: controller.signal,
+        fetchFn: (u, init) => proxyAwareFetch(store, u, { ...init, connectTimeoutMs: 15000 }),
+      })
+      : await proxyAwareFetch(store, url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      })
     const ttfbMs = Date.now() - started
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '')
       const totalMs = Date.now() - started
+      const cleanErr = sanitizeErrorText(errText.trim()).slice(0, 200)
       return {
         ok: false,
         providerId: pid,
@@ -213,7 +242,7 @@ export async function streamCheckProvider(store, { providerId, modelId = '' } = 
         ttfbMs,
         totalMs,
         preview: '',
-        error: errText.trim() ? `HTTP ${resp.status}: ${errText.trim().slice(0, 200)}` : `HTTP ${resp.status}`,
+        error: cleanErr ? `HTTP ${resp.status}: ${cleanErr}` : `HTTP ${resp.status}`,
       }
     }
 
@@ -258,7 +287,7 @@ export async function streamCheckProvider(store, { providerId, modelId = '' } = 
 
     const totalMs = Date.now() - started
     if (fakeErr) {
-      return { ok: false, providerId: pid, protocol: rawProto, modelId: targetModel, statusCode: 502, ttfbMs, totalMs, preview: '', error: fakeErr }
+      return { ok: false, providerId: pid, protocol: rawProto, modelId: targetModel, statusCode: 502, ttfbMs, totalMs, preview: '', error: sanitizeErrorText(fakeErr) }
     }
     if (!sawValid) {
       return { ok: false, providerId: pid, protocol: rawProto, modelId: targetModel, statusCode: resp.status, ttfbMs, totalMs, preview: '', error: '上游未返回有效流式事件' }
@@ -275,7 +304,7 @@ export async function streamCheckProvider(store, { providerId, modelId = '' } = 
       ttfbMs: totalMs,
       totalMs,
       preview: '',
-      error: err?.name === 'AbortError' ? '请求超时' : String(err?.message || err).slice(0, 200),
+      error: err?.name === 'AbortError' ? '请求超时' : sanitizeErrorText(String(err?.message || err)).slice(0, 200),
     }
   } finally {
     clearTimeout(timer)

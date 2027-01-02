@@ -8,11 +8,13 @@
  * - `google-generative-ai`  (POST /v1beta/models/<model>:generateContent / :streamGenerateContent)
  *
  * 与 Rust 端 `wire_codec.rs` 遵循同一份 Canonical IR 规范：
- * - 完整支持 12 组跨协议实时 SSE 流转译（`CrossProtocolSseTranslator`）
- * - 正确映射 `tool_use_id -> function_name`、Gemini 并行同名工具唯一 ID、Responses `reasoning` 跳过
- * - 完整采集并透传 `cacheReadTokens` / `cacheWriteTokens` 与跨包行缓冲嗅探 `SseUsageSniffer`
+ * - 完整支持 12 组跨协议实时 SSE 流转译（`CrossProtocolSseTranslator`，含 WHATWG 多行 `data:` 拼接与中途错误透传）；
+ * - 完整支持四协议双向多模态图片（Base64 与 Image URL）与 `tool_result.is_error`；
+ * - 正确映射 `tool_use_id -> function_name`、Gemini 并行同名工具唯一 ID、Responses `reasoning` 规范流事件；
+ * - 完整采集并透传 `cacheReadTokens` / `cacheWriteTokens` / Gemini `thoughtsTokenCount` 与跨包行缓冲嗅探 `SseUsageSniffer`。
  */
 import crypto from 'node:crypto'
+import { detectFake200Error, sanitizeErrorText } from './rectifier.js'
 
 export function resolveMappedModel(requestedModel, binding = null, provider = null) {
   const req = String(requestedModel || '').trim()
@@ -41,15 +43,106 @@ function jsonValueToString(val) {
   return JSON.stringify(val)
 }
 
+function parseDataUri(raw) {
+  const trimmed = String(raw || '').trim()
+  if (!/^data:/i.test(trimmed)) return null
+  const comma = trimmed.indexOf(',')
+  if (comma < 0) return null
+  const meta = trimmed.slice(5, comma)
+  const payload = trimmed.slice(comma + 1).trim()
+  if (!/;base64/i.test(meta) || !payload) return null
+  const mime = meta.split(';')[0].trim() || 'image/png'
+  return { mediaType: mime, data: payload }
+}
+
+function inferMimeFromUrl(url) {
+  const clean = String(url || '').split(/[?#]/)[0].toLowerCase()
+  if (clean.endsWith('.png')) return 'image/png'
+  if (clean.endsWith('.webp')) return 'image/webp'
+  if (clean.endsWith('.gif')) return 'image/gif'
+  return 'image/jpeg'
+}
+
+function imageFromUrlOrData(rawUrl, detail = null, hintMime = '') {
+  const trimmed = String(rawUrl || '').trim()
+  if (!trimmed) return null
+  const parsed = parseDataUri(trimmed)
+  if (parsed) {
+    return { type: 'image', mediaType: parsed.mediaType, data: parsed.data, url: '', ...(detail ? { detail } : {}) }
+  }
+  return { type: 'image', mediaType: String(hintMime || '').trim(), data: '', url: trimmed, ...(detail ? { detail } : {}) }
+}
+
+function imageToDataOrUrl(img) {
+  if (img?.data) return `data:${img.mediaType || 'image/png'};base64,${img.data}`
+  return String(img?.url || '')
+}
+
+function decodeAnthropicImageBlock(blk) {
+  if (blk?.source && typeof blk.source === 'object') {
+    if (blk.source.type === 'base64') {
+      const data = String(blk.source.data || '').trim()
+      if (!data) return null
+      return { type: 'image', mediaType: String(blk.source.media_type || 'image/png').trim(), data, url: '' }
+    }
+    if (blk.source.type === 'url') {
+      return imageFromUrlOrData(blk.source.url)
+    }
+  }
+  const detail = blk?.detail || blk?.image_url?.detail || null
+  const url = blk?.image_url?.url || (typeof blk?.image_url === 'string' ? blk.image_url : '') || blk?.url || ''
+  return imageFromUrlOrData(url, detail)
+}
+
+function encodeAnthropicImageBlock(img) {
+  if (img?.data) {
+    return { type: 'image', source: { type: 'base64', media_type: img.mediaType || 'image/png', data: img.data } }
+  }
+  if (img?.url) {
+    return { type: 'image', source: { type: 'url', url: img.url } }
+  }
+  return null
+}
+
+function encodeOpenAiChatImageBlock(img) {
+  const inner = { url: imageToDataOrUrl(img) }
+  if (img?.detail) inner.detail = img.detail
+  return { type: 'image_url', image_url: inner }
+}
+
+function encodeResponsesImageBlock(img) {
+  const obj = { type: 'input_image', image_url: imageToDataOrUrl(img) }
+  if (img?.detail) obj.detail = img.detail
+  return obj
+}
+
+function encodeGeminiImagePart(img) {
+  if (img?.data) {
+    return { inlineData: { mimeType: img.mediaType || 'image/png', data: img.data } }
+  }
+  if (img?.url) {
+    return { fileData: { mimeType: img.mediaType || inferMimeFromUrl(img.url), fileUri: img.url } }
+  }
+  return null
+}
+
 export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFromPath = false } = {}) {
   const b = body && typeof body === 'object' ? body : {}
   const idToName = new Map()
 
   if (protocol === 'anthropic-messages') {
-    const system = extractTextFromAnthropicContent(b.system)
+    const sysParts = []
+    const topSys = extractTextFromAnthropicContent(b.system)
+    if (topSys) sysParts.push(topSys)
     const messages = []
     for (const msg of Array.isArray(b.messages) ? b.messages : []) {
-      const role = msg.role === 'assistant' ? 'assistant' : 'user'
+      const rawRole = String(msg?.role || 'user')
+      if (rawRole === 'system' || rawRole === 'developer') {
+        const txt = extractTextFromAnthropicContent(msg.content).trim()
+        if (txt) sysParts.push(txt)
+        continue
+      }
+      const role = rawRole === 'assistant' ? 'assistant' : 'user'
       if (typeof msg.content === 'string') {
         messages.push({ role, parts: [{ type: 'text', text: msg.content }] })
         continue
@@ -58,8 +151,11 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
       for (const block of Array.isArray(msg.content) ? msg.content : []) {
         if (block?.type === 'text') {
           parts.push({ type: 'text', text: String(block.text || '') })
+        } else if (block?.type === 'image' || block?.type === 'image_url' || block?.type === 'input_image') {
+          const img = decodeAnthropicImageBlock(block)
+          if (img) parts.push(img)
         } else if (block?.type === 'tool_use') {
-          const id = String(block.id || `call_${crypto.randomBytes(4).toString('hex')}`)
+          const id = String(block.id || '').trim() || `call_${crypto.randomBytes(4).toString('hex')}`
           const name = String(block.name || '')
           if (id && name) idToName.set(id, name)
           parts.push({
@@ -70,14 +166,29 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
           })
         } else if (block?.type === 'tool_result') {
           const toolUseId = String(block.tool_use_id || '')
-          const text = typeof block.content === 'string'
-            ? block.content
-            : extractTextFromAnthropicContent(block.content)
+          const isError = Boolean(block.is_error)
+          const trImages = []
+          let text = ''
+          if (typeof block.content === 'string') {
+            text = block.content
+          } else if (Array.isArray(block.content)) {
+            const txts = []
+            for (const sb of block.content) {
+              if (sb?.type === 'text') txts.push(sb.text || '')
+              else if (sb?.type === 'image' || sb?.type === 'image_url' || sb?.type === 'input_image') {
+                const img = decodeAnthropicImageBlock(sb)
+                if (img) trImages.push(img)
+              }
+            }
+            text = txts.join('')
+          }
           parts.push({
             type: 'tool_result',
             toolUseId,
             name: idToName.get(toolUseId) || '',
             content: text,
+            isError,
+            images: trImages,
           })
         }
       }
@@ -90,7 +201,7 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
     })).filter(t => t.name)
     return {
       model: String(b.model || ''),
-      system,
+      system: sysParts.join('\n\n'),
       messages,
       tools,
       stream: Boolean(b.stream),
@@ -113,7 +224,7 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
         if (item.type === 'function_call') {
           let input = {}
           try { input = JSON.parse(item.arguments || '{}') } catch {}
-          const id = String(item.call_id || item.id || '')
+          const id = String(item.call_id || item.id || '').trim() || `call_${crypto.randomBytes(4).toString('hex')}`
           const name = String(item.name || '')
           if (id && name) idToName.set(id, name)
           messages.push({
@@ -129,19 +240,32 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
               toolUseId,
               name: idToName.get(toolUseId) || '',
               content: jsonValueToString(item.output),
+              isError: false,
+              images: [],
             }],
           })
         } else if (item.role === 'system' || item.role === 'developer') {
           const txt = typeof item.content === 'string'
             ? item.content
-            : (Array.isArray(item.content) ? item.content.map(c => c.text || '').join('') : '')
+            : (Array.isArray(item.content) ? item.content.map(c => c?.text || '').join('') : '')
           if (txt) systemParts.push(txt)
         } else if (item.role) {
           const role = item.role === 'assistant' ? 'assistant' : 'user'
-          const txt = typeof item.content === 'string'
-            ? item.content
-            : (Array.isArray(item.content) ? item.content.map(c => c.text || '').join('') : '')
-          if (txt) messages.push({ role, parts: [{ type: 'text', text: txt }] })
+          const parts = []
+          if (typeof item.content === 'string' && item.content) {
+            parts.push({ type: 'text', text: item.content })
+          } else if (Array.isArray(item.content)) {
+            for (const c of item.content) {
+              const ct = c?.type || ''
+              if (ct === 'input_image' || ct === 'image_url' || ct === 'image') {
+                const img = decodeAnthropicImageBlock(c)
+                if (img) parts.push(img)
+              } else if (!ct || ct === 'input_text' || ct === 'output_text' || ct === 'text') {
+                if (c?.text) parts.push({ type: 'text', text: String(c.text) })
+              }
+            }
+          }
+          if (parts.length) messages.push({ role, parts })
         }
       }
     }
@@ -162,17 +286,35 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
   }
 
   if (protocol === 'google-generative-ai') {
-    const sysParts = b.systemInstruction?.parts || b.system_instruction?.parts || []
-    const system = Array.isArray(sysParts) ? sysParts.map(p => p.text || '').join('') : ''
+    const sysParts = []
+    const topSysArr = b.systemInstruction?.parts || b.system_instruction?.parts || []
+    const topSys = Array.isArray(topSysArr) ? topSysArr.map(p => p.text || '').join('') : ''
+    if (topSys) sysParts.push(topSys)
     const messages = []
     let fcSeq = 0
     const pendingByName = new Map()
     for (const c of Array.isArray(b.contents) ? b.contents : []) {
-      const role = c.role === 'model' ? 'assistant' : 'user'
+      const rawRole = String(c?.role || 'user')
+      if (rawRole === 'system' || rawRole === 'developer') {
+        const txt = (Array.isArray(c.parts) ? c.parts : []).map(p => p?.text || '').join('\n').trim()
+        if (txt) sysParts.push(txt)
+        continue
+      }
+      const role = rawRole === 'model' ? 'assistant' : 'user'
       const parts = []
       for (const p of Array.isArray(c.parts) ? c.parts : []) {
         if (typeof p.text === 'string') {
           parts.push({ type: 'text', text: p.text })
+        } else if (p.inlineData || p.inline_data) {
+          const inl = p.inlineData || p.inline_data
+          const data = String(inl?.data || '').trim()
+          if (data) {
+            parts.push({ type: 'image', mediaType: String(inl?.mimeType || inl?.mime_type || 'image/png'), data, url: '' })
+          }
+        } else if (p.fileData || p.file_data) {
+          const fd = p.fileData || p.file_data
+          const img = imageFromUrlOrData(fd?.fileUri || fd?.file_uri, null, fd?.mimeType || fd?.mime_type)
+          if (img) parts.push(img)
         } else if (p.functionCall) {
           const name = String(p.functionCall.name || 'fn')
           const uid = `call_${name}_${fcSeq++}`
@@ -188,13 +330,22 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
           const name = String(p.functionResponse.name || 'fn')
           const q = pendingByName.get(name)
           const uid = q && q.length ? q.shift() : `call_${name}`
+          const respVal = p.functionResponse.response
+          const isError = Boolean(respVal && typeof respVal === 'object' && (respVal.is_error === true || respVal.error !== undefined))
+          let content = '{}'
+          if (typeof respVal === 'string') content = respVal
+          else if (respVal && typeof respVal === 'object') {
+            if (respVal.error !== undefined) content = typeof respVal.error === 'string' ? respVal.error : JSON.stringify(respVal.error)
+            else if (respVal.content !== undefined) content = typeof respVal.content === 'string' ? respVal.content : JSON.stringify(respVal.content)
+            else content = JSON.stringify(respVal)
+          }
           parts.push({
             type: 'tool_result',
             toolUseId: uid,
             name,
-            content: typeof p.functionResponse.response === 'string'
-              ? p.functionResponse.response
-              : JSON.stringify(p.functionResponse.response || {}),
+            content,
+            isError,
+            images: [],
           })
         }
       }
@@ -214,7 +365,7 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
     }
     return {
       model: String(modelFromPath || b.model || ''),
-      system,
+      system: sysParts.join('\n\n'),
       messages,
       tools,
       stream: Boolean(streamFromPath),
@@ -241,6 +392,8 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
           toolUseId,
           name: idToName.get(toolUseId) || '',
           content: jsonValueToString(msg.content),
+          isError: false,
+          images: [],
         }],
       })
       continue
@@ -250,14 +403,19 @@ export function decodeRequestToIr(protocol, body, { modelFromPath = '', streamFr
       parts.push({ type: 'text', text: msg.content })
     } else if (Array.isArray(msg.content)) {
       for (const c of msg.content) {
-        if (c?.type === 'text') parts.push({ type: 'text', text: String(c.text || '') })
+        if (c?.type === 'text' || c?.type === 'input_text' || c?.type === 'output_text') {
+          if (c.text) parts.push({ type: 'text', text: String(c.text) })
+        } else if (c?.type === 'image_url' || c?.type === 'input_image' || c?.type === 'image') {
+          const img = decodeAnthropicImageBlock(c)
+          if (img) parts.push(img)
+        }
       }
     }
     if (Array.isArray(msg.tool_calls)) {
       for (const tc of msg.tool_calls) {
         let input = {}
         try { input = JSON.parse(tc.function?.arguments || '{}') } catch {}
-        const id = String(tc.id || '')
+        const id = String(tc.id || '').trim() || `call_${crypto.randomBytes(4).toString('hex')}`
         const name = String(tc.function?.name || '')
         if (id && name) idToName.set(id, name)
         parts.push({ type: 'tool_use', id, name, input })
@@ -290,8 +448,25 @@ export function encodeIrToRequest(targetProtocol, ir) {
       const blocks = []
       for (const p of msg.parts) {
         if (p.type === 'text') blocks.push({ type: 'text', text: p.text })
-        else if (p.type === 'tool_use') blocks.push({ type: 'tool_use', id: p.id, name: p.name, input: p.input || {} })
-        else if (p.type === 'tool_result') blocks.push({ type: 'tool_result', tool_use_id: p.toolUseId, content: p.content })
+        else if (p.type === 'image') {
+          const blk = encodeAnthropicImageBlock(p)
+          if (blk) blocks.push(blk)
+        } else if (p.type === 'tool_use') blocks.push({ type: 'tool_use', id: p.id, name: p.name, input: p.input || {} })
+        else if (p.type === 'tool_result') {
+          let contentVal = p.content
+          if (Array.isArray(p.images) && p.images.length) {
+            const sub = []
+            if (p.content) sub.push({ type: 'text', text: p.content })
+            for (const img of p.images) {
+              const ib = encodeAnthropicImageBlock(img)
+              if (ib) sub.push(ib)
+            }
+            contentVal = sub
+          }
+          const trObj = { type: 'tool_result', tool_use_id: p.toolUseId, content: contentVal }
+          if (p.isError) trObj.is_error = true
+          blocks.push(trObj)
+        }
       }
       if (!blocks.length) continue
       // Anthropic 严格要求角色交替，合并连续同角色消息（如多路 tool_result）
@@ -322,10 +497,28 @@ export function encodeIrToRequest(targetProtocol, ir) {
   if (targetProtocol === 'openai-responses') {
     const input = []
     for (const msg of ir.messages) {
+      let pending = []
+      const flushPending = () => {
+        if (!pending.length) return
+        if (pending.length === 1 && pending[0].type === 'text') {
+          input.push({ role: msg.role, content: pending[0].text })
+          pending = []
+          return
+        }
+        const textType = msg.role === 'assistant' ? 'output_text' : 'input_text'
+        const blocks = pending.map(part => (
+          part.type === 'text'
+            ? { type: textType, text: part.text }
+            : encodeResponsesImageBlock(part)
+        ))
+        input.push({ role: msg.role, content: blocks })
+        pending = []
+      }
       for (const p of msg.parts) {
-        if (p.type === 'text') {
-          input.push({ role: msg.role, content: p.text })
+        if (p.type === 'text' || p.type === 'image') {
+          pending.push(p)
         } else if (p.type === 'tool_use') {
+          flushPending()
           input.push({
             type: 'function_call',
             call_id: p.id,
@@ -333,13 +526,18 @@ export function encodeIrToRequest(targetProtocol, ir) {
             arguments: JSON.stringify(p.input || {}),
           })
         } else if (p.type === 'tool_result') {
+          flushPending()
+          const outText = p.isError
+            ? (p.content ? `[Tool Error] ${p.content}` : '[Tool Execution Error]')
+            : p.content
           input.push({
             type: 'function_call_output',
             call_id: p.toolUseId,
-            output: p.content,
+            output: outText,
           })
         }
       }
+      flushPending()
     }
     const out = { model: ir.model, input, stream: Boolean(ir.stream) }
     if (ir.system) out.instructions = ir.system
@@ -368,13 +566,30 @@ export function encodeIrToRequest(targetProtocol, ir) {
       const parts = []
       for (const p of msg.parts) {
         if (p.type === 'text') parts.push({ text: p.text })
-        else if (p.type === 'tool_use') parts.push({ functionCall: { name: p.name, args: p.input || {} } })
+        else if (p.type === 'image') {
+          const gp = encodeGeminiImagePart(p)
+          if (gp) parts.push(gp)
+        } else if (p.type === 'tool_use') parts.push({ functionCall: { name: p.name, args: p.input || {} } })
         else if (p.type === 'tool_result') {
           const fname = p.name || idToName.get(p.toolUseId) || p.toolUseId
-          parts.push({ functionResponse: { name: fname, response: { content: p.content } } })
+          const responseObj = p.isError
+            ? { error: p.content || 'Tool execution failed', is_error: true }
+            : { content: p.content }
+          parts.push({ functionResponse: { name: fname, response: responseObj } })
+          for (const img of Array.isArray(p.images) ? p.images : []) {
+            const gp = encodeGeminiImagePart(img)
+            if (gp) parts.push(gp)
+          }
         }
       }
-      if (parts.length) contents.push({ role: msg.role === 'assistant' ? 'model' : 'user', parts })
+      if (!parts.length) continue
+      const gemRole = msg.role === 'assistant' ? 'model' : 'user'
+      // 内置合并连续同角色零件，避免关闭 Rectifier 时并行 tool_result 触发 Gemini 400
+      if (contents.length && contents[contents.length - 1].role === gemRole) {
+        contents[contents.length - 1].parts.push(...parts)
+      } else {
+        contents.push({ role: gemRole, parts })
+      }
     }
     const out = { contents }
     if (ir.system) out.systemInstruction = { parts: [{ text: ir.system }] }
@@ -399,6 +614,7 @@ export function encodeIrToRequest(targetProtocol, ir) {
   if (ir.system) messages.push({ role: 'system', content: ir.system })
   for (const msg of ir.messages) {
     const textParts = msg.parts.filter(p => p.type === 'text').map(p => p.text)
+    const imageParts = msg.parts.filter(p => p.type === 'image')
     const toolUses = msg.parts.filter(p => p.type === 'tool_use')
     const toolResults = msg.parts.filter(p => p.type === 'tool_result')
     if (msg.role === 'assistant' && toolUses.length) {
@@ -412,10 +628,32 @@ export function encodeIrToRequest(targetProtocol, ir) {
         })),
       })
     } else if (toolResults.length) {
+      const extraImgs = []
       for (const tr of toolResults) {
-        messages.push({ role: 'tool', tool_call_id: tr.toolUseId, content: tr.content })
+        const finalContent = tr.isError
+          ? (tr.content ? `[Tool Error] ${tr.content}` : '[Tool Execution Error]')
+          : tr.content
+        messages.push({ role: 'tool', tool_call_id: tr.toolUseId, content: finalContent })
+        if (Array.isArray(tr.images)) extraImgs.push(...tr.images)
       }
-      if (textParts.length) messages.push({ role: 'user', content: textParts.join('') })
+      const allImgs = [...imageParts, ...extraImgs]
+      if (textParts.length || allImgs.length) {
+        if (!allImgs.length) {
+          messages.push({ role: 'user', content: textParts.join('') })
+        } else {
+          const blocks = []
+          const txt = textParts.join('')
+          if (txt) blocks.push({ type: 'text', text: txt })
+          for (const img of allImgs) blocks.push(encodeOpenAiChatImageBlock(img))
+          messages.push({ role: 'user', content: blocks })
+        }
+      }
+    } else if (imageParts.length) {
+      const blocks = []
+      const txt = textParts.join('')
+      if (txt) blocks.push({ type: 'text', text: txt })
+      for (const img of imageParts) blocks.push(encodeOpenAiChatImageBlock(img))
+      messages.push({ role: msg.role, content: blocks })
     } else {
       messages.push({ role: msg.role, content: textParts.join('') })
     }
@@ -527,6 +765,8 @@ export function decodeResponseToIr(protocol, body) {
     }
     const rawIn = Number(b.usageMetadata?.promptTokenCount || 0)
     const cached = Math.max(0, Number(b.usageMetadata?.cachedContentTokenCount || 0))
+    const candidatesOut = Math.max(0, Number(b.usageMetadata?.candidatesTokenCount || 0))
+    const thoughtsOut = Math.max(0, Number(b.usageMetadata?.thoughtsTokenCount || 0))
     return {
       id: `gem_${crypto.randomBytes(6).toString('hex')}`,
       model: String(b.modelVersion || ''),
@@ -536,7 +776,7 @@ export function decodeResponseToIr(protocol, body) {
       stopReason: toolCalls.length ? 'tool_use' : (cand.finishReason === 'MAX_TOKENS' ? 'max_tokens' : 'end_turn'),
       usage: {
         inputTokens: Math.max(0, rawIn - cached),
-        outputTokens: Number(b.usageMetadata?.candidatesTokenCount || 0),
+        outputTokens: candidatesOut + thoughtsOut,
         cacheReadTokens: cached,
         cacheWriteTokens: 0,
       },
@@ -607,6 +847,14 @@ export function encodeIrToResponse(clientProtocol, ir) {
 
   if (clientProtocol === 'openai-responses') {
     const output = []
+    if (ir.reasoning) {
+      output.push({
+        id: `rs_${crypto.randomBytes(6).toString('hex')}`,
+        type: 'reasoning',
+        status: 'completed',
+        summary: [{ type: 'summary_text', text: ir.reasoning }],
+      })
+    }
     if (ir.text) {
       output.push({
         type: 'message',
@@ -616,10 +864,11 @@ export function encodeIrToResponse(clientProtocol, ir) {
       })
     }
     for (const tc of ir.toolCalls) {
+      const cid = tc.id || `fc_${crypto.randomBytes(6).toString('hex')}`
       output.push({
         type: 'function_call',
-        id: tc.id,
-        call_id: tc.id,
+        id: cid,
+        call_id: cid,
         name: tc.name,
         arguments: tc.arguments,
       })
@@ -645,12 +894,14 @@ export function encodeIrToResponse(clientProtocol, ir) {
 
   if (clientProtocol === 'google-generative-ai') {
     const parts = []
+    if (ir.reasoning) parts.push({ thought: true, text: ir.reasoning })
     if (ir.text) parts.push({ text: ir.text })
     for (const tc of ir.toolCalls) {
       let args = {}
       try { args = JSON.parse(tc.arguments || '{}') } catch {}
       parts.push({ functionCall: { name: tc.name, args } })
     }
+    if (!parts.length) parts.push({ text: '' })
     const cacheRead = ir.usage.cacheReadTokens || 0
     const totalIn = ir.usage.inputTokens + cacheRead
     const usageMetadata = {
@@ -743,10 +994,13 @@ export function encodeIrToSseFrames(clientProtocol, ir) {
       frames.push(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: blockIdx })}\n\n`)
       blockIdx++
     }
+    const mdUsage = { input_tokens: ir.usage.inputTokens, output_tokens: ir.usage.outputTokens }
+    if (ir.usage.cacheReadTokens > 0) mdUsage.cache_read_input_tokens = ir.usage.cacheReadTokens
+    if (ir.usage.cacheWriteTokens > 0) mdUsage.cache_creation_input_tokens = ir.usage.cacheWriteTokens
     frames.push(`event: message_delta\ndata: ${JSON.stringify({
       type: 'message_delta',
       delta: { stop_reason: ir.stopReason, stop_sequence: null },
-      usage: { output_tokens: ir.usage.outputTokens },
+      usage: mdUsage,
     })}\n\n`)
     frames.push(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`)
     return frames
@@ -760,6 +1014,26 @@ export function encodeIrToSseFrames(clientProtocol, ir) {
       response: { id: ir.id, object: 'response', status: 'in_progress', model: ir.model, output: [] },
     })}\n\n`)
     let outIdx = 0
+    if (ir.reasoning) {
+      const rsItemId = `rs_${crypto.randomBytes(6).toString('hex')}`
+      frames.push(`event: response.output_item.added\ndata: ${JSON.stringify({
+        type: 'response.output_item.added',
+        output_index: outIdx,
+        item: { id: rsItemId, type: 'reasoning', status: 'in_progress', summary: [] },
+      })}\n\n`)
+      frames.push(`event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({
+        type: 'response.reasoning_summary_text.delta', item_id: rsItemId, output_index: outIdx, summary_index: 0, delta: ir.reasoning,
+      })}\n\n`)
+      frames.push(`event: response.reasoning_summary_text.done\ndata: ${JSON.stringify({
+        type: 'response.reasoning_summary_text.done', item_id: rsItemId, output_index: outIdx, summary_index: 0, text: ir.reasoning,
+      })}\n\n`)
+      frames.push(`event: response.output_item.done\ndata: ${JSON.stringify({
+        type: 'response.output_item.done',
+        output_index: outIdx,
+        item: { id: rsItemId, type: 'reasoning', status: 'completed', summary: [{ type: 'summary_text', text: ir.reasoning }] },
+      })}\n\n`)
+      outIdx++
+    }
     if (ir.text) {
       const msgItemId = `msg_${crypto.randomBytes(6).toString('hex')}`
       frames.push(`event: response.output_item.added\ndata: ${JSON.stringify({
@@ -785,7 +1059,7 @@ export function encodeIrToSseFrames(clientProtocol, ir) {
       frames.push(`event: response.output_item.added\ndata: ${JSON.stringify({
         type: 'response.output_item.added',
         output_index: outIdx,
-        item: { id: fcItemId, type: 'function_call', status: 'in_progress', call_id: tc.id, name: tc.name, arguments: '' },
+        item: { id: fcItemId, type: 'function_call', status: 'in_progress', call_id: fcItemId, name: tc.name, arguments: '' },
       })}\n\n`)
       if (tc.arguments) {
         frames.push(`event: response.function_call_arguments.delta\ndata: ${JSON.stringify({
@@ -798,7 +1072,7 @@ export function encodeIrToSseFrames(clientProtocol, ir) {
       frames.push(`event: response.output_item.done\ndata: ${JSON.stringify({
         type: 'response.output_item.done',
         output_index: outIdx,
-        item: { id: fcItemId, type: 'function_call', status: 'completed', call_id: tc.id, name: tc.name, arguments: tc.arguments },
+        item: { id: fcItemId, type: 'function_call', status: 'completed', call_id: fcItemId, name: tc.name, arguments: tc.arguments },
       })}\n\n`)
       outIdx++
     }
@@ -835,7 +1109,60 @@ export function encodeIrToSseFrames(clientProtocol, ir) {
   ]
 }
 
-/** 从 SSE 原始分片文本中被动嗅探 usage 字段（含 Prompt Cache Token） */
+export function sniffUsageFromSsePayload(
+  protocol,
+  rawPayload,
+  acc = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+) {
+  if (acc.cacheReadTokens === undefined) acc.cacheReadTokens = 0
+  if (acc.cacheWriteTokens === undefined) acc.cacheWriteTokens = 0
+  const payload = String(rawPayload || '').trim()
+  if (!payload || payload === '[DONE]') return acc
+  try {
+    const obj = JSON.parse(payload)
+    if (protocol === 'anthropic-messages') {
+      const u = obj.message?.usage || obj.usage
+      if (u) {
+        if (u.input_tokens) acc.inputTokens = Math.max(acc.inputTokens, u.input_tokens)
+        if (u.output_tokens) acc.outputTokens = Math.max(acc.outputTokens, u.output_tokens)
+        if (u.cache_read_input_tokens) acc.cacheReadTokens = Math.max(acc.cacheReadTokens, u.cache_read_input_tokens)
+        if (u.cache_creation_input_tokens) acc.cacheWriteTokens = Math.max(acc.cacheWriteTokens, u.cache_creation_input_tokens)
+      }
+    } else if (protocol === 'google-generative-ai') {
+      const um = obj.usageMetadata
+      if (um) {
+        const prevCached = acc.cacheReadTokens
+        if (um.cachedContentTokenCount) acc.cacheReadTokens = Math.max(acc.cacheReadTokens, Math.max(0, Number(um.cachedContentTokenCount)))
+        if (um.promptTokenCount != null && Number(um.promptTokenCount) > 0) {
+          const uncached = Math.max(0, Number(um.promptTokenCount) - acc.cacheReadTokens)
+          acc.inputTokens = acc.cacheReadTokens > prevCached ? uncached : Math.max(acc.inputTokens, uncached)
+        }
+        const cand = Number(um.candidatesTokenCount || 0)
+        const thoughts = Number(um.thoughtsTokenCount || 0)
+        if (um.candidatesTokenCount != null || um.thoughtsTokenCount != null) {
+          acc.outputTokens = Math.max(acc.outputTokens, Math.max(0, cand) + Math.max(0, thoughts))
+        }
+      }
+    } else {
+      const u = obj.usage || obj.response?.usage
+      if (u) {
+        const prevCached = acc.cacheReadTokens
+        const cached = Math.max(0, Number(u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens ?? 0))
+        if (cached > 0) acc.cacheReadTokens = Math.max(acc.cacheReadTokens, cached)
+        const rawIn = u.prompt_tokens ?? u.input_tokens
+        if (rawIn != null && Number(rawIn) > 0) {
+          const uncached = Math.max(0, Number(rawIn) - acc.cacheReadTokens)
+          acc.inputTokens = acc.cacheReadTokens > prevCached ? uncached : Math.max(acc.inputTokens, uncached)
+        }
+        const rawOut = u.completion_tokens ?? u.output_tokens
+        if (rawOut) acc.outputTokens = Math.max(acc.outputTokens, rawOut)
+      }
+    }
+  } catch {}
+  return acc
+}
+
+/** 从 SSE 原始分片文本中被动嗅探 usage 字段（含 Prompt Cache Token、Gemini thoughtsTokenCount 与多行 data: 拼接） */
 export function sniffUsageFromSseChunk(
   protocol,
   chunkText,
@@ -843,40 +1170,24 @@ export function sniffUsageFromSseChunk(
 ) {
   if (acc.cacheReadTokens === undefined) acc.cacheReadTokens = 0
   if (acc.cacheWriteTokens === undefined) acc.cacheWriteTokens = 0
-  for (const line of String(chunkText || '').split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (!trimmed.startsWith('data:')) continue
-    const payload = trimmed.slice(5).trim()
-    if (!payload || payload === '[DONE]') continue
-    try {
-      const obj = JSON.parse(payload)
-      if (protocol === 'anthropic-messages') {
-        const u = obj.message?.usage || obj.usage
-        if (u) {
-          if (u.input_tokens) acc.inputTokens = Math.max(acc.inputTokens, u.input_tokens)
-          if (u.output_tokens) acc.outputTokens = Math.max(acc.outputTokens, u.output_tokens)
-          if (u.cache_read_input_tokens) acc.cacheReadTokens = Math.max(acc.cacheReadTokens, u.cache_read_input_tokens)
-          if (u.cache_creation_input_tokens) acc.cacheWriteTokens = Math.max(acc.cacheWriteTokens, u.cache_creation_input_tokens)
-        }
-      } else if (protocol === 'google-generative-ai') {
-        const um = obj.usageMetadata
-        if (um) {
-          if (um.cachedContentTokenCount) acc.cacheReadTokens = Math.max(acc.cacheReadTokens, um.cachedContentTokenCount)
-          if (um.promptTokenCount != null) acc.inputTokens = Math.max(0, Number(um.promptTokenCount) - acc.cacheReadTokens)
-          if (um.candidatesTokenCount) acc.outputTokens = Math.max(acc.outputTokens, um.candidatesTokenCount)
-        }
-      } else {
-        const u = obj.usage || obj.response?.usage
-        if (u) {
-          const cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens ?? 0)
-          if (cached > 0) acc.cacheReadTokens = Math.max(acc.cacheReadTokens, cached)
-          const rawIn = u.prompt_tokens ?? u.input_tokens
-          if (rawIn != null) acc.inputTokens = Math.max(0, Number(rawIn) - acc.cacheReadTokens)
-          const rawOut = u.completion_tokens ?? u.output_tokens
-          if (rawOut) acc.outputTokens = Math.max(acc.outputTokens, rawOut)
-        }
+  let dataLines = []
+  for (const rawLine of String(chunkText || '').split(/\r?\n/)) {
+    if (!rawLine.trim()) {
+      if (dataLines.length) {
+        sniffUsageFromSsePayload(protocol, dataLines.join('\n'), acc)
+        dataLines = []
       }
-    } catch {}
+      continue
+    }
+    if (rawLine.startsWith(':')) continue
+    const trimmed = rawLine.trimStart()
+    if (trimmed.startsWith('data:')) {
+      const rest = trimmed.slice(5)
+      dataLines.push(rest.startsWith(' ') ? rest.slice(1) : rest)
+    }
+  }
+  if (dataLines.length) {
+    sniffUsageFromSsePayload(protocol, dataLines.join('\n'), acc)
   }
   return acc
 }
@@ -887,7 +1198,25 @@ export class SseUsageSniffer {
     this.protocol = protocol
     this.decoder = new TextDecoder()
     this.lineBuf = ''
+    this.dataLines = []
     this.usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+  }
+
+  _processLine(rawLine) {
+    const line = rawLine.replace(/\r$/, '')
+    if (!line.trim()) {
+      if (this.dataLines.length) {
+        sniffUsageFromSsePayload(this.protocol, this.dataLines.join('\n'), this.usage)
+        this.dataLines = []
+      }
+      return
+    }
+    if (line.startsWith(':')) return
+    const trimmed = line.trimStart()
+    if (trimmed.startsWith('data:')) {
+      const rest = trimmed.slice(5)
+      this.dataLines.push(rest.startsWith(' ') ? rest.slice(1) : rest)
+    }
   }
 
   pushBytes(uint8Chunk) {
@@ -900,7 +1229,7 @@ export class SseUsageSniffer {
     const lines = this.lineBuf.split(/\r?\n/)
     this.lineBuf = lines.pop() || ''
     for (const line of lines) {
-      sniffUsageFromSseChunk(this.protocol, line, this.usage)
+      this._processLine(line)
     }
   }
 
@@ -908,8 +1237,13 @@ export class SseUsageSniffer {
     const tail = this.decoder.decode()
     if (tail) this.lineBuf += tail
     if (this.lineBuf.trim()) {
-      sniffUsageFromSseChunk(this.protocol, this.lineBuf, this.usage)
+      const rem = this.lineBuf
       this.lineBuf = ''
+      this._processLine(rem)
+    }
+    if (this.dataLines.length) {
+      sniffUsageFromSsePayload(this.protocol, this.dataLines.join('\n'), this.usage)
+      this.dataLines = []
     }
     return this.usage
   }
@@ -926,12 +1260,15 @@ export class CrossProtocolSseTranslator {
     this.decoder = new TextDecoder()
     this.lineBuf = ''
     this.currentEvent = ''
+    this.dataLines = []
     this.started = false
     this.finished = false
     this.stopReason = 'end_turn'
     this.usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }
+    this.streamError = null
 
     this.upToolMap = new Map()
+    this.upToolHasArgs = new Set()
     this.nextUpSlot = 0
     this.sawToolCall = false
 
@@ -939,10 +1276,14 @@ export class CrossProtocolSseTranslator {
     this.activeBlock = null
     this.downToolBlocks = new Map()
     this.accumulatedText = ''
+    this.accumulatedReasoning = ''
     this.oaiRoleSent = false
+    this.respReasoningItemId = `rs_${crypto.randomBytes(6).toString('hex')}`
+    this.respReasoningIdx = null
     this.respTextItemId = `msg_${crypto.randomBytes(6).toString('hex')}`
     this.respTextIdx = null
     this.respToolItems = new Map()
+    this.geminiEmittedPart = false
   }
 
   pushBytes(uint8Chunk) {
@@ -970,6 +1311,12 @@ export class CrossProtocolSseTranslator {
       this.lineBuf = ''
       this._processLine(rem, out)
     }
+    if (this.dataLines.length) {
+      const joined = this.dataLines.join('\n')
+      this.dataLines = []
+      this._dispatchSseEvent(joined, out)
+      this.currentEvent = ''
+    }
     if (this.finished) return out
     this.finished = true
     this._emitFinish(out)
@@ -977,23 +1324,56 @@ export class CrossProtocolSseTranslator {
   }
 
   _processLine(rawLine, out) {
-    const line = rawLine.trim()
-    if (!line) {
+    if (this.finished) return
+    const line = rawLine.replace(/\r$/, '')
+    // WHATWG SSE 规范：空行派发事件并拼接同事件多行 data:
+    if (!line.trim()) {
+      if (this.dataLines.length) {
+        const joined = this.dataLines.join('\n')
+        this.dataLines = []
+        this._dispatchSseEvent(joined, out)
+      }
       this.currentEvent = ''
       return
     }
-    if (line.startsWith('event:')) {
-      this.currentEvent = line.slice(6).trim()
+    if (line.startsWith(':')) return
+    const trimmed = line.trimStart()
+    if (trimmed.startsWith('event:')) {
+      this.currentEvent = trimmed.slice(6).trim()
       return
     }
-    if (!line.startsWith('data:')) return
-    const data = line.slice(5).trim()
+    if (trimmed.startsWith('data:')) {
+      const rest = trimmed.slice(5)
+      this.dataLines.push(rest.startsWith(' ') ? rest.slice(1) : rest)
+    }
+  }
+
+  _dispatchSseEvent(rawData, out) {
+    if (this.finished) return
+    const data = String(rawData || '').trim()
     if (!data || data === '[DONE]') return
-    sniffUsageFromSseChunk(this.upstreamProto, line, this.usage)
+    sniffUsageFromSsePayload(this.upstreamProto, data, this.usage)
     let obj
     try { obj = JSON.parse(data) } catch { return }
+
+    const evName = obj.type || this.currentEvent
+    if (evName === 'error' || evName === 'response.failed') {
+      const rawMsg = obj.error?.message || obj.response?.error?.message || obj.message || 'upstream stream error'
+      const clean = sanitizeErrorText(rawMsg).slice(0, 240)
+      this._encodeDownstreamEvent({ type: 'error', message: clean }, out)
+      return
+    }
+    const fakeErr = detectFake200Error(data)
+    if (fakeErr) {
+      this._encodeDownstreamEvent({ type: 'error', message: fakeErr }, out)
+      return
+    }
+
     const events = this._decodeUpstreamEvent(obj)
-    for (const ev of events) this._encodeDownstreamEvent(ev, out)
+    for (const ev of events) {
+      if (this.finished) break
+      this._encodeDownstreamEvent(ev, out)
+    }
   }
 
   _allocUpSlot(key) {
@@ -1017,9 +1397,23 @@ export class CrossProtocolSseTranslator {
           events.push({
             type: 'tool_start',
             slot,
-            id: obj.content_block.id || `call_${crypto.randomBytes(4).toString('hex')}`,
+            id: String(obj.content_block.id || '').trim() || `call_${crypto.randomBytes(4).toString('hex')}`,
             name: obj.content_block.name || '',
           })
+          const inp = obj.content_block.input
+          const nonEmpty = inp != null && (
+            (typeof inp === 'object' && !Array.isArray(inp) && Object.keys(inp).length > 0)
+            || (typeof inp === 'string' && inp.trim() && inp.trim() !== '{}')
+            || Array.isArray(inp)
+          )
+          if (nonEmpty) {
+            this.upToolHasArgs.add(slot)
+            events.push({
+              type: 'tool_args',
+              slot,
+              delta: typeof inp === 'string' ? inp : JSON.stringify(inp),
+            })
+          }
         }
       } else if (etype === 'content_block_delta') {
         const idx = obj.index ?? 0
@@ -1027,7 +1421,16 @@ export class CrossProtocolSseTranslator {
         if (d.type === 'thinking_delta' && d.thinking) events.push({ type: 'thinking', text: d.thinking })
         else if (d.type === 'text_delta' && d.text) events.push({ type: 'text', text: d.text })
         else if (d.type === 'input_json_delta' && d.partial_json) {
-          events.push({ type: 'tool_args', slot: this._allocUpSlot(`anth_${idx}`), delta: d.partial_json })
+          const slot = this._allocUpSlot(`anth_${idx}`)
+          this.upToolHasArgs.add(slot)
+          events.push({ type: 'tool_args', slot, delta: d.partial_json })
+        }
+      } else if (etype === 'content_block_stop') {
+        const idx = obj.index ?? 0
+        const slot = this.upToolMap.get(`anth_${idx}`)
+        if (slot !== undefined && !this.upToolHasArgs.has(slot)) {
+          this.upToolHasArgs.add(slot)
+          events.push({ type: 'tool_args', slot, delta: '{}' })
         }
       } else if (etype === 'message_delta' && obj.delta?.stop_reason) {
         const sr = obj.delta.stop_reason
@@ -1051,12 +1454,32 @@ export class CrossProtocolSseTranslator {
         events.push({
           type: 'tool_start',
           slot,
-          id: obj.item.call_id || obj.item.id || `call_${crypto.randomBytes(4).toString('hex')}`,
+          id: String(obj.item.call_id || obj.item.id || '').trim() || `call_${crypto.randomBytes(4).toString('hex')}`,
           name: obj.item.name || '',
         })
+        if (typeof obj.item.arguments === 'string' && obj.item.arguments.trim()) {
+          this.upToolHasArgs.add(slot)
+          events.push({ type: 'tool_args', slot, delta: obj.item.arguments })
+        }
       } else if (etype === 'response.function_call_arguments.delta' && obj.delta) {
         const key = obj.item_id ? `resp_${obj.item_id}` : `resp_idx_${obj.output_index ?? 0}`
-        events.push({ type: 'tool_args', slot: this._allocUpSlot(key), delta: obj.delta })
+        const slot = this._allocUpSlot(key)
+        this.upToolHasArgs.add(slot)
+        events.push({ type: 'tool_args', slot, delta: obj.delta })
+      } else if (etype === 'response.function_call_arguments.done' && typeof obj.arguments === 'string' && obj.arguments.trim()) {
+        const key = obj.item_id ? `resp_${obj.item_id}` : `resp_idx_${obj.output_index ?? 0}`
+        const slot = this._allocUpSlot(key)
+        if (!this.upToolHasArgs.has(slot)) {
+          this.upToolHasArgs.add(slot)
+          events.push({ type: 'tool_args', slot, delta: obj.arguments })
+        }
+      } else if (etype === 'response.output_item.done' && obj.item?.type === 'function_call' && typeof obj.item.arguments === 'string' && obj.item.arguments.trim()) {
+        const key = obj.item.id ? `resp_${obj.item.id}` : `resp_idx_${obj.output_index ?? 0}`
+        const slot = this._allocUpSlot(key)
+        if (!this.upToolHasArgs.has(slot)) {
+          this.upToolHasArgs.add(slot)
+          events.push({ type: 'tool_args', slot, delta: obj.item.arguments })
+        }
       } else if (etype === 'response.completed') {
         const reason = this.sawToolCall
           ? 'tool_use'
@@ -1110,7 +1533,7 @@ export class CrossProtocolSseTranslator {
           events.push({
             type: 'tool_start',
             slot,
-            id: tc.id || `toolu_${crypto.randomBytes(4).toString('hex')}`,
+            id: String(tc.id || '').trim() || `toolu_${crypto.randomBytes(4).toString('hex')}`,
             name: tc.function?.name || '',
           })
         }
@@ -1153,6 +1576,10 @@ export class CrossProtocolSseTranslator {
 
   _closeActiveAnthropicBlock(out) {
     if (this.activeBlock) {
+      if (this.activeBlock.slot !== undefined && this.activeBlock.slot !== null) {
+        const tb = this.downToolBlocks.get(this.activeBlock.slot)
+        if (tb) tb.closed = true
+      }
       out.push(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: this.activeBlock.index })}\n\n`)
       this.activeBlock = null
     }
@@ -1165,10 +1592,11 @@ export class CrossProtocolSseTranslator {
     }
     if (ev.type === 'thinking') {
       this._ensureStarted('', out)
+      this.accumulatedReasoning += ev.text
       if (this.inboundProto === 'anthropic-messages') {
         if (!this.activeBlock || this.activeBlock.kind !== 'thinking') {
           this._closeActiveAnthropicBlock(out)
-          this.activeBlock = { kind: 'thinking', index: this.nextBlockIndex++ }
+          this.activeBlock = { kind: 'thinking', index: this.nextBlockIndex++, slot: null, closed: false }
           out.push(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: this.activeBlock.index, content_block: { type: 'thinking', thinking: '' } })}\n\n`)
         }
         out.push(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: this.activeBlock.index, delta: { type: 'thinking_delta', thinking: ev.text } })}\n\n`)
@@ -1177,8 +1605,23 @@ export class CrossProtocolSseTranslator {
         if (!this.oaiRoleSent) { delta.role = 'assistant'; this.oaiRoleSent = true }
         out.push(`data: ${JSON.stringify({ id: this.msgId, object: 'chat.completion.chunk', created: this.created, model: this.model, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`)
       } else if (this.inboundProto === 'openai-responses') {
-        out.push(`event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({ type: 'response.reasoning_summary_text.delta', delta: ev.text })}\n\n`)
+        if (this.respReasoningIdx === null) {
+          this.respReasoningIdx = this.nextBlockIndex++
+          out.push(`event: response.output_item.added\ndata: ${JSON.stringify({
+            type: 'response.output_item.added',
+            output_index: this.respReasoningIdx,
+            item: { id: this.respReasoningItemId, type: 'reasoning', status: 'in_progress', summary: [] },
+          })}\n\n`)
+        }
+        out.push(`event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({
+          type: 'response.reasoning_summary_text.delta',
+          item_id: this.respReasoningItemId,
+          output_index: this.respReasoningIdx,
+          summary_index: 0,
+          delta: ev.text,
+        })}\n\n`)
       } else if (this.inboundProto === 'google-generative-ai') {
+        this.geminiEmittedPart = true
         out.push(`data: ${JSON.stringify({ candidates: [{ index: 0, content: { role: 'model', parts: [{ thought: true, text: ev.text }] } }] })}\n\n`)
       }
       return
@@ -1189,7 +1632,7 @@ export class CrossProtocolSseTranslator {
       if (this.inboundProto === 'anthropic-messages') {
         if (!this.activeBlock || this.activeBlock.kind !== 'text') {
           this._closeActiveAnthropicBlock(out)
-          this.activeBlock = { kind: 'text', index: this.nextBlockIndex++ }
+          this.activeBlock = { kind: 'text', index: this.nextBlockIndex++, slot: null, closed: false }
           out.push(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: this.activeBlock.index, content_block: { type: 'text', text: '' } })}\n\n`)
         }
         out.push(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: this.activeBlock.index, delta: { type: 'text_delta', text: ev.text } })}\n\n`)
@@ -1210,34 +1653,38 @@ export class CrossProtocolSseTranslator {
           type: 'response.output_text.delta', item_id: this.respTextItemId, output_index: this.respTextIdx, content_index: 0, delta: ev.text,
         })}\n\n`)
       } else if (this.inboundProto === 'google-generative-ai') {
+        this.geminiEmittedPart = true
         out.push(`data: ${JSON.stringify({ candidates: [{ index: 0, content: { role: 'model', parts: [{ text: ev.text }] } }] })}\n\n`)
       }
       return
     }
     if (ev.type === 'tool_start') {
       this._ensureStarted('', out)
+      const safeId = String(ev.id || '').trim() || `fc_${crypto.randomBytes(6).toString('hex')}`
       if (this.inboundProto === 'anthropic-messages') {
+        // 先闭合前一个活跃块（含前一个工具块），再开启新工具块
         this._closeActiveAnthropicBlock(out)
         if (!this.downToolBlocks.has(ev.slot)) {
           const idx = this.nextBlockIndex++
-          this.downToolBlocks.set(ev.slot, { index: idx, id: ev.id, name: ev.name, args: '' })
-          out.push(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: ev.id, name: ev.name, input: {} } })}\n\n`)
+          const blk = { kind: 'tool_use', index: idx, slot: ev.slot, closed: false, id: safeId, name: ev.name, args: '' }
+          this.downToolBlocks.set(ev.slot, blk)
+          this.activeBlock = blk
+          out.push(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: idx, content_block: { type: 'tool_use', id: safeId, name: ev.name, input: {} } })}\n\n`)
         }
       } else if (this.inboundProto === 'openai-completions') {
-        const delta = { tool_calls: [{ index: ev.slot, id: ev.id, type: 'function', function: { name: ev.name, arguments: '' } }] }
+        const delta = { tool_calls: [{ index: ev.slot, id: safeId, type: 'function', function: { name: ev.name, arguments: '' } }] }
         if (!this.oaiRoleSent) { delta.role = 'assistant'; this.oaiRoleSent = true }
         out.push(`data: ${JSON.stringify({ id: this.msgId, object: 'chat.completion.chunk', created: this.created, model: this.model, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`)
       } else if (this.inboundProto === 'openai-responses') {
         const outIdx = this.nextBlockIndex++
-        const itemId = ev.id || `fc_${crypto.randomBytes(6).toString('hex')}`
-        this.respToolItems.set(ev.slot, { outIdx, itemId, name: ev.name, args: '' })
+        this.respToolItems.set(ev.slot, { outIdx, itemId: safeId, name: ev.name, args: '' })
         out.push(`event: response.output_item.added\ndata: ${JSON.stringify({
           type: 'response.output_item.added',
           output_index: outIdx,
-          item: { id: itemId, type: 'function_call', status: 'in_progress', call_id: ev.id, name: ev.name, arguments: '' },
+          item: { id: safeId, type: 'function_call', status: 'in_progress', call_id: safeId, name: ev.name, arguments: '' },
         })}\n\n`)
       } else if (this.inboundProto === 'google-generative-ai') {
-        this.downToolBlocks.set(ev.slot, { index: ev.slot, id: ev.id, name: ev.name, args: '' })
+        this.downToolBlocks.set(ev.slot, { index: ev.slot, slot: ev.slot, closed: false, id: safeId, name: ev.name, args: '' })
       }
       return
     }
@@ -1245,7 +1692,7 @@ export class CrossProtocolSseTranslator {
       this._ensureStarted('', out)
       if (this.inboundProto === 'anthropic-messages') {
         const blk = this.downToolBlocks.get(ev.slot)
-        if (blk) {
+        if (blk && !blk.closed) {
           out.push(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: blk.index, delta: { type: 'input_json_delta', partial_json: ev.delta } })}\n\n`)
         }
       } else if (this.inboundProto === 'openai-completions') {
@@ -1266,6 +1713,23 @@ export class CrossProtocolSseTranslator {
     }
     if (ev.type === 'finish') {
       this.stopReason = ev.stopReason
+      return
+    }
+    if (ev.type === 'error') {
+      this.streamError = ev.message
+      this.finished = true
+      this._ensureStarted('', out)
+      if (this.inboundProto === 'anthropic-messages') {
+        this._closeActiveAnthropicBlock(out)
+        out.push(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: ev.message } })}\n\n`)
+      } else if (this.inboundProto === 'openai-responses') {
+        out.push(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { code: 'upstream_error', message: ev.message } })}\n\n`)
+      } else if (this.inboundProto === 'google-generative-ai') {
+        out.push(`data: ${JSON.stringify({ error: { code: 502, message: ev.message, status: 'INTERNAL' } })}\n\n`)
+      } else {
+        out.push(`data: ${JSON.stringify({ error: { message: ev.message, type: 'server_error' } })}\n\n`)
+        out.push('data: [DONE]\n\n')
+      }
     }
   }
 
@@ -1274,7 +1738,10 @@ export class CrossProtocolSseTranslator {
     if (this.inboundProto === 'anthropic-messages') {
       this._closeActiveAnthropicBlock(out)
       for (const blk of this.downToolBlocks.values()) {
-        out.push(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: blk.index })}\n\n`)
+        if (!blk.closed) {
+          blk.closed = true
+          out.push(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: blk.index })}\n\n`)
+        }
       }
       const mdUsage = { input_tokens: this.usage.inputTokens, output_tokens: this.usage.outputTokens }
       if (this.usage.cacheReadTokens > 0) mdUsage.cache_read_input_tokens = this.usage.cacheReadTokens
@@ -1288,7 +1755,26 @@ export class CrossProtocolSseTranslator {
       return
     }
     if (this.inboundProto === 'openai-responses') {
-      const output = []
+      const outputByIdx = new Map()
+      if (this.respReasoningIdx !== null) {
+        out.push(`event: response.reasoning_summary_text.done\ndata: ${JSON.stringify({
+          type: 'response.reasoning_summary_text.done',
+          item_id: this.respReasoningItemId,
+          output_index: this.respReasoningIdx,
+          summary_index: 0,
+          text: this.accumulatedReasoning,
+        })}\n\n`)
+        const rsItem = {
+          id: this.respReasoningItemId,
+          type: 'reasoning',
+          status: 'completed',
+          summary: [{ type: 'summary_text', text: this.accumulatedReasoning }],
+        }
+        out.push(`event: response.output_item.done\ndata: ${JSON.stringify({
+          type: 'response.output_item.done', output_index: this.respReasoningIdx, item: rsItem,
+        })}\n\n`)
+        outputByIdx.set(this.respReasoningIdx, rsItem)
+      }
       if (this.respTextIdx !== null) {
         out.push(`event: response.output_text.done\ndata: ${JSON.stringify({
           type: 'response.output_text.done', item_id: this.respTextItemId, output_index: this.respTextIdx, content_index: 0, text: this.accumulatedText,
@@ -1297,7 +1783,7 @@ export class CrossProtocolSseTranslator {
         out.push(`event: response.output_item.done\ndata: ${JSON.stringify({
           type: 'response.output_item.done', output_index: this.respTextIdx, item: msgItem,
         })}\n\n`)
-        output.push(msgItem)
+        outputByIdx.set(this.respTextIdx, msgItem)
       }
       for (const slot of this.respToolItems.values()) {
         const finalArgs = slot.args || '{}'
@@ -1308,8 +1794,9 @@ export class CrossProtocolSseTranslator {
         out.push(`event: response.output_item.done\ndata: ${JSON.stringify({
           type: 'response.output_item.done', output_index: slot.outIdx, item: fcItem,
         })}\n\n`)
-        output.push(fcItem)
+        outputByIdx.set(slot.outIdx, fcItem)
       }
+      const output = [...outputByIdx.entries()].sort((a, b) => a[0] - b[0]).map(([, v]) => v)
       const cacheRead = this.usage.cacheReadTokens || 0
       const totalIn = this.usage.inputTokens + cacheRead
       const usage = { input_tokens: totalIn, output_tokens: this.usage.outputTokens, total_tokens: totalIn + this.usage.outputTokens }
@@ -1331,10 +1818,13 @@ export class CrossProtocolSseTranslator {
       const totalIn = this.usage.inputTokens + cacheRead
       const usageMetadata = { promptTokenCount: totalIn, candidatesTokenCount: this.usage.outputTokens, totalTokenCount: totalIn + this.usage.outputTokens }
       if (cacheRead > 0) usageMetadata.cachedContentTokenCount = cacheRead
-      out.push(`data: ${JSON.stringify({
-        candidates: [{ index: 0, content: { role: 'model', parts }, finishReason: this.stopReason === 'max_tokens' ? 'MAX_TOKENS' : 'STOP' }],
-        usageMetadata,
-      })}\n\n`)
+      const finishReason = this.stopReason === 'max_tokens' ? 'MAX_TOKENS' : 'STOP'
+      const candidate = parts.length
+        ? { index: 0, content: { role: 'model', parts }, finishReason }
+        : (!this.geminiEmittedPart
+          ? { index: 0, content: { role: 'model', parts: [{ text: '' }] }, finishReason }
+          : { index: 0, finishReason })
+      out.push(`data: ${JSON.stringify({ candidates: [candidate], usageMetadata })}\n\n`)
       return
     }
     const finishReason = this.stopReason === 'tool_use' ? 'tool_calls' : (this.stopReason === 'max_tokens' ? 'length' : 'stop')

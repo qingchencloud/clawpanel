@@ -1,6 +1,6 @@
 //! 渠道并发延迟测速与 1-Token 真实流式健康检查（Rust 桌面端）
 
-use super::rectifier::detect_fake_200_in_sse_chunk;
+use super::rectifier::{detect_fake_200_in_sse_chunk, sanitize_error_text};
 use super::wire_codec::Utf8StreamDecoder;
 use crate::commands::switch::db::{
     get_provider_private_conn, open_db_at, open_default_db, ProviderRecord,
@@ -50,27 +50,22 @@ pub async fn probe_provider_with_client(
         });
     }
     let api_key = match resolve_provider_api_key(&provider, openclaw_dir) {
-        Ok(k) => k,
+        Ok(k) => k.trim().to_string(),
         Err(err) => {
             return json!({
                 "id": provider.id,
                 "ok": false,
                 "latencyMs": 0,
                 "httpStatus": 0,
-                "error": err,
+                "error": sanitize_error_text(&err),
             })
         }
     };
 
     let raw_proto = provider.protocol.as_str();
     let proto = map_wire_protocol(raw_proto);
-    let url = if proto == "google-generative-ai" {
-        if api_key.is_empty() {
-            format!("{base}/models")
-        } else {
-            format!("{base}/models?key={}", urlencoding::encode(&api_key))
-        }
-    } else if proto == "anthropic-messages" {
+    // Gemini 统一通过 x-goog-api-key 请求头传参，严禁在 URL 查询串拼接明文 key
+    let url = if proto == "anthropic-messages" {
         if base.ends_with("/v1") {
             format!("{base}/models")
         } else {
@@ -79,6 +74,15 @@ pub async fn probe_provider_with_client(
     } else {
         format!("{base}/models")
     };
+    if let Err(err) = validate_outbound_url(&url) {
+        return json!({
+            "id": provider.id,
+            "ok": false,
+            "latencyMs": 0,
+            "httpStatus": 0,
+            "error": err,
+        });
+    }
 
     let mut req = client.get(&url).header("accept", "application/json");
     if proto == "anthropic-messages" {
@@ -86,11 +90,15 @@ pub async fn probe_provider_with_client(
             req = req.header("x-api-key", &api_key);
         }
         req = req.header("anthropic-version", "2023-06-01");
+    } else if proto == "google-generative-ai" {
+        if !api_key.is_empty() {
+            req = req.header("x-goog-api-key", &api_key);
+        }
     } else if raw_proto == "azure-openai-responses" {
         if !api_key.is_empty() {
             req = req.header("api-key", &api_key);
         }
-    } else if proto != "google-generative-ai" && !api_key.is_empty() {
+    } else if !api_key.is_empty() {
         req = req.bearer_auth(&api_key);
     }
 
@@ -118,7 +126,7 @@ pub async fn probe_provider_with_client(
             let msg = if err.is_timeout() {
                 "连接超时".to_string()
             } else {
-                err.to_string().chars().take(160).collect()
+                sanitize_error_text(&err.to_string()).chars().take(160).collect()
             };
             json!({
                 "id": provider.id,
@@ -300,7 +308,9 @@ pub async fn stream_check_provider_in(
         }));
     }
 
-    let api_key = resolve_provider_api_key(&provider, &real_dir)?;
+    let api_key = resolve_provider_api_key(&provider, &real_dir)?
+        .trim()
+        .to_string();
     let requested = model_id
         .as_deref()
         .map(str::trim)
@@ -384,14 +394,8 @@ pub async fn stream_check_provider_in(
         }
         "google-generative-ai" => {
             let enc = urlencoding::encode(&target_model);
-            let u = if api_key.is_empty() {
-                format!("{base}/models/{enc}:streamGenerateContent?alt=sse")
-            } else {
-                format!(
-                    "{base}/models/{enc}:streamGenerateContent?alt=sse&key={}",
-                    urlencoding::encode(&api_key)
-                )
-            };
+            // 使用 x-goog-api-key 请求头传递凭据，避免日志/报错泄露 ?key=
+            let u = format!("{base}/models/{enc}:streamGenerateContent?alt=sse");
             let body = json!({
                 "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
                 "generationConfig": { "maxOutputTokens": 1 },
@@ -409,6 +413,19 @@ pub async fn stream_check_provider_in(
             (u, body)
         }
     };
+    if let Err(err) = validate_outbound_url(&url) {
+        return Ok(json!({
+            "ok": false,
+            "providerId": pid,
+            "protocol": raw_proto,
+            "modelId": target_model,
+            "statusCode": 0,
+            "ttfbMs": 0,
+            "totalMs": 0,
+            "preview": "",
+            "error": err,
+        }));
+    }
 
     let mut req = client
         .post(&url)
@@ -432,7 +449,11 @@ pub async fn stream_check_provider_in(
                 req = req.header("x-api-key", &api_key);
             }
         }
-        "google-generative-ai" => {}
+        "google-generative-ai" => {
+            if !api_key.is_empty() {
+                req = req.header("x-goog-api-key", &api_key);
+            }
+        }
         _ if raw_proto == "azure-openai-responses" => {
             if !api_key.is_empty() {
                 req = req.header("api-key", &api_key);
@@ -459,7 +480,7 @@ pub async fn stream_check_provider_in(
                 "ttfbMs": total_ms,
                 "totalMs": total_ms,
                 "preview": "",
-                "error": if err.is_timeout() { "请求超时".to_string() } else { err.to_string().chars().take(200).collect() },
+                "error": if err.is_timeout() { "请求超时".to_string() } else { sanitize_error_text(&err.to_string()).chars().take(200).collect() },
             }));
         }
     };
@@ -474,7 +495,10 @@ pub async fn stream_check_provider_in(
         } else {
             format!(
                 "HTTP {status}: {}",
-                body_err.trim().chars().take(200).collect::<String>()
+                sanitize_error_text(body_err.trim())
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
             )
         };
         return Ok(json!({
@@ -646,6 +670,94 @@ mod tests {
         assert_eq!(sc["ok"], true, "stream_check failed: {sc}");
         assert_eq!(sc["preview"], "OK");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gemini_probe_uses_header_key_and_sanitizes_errors() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let cap_m = captured.clone();
+        let cap_s = captured.clone();
+        let app = Router::new()
+            .route(
+                "/v1beta/models",
+                axum::routing::get(move |req: axum::extract::Request| {
+                    let cap = cap_m.clone();
+                    async move {
+                        let uri = req.uri().to_string();
+                        let hdr = req
+                            .headers()
+                            .get("x-goog-api-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        cap.lock().unwrap().push((uri, hdr));
+                        axum::Json(json!({"models": [{"name": "models/gemini-2.5-pro"}]}))
+                    }
+                }),
+            )
+            .route(
+                "/v1beta/models/*model_action",
+                post(move |req: axum::extract::Request| {
+                    let cap = cap_s.clone();
+                    async move {
+                        let uri = req.uri().to_string();
+                        let hdr = req
+                            .headers()
+                            .get("x-goog-api-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        cap.lock().unwrap().push((uri, hdr));
+                        (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            "bad key AIzaSySecretKeyValue1234567890123 at https://example.com?key=AIzaSyLeak987654321",
+                        )
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("cp-probe-gem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = open_db_at(&dir).unwrap();
+        let prov = normalize_provider_input(
+            &json!({
+                "id": "gem-1",
+                "name": "Gemini",
+                "protocol": "google-generative-ai",
+                "baseUrl": format!("http://127.0.0.1:{port}/v1beta"),
+                "apiKey": "  AIzaSyProbeSecret12345678901234  ",
+                "models": ["gemini-2.5-pro"],
+                "defaultModel": "gemini-2.5-pro",
+            }),
+            None,
+            10,
+        )
+        .unwrap();
+        upsert_provider_conn(&conn, &prov).unwrap();
+        drop(conn);
+
+        let client = get_cached_http_client_for_proxy(&json!({"enabled":false}), Some(5)).unwrap();
+        let p_res = probe_provider_with_client(&client, prov, &dir).await;
+        assert_eq!(p_res["ok"], true);
+
+        let sc = stream_check_provider_in(Some(&dir), "gem-1".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(sc["ok"], false);
+        let err_str = sc["error"].as_str().unwrap_or("");
+        assert!(!err_str.contains("AIzaSy"), "错误摘要泄露了 Gemini 密钥: {err_str}");
+
+        let seen = captured.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        for (uri, hdr) in &seen {
+            assert!(!uri.contains("key="), "Gemini 探测 URL 不得携带 ?key=: {uri}");
+            assert_eq!(hdr.as_deref(), Some("AIzaSyProbeSecret12345678901234"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

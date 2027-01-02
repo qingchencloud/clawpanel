@@ -1,15 +1,51 @@
 //! 本地智能路由协议整流器（Rectifier）与单一权威缓存计费引擎（Rust 桌面端）
 //!
 //! 专治第三方中转站 / 兼容层与 Claude Code / Codex / Gemini CLI 联调的经典异常：
-//! 1. Thinking / Signature / redacted_thinking 块与非思考模型参数兼容清洗；
-//! 2. `messages`/`contents`/`input` 中的 `role: "system"` 自动抽取合并到协议顶层系统字段；
+//! 1. Thinking / Signature / redacted_thinking 块与非思考模型参数兼容清洗（含顶层 `thinking` 与 `reasoning_effort`）；
+//! 2. `messages`/`contents`/`input` 中的 `role: "system"` / `"developer"` 自动抽取合并到协议顶层系统字段；
 //! 3. 连续同角色消息合并与空内容块清理（四协议全覆盖，避免 400 invalid role alternation）；
-//! 4. 图片块降级占位（含 Anthropic / OpenAI / Responses / Gemini）；
-//! 5. 伪 200 错误体探测（同步 JSON 与 SSE 首包）；
+//! 4. 图片块降级占位（含 Anthropic `tool_result.content[]` / OpenAI / Responses / Gemini）；
+//! 5. 伪 200 错误体探测（同步 JSON 与 SSE 首包，支持 WHATWG 多行 `data:` 拼接）及凭据脱敏；
 //! 6. 唯一权威模型价目表（含自定义规则最长匹配、Prompt Cache 分级计费与渠道倍率 `cost_multiplier`）。
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::LazyLock;
+
+static RE_QUERY_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)([?&](?:key|api_key|apikey|token|access_token|secret|password|auth)=)[^&\s"'>#]+"#)
+        .expect("valid query secret regex")
+});
+static RE_URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(https?://)[^/@\s"']+:[^/@\s"']*@"#).expect("valid url userinfo regex")
+});
+static RE_BEARER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(Bearer\s+)[A-Za-z0-9._\-~+/=]{6,}"#).expect("valid bearer regex")
+});
+static RE_RAW_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\b(?:AIza[0-9A-Za-z_\-]{16,}|sk-[0-9A-Za-z_\-]{12,})"#).expect("valid raw key regex")
+});
+
+/// 脱敏异常信息与 URL 查询串中的敏感凭据（防止 Gemini `?key=`、Bearer Token、Basic Auth 写入日志或回传客户端）
+pub fn sanitize_error_text(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let s1 = RE_QUERY_SECRET.replace_all(raw, "${1}***");
+    let s2 = RE_URL_USERINFO.replace_all(&s1, "${1}***@");
+    let s3 = RE_BEARER_TOKEN.replace_all(&s2, "${1}***");
+    RE_RAW_KEY
+        .replace_all(&s3, |caps: &regex::Captures<'_>| {
+            let m = caps.get(0).map_or("", |c| c.as_str());
+            if m.starts_with("AIza") {
+                "AIza***"
+            } else {
+                "sk-***"
+            }
+        })
+        .into_owned()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,7 +121,7 @@ fn to_block_array(content: &Value) -> Vec<Value> {
 }
 
 /// 判断是否属于明确不支持扩展思考参数的旧款/非推理模型（保守判断，绝不误伤未知或推理模型）
-fn is_explicit_non_thinking_model(model: &str) -> bool {
+pub(crate) fn is_explicit_non_thinking_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     if m.is_empty() {
         return false;
@@ -122,6 +158,63 @@ fn is_explicit_non_thinking_model(model: &str) -> bool {
         || m.contains("gemini-2.0")
 }
 
+fn strip_images_in_blocks(blocks: &mut [Value]) -> bool {
+    let mut modified = false;
+    for blk in blocks.iter_mut() {
+        let btype = blk.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(btype, "image" | "image_url" | "input_image") {
+            *blk = json!({ "type": "text", "text": "[Unsupported Image]" });
+            modified = true;
+        } else if btype == "tool_result" {
+            // 同步剥离 Anthropic tool_result.content[] 内嵌图片，避免纯文本上游报错
+            if let Some(sub_arr) = blk.get_mut("content").and_then(Value::as_array_mut) {
+                for sub in sub_arr.iter_mut() {
+                    let st = sub.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(st, "image" | "image_url" | "input_image") {
+                        *sub = json!({ "type": "text", "text": "[Unsupported Image]" });
+                        modified = true;
+                    }
+                }
+            }
+        }
+    }
+    modified
+}
+
+fn merge_oai_message_into(prev: &mut Value, cur: Value) {
+    let prev_content = prev.get("content").cloned().unwrap_or(Value::Null);
+    let cur_content = cur.get("content").cloned().unwrap_or(Value::Null);
+    match (&prev_content, &cur_content) {
+        (Value::String(a), Value::String(b)) => {
+            if a.is_empty() {
+                prev["content"] = Value::String(b.clone());
+            } else if !b.is_empty() {
+                prev["content"] = Value::String(format!("{a}\n\n{b}"));
+            }
+        }
+        (Value::Null, other) if !other.is_null() => {
+            prev["content"] = other.clone();
+        }
+        (_, Value::Null) => {}
+        _ => {
+            let mut merged = to_block_array(&prev_content);
+            merged.extend(to_block_array(&cur_content));
+            prev["content"] = Value::Array(merged);
+        }
+    }
+    if let Some(cur_tcs) = cur.get("tool_calls").and_then(Value::as_array) {
+        if !cur_tcs.is_empty() {
+            let mut prev_tcs = prev
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            prev_tcs.extend(cur_tcs.clone());
+            prev["tool_calls"] = Value::Array(prev_tcs);
+        }
+    }
+}
+
 /// 纯函数请求整流：支持全部 4 种协议，返回整流后的请求体及是否命中修复规则
 pub fn rectify_request(protocol: &str, body: &Value, cfg: &RectifierConfig) -> (Value, bool) {
     if !cfg.enabled || !body.is_object() {
@@ -153,14 +246,15 @@ pub fn rectify_request(protocol: &str, body: &Value, cfg: &RectifierConfig) -> (
             .unwrap_or_default();
 
         let mut cleaned: Vec<Value> = Vec::with_capacity(orig_msgs.len());
+        let mut stripped_any_thinking = false;
         for mut msg in orig_msgs {
             let role = msg
                 .get("role")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            // 1. 抽取 messages 中的 role: "system" 到顶层 system
-            if cfg.merge_system_messages && role == "system" {
+            // 1. 抽取 messages 中的 role: "system" / "developer" 到顶层 system
+            if cfg.merge_system_messages && (role == "system" || role == "developer") {
                 let txt = msg
                     .get("content")
                     .map(extract_text_content)
@@ -175,12 +269,14 @@ pub fn rectify_request(protocol: &str, body: &Value, cfg: &RectifierConfig) -> (
             if cfg.fix_thinking_signature {
                 if let Some(arr) = msg.get("content").and_then(Value::as_array) {
                     let before_len = arr.len();
+                    let mut msg_stripped_thinking = false;
                     let filtered: Vec<Value> = arr
                         .iter()
                         .filter(|blk| {
                             let btype = blk.get("type").and_then(Value::as_str).unwrap_or("");
                             if btype == "thinking" {
                                 if non_thinking_model {
+                                    msg_stripped_thinking = true;
                                     return false;
                                 }
                                 let sig = blk
@@ -188,15 +284,24 @@ pub fn rectify_request(protocol: &str, body: &Value, cfg: &RectifierConfig) -> (
                                     .and_then(Value::as_str)
                                     .unwrap_or("")
                                     .trim();
-                                return !sig.is_empty();
+                                let keep = !sig.is_empty();
+                                if !keep {
+                                    msg_stripped_thinking = true;
+                                }
+                                return keep;
                             }
                             if btype == "redacted_thinking" {
                                 if non_thinking_model {
+                                    msg_stripped_thinking = true;
                                     return false;
                                 }
                                 let data =
                                     blk.get("data").and_then(Value::as_str).unwrap_or("").trim();
-                                return !data.is_empty();
+                                let keep = !data.is_empty();
+                                if !keep {
+                                    msg_stripped_thinking = true;
+                                }
+                                return keep;
                             }
                             if btype == "text" {
                                 return !blk
@@ -212,6 +317,9 @@ pub fn rectify_request(protocol: &str, body: &Value, cfg: &RectifierConfig) -> (
                     if filtered.len() != before_len {
                         changed = true;
                         msg["content"] = Value::Array(filtered);
+                    }
+                    if msg_stripped_thinking {
+                        stripped_any_thinking = true;
                     }
                 }
             }
@@ -243,6 +351,57 @@ pub fn rectify_request(protocol: &str, body: &Value, cfg: &RectifierConfig) -> (
             cleaned.push(msg);
         }
 
+        // 若开启了顶层 thinking，检查当前轮次末尾/含 tool_use 的 assistant 消息是否缺少前置 thinking/redacted_thinking；
+        // 避免剥离无签名 thinking 或跨协议历史后触发 Anthropic 400 "Expected 'thinking', but found 'tool_use'"
+        if cfg.fix_thinking_signature
+            && doc
+                .get("thinking")
+                .is_some_and(|t| t.get("type").and_then(Value::as_str) != Some("disabled"))
+        {
+            let last_plain_user_idx = cleaned.iter().rposition(|m| {
+                m.get("role").and_then(Value::as_str) == Some("user")
+                    && !m
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            !arr.is_empty()
+                                && arr.iter().all(|b| {
+                                    b.get("type").and_then(Value::as_str) == Some("tool_result")
+                                })
+                        })
+            });
+            let start_check = last_plain_user_idx.map_or(0, |i| i + 1);
+            let invalid_thinking_chain =
+                cleaned[start_check..].iter().enumerate().any(|(rel, m)| {
+                    if m.get("role").and_then(Value::as_str) != Some("assistant") {
+                        return false;
+                    }
+                    let Some(arr) = m.get("content").and_then(Value::as_array) else {
+                        return stripped_any_thinking
+                            && start_check + rel == cleaned.len().saturating_sub(1);
+                    };
+                    if arr.is_empty() {
+                        return false;
+                    }
+                    let first_t = arr[0].get("type").and_then(Value::as_str).unwrap_or("");
+                    let starts_thinking = matches!(first_t, "thinking" | "redacted_thinking");
+                    if starts_thinking {
+                        return false;
+                    }
+                    let has_tool_use = arr
+                        .iter()
+                        .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"));
+                    let is_tail_assistant = start_check + rel == cleaned.len().saturating_sub(1);
+                    has_tool_use || (stripped_any_thinking && is_tail_assistant)
+                });
+            if invalid_thinking_chain {
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.remove("thinking");
+                    changed = true;
+                }
+            }
+        }
+
         if !extra_systems.is_empty() {
             let joined = extra_systems.join("\n\n");
             let next_sys = match doc.get("system") {
@@ -265,36 +424,94 @@ pub fn rectify_request(protocol: &str, body: &Value, cfg: &RectifierConfig) -> (
             doc["messages"] = Value::Array(cleaned);
         }
     } else if protocol == "openai-completions" {
-        if non_thinking_model && doc.as_object().is_some_and(|o| o.contains_key("thinking")) {
+        if non_thinking_model {
             if let Some(obj) = doc.as_object_mut() {
-                obj.remove("thinking");
-                changed = true;
+                if obj.remove("thinking").is_some() {
+                    changed = true;
+                }
+                if obj.remove("reasoning_effort").is_some() {
+                    changed = true;
+                }
+                if obj.remove("reasoning").is_some() {
+                    changed = true;
+                }
             }
         }
-        if cfg.normalize_role_alternation {
-            if let Some(orig) = doc.get("messages").and_then(Value::as_array).cloned() {
-                let orig_len = orig.len();
-                let filtered: Vec<Value> = orig
-                    .into_iter()
-                    .filter(|m| {
-                        let has_tools = m
-                            .get("tool_calls")
-                            .and_then(Value::as_array)
-                            .is_some_and(|a| !a.is_empty());
-                        if has_tools || m.get("role").and_then(Value::as_str) == Some("tool") {
-                            return true;
+        if let Some(orig) = doc.get("messages").and_then(Value::as_array).cloned() {
+            let mut msgs = orig;
+            let mut msgs_changed = false;
+
+            // 1. 若存在多条或中途插入的 role: "system"，合并提升到开头唯一 system 消息
+            if cfg.merge_system_messages {
+                let sys_indices: Vec<usize> = msgs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.get("role").and_then(Value::as_str) == Some("system"))
+                    .map(|(i, _)| i)
+                    .collect();
+                if sys_indices.len() > 1 || sys_indices.iter().any(|&i| i > 0) {
+                    let mut sys_texts = Vec::new();
+                    let mut non_sys = Vec::with_capacity(msgs.len());
+                    for m in msgs {
+                        if m.get("role").and_then(Value::as_str) == Some("system") {
+                            let t = m
+                                .get("content")
+                                .map(extract_text_content)
+                                .unwrap_or_default();
+                            if !t.trim().is_empty() {
+                                sys_texts.push(t.trim().to_string());
+                            }
+                        } else {
+                            non_sys.push(m);
                         }
-                        match m.get("content") {
+                    }
+                    let mut next = Vec::with_capacity(non_sys.len() + 1);
+                    if !sys_texts.is_empty() {
+                        next.push(json!({ "role": "system", "content": sys_texts.join("\n\n") }));
+                    }
+                    next.extend(non_sys);
+                    msgs = next;
+                    msgs_changed = true;
+                }
+            }
+
+            // 2. 清理空消息并合并连续同角色消息（保留 tool 独立消息）
+            if cfg.normalize_role_alternation {
+                let mut cleaned: Vec<Value> = Vec::with_capacity(msgs.len());
+                for m in msgs {
+                    let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+                    let has_tools = m
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    if !has_tools && role != "tool" {
+                        let non_empty = match m.get("content") {
                             Some(Value::String(s)) => !s.is_empty(),
                             Some(Value::Array(a)) => !a.is_empty(),
                             _ => false,
+                        };
+                        if !non_empty {
+                            msgs_changed = true;
+                            continue;
                         }
-                    })
-                    .collect();
-                if filtered.len() != orig_len {
-                    doc["messages"] = Value::Array(filtered);
-                    changed = true;
+                    }
+                    if matches!(role, "user" | "assistant") {
+                        if let Some(prev) = cleaned.last_mut() {
+                            if prev.get("role").and_then(Value::as_str) == Some(role) {
+                                merge_oai_message_into(prev, m);
+                                msgs_changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                    cleaned.push(m);
                 }
+                msgs = cleaned;
+            }
+
+            if msgs_changed {
+                doc["messages"] = Value::Array(msgs);
+                changed = true;
             }
         }
     } else if protocol == "openai-responses" {
@@ -304,6 +521,9 @@ pub fn rectify_request(protocol: &str, body: &Value, cfg: &RectifierConfig) -> (
                     changed = true;
                 }
                 if obj.remove("reasoning").is_some() {
+                    changed = true;
+                }
+                if obj.remove("reasoning_effort").is_some() {
                     changed = true;
                 }
             }
@@ -334,7 +554,7 @@ pub fn rectify_request(protocol: &str, body: &Value, cfg: &RectifierConfig) -> (
                     }
                     continue;
                 }
-                if cfg.merge_system_messages && role == "system" {
+                if cfg.merge_system_messages && (role == "system" || role == "developer") {
                     let txt = item
                         .get("content")
                         .map(extract_text_content)
@@ -407,7 +627,7 @@ pub fn rectify_request(protocol: &str, body: &Value, cfg: &RectifierConfig) -> (
                     .and_then(Value::as_str)
                     .unwrap_or("user")
                     .to_string();
-                if cfg.merge_system_messages && role == "system" {
+                if cfg.merge_system_messages && (role == "system" || role == "developer") {
                     if let Some(parts) = entry.get("parts").and_then(Value::as_array) {
                         for p in parts {
                             if p.get("text")
@@ -477,17 +697,13 @@ pub fn rectify_request(protocol: &str, body: &Value, cfg: &RectifierConfig) -> (
         }
     }
 
-    // 可选图片块安全降级占位（messages 结构：Anthropic / OpenAI Completions）
+    // 可选图片块安全降级占位（messages 结构：Anthropic / OpenAI Completions，含 tool_result 内嵌图）
     if cfg.strip_images {
         if let Some(msgs) = doc.get_mut("messages").and_then(Value::as_array_mut) {
             for msg in msgs.iter_mut() {
                 if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
-                    for blk in blocks.iter_mut() {
-                        let btype = blk.get("type").and_then(Value::as_str).unwrap_or("");
-                        if matches!(btype, "image" | "image_url" | "input_image") {
-                            *blk = json!({ "type": "text", "text": "[Unsupported Image]" });
-                            changed = true;
-                        }
+                    if strip_images_in_blocks(blocks) {
+                        changed = true;
                     }
                 }
             }
@@ -524,7 +740,7 @@ pub fn detect_fake_200_error(body_text: &str) -> Option<String> {
             .or_else(|| obj.get("message"))
             .and_then(Value::as_str)
             .unwrap_or("upstream fake-200 error");
-        return Some(msg.chars().take(240).collect());
+        return Some(sanitize_error_text(msg).chars().take(240).collect());
     }
     if let Some(err) = obj
         .get("error")
@@ -535,7 +751,7 @@ pub fn detect_fake_200_error(body_text: &str) -> Option<String> {
             .and_then(Value::as_str)
             .or_else(|| err.as_str())
             .unwrap_or("upstream fake-200 error");
-        return Some(msg.chars().take(240).collect());
+        return Some(sanitize_error_text(msg).chars().take(240).collect());
     }
     if let Some(code) = obj.get("code").and_then(Value::as_i64) {
         if !(0..400).contains(&code) {
@@ -544,24 +760,50 @@ pub fn detect_fake_200_error(body_text: &str) -> Option<String> {
                 .or_else(|| obj.get("message"))
                 .and_then(Value::as_str)
                 .unwrap_or("upstream gateway code error");
-            return Some(format!("code={code}: {msg}").chars().take(240).collect());
+            return Some(
+                sanitize_error_text(&format!("code={code}: {msg}"))
+                    .chars()
+                    .take(240)
+                    .collect(),
+            );
         }
     }
     None
 }
 
-/// 探测流式首包（可能是直接 JSON 错体，也可能是 SSE `data: {"error":...}` 首帧）中的伪 200 错误
+/// 探测流式首包（可能是直接 JSON 错体，也可能是单/多行 SSE `data:` 错帧）中的伪 200 错误
 pub fn detect_fake_200_in_sse_chunk(chunk_text: &str) -> Option<String> {
     if let Some(err) = detect_fake_200_error(chunk_text) {
         return Some(err);
     }
-    for line in chunk_text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("data:") {
-            let payload = rest.trim();
-            if payload.is_empty() || payload == "[DONE]" {
-                continue;
+    let mut data_lines: Vec<String> = Vec::new();
+    for raw_line in chunk_text.lines() {
+        let trimmed = raw_line.trim_end_matches('\r');
+        if trimmed.trim().is_empty() {
+            if !data_lines.is_empty() {
+                let joined = data_lines.join("\n");
+                data_lines.clear();
+                let payload = joined.trim();
+                if !payload.is_empty() && payload != "[DONE]" {
+                    if let Some(err) = detect_fake_200_error(payload) {
+                        return Some(err);
+                    }
+                }
             }
+            continue;
+        }
+        if trimmed.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = trimmed.trim_start().strip_prefix("data:") {
+            let part = rest.strip_prefix(' ').unwrap_or(rest);
+            data_lines.push(part.to_string());
+        }
+    }
+    if !data_lines.is_empty() {
+        let joined = data_lines.join("\n");
+        let payload = joined.trim();
+        if !payload.is_empty() && payload != "[DONE]" {
             if let Some(err) = detect_fake_200_error(payload) {
                 return Some(err);
             }
@@ -576,8 +818,18 @@ pub fn default_model_pricing(model: &str) -> (f64, f64, f64, f64) {
     if m.is_empty() {
         return (1.0, 3.0, 0.1, 1.0);
     }
-    // 本地/离线模型（Ollama / LM Studio 等）按 0 美元计费
-    if m.contains("ollama") || m.contains("local") || m.contains(':') {
+    // 仅明确本地自建模型（ollama/、lmstudio、local/）或显式 :free 免费模型按 $0 计费，
+    // 绝不因包含 `:` 误伤 OpenRouter (`:thinking`/`:nitro`)、Bedrock (`:0`) 或微调 (`ft:...`) 模型。
+    if m == "ollama"
+        || m.starts_with("ollama/")
+        || m.contains("ollama/")
+        || m == "local"
+        || m.starts_with("local/")
+        || m.starts_with("local-")
+        || m.contains("lmstudio")
+        || m.contains("lm-studio")
+        || m.ends_with(":free")
+    {
         return (0.0, 0.0, 0.0, 0.0);
     }
     // Claude 4 / 4.5 / 3.x 家族
@@ -874,7 +1126,12 @@ mod tests {
         ];
         let matched = match_custom_pricing("deepseek-reasoner-0528", &rows).unwrap();
         assert_eq!(matched.0, 0.5);
-        assert_eq!(default_model_pricing("qwen3:32b").0, 0.0);
+        // 明确本地模型计 $0，OpenRouter :thinking / Bedrock :0 / 微调 ft: 正常计费
+        assert_eq!(default_model_pricing("ollama/qwen3:32b").0, 0.0);
+        assert_eq!(default_model_pricing("meta-llama/llama-3.3-70b:free").0, 0.0);
+        assert!(default_model_pricing("anthropic/claude-sonnet-4:thinking").0 > 0.0);
+        assert!(default_model_pricing("us.anthropic.claude-sonnet-4-20250514-v1:0").0 > 0.0);
+        assert!(default_model_pricing("ft:gpt-4o-2024-08-06:org::123").0 > 0.0);
         let cost = estimate_cost_with_multiplier(
             "deepseek-reasoner",
             1_000_000,
@@ -885,5 +1142,82 @@ mod tests {
             0.5,
         );
         assert!((cost - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rectifier_removes_top_thinking_strips_nested_tool_images_and_parses_multiline_sse() {
+        let cfg = RectifierConfig {
+            strip_images: true,
+            ..RectifierConfig::default()
+        };
+        // 1. 无签名 thinking 清洗导致末尾 assistant 以 tool_use 开头时，必须同步移除顶层 thinking，
+        // 并同时提取 developer 角色与剥离 tool_result.content[] 内嵌图片
+        let anth = json!({
+            "model": "claude-sonnet-4-5",
+            "thinking": { "type": "enabled", "budget_tokens": 2048 },
+            "messages": [
+                { "role": "developer", "content": "Always verify." },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "unsigned broken" },
+                        { "type": "tool_use", "id": "tu_1", "name": "read", "input": {} }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_1",
+                            "content": [
+                                { "type": "text", "text": "screenshot" },
+                                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AA==" } }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        let (anth_out, changed) = rectify_request("anthropic-messages", &anth, &cfg);
+        assert!(changed);
+        assert!(anth_out.get("thinking").is_none());
+        assert!(anth_out["system"].as_str().unwrap().contains("Always verify."));
+        assert_eq!(
+            anth_out["messages"][1]["content"][0]["content"][1]["text"],
+            "[Unsupported Image]"
+        );
+
+        // 2. 非思考 OpenAI 模型（如 gpt-4o）剥离 reasoning_effort，同时提取中间 system、合并连续同角色并保留 tool
+        let oai_non = json!({
+            "model": "gpt-4o",
+            "reasoning_effort": "high",
+            "messages": [
+                { "role": "user", "content": "u1" },
+                { "role": "system", "content": "sys mid" },
+                { "role": "user", "content": "u2" }
+            ]
+        });
+        let (oai_out, _) = rectify_request("openai-completions", &oai_non, &RectifierConfig::default());
+        assert!(oai_out.get("reasoning_effort").is_none());
+        assert_eq!(oai_out["messages"][0]["role"], "system");
+        assert_eq!(oai_out["messages"][1]["role"], "user");
+        assert_eq!(oai_out["messages"].as_array().unwrap().len(), 2);
+
+        let oai_think = json!({
+            "model": "o3",
+            "reasoning_effort": "high",
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        let (oai_think_out, _) =
+            rectify_request("openai-completions", &oai_think, &RectifierConfig::default());
+        assert_eq!(oai_think_out["reasoning_effort"], "high");
+
+        // 3. WHATWG 多行 data: 拼接检测伪 200 错误 + 凭据脱敏
+        let sse = "data: {\"error\":{\"message\":\"upstream bad https://x.test?key=AIzaSySecretKey1234567890\"}}\n\n";
+        let err = detect_fake_200_in_sse_chunk(sse).unwrap();
+        assert!(!err.contains("AIzaSySecret"));
+        let multi_sse = "data: {\"error\":\ndata: {\"message\":\"quota exceeded\"}}\n\n";
+        assert!(detect_fake_200_in_sse_chunk(multi_sse).is_some());
     }
 }

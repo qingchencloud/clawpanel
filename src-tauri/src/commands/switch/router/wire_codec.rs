@@ -133,9 +133,18 @@ pub fn resolve_mapped_model(
         .to_string()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrImage {
+    pub media_type: String,
+    pub data: String,
+    pub url: String,
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum IrPart {
     Text(String),
+    Image(IrImage),
     ToolUse {
         id: String,
         name: String,
@@ -145,6 +154,8 @@ pub enum IrPart {
         tool_use_id: String,
         name: String,
         content: String,
+        is_error: bool,
+        images: Vec<IrImage>,
     },
 }
 
@@ -219,6 +230,216 @@ fn json_value_to_string(val: Option<&Value>) -> String {
     }
 }
 
+fn parse_data_uri(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("data:") {
+        return None;
+    }
+    let rest = &trimmed[5..];
+    let comma = rest.find(',')?;
+    let meta = &rest[..comma];
+    let payload = rest[comma + 1..].trim();
+    if !meta.to_ascii_lowercase().contains(";base64") || payload.is_empty() {
+        return None;
+    }
+    let mime = meta
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image/png")
+        .to_string();
+    Some((mime, payload.to_string()))
+}
+
+fn infer_mime_from_url(url: &str) -> &'static str {
+    let clean = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    if clean.ends_with(".png") {
+        "image/png"
+    } else if clean.ends_with(".webp") {
+        "image/webp"
+    } else if clean.ends_with(".gif") {
+        "image/gif"
+    } else {
+        "image/jpeg"
+    }
+}
+
+fn image_from_url_or_data(raw_url: &str, detail: Option<String>, hint_mime: Option<&str>) -> Option<IrImage> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((mime, data)) = parse_data_uri(trimmed) {
+        return Some(IrImage {
+            media_type: mime,
+            data,
+            url: String::new(),
+            detail,
+        });
+    }
+    Some(IrImage {
+        media_type: hint_mime
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string(),
+        data: String::new(),
+        url: trimmed.to_string(),
+        detail,
+    })
+}
+
+fn image_to_data_or_url(img: &IrImage) -> String {
+    if !img.data.is_empty() {
+        let mime = if img.media_type.is_empty() {
+            "image/png"
+        } else {
+            img.media_type.as_str()
+        };
+        format!("data:{mime};base64,{}", img.data)
+    } else {
+        img.url.clone()
+    }
+}
+
+fn decode_anthropic_image_block(blk: &Value) -> Option<IrImage> {
+    if let Some(src) = blk.get("source") {
+        let stype = src.get("type").and_then(Value::as_str).unwrap_or("");
+        if stype == "base64" {
+            let data = src
+                .get("data")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if data.is_empty() {
+                return None;
+            }
+            let media_type = src
+                .get("media_type")
+                .and_then(Value::as_str)
+                .unwrap_or("image/png")
+                .trim()
+                .to_string();
+            return Some(IrImage {
+                media_type,
+                data,
+                url: String::new(),
+                detail: None,
+            });
+        }
+        if stype == "url" {
+            let url = src.get("url").and_then(Value::as_str).unwrap_or("");
+            return image_from_url_or_data(url, None, None);
+        }
+    }
+    decode_openai_image_block(blk)
+}
+
+fn decode_openai_image_block(blk: &Value) -> Option<IrImage> {
+    let detail = blk
+        .get("detail")
+        .and_then(Value::as_str)
+        .or_else(|| blk.pointer("/image_url/detail").and_then(Value::as_str))
+        .map(str::to_string);
+    let url = blk
+        .pointer("/image_url/url")
+        .and_then(Value::as_str)
+        .or_else(|| blk.get("image_url").and_then(Value::as_str))
+        .or_else(|| blk.get("url").and_then(Value::as_str))
+        .unwrap_or("");
+    image_from_url_or_data(url, detail, None)
+}
+
+fn encode_anthropic_image_block(img: &IrImage) -> Option<Value> {
+    if !img.data.is_empty() {
+        let mime = if img.media_type.is_empty() {
+            "image/png"
+        } else {
+            img.media_type.as_str()
+        };
+        Some(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": mime,
+                "data": img.data,
+            }
+        }))
+    } else if !img.url.is_empty() {
+        Some(json!({
+            "type": "image",
+            "source": {
+                "type": "url",
+                "url": img.url,
+            }
+        }))
+    } else {
+        None
+    }
+}
+
+fn encode_openai_chat_image_block(img: &IrImage) -> Value {
+    let mut inner = json!({ "url": image_to_data_or_url(img) });
+    if let Some(ref d) = img.detail {
+        if !d.is_empty() {
+            inner["detail"] = json!(d);
+        }
+    }
+    json!({
+        "type": "image_url",
+        "image_url": inner,
+    })
+}
+
+fn encode_responses_image_block(img: &IrImage) -> Value {
+    let mut obj = json!({
+        "type": "input_image",
+        "image_url": image_to_data_or_url(img),
+    });
+    if let Some(ref d) = img.detail {
+        if !d.is_empty() {
+            obj["detail"] = json!(d);
+        }
+    }
+    obj
+}
+
+fn encode_gemini_image_part(img: &IrImage) -> Option<Value> {
+    if !img.data.is_empty() {
+        let mime = if img.media_type.is_empty() {
+            "image/png"
+        } else {
+            img.media_type.as_str()
+        };
+        Some(json!({
+            "inlineData": {
+                "mimeType": mime,
+                "data": img.data,
+            }
+        }))
+    } else if !img.url.is_empty() {
+        let mime = if img.media_type.is_empty() {
+            infer_mime_from_url(&img.url)
+        } else {
+            img.media_type.as_str()
+        };
+        Some(json!({
+            "fileData": {
+                "mimeType": mime,
+                "fileUri": img.url,
+            }
+        }))
+    } else {
+        None
+    }
+}
+
 pub fn decode_request_to_ir(
     protocol: &str,
     body: &Value,
@@ -229,11 +450,23 @@ pub fn decode_request_to_ir(
 
     match protocol {
         "anthropic-messages" => {
-            let system = extract_anthropic_text(body.get("system"));
+            let mut sys_parts = Vec::new();
+            let top_sys = extract_anthropic_text(body.get("system"));
+            if !top_sys.is_empty() {
+                sys_parts.push(top_sys);
+            }
             let mut messages = Vec::new();
             if let Some(arr) = body.get("messages").and_then(Value::as_array) {
                 for msg in arr {
-                    let role = if msg.get("role").and_then(Value::as_str) == Some("assistant") {
+                    let raw_role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+                    if raw_role == "system" || raw_role == "developer" {
+                        let txt = extract_anthropic_text(msg.get("content"));
+                        if !txt.trim().is_empty() {
+                            sys_parts.push(txt.trim().to_string());
+                        }
+                        continue;
+                    }
+                    let role = if raw_role == "assistant" {
                         "assistant"
                     } else {
                         "user"
@@ -250,10 +483,17 @@ pub fn decode_request_to_ir(
                                             .unwrap_or("")
                                             .into(),
                                     )),
+                                    Some("image" | "image_url" | "input_image") => {
+                                        if let Some(img) = decode_anthropic_image_block(blk) {
+                                            parts.push(IrPart::Image(img));
+                                        }
+                                    }
                                     Some("tool_use") => {
                                         let id = blk
                                             .get("id")
                                             .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
                                             .map(str::to_string)
                                             .unwrap_or_else(|| rand_id("call"));
                                         let name = blk
@@ -279,8 +519,36 @@ pub fn decode_request_to_ir(
                                             .and_then(Value::as_str)
                                             .unwrap_or("")
                                             .to_string();
+                                        let is_error = blk
+                                            .get("is_error")
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
+                                        let mut tr_images = Vec::new();
                                         let content = match blk.get("content") {
                                             Some(Value::String(s)) => s.clone(),
+                                            Some(Value::Array(sub_blocks)) => {
+                                                let mut texts = Vec::new();
+                                                for sb in sub_blocks {
+                                                    match sb.get("type").and_then(Value::as_str) {
+                                                        Some("text") => {
+                                                            if let Some(t) =
+                                                                sb.get("text").and_then(Value::as_str)
+                                                            {
+                                                                texts.push(t);
+                                                            }
+                                                        }
+                                                        Some("image" | "image_url" | "input_image") => {
+                                                            if let Some(img) =
+                                                                decode_anthropic_image_block(sb)
+                                                            {
+                                                                tr_images.push(img);
+                                                            }
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                }
+                                                texts.join("")
+                                            }
                                             other => extract_anthropic_text(other),
                                         };
                                         let name =
@@ -289,6 +557,8 @@ pub fn decode_request_to_ir(
                                             tool_use_id: tid,
                                             name,
                                             content,
+                                            is_error,
+                                            images: tr_images,
                                         });
                                     }
                                     _ => {}
@@ -336,7 +606,7 @@ pub fn decode_request_to_ir(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .into(),
-                system,
+                system: sys_parts.join("\n\n"),
                 messages,
                 tools,
                 stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
@@ -378,8 +648,10 @@ pub fn decode_request_to_ir(
                                     .get("call_id")
                                     .or_else(|| item.get("id"))
                                     .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string();
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| rand_id("call"));
                                 let name = item
                                     .get("name")
                                     .and_then(Value::as_str)
@@ -406,6 +678,8 @@ pub fn decode_request_to_ir(
                                         tool_use_id: tid,
                                         name,
                                         content: json_value_to_string(item.get("output")),
+                                        is_error: false,
+                                        images: Vec::new(),
                                     }],
                                 });
                             }
@@ -413,27 +687,52 @@ pub fn decode_request_to_ir(
                                 let Some(role) = item.get("role").and_then(Value::as_str) else {
                                     continue;
                                 };
-                                let txt = match item.get("content") {
-                                    Some(Value::String(s)) => s.clone(),
-                                    Some(Value::Array(arr)) => arr
-                                        .iter()
-                                        .filter_map(|c| c.get("text").and_then(Value::as_str))
-                                        .collect::<Vec<_>>()
-                                        .join(""),
-                                    _ => String::new(),
-                                };
                                 if role == "system" || role == "developer" {
+                                    let txt = match item.get("content") {
+                                        Some(Value::String(s)) => s.clone(),
+                                        Some(Value::Array(arr)) => arr
+                                            .iter()
+                                            .filter_map(|c| c.get("text").and_then(Value::as_str))
+                                            .collect::<Vec<_>>()
+                                            .join(""),
+                                        _ => String::new(),
+                                    };
                                     if !txt.is_empty() {
                                         sys_parts.push(txt);
                                     }
-                                } else if !txt.is_empty() {
+                                    continue;
+                                }
+                                let mut parts = Vec::new();
+                                match item.get("content") {
+                                    Some(Value::String(s)) if !s.is_empty() => {
+                                        parts.push(IrPart::Text(s.clone()));
+                                    }
+                                    Some(Value::Array(arr)) => {
+                                        for c in arr {
+                                            let ct = c.get("type").and_then(Value::as_str).unwrap_or("");
+                                            if matches!(ct, "input_image" | "image_url" | "image") {
+                                                if let Some(img) = decode_anthropic_image_block(c) {
+                                                    parts.push(IrPart::Image(img));
+                                                }
+                                            } else if matches!(ct, "input_text" | "output_text" | "text" | "") {
+                                                if let Some(t) = c.get("text").and_then(Value::as_str) {
+                                                    if !t.is_empty() {
+                                                        parts.push(IrPart::Text(t.to_string()));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                if !parts.is_empty() {
                                     messages.push(IrMessage {
                                         role: if role == "assistant" {
                                             "assistant".into()
                                         } else {
                                             "user".into()
                                         },
-                                        parts: vec![IrPart::Text(txt)],
+                                        parts,
                                     });
                                 }
                             }
@@ -489,23 +788,41 @@ pub fn decode_request_to_ir(
             }
         }
         "google-generative-ai" => {
-            let system = body
+            let mut sys_parts = Vec::new();
+            if let Some(arr) = body
                 .pointer("/systemInstruction/parts")
                 .or_else(|| body.pointer("/system_instruction/parts"))
                 .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| p.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("")
-                })
-                .unwrap_or_default();
+            {
+                let top_sys = arr
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("");
+                if !top_sys.is_empty() {
+                    sys_parts.push(top_sys);
+                }
+            }
             let mut messages = Vec::new();
             let mut fc_seq = 0usize;
             let mut pending_by_name: HashMap<String, VecDeque<String>> = HashMap::new();
             if let Some(contents) = body.get("contents").and_then(Value::as_array) {
                 for c in contents {
-                    let role = if c.get("role").and_then(Value::as_str) == Some("model") {
+                    let raw_role = c.get("role").and_then(Value::as_str).unwrap_or("user");
+                    if raw_role == "system" || raw_role == "developer" {
+                        if let Some(plist) = c.get("parts").and_then(Value::as_array) {
+                            let txt = plist
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if !txt.trim().is_empty() {
+                                sys_parts.push(txt.trim().to_string());
+                            }
+                        }
+                        continue;
+                    }
+                    let role = if raw_role == "model" {
                         "assistant"
                     } else {
                         "user"
@@ -515,6 +832,44 @@ pub fn decode_request_to_ir(
                         for p in plist {
                             if let Some(txt) = p.get("text").and_then(Value::as_str) {
                                 parts.push(IrPart::Text(txt.into()));
+                            } else if let Some(inline) =
+                                p.get("inlineData").or_else(|| p.get("inline_data"))
+                            {
+                                let data = inline
+                                    .get("data")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if !data.is_empty() {
+                                    let mime = inline
+                                        .get("mimeType")
+                                        .or_else(|| inline.get("mime_type"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("image/png")
+                                        .to_string();
+                                    parts.push(IrPart::Image(IrImage {
+                                        media_type: mime,
+                                        data,
+                                        url: String::new(),
+                                        detail: None,
+                                    }));
+                                }
+                            } else if let Some(file_d) =
+                                p.get("fileData").or_else(|| p.get("file_data"))
+                            {
+                                let furi = file_d
+                                    .get("fileUri")
+                                    .or_else(|| file_d.get("file_uri"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let mime = file_d
+                                    .get("mimeType")
+                                    .or_else(|| file_d.get("mime_type"))
+                                    .and_then(Value::as_str);
+                                if let Some(img) = image_from_url_or_data(furi, None, mime) {
+                                    parts.push(IrPart::Image(img));
+                                }
                             } else if let Some(fc) = p.get("functionCall") {
                                 let name = fc.get("name").and_then(Value::as_str).unwrap_or("fn");
                                 let uid = format!("call_{name}_{fc_seq}");
@@ -534,8 +889,18 @@ pub fn decode_request_to_ir(
                                     .get_mut(name)
                                     .and_then(VecDeque::pop_front)
                                     .unwrap_or_else(|| format!("call_{name}"));
-                                let content = match fr.get("response") {
+                                let resp_val = fr.get("response");
+                                let is_error = resp_val.is_some_and(|rv| {
+                                    rv.get("is_error").and_then(Value::as_bool) == Some(true)
+                                        || rv.get("error").is_some()
+                                });
+                                let content = match resp_val {
                                     Some(Value::String(s)) => s.clone(),
+                                    Some(Value::Object(obj)) => obj
+                                        .get("error")
+                                        .or_else(|| obj.get("content"))
+                                        .and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string())))
+                                        .unwrap_or_else(|| Value::Object(obj.clone()).to_string()),
                                     Some(v) => v.to_string(),
                                     None => "{}".into(),
                                 };
@@ -543,6 +908,8 @@ pub fn decode_request_to_ir(
                                     tool_use_id: uid,
                                     name: name.into(),
                                     content,
+                                    is_error,
+                                    images: Vec::new(),
                                 });
                             }
                         }
@@ -582,7 +949,7 @@ pub fn decode_request_to_ir(
                     .or_else(|| body.get("model").and_then(Value::as_str))
                     .unwrap_or("")
                     .into(),
-                system,
+                system: sys_parts.join("\n\n"),
                 messages,
                 tools,
                 stream: stream_from_path,
@@ -622,14 +989,37 @@ pub fn decode_request_to_ir(
                                 tool_use_id: tid,
                                 name,
                                 content,
+                                is_error: false,
+                                images: Vec::new(),
                             }],
                         });
                         continue;
                     }
                     let mut parts = Vec::new();
-                    let txt = extract_anthropic_text(msg.get("content"));
-                    if !txt.is_empty() {
-                        parts.push(IrPart::Text(txt));
+                    match msg.get("content") {
+                        Some(Value::String(s)) if !s.is_empty() => {
+                            parts.push(IrPart::Text(s.clone()));
+                        }
+                        Some(Value::Array(blocks)) => {
+                            for blk in blocks {
+                                match blk.get("type").and_then(Value::as_str) {
+                                    Some("text" | "input_text" | "output_text") => {
+                                        if let Some(t) = blk.get("text").and_then(Value::as_str) {
+                                            if !t.is_empty() {
+                                                parts.push(IrPart::Text(t.to_string()));
+                                            }
+                                        }
+                                    }
+                                    Some("image_url" | "input_image" | "image") => {
+                                        if let Some(img) = decode_anthropic_image_block(blk) {
+                                            parts.push(IrPart::Image(img));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                     if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
                         for tc in tcs {
@@ -642,8 +1032,10 @@ pub fn decode_request_to_ir(
                             let id = tc
                                 .get("id")
                                 .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string();
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| rand_id("call"));
                             let name = tc
                                 .pointer("/function/name")
                                 .and_then(Value::as_str)
@@ -728,16 +1120,45 @@ pub fn encode_ir_to_request(target_protocol: &str, ir: &IrRequest) -> Value {
                 for p in &msg.parts {
                     match p {
                         IrPart::Text(t) => blocks.push(json!({"type": "text", "text": t})),
+                        IrPart::Image(img) => {
+                            if let Some(blk) = encode_anthropic_image_block(img) {
+                                blocks.push(blk);
+                            }
+                        }
                         IrPart::ToolUse { id, name, input } => blocks.push(json!({
                             "type": "tool_use", "id": id, "name": name, "input": input
                         })),
                         IrPart::ToolResult {
                             tool_use_id,
                             content,
+                            is_error,
+                            images,
                             ..
-                        } => blocks.push(json!({
-                            "type": "tool_result", "tool_use_id": tool_use_id, "content": content
-                        })),
+                        } => {
+                            let content_val = if images.is_empty() {
+                                Value::String(content.clone())
+                            } else {
+                                let mut sub = Vec::new();
+                                if !content.is_empty() {
+                                    sub.push(json!({ "type": "text", "text": content }));
+                                }
+                                for img in images {
+                                    if let Some(ib) = encode_anthropic_image_block(img) {
+                                        sub.push(ib);
+                                    }
+                                }
+                                Value::Array(sub)
+                            };
+                            let mut obj = json!({
+                                "type": "tool_result",
+                                "tool_use_id": tool_use_id,
+                                "content": content_val,
+                            });
+                            if *is_error {
+                                obj["is_error"] = json!(true);
+                            }
+                            blocks.push(obj);
+                        }
                     }
                 }
                 if blocks.is_empty() {
@@ -787,30 +1208,78 @@ pub fn encode_ir_to_request(target_protocol: &str, ir: &IrRequest) -> Value {
         "openai-responses" => {
             let mut input = Vec::new();
             for msg in &ir.messages {
+                let mut content_items: Vec<&IrPart> = Vec::new();
+                let flush_content = |items: &mut Vec<&IrPart>, out: &mut Vec<Value>| {
+                    if items.is_empty() {
+                        return;
+                    }
+                    if items.len() == 1 {
+                        if let IrPart::Text(t) = items[0] {
+                            out.push(json!({"role": msg.role, "content": t}));
+                            items.clear();
+                            return;
+                        }
+                    }
+                    let mut blocks = Vec::with_capacity(items.len());
+                    let text_type = if msg.role == "assistant" {
+                        "output_text"
+                    } else {
+                        "input_text"
+                    };
+                    for part in items.iter() {
+                        match part {
+                            IrPart::Text(t) => blocks.push(json!({"type": text_type, "text": t})),
+                            IrPart::Image(img) => blocks.push(encode_responses_image_block(img)),
+                            _ => {}
+                        }
+                    }
+                    if !blocks.is_empty() {
+                        out.push(json!({"role": msg.role, "content": blocks}));
+                    }
+                    items.clear();
+                };
+
                 for p in &msg.parts {
                     match p {
-                        IrPart::Text(t) => input.push(json!({"role": msg.role, "content": t})),
+                        IrPart::Text(_) | IrPart::Image(_) => content_items.push(p),
                         IrPart::ToolUse {
                             id,
                             name,
                             input: args,
-                        } => input.push(json!({
-                            "type": "function_call",
-                            "call_id": id,
-                            "name": name,
-                            "arguments": args.to_string(),
-                        })),
+                        } => {
+                            flush_content(&mut content_items, &mut input);
+                            input.push(json!({
+                                "type": "function_call",
+                                "call_id": id,
+                                "name": name,
+                                "arguments": args.to_string(),
+                            }));
+                        }
                         IrPart::ToolResult {
                             tool_use_id,
                             content,
+                            is_error,
                             ..
-                        } => input.push(json!({
-                            "type": "function_call_output",
-                            "call_id": tool_use_id,
-                            "output": content,
-                        })),
+                        } => {
+                            flush_content(&mut content_items, &mut input);
+                            let final_out = if *is_error {
+                                if content.is_empty() {
+                                    "[Tool Execution Error]".to_string()
+                                } else {
+                                    format!("[Tool Error] {content}")
+                                }
+                            } else {
+                                content.clone()
+                            };
+                            input.push(json!({
+                                "type": "function_call_output",
+                                "call_id": tool_use_id,
+                                "output": final_out,
+                            }));
+                        }
                     }
                 }
+                flush_content(&mut content_items, &mut input);
             }
             let mut out = json!({"model": ir.model, "input": input, "stream": ir.stream});
             if !ir.system.is_empty() {
@@ -850,12 +1319,17 @@ pub fn encode_ir_to_request(target_protocol: &str, ir: &IrRequest) -> Value {
                     }
                 }
             }
-            let mut contents = Vec::new();
+            let mut contents: Vec<Value> = Vec::new();
             for msg in &ir.messages {
                 let mut parts = Vec::new();
                 for p in &msg.parts {
                     match p {
                         IrPart::Text(t) => parts.push(json!({"text": t})),
+                        IrPart::Image(img) => {
+                            if let Some(gp) = encode_gemini_image_part(img) {
+                                parts.push(gp);
+                            }
+                        }
                         IrPart::ToolUse { name, input, .. } => {
                             parts.push(json!({"functionCall": {"name": name, "args": input}}))
                         }
@@ -863,6 +1337,8 @@ pub fn encode_ir_to_request(target_protocol: &str, ir: &IrRequest) -> Value {
                             tool_use_id,
                             name,
                             content,
+                            is_error,
+                            images,
                         } => {
                             let fname = if !name.is_empty() {
                                 name.as_str()
@@ -872,9 +1348,22 @@ pub fn encode_ir_to_request(target_protocol: &str, ir: &IrRequest) -> Value {
                                     .copied()
                                     .unwrap_or(tool_use_id.as_str())
                             };
+                            let resp_obj = if *is_error {
+                                json!({
+                                    "error": if content.is_empty() { "Tool execution failed" } else { content.as_str() },
+                                    "is_error": true,
+                                })
+                            } else {
+                                json!({ "content": content })
+                            };
                             parts.push(json!({
-                                "functionResponse": {"name": fname, "response": {"content": content}}
+                                "functionResponse": {"name": fname, "response": resp_obj}
                             }));
+                            for img in images {
+                                if let Some(gp) = encode_gemini_image_part(img) {
+                                    parts.push(gp);
+                                }
+                            }
                         }
                     }
                 }
@@ -884,6 +1373,17 @@ pub fn encode_ir_to_request(target_protocol: &str, ir: &IrRequest) -> Value {
                     } else {
                         "user"
                     };
+                    // 内置合并连续同角色零件（如多路并行 functionResponse），关闭 Rectifier 时依然符合 Gemini 严格角色交替
+                    if let Some(prev) = contents.last_mut() {
+                        if prev.get("role").and_then(Value::as_str) == Some(role) {
+                            if let Some(prev_parts) =
+                                prev.get_mut("parts").and_then(Value::as_array_mut)
+                            {
+                                prev_parts.extend(parts);
+                                continue;
+                            }
+                        }
+                    }
                     contents.push(json!({"role": role, "parts": parts}));
                 }
             }
@@ -920,17 +1420,21 @@ pub fn encode_ir_to_request(target_protocol: &str, ir: &IrRequest) -> Value {
             }
             for msg in &ir.messages {
                 let mut texts = Vec::new();
+                let mut images = Vec::new();
                 let mut tool_uses = Vec::new();
                 let mut tool_results = Vec::new();
                 for p in &msg.parts {
                     match p {
                         IrPart::Text(t) => texts.push(t.as_str()),
+                        IrPart::Image(img) => images.push(img),
                         IrPart::ToolUse { id, name, input } => tool_uses.push((id, name, input)),
                         IrPart::ToolResult {
                             tool_use_id,
                             content,
+                            is_error,
+                            images: tr_images,
                             ..
-                        } => tool_results.push((tool_use_id, content)),
+                        } => tool_results.push((tool_use_id, content, *is_error, tr_images)),
                     }
                 }
                 if msg.role == "assistant" && !tool_uses.is_empty() {
@@ -953,13 +1457,48 @@ pub fn encode_ir_to_request(target_protocol: &str, ir: &IrRequest) -> Value {
                         "role": "assistant", "content": content, "tool_calls": tcs
                     }));
                 } else if !tool_results.is_empty() {
-                    for (tid, content) in tool_results {
+                    let mut extra_imgs: Vec<&IrImage> = Vec::new();
+                    for (tid, content, is_err, tr_imgs) in tool_results {
+                        let final_content = if is_err {
+                            if content.is_empty() {
+                                "[Tool Execution Error]".to_string()
+                            } else {
+                                format!("[Tool Error] {content}")
+                            }
+                        } else {
+                            content.clone()
+                        };
                         messages
-                            .push(json!({"role": "tool", "tool_call_id": tid, "content": content}));
+                            .push(json!({"role": "tool", "tool_call_id": tid, "content": final_content}));
+                        for img in tr_imgs {
+                            extra_imgs.push(img);
+                        }
                     }
-                    if !texts.is_empty() {
-                        messages.push(json!({"role": "user", "content": texts.join("")}));
+                    if !texts.is_empty() || !images.is_empty() || !extra_imgs.is_empty() {
+                        if images.is_empty() && extra_imgs.is_empty() {
+                            messages.push(json!({"role": "user", "content": texts.join("")}));
+                        } else {
+                            let mut blocks = Vec::new();
+                            let joined_text = texts.join("");
+                            if !joined_text.is_empty() {
+                                blocks.push(json!({"type": "text", "text": joined_text}));
+                            }
+                            for img in images.into_iter().chain(extra_imgs) {
+                                blocks.push(encode_openai_chat_image_block(img));
+                            }
+                            messages.push(json!({"role": "user", "content": blocks}));
+                        }
                     }
+                } else if !images.is_empty() {
+                    let mut blocks = Vec::new();
+                    let joined_text = texts.join("");
+                    if !joined_text.is_empty() {
+                        blocks.push(json!({"type": "text", "text": joined_text}));
+                    }
+                    for img in images {
+                        blocks.push(encode_openai_chat_image_block(img));
+                    }
+                    messages.push(json!({"role": msg.role, "content": blocks}));
                 } else {
                     messages.push(json!({"role": msg.role, "content": texts.join("")}));
                 }
@@ -1205,6 +1744,17 @@ pub fn decode_response_to_ir(protocol: &str, body: &Value) -> IrResponse {
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
                 .max(0);
+            // Gemini 2.5 / 3 思考输出 Token 计入 thoughtsTokenCount（与 candidatesTokenCount 独立，按输出价计费）
+            let candidates_out = body
+                .pointer("/usageMetadata/candidatesTokenCount")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            let thoughts_out = body
+                .pointer("/usageMetadata/thoughtsTokenCount")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
             IrResponse {
                 id: rand_id("gem"),
                 model: body
@@ -1218,10 +1768,7 @@ pub fn decode_response_to_ir(protocol: &str, body: &Value) -> IrResponse {
                 stop_reason: stop_reason.into(),
                 usage: IrUsage {
                     input_tokens: raw_in.saturating_sub(cached).max(0),
-                    output_tokens: body
-                        .pointer("/usageMetadata/candidatesTokenCount")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0),
+                    output_tokens: candidates_out.saturating_add(thoughts_out),
                     cache_read_tokens: cached,
                     cache_write_tokens: 0,
                 },
@@ -1351,6 +1898,14 @@ pub fn encode_ir_to_response(client_protocol: &str, ir: &IrResponse) -> Value {
         }
         "openai-responses" => {
             let mut output = Vec::new();
+            if !ir.reasoning.is_empty() {
+                output.push(json!({
+                    "id": rand_id("rs"),
+                    "type": "reasoning",
+                    "status": "completed",
+                    "summary": [{"type": "summary_text", "text": ir.reasoning}]
+                }));
+            }
             if !ir.text.is_empty() {
                 output.push(json!({
                     "type": "message",
@@ -1360,10 +1915,15 @@ pub fn encode_ir_to_response(client_protocol: &str, ir: &IrResponse) -> Value {
                 }));
             }
             for tc in &ir.tool_calls {
+                let cid = if tc.id.is_empty() {
+                    rand_id("fc")
+                } else {
+                    tc.id.clone()
+                };
                 output.push(json!({
                     "type": "function_call",
-                    "id": tc.id,
-                    "call_id": tc.id,
+                    "id": cid,
+                    "call_id": cid,
                     "name": tc.name,
                     "arguments": tc.arguments
                 }));
@@ -1390,12 +1950,18 @@ pub fn encode_ir_to_response(client_protocol: &str, ir: &IrResponse) -> Value {
         }
         "google-generative-ai" => {
             let mut parts = Vec::new();
+            if !ir.reasoning.is_empty() {
+                parts.push(json!({"thought": true, "text": ir.reasoning}));
+            }
             if !ir.text.is_empty() {
                 parts.push(json!({"text": ir.text}));
             }
             for tc in &ir.tool_calls {
                 let args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
                 parts.push(json!({"functionCall": {"name": tc.name, "args": args}}));
+            }
+            if parts.is_empty() {
+                parts.push(json!({"text": ""}));
             }
             let total_in = ir.usage.input_tokens + ir.usage.cache_read_tokens;
             let mut meta = json!({
@@ -1539,12 +2105,22 @@ pub fn encode_ir_to_sse_frames(client_protocol: &str, ir: &IrResponse) -> Vec<St
                 ));
                 idx += 1;
             }
+            let mut md_usage = json!({
+                "input_tokens": ir.usage.input_tokens,
+                "output_tokens": ir.usage.output_tokens,
+            });
+            if ir.usage.cache_read_tokens > 0 {
+                md_usage["cache_read_input_tokens"] = json!(ir.usage.cache_read_tokens);
+            }
+            if ir.usage.cache_write_tokens > 0 {
+                md_usage["cache_creation_input_tokens"] = json!(ir.usage.cache_write_tokens);
+            }
             frames.push(format!(
                 "event: message_delta\ndata: {}\n\n",
                 json!({
                     "type":"message_delta",
                     "delta":{"stop_reason":ir.stop_reason,"stop_sequence":null},
-                    "usage":{"output_tokens":ir.usage.output_tokens}
+                    "usage":md_usage
                 })
             ));
             frames.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into());
@@ -1558,6 +2134,26 @@ pub fn encode_ir_to_sse_frames(client_protocol: &str, ir: &IrResponse) -> Vec<St
                 json!({"type":"response.created","response":{"id":ir.id,"object":"response","status":"in_progress","model":ir.model,"output":[]}})
             ));
             let mut out_idx = 0usize;
+            if !ir.reasoning.is_empty() {
+                let rs_item_id = rand_id("rs");
+                frames.push(format!(
+                    "event: response.output_item.added\ndata: {}\n\n",
+                    json!({"type":"response.output_item.added","output_index":out_idx,"item":{"id":rs_item_id,"type":"reasoning","status":"in_progress","summary":[]}})
+                ));
+                frames.push(format!(
+                    "event: response.reasoning_summary_text.delta\ndata: {}\n\n",
+                    json!({"type":"response.reasoning_summary_text.delta","item_id":rs_item_id,"output_index":out_idx,"summary_index":0,"delta":ir.reasoning})
+                ));
+                frames.push(format!(
+                    "event: response.reasoning_summary_text.done\ndata: {}\n\n",
+                    json!({"type":"response.reasoning_summary_text.done","item_id":rs_item_id,"output_index":out_idx,"summary_index":0,"text":ir.reasoning})
+                ));
+                frames.push(format!(
+                    "event: response.output_item.done\ndata: {}\n\n",
+                    json!({"type":"response.output_item.done","output_index":out_idx,"item":{"id":rs_item_id,"type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":ir.reasoning}]}})
+                ));
+                out_idx += 1;
+            }
             if !ir.text.is_empty() {
                 let msg_item_id = rand_id("msg");
                 frames.push(format!(
@@ -1586,7 +2182,7 @@ pub fn encode_ir_to_sse_frames(client_protocol: &str, ir: &IrResponse) -> Vec<St
                 };
                 frames.push(format!(
                     "event: response.output_item.added\ndata: {}\n\n",
-                    json!({"type":"response.output_item.added","output_index":out_idx,"item":{"id":fc_item_id,"type":"function_call","status":"in_progress","call_id":tc.id,"name":tc.name,"arguments":""}})
+                    json!({"type":"response.output_item.added","output_index":out_idx,"item":{"id":fc_item_id,"type":"function_call","status":"in_progress","call_id":fc_item_id,"name":tc.name,"arguments":""}})
                 ));
                 if !tc.arguments.is_empty() {
                     frames.push(format!(
@@ -1600,7 +2196,7 @@ pub fn encode_ir_to_sse_frames(client_protocol: &str, ir: &IrResponse) -> Vec<St
                 ));
                 frames.push(format!(
                     "event: response.output_item.done\ndata: {}\n\n",
-                    json!({"type":"response.output_item.done","output_index":out_idx,"item":{"id":fc_item_id,"type":"function_call","status":"completed","call_id":tc.id,"name":tc.name,"arguments":tc.arguments}})
+                    json!({"type":"response.output_item.done","output_index":out_idx,"item":{"id":fc_item_id,"type":"function_call","status":"completed","call_id":fc_item_id,"name":tc.name,"arguments":tc.arguments}})
                 ));
                 out_idx += 1;
             }
@@ -1671,87 +2267,129 @@ pub fn encode_ir_to_sse_frames(client_protocol: &str, ir: &IrResponse) -> Vec<St
     }
 }
 
-pub fn sniff_usage_from_sse_chunk(protocol: &str, chunk_text: &str, acc: &mut IrUsage) {
-    for line in chunk_text.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("data:") else {
-            continue;
-        };
-        let payload = rest.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
+pub fn sniff_usage_from_sse_payload(protocol: &str, payload: &str, acc: &mut IrUsage) {
+    let payload = payload.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return;
+    }
+    let Ok(obj) = serde_json::from_str::<Value>(payload) else {
+        return;
+    };
+    match protocol {
+        "anthropic-messages" => {
+            if let Some(u) = obj.pointer("/message/usage").or_else(|| obj.get("usage")) {
+                if let Some(i) = u.get("input_tokens").and_then(Value::as_i64) {
+                    acc.input_tokens = acc.input_tokens.max(i);
+                }
+                if let Some(o) = u.get("output_tokens").and_then(Value::as_i64) {
+                    acc.output_tokens = acc.output_tokens.max(o);
+                }
+                if let Some(cr) = u.get("cache_read_input_tokens").and_then(Value::as_i64) {
+                    acc.cache_read_tokens = acc.cache_read_tokens.max(cr);
+                }
+                if let Some(cw) = u.get("cache_creation_input_tokens").and_then(Value::as_i64) {
+                    acc.cache_write_tokens = acc.cache_write_tokens.max(cw);
+                }
+            }
         }
-        let Ok(obj) = serde_json::from_str::<Value>(payload) else {
-            continue;
-        };
-        match protocol {
-            "anthropic-messages" => {
-                if let Some(u) = obj.pointer("/message/usage").or_else(|| obj.get("usage")) {
-                    if let Some(i) = u.get("input_tokens").and_then(Value::as_i64) {
-                        acc.input_tokens = acc.input_tokens.max(i);
-                    }
-                    if let Some(o) = u.get("output_tokens").and_then(Value::as_i64) {
-                        acc.output_tokens = acc.output_tokens.max(o);
-                    }
-                    if let Some(cr) = u.get("cache_read_input_tokens").and_then(Value::as_i64) {
-                        acc.cache_read_tokens = acc.cache_read_tokens.max(cr);
-                    }
-                    if let Some(cw) = u.get("cache_creation_input_tokens").and_then(Value::as_i64) {
-                        acc.cache_write_tokens = acc.cache_write_tokens.max(cw);
+        "google-generative-ai" => {
+            if let Some(um) = obj.get("usageMetadata") {
+                let prev_cached = acc.cache_read_tokens;
+                if let Some(cr) = um.get("cachedContentTokenCount").and_then(Value::as_i64) {
+                    acc.cache_read_tokens = acc.cache_read_tokens.max(cr.max(0));
+                }
+                if let Some(i) = um.get("promptTokenCount").and_then(Value::as_i64) {
+                    if i > 0 {
+                        let uncached = i.saturating_sub(acc.cache_read_tokens).max(0);
+                        if acc.cache_read_tokens > prev_cached {
+                            acc.input_tokens = uncached;
+                        } else {
+                            acc.input_tokens = acc.input_tokens.max(uncached);
+                        }
                     }
                 }
-            }
-            "google-generative-ai" => {
-                if let Some(um) = obj.get("usageMetadata") {
-                    if let Some(cr) = um.get("cachedContentTokenCount").and_then(Value::as_i64) {
-                        acc.cache_read_tokens = acc.cache_read_tokens.max(cr.max(0));
-                    }
-                    if let Some(i) = um.get("promptTokenCount").and_then(Value::as_i64) {
-                        acc.input_tokens = i.saturating_sub(acc.cache_read_tokens).max(0);
-                    }
-                    if let Some(o) = um.get("candidatesTokenCount").and_then(Value::as_i64) {
-                        acc.output_tokens = acc.output_tokens.max(o);
-                    }
+                let cand = um.get("candidatesTokenCount").and_then(Value::as_i64);
+                let thoughts = um.get("thoughtsTokenCount").and_then(Value::as_i64);
+                if cand.is_some() || thoughts.is_some() {
+                    let total_out = cand.unwrap_or(0).max(0).saturating_add(thoughts.unwrap_or(0).max(0));
+                    acc.output_tokens = acc.output_tokens.max(total_out);
                 }
             }
-            _ => {
-                let u = obj.get("usage").or_else(|| obj.pointer("/response/usage"));
-                if let Some(u) = u {
-                    let cached = u
-                        .pointer("/prompt_tokens_details/cached_tokens")
-                        .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .max(0);
-                    if cached > 0 {
-                        acc.cache_read_tokens = acc.cache_read_tokens.max(cached);
+        }
+        _ => {
+            let u = obj.get("usage").or_else(|| obj.pointer("/response/usage"));
+            if let Some(u) = u {
+                let prev_cached = acc.cache_read_tokens;
+                let cached = u
+                    .pointer("/prompt_tokens_details/cached_tokens")
+                    .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0);
+                if cached > 0 {
+                    acc.cache_read_tokens = acc.cache_read_tokens.max(cached);
+                }
+                if let Some(i) = u
+                    .get("prompt_tokens")
+                    .or_else(|| u.get("input_tokens"))
+                    .and_then(Value::as_i64)
+                {
+                    // 严防尾包携带 prompt_tokens: 0 覆盖前帧已采集的非零输入 Token
+                    if i > 0 {
+                        let uncached = i.saturating_sub(acc.cache_read_tokens).max(0);
+                        if acc.cache_read_tokens > prev_cached {
+                            acc.input_tokens = uncached;
+                        } else {
+                            acc.input_tokens = acc.input_tokens.max(uncached);
+                        }
                     }
-                    if let Some(i) = u
-                        .get("prompt_tokens")
-                        .or_else(|| u.get("input_tokens"))
-                        .and_then(Value::as_i64)
-                    {
-                        acc.input_tokens = i.saturating_sub(acc.cache_read_tokens).max(0);
-                    }
-                    if let Some(o) = u
-                        .get("completion_tokens")
-                        .or_else(|| u.get("output_tokens"))
-                        .and_then(Value::as_i64)
-                    {
-                        acc.output_tokens = acc.output_tokens.max(o);
-                    }
+                }
+                if let Some(o) = u
+                    .get("completion_tokens")
+                    .or_else(|| u.get("output_tokens"))
+                    .and_then(Value::as_i64)
+                {
+                    acc.output_tokens = acc.output_tokens.max(o);
                 }
             }
         }
     }
 }
 
-/// 跨 TCP 分片的行缓冲 SSE Usage 嗅探器（避免 `data: {...}` 被截断丢失统计）
+#[allow(dead_code)]
+pub fn sniff_usage_from_sse_chunk(protocol: &str, chunk_text: &str, acc: &mut IrUsage) {
+    let mut data_lines: Vec<String> = Vec::new();
+    for raw_line in chunk_text.lines() {
+        let trimmed = raw_line.trim_end_matches('\r');
+        if trimmed.trim().is_empty() {
+            if !data_lines.is_empty() {
+                let joined = data_lines.join("\n");
+                data_lines.clear();
+                sniff_usage_from_sse_payload(protocol, &joined, acc);
+            }
+            continue;
+        }
+        if trimmed.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = trimmed.trim_start().strip_prefix("data:") {
+            let part = rest.strip_prefix(' ').unwrap_or(rest);
+            data_lines.push(part.to_string());
+        }
+    }
+    if !data_lines.is_empty() {
+        let joined = data_lines.join("\n");
+        sniff_usage_from_sse_payload(protocol, &joined, acc);
+    }
+}
+
+/// 跨 TCP 分片的行缓冲 SSE Usage 嗅探器（避免 `data: {...}` 被截断或跨行拆包丢失统计）
 #[derive(Debug, Default)]
 pub struct SseUsageSniffer {
     protocol: String,
     utf8: Utf8StreamDecoder,
     line_buf: String,
+    data_lines: Vec<String>,
     pub usage: IrUsage,
 }
 
@@ -1761,7 +2399,27 @@ impl SseUsageSniffer {
             protocol: protocol.to_string(),
             utf8: Utf8StreamDecoder::new(),
             line_buf: String::new(),
+            data_lines: Vec::new(),
             usage: IrUsage::default(),
+        }
+    }
+
+    fn process_line(&mut self, raw_line: &str) {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            if !self.data_lines.is_empty() {
+                let joined = self.data_lines.join("\n");
+                self.data_lines.clear();
+                sniff_usage_from_sse_payload(&self.protocol, &joined, &mut self.usage);
+            }
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        if let Some(rest) = line.trim_start().strip_prefix("data:") {
+            let part = rest.strip_prefix(' ').unwrap_or(rest);
+            self.data_lines.push(part.to_string());
         }
     }
 
@@ -1774,7 +2432,7 @@ impl SseUsageSniffer {
         while let Some(pos) = self.line_buf.find('\n') {
             let line = self.line_buf[..pos].trim_end_matches('\r').to_string();
             self.line_buf.drain(..=pos);
-            sniff_usage_from_sse_chunk(&self.protocol, &line, &mut self.usage);
+            self.process_line(&line);
         }
     }
 
@@ -1785,7 +2443,12 @@ impl SseUsageSniffer {
         }
         if !self.line_buf.trim().is_empty() {
             let rem = std::mem::take(&mut self.line_buf);
-            sniff_usage_from_sse_chunk(&self.protocol, &rem, &mut self.usage);
+            self.process_line(&rem);
+        }
+        if !self.data_lines.is_empty() {
+            let joined = self.data_lines.join("\n");
+            self.data_lines.clear();
+            sniff_usage_from_sse_payload(&self.protocol, &joined, &mut self.usage);
         }
     }
 }
@@ -1809,12 +2472,15 @@ enum IrStreamEvent {
     Finish {
         stop_reason: String,
     },
+    Error(String),
 }
 
 #[derive(Debug, Clone)]
 struct OpenBlock {
     kind: BlockKind,
     index: usize,
+    slot: Option<usize>,
+    closed: bool,
     name: String,
     args: String,
 }
@@ -1836,12 +2502,15 @@ pub struct CrossProtocolSseTranslator {
     utf8: Utf8StreamDecoder,
     line_buf: String,
     current_event: String,
+    data_lines: Vec<String>,
     started: bool,
     finished: bool,
     stop_reason: String,
     pub usage: IrUsage,
+    pub stream_error: Option<String>,
     // 上游解码跟踪
     up_tool_map: HashMap<String, usize>,
+    up_tool_has_args: std::collections::HashSet<usize>,
     next_up_slot: usize,
     saw_tool_call: bool,
     // 下游编码跟踪
@@ -1853,9 +2522,13 @@ pub struct CrossProtocolSseTranslator {
     // OpenAI Chat 下游首帧标记
     oai_role_sent: bool,
     // Responses 下游 item id
+    resp_reasoning_item_id: String,
+    resp_reasoning_idx: Option<usize>,
     resp_text_item_id: String,
     resp_text_idx: Option<usize>,
     resp_tool_items: BTreeMap<usize, (usize, String, String, String)>,
+    // Gemini 下游是否已发过非空零件（避免收尾帧发出空 parts: []）
+    gemini_emitted_part: bool,
 }
 
 impl CrossProtocolSseTranslator {
@@ -1869,11 +2542,14 @@ impl CrossProtocolSseTranslator {
             utf8: Utf8StreamDecoder::new(),
             line_buf: String::new(),
             current_event: String::new(),
+            data_lines: Vec::new(),
             started: false,
             finished: false,
             stop_reason: "end_turn".into(),
             usage: IrUsage::default(),
+            stream_error: None,
             up_tool_map: HashMap::new(),
+            up_tool_has_args: std::collections::HashSet::new(),
             next_up_slot: 0,
             saw_tool_call: false,
             next_block_index: 0,
@@ -1882,9 +2558,12 @@ impl CrossProtocolSseTranslator {
             accumulated_text: String::new(),
             accumulated_reasoning: String::new(),
             oai_role_sent: false,
+            resp_reasoning_item_id: rand_id("rs"),
+            resp_reasoning_idx: None,
             resp_text_item_id: rand_id("msg"),
             resp_text_idx: None,
             resp_tool_items: BTreeMap::new(),
+            gemini_emitted_part: false,
         }
     }
 
@@ -1917,6 +2596,12 @@ impl CrossProtocolSseTranslator {
             let rem = std::mem::take(&mut self.line_buf);
             self.process_line(&rem, &mut out);
         }
+        if !self.data_lines.is_empty() {
+            let joined = self.data_lines.join("\n");
+            self.data_lines.clear();
+            self.dispatch_sse_event(&joined, &mut out);
+            self.current_event.clear();
+        }
         if self.finished {
             return out;
         }
@@ -1926,30 +2611,79 @@ impl CrossProtocolSseTranslator {
     }
 
     fn process_line(&mut self, raw_line: &str, out: &mut Vec<String>) {
-        let line = raw_line.trim();
-        if line.is_empty() {
+        if self.finished {
+            return;
+        }
+        let line = raw_line.trim_end_matches('\r');
+        // WHATWG SSE 规范：空行触发事件派发，拼接同事件内的多行 data:
+        if line.trim().is_empty() {
+            if !self.data_lines.is_empty() {
+                let joined = self.data_lines.join("\n");
+                self.data_lines.clear();
+                self.dispatch_sse_event(&joined, out);
+            }
             self.current_event.clear();
             return;
         }
-        if let Some(ev) = line.strip_prefix("event:") {
+        // SSE 注释行（如 `: keepalive`）按规范忽略
+        if line.starts_with(':') {
+            return;
+        }
+        let trimmed = line.trim_start();
+        if let Some(ev) = trimmed.strip_prefix("event:") {
             self.current_event = ev.trim().to_string();
             return;
         }
-        let Some(rest) = line.strip_prefix("data:") else {
+        if let Some(rest) = trimmed.strip_prefix("data:") {
+            let part = rest.strip_prefix(' ').unwrap_or(rest);
+            self.data_lines.push(part.to_string());
+        }
+    }
+
+    fn dispatch_sse_event(&mut self, raw_data: &str, out: &mut Vec<String>) {
+        if self.finished {
             return;
-        };
-        let data = rest.trim();
+        }
+        let data = raw_data.trim();
         if data.is_empty() || data == "[DONE]" {
             return;
         }
         // 更新统一用量统计
-        sniff_usage_from_sse_chunk(&self.upstream_proto, line, &mut self.usage);
+        sniff_usage_from_sse_payload(&self.upstream_proto, data, &mut self.usage);
 
         let Ok(obj) = serde_json::from_str::<Value>(data) else {
             return;
         };
+
+        // 透传上游中途 SSE error / response.failed 事件，绝不静默吞掉输出伪 200
+        let ev_name = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or(&self.current_event);
+        if ev_name == "error" || ev_name == "response.failed" {
+            let raw_msg = obj
+                .pointer("/error/message")
+                .or_else(|| obj.pointer("/response/error/message"))
+                .or_else(|| obj.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("upstream stream error");
+            let clean = super::rectifier::sanitize_error_text(raw_msg)
+                .chars()
+                .take(240)
+                .collect();
+            self.encode_downstream_event(IrStreamEvent::Error(clean), out);
+            return;
+        }
+        if let Some(fake_err) = super::rectifier::detect_fake_200_error(data) {
+            self.encode_downstream_event(IrStreamEvent::Error(fake_err), out);
+            return;
+        }
+
         let events = self.decode_upstream_event(&obj);
         for ev in events {
+            if self.finished {
+                break;
+            }
             self.encode_downstream_event(ev, out);
         }
     }
@@ -1991,6 +2725,8 @@ impl CrossProtocolSseTranslator {
                                 let id = cb
                                     .get("id")
                                     .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
                                     .map(str::to_string)
                                     .unwrap_or_else(|| rand_id("call"));
                                 let name = cb
@@ -1999,6 +2735,23 @@ impl CrossProtocolSseTranslator {
                                     .unwrap_or("")
                                     .to_string();
                                 events.push(IrStreamEvent::ToolCallStart { slot, id, name });
+                                // 若兼容层直接在 content_block_start.content_block.input 塞入完整参数（不发 delta），立即提取
+                                if let Some(inp) = cb.get("input") {
+                                    let non_empty = match inp {
+                                        Value::Object(map) => !map.is_empty(),
+                                        Value::String(s) => !s.trim().is_empty() && s.trim() != "{}",
+                                        Value::Null => false,
+                                        _ => true,
+                                    };
+                                    if non_empty {
+                                        let delta = match inp {
+                                            Value::String(s) => s.clone(),
+                                            other => other.to_string(),
+                                        };
+                                        self.up_tool_has_args.insert(slot);
+                                        events.push(IrStreamEvent::ToolCallArgsDelta { slot, delta });
+                                    }
+                                }
                             }
                         }
                     }
@@ -2027,6 +2780,7 @@ impl CrossProtocolSseTranslator {
                                     {
                                         if !pj.is_empty() {
                                             let slot = self.alloc_up_slot(format!("anth_{idx}"));
+                                            self.up_tool_has_args.insert(slot);
                                             events.push(IrStreamEvent::ToolCallArgsDelta {
                                                 slot,
                                                 delta: pj.to_string(),
@@ -2035,6 +2789,18 @@ impl CrossProtocolSseTranslator {
                                     }
                                 }
                                 _ => {}
+                            }
+                        }
+                    }
+                    "content_block_stop" => {
+                        let idx = obj.get("index").and_then(Value::as_u64).unwrap_or(0);
+                        if let Some(&slot) = self.up_tool_map.get(&format!("anth_{idx}")) {
+                            if !self.up_tool_has_args.contains(&slot) {
+                                self.up_tool_has_args.insert(slot);
+                                events.push(IrStreamEvent::ToolCallArgsDelta {
+                                    slot,
+                                    delta: "{}".into(),
+                                });
                             }
                         }
                     }
@@ -2088,6 +2854,7 @@ impl CrossProtocolSseTranslator {
                                 self.saw_tool_call = true;
                                 let key = item
                                     .get("id")
+                                    .or_else(|| item.get("call_id"))
                                     .and_then(Value::as_str)
                                     .map(|s| format!("resp_{s}"))
                                     .unwrap_or_else(|| {
@@ -2103,6 +2870,8 @@ impl CrossProtocolSseTranslator {
                                     .get("call_id")
                                     .or_else(|| item.get("id"))
                                     .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
                                     .map(str::to_string)
                                     .unwrap_or_else(|| rand_id("call"));
                                 let name = item
@@ -2111,6 +2880,17 @@ impl CrossProtocolSseTranslator {
                                     .unwrap_or("")
                                     .to_string();
                                 events.push(IrStreamEvent::ToolCallStart { slot, id, name });
+                                if let Some(args) = item
+                                    .get("arguments")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    self.up_tool_has_args.insert(slot);
+                                    events.push(IrStreamEvent::ToolCallArgsDelta {
+                                        slot,
+                                        delta: args.to_string(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -2119,6 +2899,7 @@ impl CrossProtocolSseTranslator {
                             if !d.is_empty() {
                                 let key = obj
                                     .get("item_id")
+                                    .or_else(|| obj.get("call_id"))
                                     .and_then(Value::as_str)
                                     .map(|s| format!("resp_{s}"))
                                     .unwrap_or_else(|| {
@@ -2130,10 +2911,73 @@ impl CrossProtocolSseTranslator {
                                         )
                                     });
                                 let slot = self.alloc_up_slot(key);
+                                self.up_tool_has_args.insert(slot);
                                 events.push(IrStreamEvent::ToolCallArgsDelta {
                                     slot,
                                     delta: d.to_string(),
                                 });
+                            }
+                        }
+                    }
+                    "response.function_call_arguments.done" => {
+                        if let Some(args) = obj
+                            .get("arguments")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            let key = obj
+                                .get("item_id")
+                                .or_else(|| obj.get("call_id"))
+                                .and_then(Value::as_str)
+                                .map(|s| format!("resp_{s}"))
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "resp_idx_{}",
+                                        obj.get("output_index")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0)
+                                    )
+                                });
+                            let slot = self.alloc_up_slot(key);
+                            if !self.up_tool_has_args.contains(&slot) {
+                                self.up_tool_has_args.insert(slot);
+                                events.push(IrStreamEvent::ToolCallArgsDelta {
+                                    slot,
+                                    delta: args.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    "response.output_item.done" => {
+                        if let Some(item) = obj.get("item") {
+                            if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                                if let Some(args) = item
+                                    .get("arguments")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    let key = item
+                                        .get("id")
+                                        .or_else(|| item.get("call_id"))
+                                        .and_then(Value::as_str)
+                                        .map(|s| format!("resp_{s}"))
+                                        .unwrap_or_else(|| {
+                                            format!(
+                                                "resp_idx_{}",
+                                                obj.get("output_index")
+                                                    .and_then(Value::as_u64)
+                                                    .unwrap_or(0)
+                                            )
+                                        });
+                                    let slot = self.alloc_up_slot(key);
+                                    if !self.up_tool_has_args.contains(&slot) {
+                                        self.up_tool_has_args.insert(slot);
+                                        events.push(IrStreamEvent::ToolCallArgsDelta {
+                                            slot,
+                                            delta: args.to_string(),
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -2253,6 +3097,8 @@ impl CrossProtocolSseTranslator {
                                 let id = tc
                                     .get("id")
                                     .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
                                     .map(str::to_string)
                                     .unwrap_or_else(|| rand_id("toolu"));
                                 let name = tc
@@ -2331,6 +3177,11 @@ impl CrossProtocolSseTranslator {
 
     fn close_active_anthropic_block(&mut self, out: &mut Vec<String>) {
         if let Some(blk) = self.active_block.take() {
+            if let Some(slot) = blk.slot {
+                if let Some(tb) = self.down_tool_blocks.get_mut(&slot) {
+                    tb.closed = true;
+                }
+            }
             out.push(format!(
                 "event: content_block_stop\ndata: {}\n\n",
                 json!({"type":"content_block_stop","index":blk.index})
@@ -2359,6 +3210,8 @@ impl CrossProtocolSseTranslator {
                             self.active_block = Some(OpenBlock {
                                 kind: BlockKind::Thinking,
                                 index: idx,
+                                slot: None,
+                                closed: false,
                                 name: String::new(),
                                 args: String::new(),
                             });
@@ -2386,12 +3239,26 @@ impl CrossProtocolSseTranslator {
                         ));
                     }
                     "openai-responses" => {
+                        let out_idx = match self.resp_reasoning_idx {
+                            Some(i) => i,
+                            None => {
+                                let i = self.next_block_index;
+                                self.next_block_index += 1;
+                                self.resp_reasoning_idx = Some(i);
+                                out.push(format!(
+                                    "event: response.output_item.added\ndata: {}\n\n",
+                                    json!({"type":"response.output_item.added","output_index":i,"item":{"id":self.resp_reasoning_item_id,"type":"reasoning","status":"in_progress","summary":[]}})
+                                ));
+                                i
+                            }
+                        };
                         out.push(format!(
                             "event: response.reasoning_summary_text.delta\ndata: {}\n\n",
-                            json!({"type":"response.reasoning_summary_text.delta","delta":txt})
+                            json!({"type":"response.reasoning_summary_text.delta","item_id":self.resp_reasoning_item_id,"output_index":out_idx,"summary_index":0,"delta":txt})
                         ));
                     }
                     "google-generative-ai" => {
+                        self.gemini_emitted_part = true;
                         out.push(format!(
                             "data: {}\n\n",
                             json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"thought":true,"text":txt}]}}]})
@@ -2416,6 +3283,8 @@ impl CrossProtocolSseTranslator {
                             self.active_block = Some(OpenBlock {
                                 kind: BlockKind::Text,
                                 index: idx,
+                                slot: None,
+                                closed: false,
                                 name: String::new(),
                                 args: String::new(),
                             });
@@ -2462,6 +3331,7 @@ impl CrossProtocolSseTranslator {
                         ));
                     }
                     "google-generative-ai" => {
+                        self.gemini_emitted_part = true;
                         out.push(format!(
                             "data: {}\n\n",
                             json!({"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":txt}]}}]})
@@ -2472,24 +3342,31 @@ impl CrossProtocolSseTranslator {
             }
             IrStreamEvent::ToolCallStart { slot, id, name } => {
                 self.ensure_started("", out);
+                let safe_id = if id.trim().is_empty() {
+                    rand_id("fc")
+                } else {
+                    id
+                };
                 match self.inbound_proto.as_str() {
                     "anthropic-messages" => {
+                        // 按 Anthropic 流式块顺序规范，开启新工具块前必须先闭合前一个活跃块（含上一工具块）
                         self.close_active_anthropic_block(out);
                         if !self.down_tool_blocks.contains_key(&slot) {
                             let idx = self.next_block_index;
                             self.next_block_index += 1;
-                            self.down_tool_blocks.insert(
-                                slot,
-                                OpenBlock {
-                                    kind: BlockKind::ToolUse,
-                                    index: idx,
-                                    name: name.clone(),
-                                    args: String::new(),
-                                },
-                            );
+                            let blk = OpenBlock {
+                                kind: BlockKind::ToolUse,
+                                index: idx,
+                                slot: Some(slot),
+                                closed: false,
+                                name: name.clone(),
+                                args: String::new(),
+                            };
+                            self.down_tool_blocks.insert(slot, blk.clone());
+                            self.active_block = Some(blk);
                             out.push(format!(
                                 "event: content_block_start\ndata: {}\n\n",
-                                json!({"type":"content_block_start","index":idx,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}})
+                                json!({"type":"content_block_start","index":idx,"content_block":{"type":"tool_use","id":safe_id,"name":name,"input":{}}})
                             ));
                         }
                     }
@@ -2497,7 +3374,7 @@ impl CrossProtocolSseTranslator {
                         let mut delta = json!({
                             "tool_calls": [{
                                 "index": slot,
-                                "id": id,
+                                "id": safe_id,
                                 "type": "function",
                                 "function": {"name": name, "arguments": ""}
                             }]
@@ -2514,18 +3391,13 @@ impl CrossProtocolSseTranslator {
                     "openai-responses" => {
                         let out_idx = self.next_block_index;
                         self.next_block_index += 1;
-                        let item_id = if id.is_empty() {
-                            rand_id("fc")
-                        } else {
-                            id.clone()
-                        };
                         self.resp_tool_items.insert(
                             slot,
-                            (out_idx, item_id.clone(), name.clone(), String::new()),
+                            (out_idx, safe_id.clone(), name.clone(), String::new()),
                         );
                         out.push(format!(
                             "event: response.output_item.added\ndata: {}\n\n",
-                            json!({"type":"response.output_item.added","output_index":out_idx,"item":{"id":item_id,"type":"function_call","status":"in_progress","call_id":id,"name":name,"arguments":""}})
+                            json!({"type":"response.output_item.added","output_index":out_idx,"item":{"id":safe_id,"type":"function_call","status":"in_progress","call_id":safe_id,"name":name,"arguments":""}})
                         ));
                     }
                     "google-generative-ai" => {
@@ -2534,6 +3406,8 @@ impl CrossProtocolSseTranslator {
                             OpenBlock {
                                 kind: BlockKind::ToolUse,
                                 index: slot,
+                                slot: Some(slot),
+                                closed: false,
                                 name,
                                 args: String::new(),
                             },
@@ -2547,10 +3421,12 @@ impl CrossProtocolSseTranslator {
                 match self.inbound_proto.as_str() {
                     "anthropic-messages" => {
                         if let Some(blk) = self.down_tool_blocks.get(&slot) {
-                            out.push(format!(
-                                "event: content_block_delta\ndata: {}\n\n",
-                                json!({"type":"content_block_delta","index":blk.index,"delta":{"type":"input_json_delta","partial_json":delta}})
-                            ));
+                            if !blk.closed {
+                                out.push(format!(
+                                    "event: content_block_delta\ndata: {}\n\n",
+                                    json!({"type":"content_block_delta","index":blk.index,"delta":{"type":"input_json_delta","partial_json":delta}})
+                                ));
+                            }
                         }
                     }
                     "openai-completions" => {
@@ -2587,6 +3463,39 @@ impl CrossProtocolSseTranslator {
             IrStreamEvent::Finish { stop_reason } => {
                 self.stop_reason = stop_reason;
             }
+            IrStreamEvent::Error(err_msg) => {
+                self.stream_error = Some(err_msg.clone());
+                self.finished = true;
+                self.ensure_started("", out);
+                match self.inbound_proto.as_str() {
+                    "anthropic-messages" => {
+                        self.close_active_anthropic_block(out);
+                        out.push(format!(
+                            "event: error\ndata: {}\n\n",
+                            json!({"type":"error","error":{"type":"api_error","message":err_msg}})
+                        ));
+                    }
+                    "openai-responses" => {
+                        out.push(format!(
+                            "event: error\ndata: {}\n\n",
+                            json!({"type":"error","error":{"code":"upstream_error","message":err_msg}})
+                        ));
+                    }
+                    "google-generative-ai" => {
+                        out.push(format!(
+                            "data: {}\n\n",
+                            json!({"error":{"code":502,"message":err_msg,"status":"INTERNAL"}})
+                        ));
+                    }
+                    _ => {
+                        out.push(format!(
+                            "data: {}\n\n",
+                            json!({"error":{"message":err_msg,"type":"server_error"}})
+                        ));
+                        out.push("data: [DONE]\n\n".into());
+                    }
+                }
+            }
         }
     }
 
@@ -2595,8 +3504,16 @@ impl CrossProtocolSseTranslator {
         match self.inbound_proto.as_str() {
             "anthropic-messages" => {
                 self.close_active_anthropic_block(out);
-                let blocks: Vec<usize> = self.down_tool_blocks.values().map(|b| b.index).collect();
-                for idx in blocks {
+                let unclosed: Vec<(usize, usize)> = self
+                    .down_tool_blocks
+                    .iter()
+                    .filter(|(_, b)| !b.closed)
+                    .map(|(&slot, b)| (slot, b.index))
+                    .collect();
+                for (slot, idx) in unclosed {
+                    if let Some(b) = self.down_tool_blocks.get_mut(&slot) {
+                        b.closed = true;
+                    }
                     out.push(format!(
                         "event: content_block_stop\ndata: {}\n\n",
                         json!({"type":"content_block_stop","index":idx})
@@ -2623,7 +3540,24 @@ impl CrossProtocolSseTranslator {
                 out.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into());
             }
             "openai-responses" => {
-                let mut output = Vec::new();
+                let mut output_by_idx: BTreeMap<usize, Value> = BTreeMap::new();
+                if let Some(rs_idx) = self.resp_reasoning_idx {
+                    out.push(format!(
+                        "event: response.reasoning_summary_text.done\ndata: {}\n\n",
+                        json!({"type":"response.reasoning_summary_text.done","item_id":self.resp_reasoning_item_id,"output_index":rs_idx,"summary_index":0,"text":self.accumulated_reasoning})
+                    ));
+                    let rs_item = json!({
+                        "id": self.resp_reasoning_item_id,
+                        "type": "reasoning",
+                        "status": "completed",
+                        "summary": [{"type": "summary_text", "text": self.accumulated_reasoning}]
+                    });
+                    out.push(format!(
+                        "event: response.output_item.done\ndata: {}\n\n",
+                        json!({"type":"response.output_item.done","output_index":rs_idx,"item":rs_item})
+                    ));
+                    output_by_idx.insert(rs_idx, rs_item);
+                }
                 if let Some(text_idx) = self.resp_text_idx {
                     out.push(format!(
                         "event: response.output_text.done\ndata: {}\n\n",
@@ -2634,7 +3568,7 @@ impl CrossProtocolSseTranslator {
                         "event: response.output_item.done\ndata: {}\n\n",
                         json!({"type":"response.output_item.done","output_index":text_idx,"item":msg_item})
                     ));
-                    output.push(msg_item);
+                    output_by_idx.insert(text_idx, msg_item);
                 }
                 for (out_idx, item_id, name, args) in self.resp_tool_items.values() {
                     let final_args = if args.is_empty() { "{}" } else { args.as_str() };
@@ -2647,8 +3581,9 @@ impl CrossProtocolSseTranslator {
                         "event: response.output_item.done\ndata: {}\n\n",
                         json!({"type":"response.output_item.done","output_index":*out_idx,"item":fc_item})
                     ));
-                    output.push(fc_item);
+                    output_by_idx.insert(*out_idx, fc_item);
                 }
+                let output: Vec<Value> = output_by_idx.into_values().collect();
                 let total_in = self.usage.input_tokens + self.usage.cache_read_tokens;
                 let mut usage = json!({
                     "input_tokens": total_in,
@@ -2690,14 +3625,33 @@ impl CrossProtocolSseTranslator {
                 if self.usage.cache_read_tokens > 0 {
                     meta["cachedContentTokenCount"] = json!(self.usage.cache_read_tokens);
                 }
+                let finish_reason = if self.stop_reason == "max_tokens" {
+                    "MAX_TOKENS"
+                } else {
+                    "STOP"
+                };
+                let candidate = if !parts.is_empty() {
+                    json!({
+                        "index": 0,
+                        "content": {"role": "model", "parts": parts},
+                        "finishReason": finish_reason
+                    })
+                } else if !self.gemini_emitted_part {
+                    json!({
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": ""}]},
+                        "finishReason": finish_reason
+                    })
+                } else {
+                    json!({
+                        "index": 0,
+                        "finishReason": finish_reason
+                    })
+                };
                 out.push(format!(
                     "data: {}\n\n",
                     json!({
-                        "candidates": [{
-                            "index": 0,
-                            "content": {"role": "model", "parts": parts},
-                            "finishReason": if self.stop_reason == "max_tokens" { "MAX_TOKENS" } else { "STOP" }
-                        }],
+                        "candidates": [candidate],
                         "usageMetadata": meta
                     })
                 ));
@@ -2839,12 +3793,13 @@ mod tests {
         });
         let ir = decode_request_to_ir("openai-completions", &oai, None, false);
         let gem = encode_ir_to_request("google-generative-ai", &ir);
+        assert_eq!(gem["contents"].as_array().unwrap().len(), 2);
         assert_eq!(
             gem["contents"][1]["parts"][0]["functionResponse"]["name"],
             "read_file"
         );
         assert_eq!(
-            gem["contents"][2]["parts"][0]["functionResponse"]["name"],
+            gem["contents"][1]["parts"][1]["functionResponse"]["name"],
             "read_file"
         );
 
@@ -2921,5 +3876,112 @@ mod tests {
         assert!(joined.contains("text_delta"));
         assert_eq!(tr.usage.input_tokens, 200);
         assert_eq!(tr.usage.cache_read_tokens, 800);
+    }
+
+    #[test]
+    fn wire_codec_multimodal_images_tools_responses_reasoning_and_gemini_thoughts() {
+        // 1. 纯图片消息（无文本）经 Anthropic -> OpenAI Chat -> Gemini -> Responses 四向保真（含 Base64 与 URL）
+        let anth_img = json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [
+                { "role": "developer", "content": "Image helper." },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw==" } },
+                        { "type": "image", "source": { "type": "url", "url": "https://cdn.example/a.jpg" } }
+                    ]
+                }
+            ]
+        });
+        let ir_img = decode_request_to_ir("anthropic-messages", &anth_img, None, false);
+        assert_eq!(ir_img.system, "Image helper.");
+        let oai_img = encode_ir_to_request("openai-completions", &ir_img);
+        assert_eq!(
+            oai_img["messages"][1]["content"][0]["image_url"]["url"],
+            "data:image/png;base64,iVBORw=="
+        );
+        assert_eq!(
+            oai_img["messages"][1]["content"][1]["image_url"]["url"],
+            "https://cdn.example/a.jpg"
+        );
+        let gem_img = encode_ir_to_request("google-generative-ai", &ir_img);
+        assert_eq!(gem_img["contents"][0]["parts"][0]["inlineData"]["data"], "iVBORw==");
+        assert_eq!(
+            gem_img["contents"][0]["parts"][1]["fileData"]["fileUri"],
+            "https://cdn.example/a.jpg"
+        );
+        let resp_img = encode_ir_to_request("openai-responses", &decode_request_to_ir("openai-completions", &oai_img, None, false));
+        assert_eq!(
+            resp_img["input"][0]["content"][0]["image_url"],
+            "data:image/png;base64,iVBORw=="
+        );
+
+        // 2. tool_result.is_error 跨协议保真 + Gemini 内置同角色连续合并
+        let anth_err = json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "boom" }] },
+                { "role": "user", "content": "retry" }
+            ]
+        });
+        let err_ir = decode_request_to_ir("anthropic-messages", &anth_err, None, false);
+        let gem_err = encode_ir_to_request("google-generative-ai", &err_ir);
+        assert_eq!(gem_err["contents"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            gem_err["contents"][0]["parts"][0]["functionResponse"]["response"]["is_error"],
+            true
+        );
+
+        // 3. Gemini thoughtsTokenCount 计入输出 + 尾包 0 不覆盖已收到的 input_tokens
+        let mut gem_sniffer = SseUsageSniffer::new("google-generative-ai");
+        gem_sniffer.push_bytes(b"data: {\"usageMetadata\":{\"promptTokenCount\":120,\"candidatesTokenCount\":30,\"thoughtsTokenCount\":50}}\n\n");
+        gem_sniffer.push_bytes(b"data: {\"usageMetadata\":{\"promptTokenCount\":0,\"candidatesTokenCount\":40,\"thoughtsTokenCount\":50}}\n\n");
+        gem_sniffer.finish();
+        assert_eq!(gem_sniffer.usage.input_tokens, 120);
+        assert_eq!(gem_sniffer.usage.output_tokens, 90);
+
+        // 4. OpenAI Responses 推理流含 output_item.added/delta(summary_index)/output_item.done，且 Anthropic start.input & 多块 stop 保序
+        let mut anth_to_resp = CrossProtocolSseTranslator::new(
+            "anthropic-messages",
+            "openai-responses",
+            "o3".into(),
+        );
+        let r_out = [
+            anth_to_resp.push("data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":50}}}\n\n"),
+            anth_to_resp.push("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n"),
+            anth_to_resp.push("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step1\"}}\n\n"),
+            anth_to_resp.push("data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"),
+            anth_to_resp.push("data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"ls\",\"input\":{\"dir\":\".\"}}}\n\n"),
+            anth_to_resp.push("data: {\"type\":\"content_block_stop\",\"index\":1}\n\n"),
+            anth_to_resp.push("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":25}}\n\n"),
+            anth_to_resp.finish(),
+        ]
+        .concat()
+        .join("");
+        assert!(r_out.contains("\"type\":\"reasoning\""));
+        assert!(r_out.contains("response.reasoning_summary_text.delta"));
+        assert!(r_out.contains("\"summary_index\":0"));
+        assert!(r_out.contains("\\\"dir\\\":\\\".\\\""));
+
+        // 5. Responses arguments.done -> Anthropic 多工具块按序 content_block_stop
+        let mut resp_to_anth = CrossProtocolSseTranslator::new(
+            "openai-responses",
+            "anthropic-messages",
+            "claude-sonnet-4-5".into(),
+        );
+        let a_out = [
+            resp_to_anth.push("data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"fn1\"}}\n\n"),
+            resp_to_anth.push("data: {\"type\":\"response.function_call_arguments.done\",\"call_id\":\"c1\",\"arguments\":\"{\\\"k\\\":1}\"}\n\n"),
+            resp_to_anth.push("data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"fn2\"}}\n\n"),
+            resp_to_anth.push("data: {\"type\":\"response.function_call_arguments.done\",\"call_id\":\"c2\",\"arguments\":\"{\\\"k\\\":2}\"}\n\n"),
+            resp_to_anth.push("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":12}}}\n\n"),
+            resp_to_anth.finish(),
+        ]
+        .concat()
+        .join("");
+        assert!(a_out.contains("event: content_block_stop\ndata: {\"index\":0,\"type\":\"content_block_stop\"}"));
+        assert!(a_out.contains("\\\"k\\\":1"));
+        assert!(a_out.contains("\\\"k\\\":2"));
     }
 }

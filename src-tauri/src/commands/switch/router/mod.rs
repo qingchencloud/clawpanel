@@ -17,7 +17,8 @@ pub mod wire_codec;
 use self::circuit_breaker::{is_failover_status, now_ms, CircuitBreakerRegistry};
 use self::rectifier::{
     detect_fake_200_error, detect_fake_200_in_sse_chunk, estimate_cost_with_multiplier,
-    match_custom_pricing, rectify_request, RectifierConfig,
+    is_explicit_non_thinking_model, match_custom_pricing, rectify_request, sanitize_error_text,
+    RectifierConfig,
 };
 use self::wire_codec::{
     decode_request_to_ir, decode_response_to_ir, encode_ir_to_request, encode_ir_to_response,
@@ -26,10 +27,11 @@ use self::wire_codec::{
 use crate::commands::switch::db::{
     get_app_binding_conn, get_meta_json_conn, get_outbound_proxy_conn, get_router_settings_conn,
     insert_traffic_log_conn, list_model_pricing_conn, list_providers_private_conn, open_db_at,
-    AppBindingRecord, ProviderRecord, TrafficLogEntry,
+    AppBindingRecord, ProviderRecord, RouterSettings, TrafficLogEntry,
 };
 use crate::commands::switch::presets_net::{
     get_cached_http_client_for_proxy, resolve_official_provider, resolve_provider_api_key,
+    validate_outbound_url,
 };
 use axum::{
     body::{Body, Bytes},
@@ -42,9 +44,11 @@ use axum::{
 use chrono::{DateTime, Local, NaiveTime, TimeZone, Utc};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -53,17 +57,37 @@ use tokio_stream::wrappers::ReceiverStream;
 
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const OFFICIAL_PROVIDER_ID: &str = "clawpanel-official";
+const AUTH_CACHE_TTL: Duration = Duration::from_secs(2);
+const AUTH_REFRESH_MIN_GAP: Duration = Duration::from_millis(200);
+const LOG_QUEUE_CAP: usize = 4096;
 
 struct RunningServer {
     port: u16,
     shutdown_tx: oneshot::Sender<()>,
 }
 
+#[derive(Clone)]
+struct CachedRouterSettings {
+    settings: RouterSettings,
+    loaded_at: Instant,
+}
+
+enum LogWorkerMsg {
+    Record {
+        entry: TrafficLogEntry,
+        cost_multiplier: f64,
+    },
+    Flush(oneshot::Sender<()>),
+}
+
 pub struct LocalRouter {
     base_openclaw_dir: Option<PathBuf>,
     default_client: reqwest::Client,
     server: Mutex<Option<RunningServer>>,
+    active_port: AtomicU16,
     breakers: StdMutex<CircuitBreakerRegistry>,
+    settings_cache: StdMutex<Option<CachedRouterSettings>>,
+    log_tx: StdMutex<Option<mpsc::Sender<LogWorkerMsg>>>,
 }
 
 static GLOBAL_ROUTER: LazyLock<Arc<LocalRouter>> =
@@ -73,19 +97,21 @@ pub fn global_router() -> Arc<LocalRouter> {
     GLOBAL_ROUTER.clone()
 }
 
-/// HalfOpen 探针 RAII 守卫：一旦请求被取消、超时或提前退出且尚未记录结果，立即释放 `probe_in_flight`
+/// HalfOpen 探针 RAII 守卫：一旦请求被取消、超时或提前退出且尚未记录结果，立即按 lease_id 释放探针锁
 struct ProbeLeaseGuard {
     router: Arc<LocalRouter>,
     provider_id: String,
+    lease_id: u64,
     active: bool,
 }
 
 impl ProbeLeaseGuard {
-    fn new(router: Arc<LocalRouter>, provider_id: String, active: bool) -> Self {
+    fn new(router: Arc<LocalRouter>, provider_id: String, lease_id: u64) -> Self {
         Self {
             router,
             provider_id,
-            active,
+            lease_id,
+            active: lease_id > 0,
         }
     }
 
@@ -96,13 +122,13 @@ impl ProbeLeaseGuard {
 
 impl Drop for ProbeLeaseGuard {
     fn drop(&mut self) {
-        if self.active {
+        if self.active && self.lease_id > 0 {
             let mut cb = self
                 .router
                 .breakers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cb.release_probe_if_in_flight(&self.provider_id);
+            cb.release_probe_lease(&self.provider_id, self.lease_id);
         }
     }
 }
@@ -193,6 +219,163 @@ fn query_local_today_summary(conn: &rusqlite::Connection) -> Result<Value, Strin
     .map_err(|e| format!("汇总今日流量失败: {e}"))
 }
 
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ha = Sha256::digest(a.as_bytes());
+    let hb = Sha256::digest(b.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in ha.iter().zip(hb.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// 严格校验 Host 头必须为本地回环（仅 127.0.0.1 / localhost / [::1]，可选合法端口），防御 DNS Rebinding
+fn is_valid_loopback_host(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.contains('@') || s.contains('/') || s.contains('\\') || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr != "::1" {
+            return false;
+        }
+        if after.is_empty() {
+            return true;
+        }
+        let Some(port_str) = after.strip_prefix(':') else {
+            return false;
+        };
+        return port_str.parse::<u16>().is_ok_and(|p| p > 0);
+    }
+    let (host_part, port_part) = match s.split_once(':') {
+        Some((h, p)) => {
+            if p.contains(':') {
+                return false;
+            }
+            if !p.parse::<u16>().is_ok_and(|v| v > 0) {
+                return false;
+            }
+            (h, Some(p))
+        }
+        None => (s, None),
+    };
+    let _ = port_part;
+    host_part == "127.0.0.1" || host_part.eq_ignore_ascii_case("localhost")
+}
+
+/// 校验本地请求入口安全门禁：合法回环 Host + 拦截浏览器 Origin 与 Fetch Metadata 跨站头
+fn check_request_security(headers: &HeaderMap, is_health: bool) -> Result<(), Box<Response>> {
+    let mut host_iter = headers.get_all("host").iter();
+    let Some(first_host) = host_iter.next() else {
+        return Err(Box::new(json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error":{"code":"host_denied","message":"Missing loopback Host header"}}),
+            &[],
+        )));
+    };
+    if host_iter.next().is_some() {
+        return Err(Box::new(json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error":{"code":"host_denied","message":"Duplicate Host header"}}),
+            &[],
+        )));
+    }
+    let Ok(host_str) = first_host.to_str() else {
+        return Err(Box::new(json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error":{"code":"host_denied","message":"Invalid Host header"}}),
+            &[],
+        )));
+    };
+    if !is_valid_loopback_host(host_str) {
+        return Err(Box::new(json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error":{"code":"host_denied","message":"Non-loopback Host header is not allowed on local router"}}),
+            &[],
+        )));
+    }
+
+    if headers.contains_key("origin") {
+        return Err(Box::new(json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error":{"code":"origin_denied","message":"Browser origin is not allowed on local router"}}),
+            &[],
+        )));
+    }
+
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if !is_health || !sfs.trim().eq_ignore_ascii_case("none") {
+            return Err(Box::new(json_response(
+                StatusCode::FORBIDDEN,
+                json!({"error":{"code":"cross_site_denied","message":"Browser cross-site request is not allowed on local router"}}),
+                &[],
+            )));
+        }
+    }
+    if let Some(sfm) = headers.get("sec-fetch-mode").and_then(|v| v.to_str().ok()) {
+        let mode = sfm.trim();
+        let allowed_mode = if is_health {
+            mode.eq_ignore_ascii_case("navigate") || mode.eq_ignore_ascii_case("cors")
+        } else {
+            // Node.js undici fetch() 会自动附带 Sec-Fetch-Mode: cors（无 Origin 与 Sec-Fetch-Site），
+            // 仅放行 cors，真实浏览器的 cors 请求会被 Origin / Sec-Fetch-Site / Sec-Fetch-Dest 拦截
+            mode.eq_ignore_ascii_case("cors")
+        };
+        if !allowed_mode {
+            return Err(Box::new(json_response(
+                StatusCode::FORBIDDEN,
+                json!({"error":{"code":"browser_fetch_denied","message":"Browser fetch request is not allowed on local router"}}),
+                &[],
+            )));
+        }
+    }
+    if !is_health && headers.contains_key("sec-fetch-dest") {
+        return Err(Box::new(json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error":{"code":"browser_fetch_denied","message":"Browser fetch request is not allowed on local router"}}),
+            &[],
+        )));
+    }
+    Ok(())
+}
+
+/// 检查流式首包窥探是否已接收到至少一个完整有效载荷（跳过 `: keepalive` 注释行与空行）
+fn has_complete_first_sse_payload(probe_str: &str) -> bool {
+    let trimmed = probe_str.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('{') {
+        return serde_json::from_str::<Value>(trimmed).is_ok();
+    }
+    let mut data_lines: Vec<&str> = Vec::new();
+    for seg in probe_str.split_inclusive('\n') {
+        let line = seg.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            if !data_lines.is_empty() {
+                return true;
+            }
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        if let Some(rest) = line.trim_start().strip_prefix("data:") {
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            data_lines.push(payload);
+            let joined = data_lines.join("\n");
+            let jtrimmed = joined.trim();
+            if jtrimmed == "[DONE]" || serde_json::from_str::<Value>(jtrimmed).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl LocalRouter {
     pub fn new(base_openclaw_dir: Option<PathBuf>) -> Self {
         let default_client = reqwest::Client::builder()
@@ -203,7 +386,10 @@ impl LocalRouter {
             base_openclaw_dir,
             default_client,
             server: Mutex::new(None),
+            active_port: AtomicU16::new(0),
             breakers: StdMutex::new(CircuitBreakerRegistry::new(3, 30)),
+            settings_cache: StdMutex::new(None),
+            log_tx: StdMutex::new(None),
         }
     }
 
@@ -217,24 +403,149 @@ impl LocalRouter {
         open_db_at(&self.resolved_openclaw_dir())
     }
 
+    fn update_settings_cache(&self, settings: &RouterSettings) {
+        {
+            let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+            cb.configure(settings.failover_threshold, settings.cooldown_secs);
+        }
+        let mut cache = self.settings_cache.lock().unwrap_or_else(|e| e.into_inner());
+        *cache = Some(CachedRouterSettings {
+            settings: settings.clone(),
+            loaded_at: Instant::now(),
+        });
+    }
+
+    async fn refresh_settings_from_db(&self) -> Result<RouterSettings, String> {
+        let dir = self.resolved_openclaw_dir();
+        let settings = tokio::task::spawn_blocking(move || {
+            let conn = open_db_at(&dir)?;
+            get_router_settings_conn(&conn)
+        })
+        .await
+        .map_err(|e| format!("后台读取路由配置失败: {e}"))??;
+        self.update_settings_cache(&settings);
+        Ok(settings)
+    }
+
+    fn ensure_log_sender(&self) -> Option<mpsc::Sender<LogWorkerMsg>> {
+        let mut guard = self.log_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref tx) = *guard {
+            if !tx.is_closed() {
+                return Some(tx.clone());
+            }
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return None;
+        };
+        let (tx, mut rx) = mpsc::channel::<LogWorkerMsg>(LOG_QUEUE_CAP);
+        let dir = self.resolved_openclaw_dir();
+        let is_default_dir = self.base_openclaw_dir.is_none();
+        handle.spawn_blocking(move || {
+            while let Some(first_msg) = rx.blocking_recv() {
+                let mut conn_opt: Option<rusqlite::Connection> = None;
+                let mut pricing_cache: Option<Vec<Value>> = None;
+                let mut pending_flushes: Vec<oneshot::Sender<()>> = Vec::new();
+                let mut batch = vec![first_msg];
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                    if batch.len() >= 64 {
+                        break;
+                    }
+                }
+                let mut wrote_any = false;
+                for msg in batch {
+                    match msg {
+                        LogWorkerMsg::Flush(ack) => pending_flushes.push(ack),
+                        LogWorkerMsg::Record {
+                            mut entry,
+                            cost_multiplier,
+                        } => {
+                            if conn_opt.is_none() {
+                                conn_opt = open_db_at(&dir).ok();
+                            }
+                            let Some(ref conn) = conn_opt else {
+                                continue;
+                            };
+                            if entry.input_tokens > 0
+                                || entry.output_tokens > 0
+                                || entry.cache_read_tokens > 0
+                                || entry.cache_write_tokens > 0
+                            {
+                                if pricing_cache.is_none() {
+                                    pricing_cache =
+                                        Some(list_model_pricing_conn(conn).unwrap_or_default());
+                                }
+                                let custom = pricing_cache
+                                    .as_deref()
+                                    .and_then(|rows| match_custom_pricing(&entry.model_id, rows));
+                                entry.estimated_cost_usd = estimate_cost_with_multiplier(
+                                    &entry.model_id,
+                                    entry.input_tokens,
+                                    entry.output_tokens,
+                                    entry.cache_read_tokens,
+                                    entry.cache_write_tokens,
+                                    custom,
+                                    cost_multiplier,
+                                );
+                            }
+                            entry.error_summary = sanitize_error_text(&entry.error_summary);
+                            if insert_traffic_log_conn(conn, &entry).is_ok() {
+                                wrote_any = true;
+                            }
+                        }
+                    }
+                }
+                // 批次处理完毕立即释放 SQLite 连接，避免 Windows 下持有 WAL 文件句柄影响清理
+                drop(conn_opt);
+                if wrote_any {
+                    #[cfg(not(test))]
+                    if is_default_dir {
+                        crate::tray::notify_traffic_updated();
+                    }
+                    let _ = is_default_dir;
+                }
+                for ack in pending_flushes {
+                    let _ = ack.send(());
+                }
+            }
+        });
+        *guard = Some(tx.clone());
+        Some(tx)
+    }
+
+    async fn flush_logs(&self) {
+        let tx = {
+            let guard = self.log_tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        if let Some(tx) = tx {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if tx.send(LogWorkerMsg::Flush(ack_tx)).await.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), ack_rx).await;
+            }
+        }
+    }
+
     pub async fn reset_breaker(&self, provider_id: &str) {
         let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
         cb.reset(provider_id);
     }
 
     pub async fn reload_settings(&self) {
-        if let Ok(conn) = self.open_db() {
-            if let Ok(s) = get_router_settings_conn(&conn) {
-                let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
-                cb.configure(s.failover_threshold, s.cooldown_secs);
-            }
-        }
+        let _ = self.refresh_settings_from_db().await;
     }
 
     pub async fn status(&self) -> Result<Value, String> {
-        let conn = self.open_db()?;
-        let settings = get_router_settings_conn(&conn)?;
-        let today = query_local_today_summary(&conn)?;
+        let dir = self.resolved_openclaw_dir();
+        let (settings, today) = tokio::task::spawn_blocking(move || {
+            let conn = open_db_at(&dir)?;
+            let settings = get_router_settings_conn(&conn)?;
+            let today = query_local_today_summary(&conn)?;
+            Ok::<_, String>((settings, today))
+        })
+        .await
+        .map_err(|e| format!("查询路由状态失败: {e}"))??;
+        self.update_settings_cache(&settings);
         let (running, active_port) = {
             let guard = self.server.lock().await;
             match guard.as_ref() {
@@ -262,10 +573,7 @@ impl LocalRouter {
     }
 
     pub async fn start(self: &Arc<Self>, preferred_port: Option<u16>) -> Result<Value, String> {
-        let settings = {
-            let conn = self.open_db()?;
-            get_router_settings_conn(&conn)?
-        };
+        let settings = self.refresh_settings_from_db().await?;
         let target_port = preferred_port.unwrap_or(settings.port);
         {
             let guard = self.server.lock().await;
@@ -335,6 +643,7 @@ impl LocalRouter {
                 port: bound_port,
                 shutdown_tx,
             });
+            self.active_port.store(bound_port, Ordering::Relaxed);
         }
         self.status().await
     }
@@ -342,20 +651,21 @@ impl LocalRouter {
     pub async fn stop(&self) -> Result<Value, String> {
         let prev = {
             let mut guard = self.server.lock().await;
+            self.active_port.store(0, Ordering::Relaxed);
             guard.take()
         };
         if let Some(srv) = prev {
             let _ = srv.shutdown_tx.send(());
         }
+        self.flush_logs().await;
         self.status().await
     }
 
     pub async fn ensure_auto_started(self: &Arc<Self>) {
         let should_start = self
-            .open_db()
-            .ok()
-            .and_then(|conn| get_router_settings_conn(&conn).ok())
-            .is_some_and(|s| s.auto_start);
+            .refresh_settings_from_db()
+            .await
+            .is_ok_and(|s| s.auto_start);
         if should_start {
             if let Err(err) = self.start(None).await {
                 eprintln!("[switch/router] 自动启动本地路由失败: {err}");
@@ -363,8 +673,8 @@ impl LocalRouter {
         }
     }
 
-    /// 一次性读取路由所需 DB 上下文，避免单次请求多次重开 SQLite
-    fn load_request_context(
+    /// 在 spawn_blocking 中一次性读取路由所需 DB 上下文，彻底避免在 Tokio 异步工作线程阻塞等待 SQLite 锁
+    async fn load_request_context_async(
         &self,
         app_id: &str,
     ) -> Result<
@@ -376,20 +686,34 @@ impl LocalRouter {
         ),
         String,
     > {
-        let conn = self.open_db()?;
-        let all: Vec<ProviderRecord> = list_providers_private_conn(&conn)?
-            .into_iter()
-            .filter(|p| p.enabled && !p.base_url.is_empty())
-            .collect();
-        let binding = get_app_binding_conn(&conn, app_id)?;
-        let proxy_cfg = get_outbound_proxy_conn(&conn).unwrap_or_else(|_| json!({"enabled":false}));
-        let client = get_cached_http_client_for_proxy(&proxy_cfg, None)
-            .unwrap_or_else(|_| self.default_client.clone());
-        let rectifier_cfg: RectifierConfig = get_meta_json_conn(&conn, "router_rectifier")
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
+        let dir = self.resolved_openclaw_dir();
+        let app_id_owned = app_id.to_string();
+        let fallback_client = self.default_client.clone();
+        let (binding, all, client, rectifier_cfg, settings_opt) =
+            tokio::task::spawn_blocking(move || {
+                let conn = open_db_at(&dir)?;
+                let settings_opt = get_router_settings_conn(&conn).ok();
+                let all: Vec<ProviderRecord> = list_providers_private_conn(&conn)?
+                    .into_iter()
+                    .filter(|p| p.enabled && !p.base_url.is_empty())
+                    .collect();
+                let binding = get_app_binding_conn(&conn, &app_id_owned)?;
+                let proxy_cfg =
+                    get_outbound_proxy_conn(&conn).unwrap_or_else(|_| json!({"enabled":false}));
+                let client = get_cached_http_client_for_proxy(&proxy_cfg, None)
+                    .unwrap_or(fallback_client);
+                let rectifier_cfg: RectifierConfig = get_meta_json_conn(&conn, "router_rectifier")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                Ok::<_, String>((binding, all, client, rectifier_cfg, settings_opt))
+            })
+            .await
+            .map_err(|e| format!("读取路由请求上下文失败: {e}"))??;
+        if let Some(ref s) = settings_opt {
+            self.update_settings_cache(s);
+        }
         Ok((binding, all, client, rectifier_cfg))
     }
 
@@ -466,27 +790,13 @@ impl LocalRouter {
         (ordered, official_err)
     }
 
-    fn check_auth(
+    async fn check_auth(
         &self,
         headers: &HeaderMap,
         query: &HashMap<String, String>,
     ) -> Result<(), Box<Response>> {
-        if headers.contains_key("origin") {
-            return Err(Box::new(json_response(
-                StatusCode::FORBIDDEN,
-                json!({"error":{"code":"origin_denied","message":"Browser origin is not allowed on local router"}}),
-                &[],
-            )));
-        }
-        let expected = self
-            .open_db()
-            .ok()
-            .and_then(|c| get_router_settings_conn(&c).ok())
-            .map(|s| s.token)
-            .unwrap_or_default();
-        if expected.is_empty() {
-            return Ok(());
-        }
+        check_request_security(headers, false)?;
+
         let provided = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
@@ -510,9 +820,62 @@ impl LocalRouter {
                     .and_then(|v| v.to_str().ok())
                     .map(str::trim)
             })
-            .or_else(|| query.get("key").map(String::as_str))
+            .or_else(|| query.get("key").map(|s| s.trim()))
             .unwrap_or("");
-        if provided != expected {
+
+        // 优先走内存缓存鉴权，减少并发请求时的 SQLite 读取；DB 故障时严格 Fail-Closed，绝不免鉴权放行
+        let cached_opt = {
+            let guard = self.settings_cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let mut expected = String::new();
+        let mut need_refresh = true;
+        if let Some(ref cached) = cached_opt {
+            let tok = cached.settings.token.trim();
+            let fresh = cached.loaded_at.elapsed() < AUTH_CACHE_TTL;
+            let token_hits = !tok.is_empty() && constant_time_str_eq(provided, tok);
+            if fresh && (token_hits || cached.loaded_at.elapsed() < AUTH_REFRESH_MIN_GAP) {
+                expected = tok.to_string();
+                need_refresh = false;
+            }
+        }
+        if need_refresh {
+            match self.refresh_settings_from_db().await {
+                Ok(fresh_settings) => {
+                    expected = fresh_settings.token.trim().to_string();
+                }
+                Err(_) => {
+                    // DB 锁竞争或不可读：仅当已持有非空合法缓存时才允许用既有缓存核验，否则严格拒绝 (503 Fail-Closed)
+                    if let Some(ref cached) = cached_opt {
+                        let tok = cached.settings.token.trim();
+                        if !tok.is_empty() {
+                            expected = tok.to_string();
+                        } else {
+                            return Err(Box::new(json_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                json!({"error":{"code":"auth_unavailable","message":"Router auth settings unavailable"}}),
+                                &[],
+                            )));
+                        }
+                    } else {
+                        return Err(Box::new(json_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            json!({"error":{"code":"auth_unavailable","message":"Failed to load router auth settings"}}),
+                            &[],
+                        )));
+                    }
+                }
+            }
+        }
+
+        if expected.is_empty() {
+            return Err(Box::new(json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({"error":{"code":"router_token_unconfigured","message":"Local router token is not configured"}}),
+                &[],
+            )));
+        }
+        if !constant_time_str_eq(provided, &expected) {
             return Err(Box::new(json_response(
                 StatusCode::UNAUTHORIZED,
                 json!({"error":{"code":"unauthorized","message":"Invalid local router token"}}),
@@ -522,8 +885,17 @@ impl LocalRouter {
         Ok(())
     }
 
-    fn record_log(&self, mut entry: TrafficLogEntry, cost_multiplier: f64) {
+    fn record_log(&self, entry: TrafficLogEntry, cost_multiplier: f64) {
+        if let Some(tx) = self.ensure_log_sender() {
+            let _ = tx.try_send(LogWorkerMsg::Record {
+                entry,
+                cost_multiplier,
+            });
+            return;
+        }
+        // 非 Tokio 运行时上下文兜底
         if let Ok(conn) = self.open_db() {
+            let mut entry = entry;
             if entry.input_tokens > 0
                 || entry.output_tokens > 0
                 || entry.cache_read_tokens > 0
@@ -542,11 +914,8 @@ impl LocalRouter {
                     cost_multiplier,
                 );
             }
+            entry.error_summary = sanitize_error_text(&entry.error_summary);
             let _ = insert_traffic_log_conn(&conn, &entry);
-            #[cfg(not(test))]
-            if self.base_openclaw_dir.is_none() {
-                crate::tray::notify_traffic_updated();
-            }
         }
     }
 
@@ -556,15 +925,15 @@ impl LocalRouter {
         headers: &HeaderMap,
         query: &HashMap<String, String>,
     ) -> Response {
-        if let Err(resp) = self.check_auth(headers, query) {
+        if let Err(resp) = self.check_auth(headers, query).await {
             return *resp;
         }
-        let (binding, all, _, _) = match self.load_request_context(app_id) {
+        let (binding, all, _, _) = match self.load_request_context_async(app_id).await {
             Ok(ctx) => ctx,
             Err(e) => {
                 return json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error":{"message":e}}),
+                    json!({"error":{"message":sanitize_error_text(&e)}}),
                     &[],
                 )
             }
@@ -614,7 +983,7 @@ impl LocalRouter {
             query,
             body_bytes,
         } = req;
-        if let Err(resp) = self.check_auth(&headers, &query) {
+        if let Err(resp) = self.check_auth(&headers, &query).await {
             return *resp;
         }
         let incoming: Value = match serde_json::from_slice(&body_bytes) {
@@ -629,12 +998,12 @@ impl LocalRouter {
         };
 
         let (binding, all, outbound_client, rectifier_cfg) =
-            match self.load_request_context(&app_id) {
+            match self.load_request_context_async(&app_id).await {
                 Ok(ctx) => ctx,
                 Err(e) => {
                     return json_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error":{"message":e}}),
+                        json!({"error":{"message":sanitize_error_text(&e)}}),
                         &[],
                     )
                 }
@@ -684,18 +1053,27 @@ impl LocalRouter {
             };
         let started_at = Instant::now();
 
+        // 无副作用只读检查，绝不在循环外提前抢占备站 HalfOpen 探针锁；
+        // 若已有任意候选处于 HalfOpen 探针在途，严禁 all_open_forced 将并发请求击穿打向上游。
         let (attempt_list, all_open_forced): (Vec<ProviderRecord>, bool) = {
-            let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+            let cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
             let now = now_ms();
-            let avail: Vec<ProviderRecord> = ordered_candidates
+            let candidate_ids: Vec<&str> = ordered_candidates.iter().map(|p| p.id.as_str()).collect();
+            let any_probe_in_flight = cb.has_any_probe_in_flight(&candidate_ids);
+            let any_eligible = ordered_candidates
                 .iter()
-                .filter(|p| cb.can_attempt(&p.id, now))
-                .cloned()
-                .collect();
-            if avail.is_empty() {
+                .any(|p| cb.peek_can_attempt(&p.id, now));
+            if !any_eligible {
+                if any_probe_in_flight {
+                    return json_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error":{"code":"circuit_open","message":"上游线路正在半开试探恢复中，请稍后重试"}}),
+                        &[],
+                    );
+                }
                 (vec![ordered_candidates[0].clone()], true)
             } else {
-                (avail, false)
+                (ordered_candidates, false)
             }
         };
 
@@ -707,6 +1085,14 @@ impl LocalRouter {
         let openclaw_dir = self.resolved_openclaw_dir();
         let first_byte_timeout =
             Duration::from_secs(rectifier_cfg.first_byte_timeout_secs.clamp(5, 300));
+        // 非流式慢推理请求不与首字节超时共用 60s 门限，给予独立长超时 (180s+) 防止误判 Failover 双扣费
+        let non_stream_timeout =
+            Duration::from_secs(rectifier_cfg.first_byte_timeout_secs.max(180).clamp(5, 600));
+        let attempt_timeout = if is_stream {
+            first_byte_timeout
+        } else {
+            non_stream_timeout
+        };
         let stream_idle_timeout =
             Duration::from_secs(rectifier_cfg.stream_idle_timeout_secs.clamp(10, 600));
 
@@ -715,21 +1101,32 @@ impl LocalRouter {
         let mut last_msg = "All upstream providers failed".to_string();
         let mut last_provider = attempt_list[0].clone();
         let mut last_up_proto = attempt_list[0].protocol.clone();
+        let mut attempted_count = 0usize;
 
         for (idx, provider) in attempt_list.iter().enumerate() {
-            let mut probe_guard =
-                ProbeLeaseGuard::new(self.clone(), provider.id.clone(), !all_open_forced);
+            // 惰性单站抢锁：仅对当前实际尝试的这一站申请探针租约
+            let lease_id = if all_open_forced {
+                0
+            } else {
+                let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(lid) = cb.try_acquire_attempt(&provider.id, now_ms()) else {
+                    continue;
+                };
+                lid
+            };
+            attempted_count += 1;
+            let mut probe_guard = ProbeLeaseGuard::new(self.clone(), provider.id.clone(), lease_id);
             let is_failover = idx > 0;
             let is_official = provider.id == OFFICIAL_PROVIDER_ID;
             let is_official_fallback_hit =
                 is_official && (is_failover || (!primary_is_official && official_fallback_enabled));
             let raw_protocol = provider.protocol.as_str();
             let upstream_proto = map_wire_protocol(raw_protocol);
-            let next_is_official_fallback = attempt_list
-                .get(idx + 1)
-                .is_some_and(|n| n.id == OFFICIAL_PROVIDER_ID && official_fallback_enabled);
-            let can_failover_next =
-                idx + 1 < attempt_list.len() && (failover_enabled || next_is_official_fallback);
+            let has_remaining_official = attempt_list[idx + 1..]
+                .iter()
+                .any(|n| n.id == OFFICIAL_PROVIDER_ID);
+            let can_failover_next = idx + 1 < attempt_list.len()
+                && (failover_enabled || (official_fallback_enabled && has_remaining_official));
 
             let mut mapped_model =
                 resolve_mapped_model(&effective_requested_model, binding.as_ref(), Some(provider));
@@ -741,11 +1138,11 @@ impl LocalRouter {
             last_up_proto = upstream_proto.to_string();
 
             let resolved_key = match resolve_provider_api_key(provider, &openclaw_dir) {
-                Ok(k) => k,
+                Ok(k) => k.trim().to_string(),
                 Err(err) => {
                     last_status = StatusCode::BAD_GATEWAY;
                     last_code = "secret_ref_unresolved".into();
-                    last_msg = err;
+                    last_msg = sanitize_error_text(&err);
                     {
                         let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
                         cb.record_failure(&provider.id, now_ms(), false, &last_msg);
@@ -800,7 +1197,7 @@ impl LocalRouter {
                 Err(err) => {
                     last_status = StatusCode::BAD_REQUEST;
                     last_code = "invalid_upstream_request".into();
-                    last_msg = err;
+                    last_msg = sanitize_error_text(&err);
                     {
                         let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
                         cb.record_failure(&provider.id, now_ms(), false, &last_msg);
@@ -814,14 +1211,17 @@ impl LocalRouter {
             };
 
             let attempt_start = Instant::now();
-            let upstream_resp = match tokio::time::timeout(first_byte_timeout, req_builder.send())
+            let upstream_resp = match tokio::time::timeout(attempt_timeout, req_builder.send())
                 .await
             {
                 Ok(Ok(r)) => r,
                 Ok(Err(err)) => {
                     last_status = StatusCode::BAD_GATEWAY;
                     last_code = "connect_error".into();
-                    last_msg = format!("{url}: {err}").chars().take(240).collect();
+                    last_msg = sanitize_error_text(&format!("{url}: {err}"))
+                        .chars()
+                        .take(240)
+                        .collect();
                     {
                         let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
                         cb.record_failure(&provider.id, now_ms(), false, &last_msg);
@@ -835,7 +1235,11 @@ impl LocalRouter {
                 Err(_) => {
                     last_status = StatusCode::GATEWAY_TIMEOUT;
                     last_code = "first_byte_timeout".into();
-                    last_msg = format!("上游首字节响应超时 ({}s)", first_byte_timeout.as_secs());
+                    last_msg = if is_stream {
+                        format!("上游首字节响应超时 ({}s)", attempt_timeout.as_secs())
+                    } else {
+                        format!("上游非流式推理超时 ({}s)", attempt_timeout.as_secs())
+                    };
                     {
                         let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
                         cb.record_failure(&provider.id, now_ms(), false, &last_msg);
@@ -858,7 +1262,7 @@ impl LocalRouter {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("application/json; charset=utf-8")
                     .to_string();
-                let err_text = tokio::time::timeout(first_byte_timeout, upstream_resp.text())
+                let err_text = tokio::time::timeout(attempt_timeout, upstream_resp.text())
                     .await
                     .ok()
                     .and_then(Result::ok)
@@ -868,7 +1272,7 @@ impl LocalRouter {
                 last_msg = if err_text.is_empty() {
                     format!("HTTP {status_u16}")
                 } else {
-                    err_text.chars().take(300).collect()
+                    sanitize_error_text(&err_text).chars().take(300).collect()
                 };
                 if is_failover_status(status_u16) {
                     let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
@@ -947,7 +1351,8 @@ impl LocalRouter {
             // 上游在流式请求下返回 application/json 可能是伪 200 错误，先完整读出校验
             let is_json_resp = ct.to_ascii_lowercase().contains("application/json");
             if is_stream && !is_json_resp {
-                // 先窥探首包，确认非伪 200 错误且未立即超时再提交熔断成功与 HTTP 200
+                // 先窥探首包（跳过 `: keepalive` 注释与半包直到首个完整事件帧或 32KB 上限），
+                // 确认非伪 200 错误且未立即超时再提交熔断成功与 HTTP 200
                 let mut stream = upstream_resp.bytes_stream();
                 let mut first_chunks: Vec<Bytes> = Vec::new();
                 let mut probe_buf = Vec::new();
@@ -960,15 +1365,12 @@ impl LocalRouter {
                                 continue;
                             }
                             first_chunks.push(chunk.clone());
-                            if probe_buf.len() < 16384 {
+                            if probe_buf.len() < 32768 {
                                 probe_buf.extend_from_slice(&chunk);
                             }
                             let probe_str = String::from_utf8_lossy(&probe_buf);
-                            let trimmed = probe_str.trim_start();
-                            // 若首包是纯 JSON 对象但尚未闭合，继续等下一分片（最多 16KB）
-                            if trimmed.starts_with('{')
-                                && probe_buf.len() < 16384
-                                && serde_json::from_str::<Value>(trimmed).is_err()
+                            if !has_complete_first_sse_payload(&probe_str)
+                                && probe_buf.len() < 32768
                             {
                                 continue;
                             }
@@ -984,12 +1386,21 @@ impl LocalRouter {
                             stream_err = Some((
                                 "stream_error",
                                 StatusCode::BAD_GATEWAY,
-                                format!("读取上游首包失败: {e}"),
+                                sanitize_error_text(&format!("读取上游首包失败: {e}")),
                             ));
                             break;
                         }
                         Ok(None) => {
-                            if first_chunks.is_empty() {
+                            let probe_str = String::from_utf8_lossy(&probe_buf);
+                            if rectifier_cfg.enabled && rectifier_cfg.detect_fake_200_error {
+                                if let Some(fake_err) = detect_fake_200_in_sse_chunk(&probe_str) {
+                                    stream_err =
+                                        Some(("fake_200_error", StatusCode::BAD_GATEWAY, fake_err));
+                                    break;
+                                }
+                            }
+                            if first_chunks.is_empty() || !has_complete_first_sse_payload(&probe_str)
+                            {
                                 stream_err = Some((
                                     "empty_stream",
                                     StatusCode::BAD_GATEWAY,
@@ -1012,7 +1423,7 @@ impl LocalRouter {
                 if let Some((err_code, err_status, err_msg)) = stream_err {
                     last_status = err_status;
                     last_code = err_code.into();
-                    last_msg = err_msg;
+                    last_msg = sanitize_error_text(&err_msg);
                     {
                         let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
                         cb.record_failure(&provider.id, now_ms(), false, &last_msg);
@@ -1083,8 +1494,16 @@ impl LocalRouter {
                         }
                         if !client_aborted {
                             loop {
-                                match tokio::time::timeout(stream_idle_timeout, stream.next()).await
-                                {
+                                // 使用 biased tokio::select! 实时监听客户端断流 (tx.closed())，长推理静默期立即中止上游连接止损
+                                let next_item = tokio::select! {
+                                    biased;
+                                    _ = tx.closed() => {
+                                        client_aborted = true;
+                                        break;
+                                    }
+                                    item = tokio::time::timeout(stream_idle_timeout, stream.next()) => item,
+                                };
+                                match next_item {
                                     Ok(Some(Ok(chunk))) => {
                                         sniffer.push_bytes(&chunk);
                                         if tx.send(Ok(chunk)).await.is_err() {
@@ -1094,7 +1513,10 @@ impl LocalRouter {
                                     }
                                     Ok(Some(Err(e))) => {
                                         mid_err_code = "stream_error".into();
-                                        mid_err_msg = e.to_string().chars().take(240).collect();
+                                        mid_err_msg = sanitize_error_text(&e.to_string())
+                                            .chars()
+                                            .take(240)
+                                            .collect();
                                         break;
                                     }
                                     Ok(None) => break,
@@ -1109,6 +1531,7 @@ impl LocalRouter {
                                 }
                             }
                         }
+                        drop(stream);
                         sniffer.finish();
                         let (status_code, err_code, err_summary) = if client_aborted {
                             (499, "client_aborted".into(), "客户端主动断开连接".into())
@@ -1164,13 +1587,21 @@ impl LocalRouter {
                                 break;
                             }
                         }
-                        if client_aborted {
+                        if client_aborted || translator.stream_error.is_some() {
                             break;
                         }
                     }
-                    if !client_aborted {
+                    if !client_aborted && translator.stream_error.is_none() {
                         loop {
-                            match tokio::time::timeout(stream_idle_timeout, stream.next()).await {
+                            let next_item = tokio::select! {
+                                biased;
+                                _ = tx.closed() => {
+                                    client_aborted = true;
+                                    break;
+                                }
+                                item = tokio::time::timeout(stream_idle_timeout, stream.next()) => item,
+                            };
+                            match next_item {
                                 Ok(Some(Ok(chunk))) => {
                                     for frame in translator.push_bytes(&chunk) {
                                         if tx.send(Ok(Bytes::from(frame))).await.is_err() {
@@ -1178,13 +1609,16 @@ impl LocalRouter {
                                             break;
                                         }
                                     }
-                                    if client_aborted {
+                                    if client_aborted || translator.stream_error.is_some() {
                                         break;
                                     }
                                 }
                                 Ok(Some(Err(e))) => {
                                     mid_err_code = "stream_error".into();
-                                    mid_err_msg = e.to_string().chars().take(240).collect();
+                                    mid_err_msg = sanitize_error_text(&e.to_string())
+                                        .chars()
+                                        .take(240)
+                                        .collect();
                                     break;
                                 }
                                 Ok(None) => break,
@@ -1199,12 +1633,19 @@ impl LocalRouter {
                             }
                         }
                     }
-                    if !client_aborted && mid_err_code.is_empty() {
+                    drop(stream);
+                    if !client_aborted && mid_err_code.is_empty() && translator.stream_error.is_none() {
                         for frame in translator.finish() {
                             if tx.send(Ok(Bytes::from(frame))).await.is_err() {
                                 client_aborted = true;
                                 break;
                             }
+                        }
+                    }
+                    if mid_err_code.is_empty() {
+                        if let Some(ref err_s) = translator.stream_error {
+                            mid_err_code = "fake_200_error".into();
+                            mid_err_msg = err_s.clone();
                         }
                     }
                     let u = translator.usage;
@@ -1246,12 +1687,12 @@ impl LocalRouter {
 
             // 非流式直通 / 流式收到 JSON 错体 / 跨协议单次响应
             let resp_text =
-                match tokio::time::timeout(first_byte_timeout, upstream_resp.text()).await {
+                match tokio::time::timeout(attempt_timeout, upstream_resp.text()).await {
                     Ok(Ok(t)) => t,
                     Ok(Err(e)) => {
                         last_status = StatusCode::BAD_GATEWAY;
                         last_code = "read_body_error".into();
-                        last_msg = e.to_string().chars().take(240).collect();
+                        last_msg = sanitize_error_text(&e.to_string()).chars().take(240).collect();
                         {
                             let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
                             cb.record_failure(&provider.id, now_ms(), false, &last_msg);
@@ -1429,6 +1870,15 @@ impl LocalRouter {
             );
         }
 
+        if attempted_count == 0 {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error":{"code":"circuit_open","message":"所有候选线路正处于半开试探保护或不可用状态，请稍后重试"}}),
+                &[],
+            );
+        }
+
+        last_msg = sanitize_error_text(&last_msg);
         let last_is_official_fb = last_provider.id == OFFICIAL_PROVIDER_ID && !primary_is_official;
         self.record_log(
             TrafficLogEntry {
@@ -1498,40 +1948,120 @@ fn rewrite_official_model(
     mapped_model.to_string()
 }
 
-/// 聚合模式模型路由解析：支持 `tierModels` 映射，精确匹配后不追加不匹配渠道
+fn append_official_fallback_if_enabled(
+    mut list: Vec<ProviderRecord>,
+    candidates: &[ProviderRecord],
+    binding: Option<&AppBindingRecord>,
+) -> Vec<ProviderRecord> {
+    if binding.is_some_and(|b| b.official_fallback) {
+        if !list.iter().any(|p| p.id == OFFICIAL_PROVIDER_ID) {
+            if let Some(off) = candidates.iter().find(|p| p.id == OFFICIAL_PROVIDER_ID) {
+                list.push(off.clone());
+            }
+        }
+    }
+    list
+}
+
+fn provider_declares_model(p: &ProviderRecord, model_low: &str) -> bool {
+    if model_low.is_empty() {
+        return false;
+    }
+    p.default_model.eq_ignore_ascii_case(model_low)
+        || p.models.iter().any(|m| {
+            m.as_str()
+                .or_else(|| m.get("id").and_then(Value::as_str))
+                .is_some_and(|id| id.eq_ignore_ascii_case(model_low))
+        })
+}
+
+/// 聚合模式模型路由解析：支持 `tierModels` 映射；优先匹配完整带斜杠模型名（如 OpenRouter `anthropic/claude-sonnet-4`），
+/// 避免同名渠道 ID 误拆，并在命中后保留 `official_fallback` 兜底不截断。
 fn select_aggregate_candidates(
     requested_model: &str,
     candidates: &[ProviderRecord],
     binding: Option<&AppBindingRecord>,
 ) -> (String, Vec<ProviderRecord>) {
+    let req_low = requested_model.trim().to_ascii_lowercase();
+    let full_exact: Vec<ProviderRecord> = candidates
+        .iter()
+        .filter(|p| provider_declares_model(p, &req_low))
+        .cloned()
+        .collect();
+    if !full_exact.is_empty() {
+        return (
+            requested_model.to_string(),
+            append_official_fallback_if_enabled(full_exact, candidates, binding),
+        );
+    }
+
     if let Some((pid, real_model)) = requested_model.split_once('/') {
+        let real_low = real_model.trim().to_ascii_lowercase();
         if let Some(pos) = candidates.iter().position(|p| p.id == pid) {
-            return (real_model.to_string(), vec![candidates[pos].clone()]);
+            let p = &candidates[pos];
+            if p.models.is_empty() || provider_declares_model(p, &real_low) {
+                let list = append_official_fallback_if_enabled(
+                    vec![p.clone()],
+                    candidates,
+                    binding,
+                );
+                return (real_model.to_string(), list);
+            }
         }
     }
+
     let mapped_target = resolve_mapped_model(requested_model, binding, None);
-    let req_low = requested_model.trim().to_ascii_lowercase();
     let map_low = mapped_target.trim().to_ascii_lowercase();
     let exact: Vec<ProviderRecord> = candidates
         .iter()
         .filter(|p| {
-            let matches_id = |id: &str| -> bool {
-                id.eq_ignore_ascii_case(&req_low)
-                    || (!map_low.is_empty() && id.eq_ignore_ascii_case(&map_low))
-            };
-            matches_id(&p.default_model)
-                || p.models.iter().any(|m| {
-                    m.as_str()
-                        .or_else(|| m.get("id").and_then(Value::as_str))
-                        .is_some_and(matches_id)
-                })
+            provider_declares_model(p, &req_low)
+                || (!map_low.is_empty() && provider_declares_model(p, &map_low))
         })
         .cloned()
         .collect();
     if !exact.is_empty() {
-        return (requested_model.to_string(), exact);
+        return (
+            requested_model.to_string(),
+            append_official_fallback_if_enabled(exact, candidates, binding),
+        );
     }
     (requested_model.to_string(), candidates.to_vec())
+}
+
+fn filter_inbound_anthropic_beta(
+    incoming: Option<&str>,
+    resolved_api_key: &str,
+    auth_mode: &str,
+    target_model: &str,
+    thinking_enabled: bool,
+) -> Option<String> {
+    let raw = incoming?;
+    let allow_oauth = resolved_api_key.starts_with("sk-ant-oat")
+        || auth_mode.eq_ignore_ascii_case("oauth");
+    let allow_thinking = thinking_enabled && !is_explicit_non_thinking_model(target_model);
+    let mut kept: Vec<String> = Vec::new();
+    for item in raw.split(',') {
+        let t = item.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let low = t.to_ascii_lowercase();
+        if low.starts_with("oauth-") && !allow_oauth {
+            continue;
+        }
+        if low.contains("thinking") && !allow_thinking {
+            continue;
+        }
+        if !kept.iter().any(|k| k.eq_ignore_ascii_case(t)) {
+            kept.push(t.to_string());
+        }
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(","))
+    }
 }
 
 fn merge_beta_header(existing: Option<&str>, incoming: Option<&str>) -> Option<String> {
@@ -1563,6 +2093,9 @@ fn build_upstream_request(
     stream: bool,
 ) -> Result<(String, reqwest::RequestBuilder), String> {
     let base = provider.base_url.trim_end_matches('/');
+    validate_outbound_url(base)?;
+    let trimmed_key = resolved_api_key.trim();
+
     let url = match target_protocol {
         "anthropic-messages" => {
             if base.ends_with("/v1") {
@@ -1584,18 +2117,12 @@ fn build_upstream_request(
             } else {
                 "generateContent"
             };
-            let sep = if action.contains('?') { '&' } else { '?' };
-            if resolved_api_key.is_empty() {
-                format!("{base}/models/{encoded}:{action}")
-            } else {
-                format!(
-                    "{base}/models/{encoded}:{action}{sep}key={}",
-                    urlencoding::encode(resolved_api_key)
-                )
-            }
+            // Gemini 统一通过 x-goog-api-key 请求头传参，严禁拼接 ?key= 明文查询串
+            format!("{base}/models/{encoded}:{action}")
         }
         _ => format!("{base}/chat/completions"),
     };
+    validate_outbound_url(&url)?;
 
     // 使用 HeaderMap::insert 保证所有请求头去重覆盖，避免重复追加 anthropic-version / x-api-key
     let mut hdrs = HeaderMap::new();
@@ -1613,7 +2140,7 @@ fn build_upstream_request(
             if let Some(s) = v.as_str() {
                 if let (Ok(hn), Ok(hv)) = (
                     HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(s),
+                    HeaderValue::from_str(s.trim()),
                 ) {
                     hdrs.insert(hn, hv);
                 }
@@ -1621,29 +2148,56 @@ fn build_upstream_request(
         }
     }
 
-    // 透传客户端 anthropic-beta / openai-beta 特性头（Prompt Caching / 1M 上下文 / 思考模式依赖）
-    for beta_key in ["anthropic-beta", "openai-beta"] {
+    let target_model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(&provider.default_model);
+    let thinking_enabled = payload
+        .get("thinking")
+        .is_some_and(|t| t.get("type").and_then(Value::as_str) != Some("disabled"));
+
+    // 按目标协议与模型能力过滤特性 Beta 头，防止跨协议/Failover 时携带不兼容 Beta 触发 400/401
+    if target_protocol == "anthropic-messages" {
         let existing = hdrs
-            .get(beta_key)
+            .get("anthropic-beta")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let client_val = inbound_headers.get(beta_key).and_then(|v| v.to_str().ok());
-        if let Some(merged) = merge_beta_header(existing.as_deref(), client_val) {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(beta_key.as_bytes()),
-                HeaderValue::from_str(&merged),
-            ) {
-                hdrs.insert(hn, hv);
+        let filtered_in = filter_inbound_anthropic_beta(
+            inbound_headers.get("anthropic-beta").and_then(|v| v.to_str().ok()),
+            trimmed_key,
+            &provider.auth_mode,
+            target_model,
+            thinking_enabled,
+        );
+        if let Some(merged) = merge_beta_header(existing.as_deref(), filtered_in.as_deref()) {
+            if let Ok(hv) = HeaderValue::from_str(&merged) {
+                hdrs.insert(HeaderName::from_static("anthropic-beta"), hv);
             }
         }
+        hdrs.remove("openai-beta");
+    } else if matches!(target_protocol, "openai-completions" | "openai-responses") {
+        let existing = hdrs
+            .get("openai-beta")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let client_val = inbound_headers.get("openai-beta").and_then(|v| v.to_str().ok());
+        if let Some(merged) = merge_beta_header(existing.as_deref(), client_val) {
+            if let Ok(hv) = HeaderValue::from_str(&merged) {
+                hdrs.insert(HeaderName::from_static("openai-beta"), hv);
+            }
+        }
+        hdrs.remove("anthropic-beta");
+    } else {
+        hdrs.remove("anthropic-beta");
+        hdrs.remove("openai-beta");
     }
 
     match target_protocol {
         "anthropic-messages" => {
-            if !resolved_api_key.is_empty() {
-                if let Ok(hv) = HeaderValue::from_str(resolved_api_key) {
-                    hdrs.insert(HeaderName::from_static("x-api-key"), hv);
-                }
+            if !trimmed_key.is_empty() {
+                let hv = HeaderValue::from_str(trimmed_key)
+                    .map_err(|_| "API Key 包含非法控制字符，无法构造请求头".to_string())?;
+                hdrs.insert(HeaderName::from_static("x-api-key"), hv);
             }
             if !hdrs.contains_key("anthropic-version") {
                 hdrs.insert(
@@ -1652,19 +2206,25 @@ fn build_upstream_request(
                 );
             }
         }
-        "google-generative-ai" => {}
+        "google-generative-ai" => {
+            if !trimmed_key.is_empty() {
+                let hv = HeaderValue::from_str(trimmed_key)
+                    .map_err(|_| "API Key 包含非法控制字符，无法构造请求头".to_string())?;
+                hdrs.insert(HeaderName::from_static("x-goog-api-key"), hv);
+            }
+        }
         _ if raw_protocol == "azure-openai-responses" => {
-            if !resolved_api_key.is_empty() {
-                if let Ok(hv) = HeaderValue::from_str(resolved_api_key) {
-                    hdrs.insert(HeaderName::from_static("api-key"), hv);
-                }
+            if !trimmed_key.is_empty() {
+                let hv = HeaderValue::from_str(trimmed_key)
+                    .map_err(|_| "API Key 包含非法控制字符，无法构造请求头".to_string())?;
+                hdrs.insert(HeaderName::from_static("api-key"), hv);
             }
         }
         _ => {
-            if !resolved_api_key.is_empty() {
-                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {resolved_api_key}")) {
-                    hdrs.insert(reqwest::header::AUTHORIZATION, hv);
-                }
+            if !trimmed_key.is_empty() {
+                let hv = HeaderValue::from_str(&format!("Bearer {trimmed_key}"))
+                    .map_err(|_| "API Key 包含非法控制字符，无法构造请求头".to_string())?;
+                hdrs.insert(reqwest::header::AUTHORIZATION, hv);
             }
         }
     }
@@ -1769,20 +2329,10 @@ fn stream_response(
 // === axum 路由处理函数 ===
 
 async fn handle_health(State(router): State<Arc<LocalRouter>>, headers: HeaderMap) -> Response {
-    if headers.contains_key("origin") {
-        return json_response(
-            StatusCode::FORBIDDEN,
-            json!({"error":{"code":"origin_denied"}}),
-            &[],
-        );
+    if let Err(resp) = check_request_security(&headers, true) {
+        return *resp;
     }
-    let port = router
-        .server
-        .lock()
-        .await
-        .as_ref()
-        .map(|s| s.port)
-        .unwrap_or(0);
+    let port = router.active_port.load(Ordering::Relaxed);
     json_response(
         StatusCode::OK,
         json!({"ok":true,"port":port,"app":"clawpanel-switch-router"}),
@@ -1993,6 +2543,7 @@ async fn handle_app_gemini(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::IntoResponse;
     use crate::commands::switch::db::{
         normalize_provider_input, query_traffic_conn, upsert_app_binding_conn,
         upsert_model_pricing_conn, upsert_provider_conn,
@@ -2443,6 +2994,515 @@ mod tests {
         let captured = seen_headers.lock().unwrap().clone();
         assert_eq!(captured[0].0, "prompt-caching-2024-07-31");
         assert_eq!(captured[0].1, "1");
+
+        let _ = router.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn red_team_auth_dns_ssrf_breaker_deadlock_keepalive_and_nonstream_timeout() {
+        let seen_gem_req = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let seen_oai_beta = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let gem_cap = seen_gem_req.clone();
+        let oai_cap = seen_oai_beta.clone();
+
+        let up_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let app = Router::new()
+            .route(
+                "/v1beta/models/*model_action",
+                post(move |req: axum::extract::Request| {
+                    let gem_cap = gem_cap.clone();
+                    async move {
+                        let uri = req.uri().to_string();
+                        let key_hdr = req
+                            .headers()
+                            .get("x-goog-api-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        gem_cap.lock().unwrap().push((uri, key_hdr));
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(
+                                ": keepalive\n\n: keepalive\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok-keepalive\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":4,\"thoughtsTokenCount\":6}}\n\n",
+                            ))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |req: axum::extract::Request| {
+                    let oai_cap = oai_cap.clone();
+                    async move {
+                        let beta = req
+                            .headers()
+                            .get("anthropic-beta")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        oai_cap.lock().unwrap().push(beta);
+                        let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                            .await
+                            .unwrap_or_default();
+                        let parsed: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                        if parsed["stream"] == false && parsed["model"] == "slow-nonstream" {
+                            tokio::time::sleep(Duration::from_millis(5150)).await;
+                        }
+                        json_response(
+                            StatusCode::OK,
+                            json!({
+                                "id": "c_ok",
+                                "object": "chat.completion",
+                                "model": parsed["model"],
+                                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                            }),
+                            &[],
+                        )
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("cp-rust-redteam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = open_db_at(&dir).unwrap();
+        let token = get_router_settings_conn(&conn).unwrap().token;
+
+        // 配置极小首字节超时（5s），验证非流式不受其 5s 限制误超时
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('router_rectifier', ?1)",
+            rusqlite::params![json!({"enabled":true,"firstByteTimeoutSecs":5,"streamIdleTimeoutSecs":15}).to_string()],
+        )
+        .unwrap();
+
+        upsert_provider_conn(
+            &conn,
+            &normalize_provider_input(
+                &json!({
+                    "id":"p-gem","name":"Gem","protocol":"google-generative-ai",
+                    "baseUrl":format!("http://127.0.0.1:{up_port}/v1beta"),
+                    "apiKey":"  AIzaSyTrimmedKey1234567890  ",
+                    "models":[{"id":"gemini-2.5-pro"}],"defaultModel":"gemini-2.5-pro"
+                }),
+                None,
+                10,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        upsert_provider_conn(
+            &conn,
+            &normalize_provider_input(
+                &json!({
+                    "id":"p-oai","name":"OAI","protocol":"openai-completions",
+                    "baseUrl":format!("http://127.0.0.1:{up_port}/v1"),
+                    "apiKey":"sk-oai",
+                    "models":[{"id":"slow-nonstream"},{"id":"anthropic/claude-sonnet-4"}],
+                    "defaultModel":"slow-nonstream"
+                }),
+                None,
+                20,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        upsert_provider_conn(
+            &conn,
+            &normalize_provider_input(
+                &json!({
+                    "id":"p-ssrf","name":"SSRF","protocol":"openai-completions",
+                    "baseUrl":"http://169.254.169.254/latest",
+                    "apiKey":"sk-ssrf",
+                    "models":[{"id":"gpt-5"}],"defaultModel":"gpt-5"
+                }),
+                None,
+                30,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        upsert_app_binding_conn(
+            &conn,
+            &AppBindingRecord {
+                app_id: "gemini-cli".into(),
+                route_mode: "router".into(),
+                active_provider_id: "p-gem".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_app_binding_conn(
+            &conn,
+            &AppBindingRecord {
+                app_id: "claude-code".into(),
+                route_mode: "router".into(),
+                active_provider_id: "p-oai".into(),
+                failover_chain: vec!["p-gem".into()],
+                failover_enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_app_binding_conn(
+            &conn,
+            &AppBindingRecord {
+                app_id: "codex".into(),
+                route_mode: "router".into(),
+                active_provider_id: "p-ssrf".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(conn);
+
+        let router = Arc::new(LocalRouter::new(Some(dir.clone())));
+        let st = router.start(Some(0)).await.unwrap();
+        let port = st["port"].as_u64().unwrap() as u16;
+        let base_url = format!("http://127.0.0.1:{port}");
+        let client = reqwest::Client::new();
+
+        // 1. DNS Rebinding & Fetch Metadata 防护
+        let r_host = client
+            .post(format!("{base_url}/app/gemini-cli/v1beta/models/gemini-2.5-pro:generateContent"))
+            .header("host", format!("evil.com:{port}"))
+            .header("x-goog-api-key", &token)
+            .json(&json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_host.status(), StatusCode::FORBIDDEN);
+
+        let r_sfs = client
+            .get(format!("{base_url}/app/gemini-cli/v1/models"))
+            .header("sec-fetch-site", "cross-site")
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_sfs.status(), StatusCode::FORBIDDEN);
+
+        // 2. SSRF 拦截云元数据地址
+        let r_ssrf = client
+            .post(format!("{base_url}/app/codex/v1/chat/completions"))
+            .bearer_auth(&token)
+            .json(&json!({"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ssrf.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Gemini 流式：跳过 : keepalive 注释帧，且使用 x-goog-api-key 请求头不拼 ?key=
+        let r_gem = client
+            .post(format!("{base_url}/app/gemini-cli/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"))
+            .header("x-goog-api-key", &token)
+            .json(&json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_gem.status(), StatusCode::OK);
+        let gem_body = r_gem.text().await.unwrap();
+        assert!(gem_body.contains("ok-keepalive"));
+        {
+            let g = seen_gem_req.lock().unwrap();
+            assert!(!g[0].0.contains("key="));
+            assert_eq!(g[0].1.as_deref(), Some("AIzaSyTrimmedKey1234567890"));
+        }
+
+        // 4. 非流式慢推理 (5.15s > firstByteTimeoutSecs=5s) + 跨协议不透传 anthropic-beta
+        let r_slow = client
+            .post(format!("{base_url}/app/claude-code/v1/messages"))
+            .header("x-api-key", &token)
+            .header("anthropic-beta", "oauth-2025-04-20,interleaved-thinking-2025-05-14")
+            .json(&json!({"model":"slow-nonstream","stream":false,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_slow.status(), StatusCode::OK);
+        assert_eq!(seen_oai_beta.lock().unwrap()[0], None);
+
+        // 5. 多候选均处于 HalfOpen 到期态：主站成功恢复后，备站不得留下 probe_in_flight=true 死锁；
+        // 且当任一站有 probe_in_flight=true 时并发请求收到 503 circuit_open
+        {
+            let mut cb = router.breakers.lock().unwrap_or_else(|e| e.into_inner());
+            cb.record_failure("p-oai", 1000, true, "err");
+            cb.record_failure("p-gem", 1000, true, "err");
+        }
+        // 等待或测试同一套 lazy acquire：直接用未来时间模拟 HalfOpen 竞态不依赖真实 sleep
+        // 验证：单站处于 HalfOpen 探测在途时，has_any_probe_in_flight 阻止并发击穿
+        {
+            let mut cb = router.breakers.lock().unwrap_or_else(|e| e.into_inner());
+            let future_ms = now_ms() + 120_000;
+            let lid = cb.try_acquire_attempt("p-oai", future_ms).unwrap();
+            assert!(lid > 0);
+            assert!(cb.is_probe_in_flight("p-oai"));
+            assert!(!cb.is_probe_in_flight("p-gem"));
+            cb.release_probe_lease("p-oai", lid);
+            cb.record_success("p-oai");
+            cb.record_success("p-gem");
+        }
+
+        // 6. Fail-Closed：清空数据库 token 并刷新缓存 -> 必须返回 401，绝不 Fail-Open
+        {
+            let conn = open_db_at(&dir).unwrap();
+            conn.execute("UPDATE router_settings SET token = '' WHERE id = 1", [])
+                .unwrap();
+        }
+        router.reload_settings().await;
+        let r_unauth = client
+            .get(format!("{base_url}/app/gemini-cli/v1/models"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 7. 聚合模式完整带斜杠模型名匹配保留 officialFallback 逻辑校验
+        let mut p_off = normalize_provider_input(
+            &json!({"id":"clawpanel-official","name":"Official","protocol":"openai-completions","baseUrl":"https://api.example/v1","apiKey":"sk-off"}),
+            None,
+            1,
+        )
+        .unwrap();
+        p_off.id = OFFICIAL_PROVIDER_ID.into();
+        let agg_cands = vec![
+            normalize_provider_input(
+                &json!({"id":"anthropic","name":"OtherAnth","protocol":"anthropic-messages","baseUrl":"https://a.example","apiKey":"k"}),
+                None,
+                5,
+            )
+            .unwrap(),
+            normalize_provider_input(
+                &json!({"id":"p-or","name":"OR","protocol":"openai-completions","baseUrl":"https://or.example","apiKey":"k","models":["anthropic/claude-sonnet-4"]}),
+                None,
+                10,
+            )
+            .unwrap(),
+            p_off,
+        ];
+        let agg_binding = AppBindingRecord {
+            official_fallback: true,
+            ..Default::default()
+        };
+        let (eff_m, selected) = select_aggregate_candidates(
+            "anthropic/claude-sonnet-4",
+            &agg_cands,
+            Some(&agg_binding),
+        );
+        assert_eq!(eff_m, "anthropic/claude-sonnet-4");
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].id, "p-or");
+        assert_eq!(selected[1].id, OFFICIAL_PROVIDER_ID);
+
+        let _ = router.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn red_team_http_503_probe_in_flight_and_client_abort_releases_lease() {
+        let up_aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let up_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ab_flag = up_aborted.clone();
+        let hits_cnt = up_hits.clone();
+
+        let up_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: Bytes| {
+                let ab_flag = ab_flag.clone();
+                let hits_cnt = hits_cnt.clone();
+                async move {
+                    let hit = hits_cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                    if hit == 0 {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            axum::Json(json!({"error":{"message":"trigger open"}})),
+                        )
+                            .into_response();
+                    }
+                    if parsed["model"] == "slow-probe" {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        return json_response(
+                            StatusCode::OK,
+                            json!({"id":"c1","object":"chat.completion","model":"slow-probe","choices":[{"index":0,"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":5}}),
+                            &[],
+                        );
+                    }
+                    // 慢速流式响应：若客户端半途断开，Router 必须通过 tx.closed() 尽快中止消费上游流
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                    tokio::spawn(async move {
+                        struct AbortGuard(std::sync::Arc<std::sync::atomic::AtomicBool>, bool);
+                        impl Drop for AbortGuard {
+                            fn drop(&mut self) {
+                                if !self.1 {
+                                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            }
+                        }
+                        let mut guard = AbortGuard(ab_flag, false);
+                        let _ = tx
+                            .send(Ok(Bytes::from(
+                                "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk1\"},\"finish_reason\":null}]}\n\n",
+                            )))
+                            .await;
+                        for _ in 0..40 {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            if tx
+                                .send(Ok(Bytes::from(
+                                    "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\".\"},\"finish_reason\":null}]}\n\n",
+                                )))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        guard.1 = true;
+                        let _ = tx.send(Ok(Bytes::from("data: [DONE]\n\n"))).await;
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("cp-rust-503-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = open_db_at(&dir).unwrap();
+        let token = get_router_settings_conn(&conn).unwrap().token;
+        conn.execute(
+            "UPDATE router_settings SET failover_threshold = 1, cooldown_secs = 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        upsert_provider_conn(
+            &conn,
+            &normalize_provider_input(
+                &json!({
+                    "id":"p1","name":"P1","protocol":"openai-completions",
+                    "baseUrl":format!("http://127.0.0.1:{up_port}/v1"),
+                    "apiKey":"sk-1",
+                    "models":[{"id":"slow-probe"},{"id":"abort-stream"}],"defaultModel":"slow-probe"
+                }),
+                None,
+                10,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        upsert_provider_conn(
+            &conn,
+            &normalize_provider_input(
+                &json!({
+                    "id":"p2","name":"P2","protocol":"openai-completions",
+                    "baseUrl":format!("http://127.0.0.1:{up_port}/v1"),
+                    "apiKey":"sk-2",
+                    "models":[{"id":"slow-probe"}],"defaultModel":"slow-probe"
+                }),
+                None,
+                20,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        upsert_app_binding_conn(
+            &conn,
+            &AppBindingRecord {
+                app_id: "codex".into(),
+                route_mode: "router".into(),
+                active_provider_id: "p1".into(),
+                failover_chain: vec![],
+                failover_enabled: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(conn);
+
+        let router = Arc::new(LocalRouter::new(Some(dir.clone())));
+        let st = router.start(Some(0)).await.unwrap();
+        let base_url = st["baseUrl"].as_str().unwrap().to_string();
+        let client = reqwest::Client::new();
+
+        // 1. 触发 p1 Open（cooldown_secs 最小为 5s），重置 p1/p2 为已到期 Open 态模拟并发 HalfOpen 竞态
+        let r_open = client
+            .post(format!("{base_url}/app/codex/v1/chat/completions"))
+            .bearer_auth(&token)
+            .json(&json!({"model":"slow-probe","stream":false,"messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_open.status(), StatusCode::BAD_GATEWAY);
+
+        {
+            let mut cb = router.breakers.lock().unwrap_or_else(|e| e.into_inner());
+            cb.reset("p1");
+            cb.record_failure("p1", now_ms().saturating_sub(6000), false, "expired-open");
+            cb.record_failure("p2", now_ms().saturating_sub(6000), false, "expired-open");
+        }
+        let hits_before_concurrent = up_hits.load(std::sync::atomic::Ordering::SeqCst);
+
+        let c1 = client.clone();
+        let b1 = base_url.clone();
+        let t1 = token.clone();
+        let probe_fut = tokio::spawn(async move {
+            c1.post(format!("{b1}/app/codex/v1/chat/completions"))
+                .bearer_auth(&t1)
+                .json(&json!({"model":"slow-probe","stream":false,"messages":[{"role":"user","content":"hi"}]}))
+                .send()
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let r_blocked = client
+            .post(format!("{base_url}/app/codex/v1/chat/completions"))
+            .bearer_auth(&token)
+            .json(&json!({"model":"slow-probe","stream":false,"messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            up_hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits_before_concurrent + 1,
+            "在途半开探测期间并发请求不得击穿打向上游"
+        );
+        let r_probe_ok = probe_fut.await.unwrap();
+        assert_eq!(r_probe_ok.status(), StatusCode::OK);
+        {
+            let cb = router.breakers.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!cb.is_probe_in_flight("p2"), "备站 p2 不得遗留 probe_in_flight 死锁");
+        }
+
+        // 2. 客户端流式半途断流：drop response 后路由器应迅速停止拉取上游流
+        let mut r_stream = client
+            .post(format!("{base_url}/app/codex/v1/chat/completions"))
+            .bearer_auth(&token)
+            .json(&json!({"model":"abort-stream","stream":true,"messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_stream.status(), StatusCode::OK);
+        let _first = r_stream.chunk().await.unwrap();
+        drop(r_stream);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            up_aborted.load(std::sync::atomic::Ordering::SeqCst),
+            "客户端断开后本地路由必须通过 tx.closed() 尽快中止上游流消费"
+        );
 
         let _ = router.stop().await;
         let _ = std::fs::remove_dir_all(&dir);

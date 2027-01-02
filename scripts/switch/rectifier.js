@@ -5,6 +5,22 @@
  * `tests/fixtures/switch/rectifier-cases.json` 黄金用例并保持 100% 语义一致。
  */
 
+const RE_QUERY_SECRET = /([?&](?:key|api_key|apikey|token|access_token|secret|password|auth)=)[^&\s"'>#]+/gi
+const RE_URL_USERINFO = /(https?:\/\/)[^/@\s"']+:[^/@\s"']*@/gi
+const RE_BEARER_TOKEN = /\b(Bearer\s+)[A-Za-z0-9._\-~+/=]{6,}/gi
+const RE_RAW_KEY = /\b(?:AIza[0-9A-Za-z_-]{16,}|sk-[0-9A-Za-z_-]{12,})/g
+
+/** 脱敏错误日志与 URL 中的敏感凭据（Gemini `?key=`、Bearer、Basic Auth 等） */
+export function sanitizeErrorText(raw) {
+  const s = String(raw || '')
+  if (!s) return ''
+  return s
+    .replace(RE_QUERY_SECRET, '$1***')
+    .replace(RE_URL_USERINFO, '$1***@')
+    .replace(RE_BEARER_TOKEN, '$1***')
+    .replace(RE_RAW_KEY, m => (m.startsWith('AIza') ? 'AIza***' : 'sk-***'))
+}
+
 export const DEFAULT_RECTIFIER_CONFIG = Object.freeze({
   enabled: true,
   fixThinkingSignature: true,
@@ -46,7 +62,7 @@ function toBlockArray(content) {
   return Array.isArray(content) ? [...content] : []
 }
 
-function isExplicitNonThinkingModel(model) {
+export function isExplicitNonThinkingModel(model) {
   const m = String(model || '').trim().toLowerCase()
   if (!m) return false
   if (
@@ -84,6 +100,43 @@ function isExplicitNonThinkingModel(model) {
   )
 }
 
+function stripImagesInBlocks(blocks) {
+  let modified = false
+  for (let i = 0; i < blocks.length; i++) {
+    const blk = blocks[i]
+    if (!blk || typeof blk !== 'object') continue
+    if (blk.type === 'image' || blk.type === 'image_url' || blk.type === 'input_image') {
+      blocks[i] = { type: 'text', text: '[Unsupported Image]' }
+      modified = true
+    } else if (blk.type === 'tool_result' && Array.isArray(blk.content)) {
+      for (let j = 0; j < blk.content.length; j++) {
+        const sub = blk.content[j]
+        if (sub && typeof sub === 'object' && (sub.type === 'image' || sub.type === 'image_url' || sub.type === 'input_image')) {
+          blk.content[j] = { type: 'text', text: '[Unsupported Image]' }
+          modified = true
+        }
+      }
+    }
+  }
+  return modified
+}
+
+function mergeOaiMessageInto(prev, cur) {
+  const pc = prev.content
+  const cc = cur.content
+  if (typeof pc === 'string' && typeof cc === 'string') {
+    if (!pc) prev.content = cc
+    else if (cc) prev.content = `${pc}\n\n${cc}`
+  } else if ((pc === null || pc === undefined) && cc != null) {
+    prev.content = cc
+  } else if (cc != null) {
+    prev.content = [...toBlockArray(pc), ...toBlockArray(cc)]
+  }
+  if (Array.isArray(cur.tool_calls) && cur.tool_calls.length) {
+    prev.tool_calls = [...(Array.isArray(prev.tool_calls) ? prev.tool_calls : []), ...cur.tool_calls]
+  }
+}
+
 export function rectifyRequest(protocol, body, rawCfg = DEFAULT_RECTIFIER_CONFIG) {
   const cfg = normalizeRectifierConfig(rawCfg)
   if (!cfg.enabled || !body || typeof body !== 'object' || Array.isArray(body)) {
@@ -101,11 +154,12 @@ export function rectifyRequest(protocol, body, rawCfg = DEFAULT_RECTIFIER_CONFIG
     const extraSystems = []
     const origMsgs = Array.isArray(doc.messages) ? doc.messages : []
     const cleaned = []
+    let strippedAnyThinking = false
 
     for (const msg of origMsgs) {
       if (!msg || typeof msg !== 'object') { changed = true; continue }
       const role = String(msg.role || '')
-      if (cfg.mergeSystemMessages && role === 'system') {
+      if (cfg.mergeSystemMessages && (role === 'system' || role === 'developer')) {
         const txt = extractText(msg.content).trim()
         if (txt) extraSystems.push(txt)
         changed = true
@@ -113,20 +167,26 @@ export function rectifyRequest(protocol, body, rawCfg = DEFAULT_RECTIFIER_CONFIG
       }
       if (cfg.fixThinkingSignature && Array.isArray(msg.content)) {
         const beforeLen = msg.content.length
+        let msgStripped = false
         msg.content = msg.content.filter(blk => {
           if (!blk || typeof blk !== 'object') return false
           if (blk.type === 'thinking') {
-            if (nonThinkingModel) return false
-            return Boolean(String(blk.signature || '').trim())
+            if (nonThinkingModel) { msgStripped = true; return false }
+            const keep = Boolean(String(blk.signature || '').trim())
+            if (!keep) msgStripped = true
+            return keep
           }
           if (blk.type === 'redacted_thinking') {
-            if (nonThinkingModel) return false
-            return Boolean(String(blk.data || '').trim())
+            if (nonThinkingModel) { msgStripped = true; return false }
+            const keep = Boolean(String(blk.data || '').trim())
+            if (!keep) msgStripped = true
+            return keep
           }
           if (blk.type === 'text') return Boolean(blk.text)
           return true
         })
         if (msg.content.length !== beforeLen) changed = true
+        if (msgStripped) strippedAnyThinking = true
       }
       const isEmpty = typeof msg.content === 'string'
         ? !msg.content
@@ -142,6 +202,46 @@ export function rectifyRequest(protocol, body, rawCfg = DEFAULT_RECTIFIER_CONFIG
       cleaned.push(msg)
     }
 
+    // 检查顶层 thinking 合法性：剥离无签名 thinking 或跨协议含 tool_use 且不以 thinking 开头时同步移除顶层 thinking
+    if (cfg.fixThinkingSignature && doc.thinking && doc.thinking.type !== 'disabled') {
+      let lastPlainUserIdx = -1
+      for (let i = cleaned.length - 1; i >= 0; i--) {
+        const m = cleaned[i]
+        if (m.role === 'user') {
+          const allToolResults = Array.isArray(m.content) && m.content.length > 0
+            && m.content.every(b => b?.type === 'tool_result')
+          if (!allToolResults) {
+            lastPlainUserIdx = i
+            break
+          }
+        }
+      }
+      const startCheck = lastPlainUserIdx >= 0 ? lastPlainUserIdx + 1 : 0
+      let invalidChain = false
+      for (let i = startCheck; i < cleaned.length; i++) {
+        const m = cleaned[i]
+        if (m.role !== 'assistant') continue
+        const arr = Array.isArray(m.content) ? m.content : null
+        if (!arr) {
+          if (strippedAnyThinking && i === cleaned.length - 1) invalidChain = true
+          continue
+        }
+        if (!arr.length) continue
+        const firstType = arr[0]?.type
+        if (firstType === 'thinking' || firstType === 'redacted_thinking') continue
+        const hasToolUse = arr.some(b => b?.type === 'tool_use')
+        const isTailAssistant = i === cleaned.length - 1
+        if (hasToolUse || (strippedAnyThinking && isTailAssistant)) {
+          invalidChain = true
+          break
+        }
+      }
+      if (invalidChain) {
+        delete doc.thinking
+        changed = true
+      }
+    }
+
     if (extraSystems.length) {
       const joined = extraSystems.join('\n\n')
       if (typeof doc.system === 'string' && doc.system.trim()) {
@@ -154,20 +254,61 @@ export function rectifyRequest(protocol, body, rawCfg = DEFAULT_RECTIFIER_CONFIG
     }
     if (changed && Array.isArray(doc.messages)) doc.messages = cleaned
   } else if (protocol === 'openai-completions') {
-    if (nonThinkingModel && Object.hasOwn(doc, 'thinking')) {
-      delete doc.thinking
-      changed = true
+    if (nonThinkingModel) {
+      if (Object.hasOwn(doc, 'thinking')) { delete doc.thinking; changed = true }
+      if (Object.hasOwn(doc, 'reasoning_effort')) { delete doc.reasoning_effort; changed = true }
+      if (Object.hasOwn(doc, 'reasoning')) { delete doc.reasoning; changed = true }
     }
-    if (cfg.normalizeRoleAlternation && Array.isArray(doc.messages)) {
-      const filtered = doc.messages.filter(m => {
-        if (!m || typeof m !== 'object') return false
-        if (m.role === 'tool' || (Array.isArray(m.tool_calls) && m.tool_calls.length)) return true
-        if (typeof m.content === 'string') return Boolean(m.content)
-        if (Array.isArray(m.content)) return m.content.length > 0
-        return false
-      })
-      if (filtered.length !== doc.messages.length) {
-        doc.messages = filtered
+    if (Array.isArray(doc.messages)) {
+      let msgs = doc.messages
+      let msgsChanged = false
+
+      if (cfg.mergeSystemMessages) {
+        const sysIndices = []
+        for (let i = 0; i < msgs.length; i++) {
+          if (msgs[i]?.role === 'system') sysIndices.push(i)
+        }
+        if (sysIndices.length > 1 || sysIndices.some(i => i > 0)) {
+          const sysTexts = []
+          const nonSys = []
+          for (const m of msgs) {
+            if (m?.role === 'system') {
+              const t = extractText(m.content).trim()
+              if (t) sysTexts.push(t)
+            } else {
+              nonSys.push(m)
+            }
+          }
+          msgs = sysTexts.length
+            ? [{ role: 'system', content: sysTexts.join('\n\n') }, ...nonSys]
+            : nonSys
+          msgsChanged = true
+        }
+      }
+
+      if (cfg.normalizeRoleAlternation) {
+        const cleaned = []
+        for (const m of msgs) {
+          if (!m || typeof m !== 'object') { msgsChanged = true; continue }
+          const hasTools = Array.isArray(m.tool_calls) && m.tool_calls.length > 0
+          if (!hasTools && m.role !== 'tool') {
+            const nonEmpty = typeof m.content === 'string'
+              ? Boolean(m.content)
+              : (Array.isArray(m.content) && m.content.length > 0)
+            if (!nonEmpty) { msgsChanged = true; continue }
+          }
+          if ((m.role === 'user' || m.role === 'assistant') && cleaned.length && cleaned[cleaned.length - 1].role === m.role) {
+            mergeOaiMessageInto(cleaned[cleaned.length - 1], m)
+            msgsChanged = true
+            continue
+          }
+          cleaned.push(m)
+        }
+        msgs = cleaned
+      }
+
+      if (msgsChanged) {
+        doc.messages = msgs
         changed = true
       }
     }
@@ -175,6 +316,7 @@ export function rectifyRequest(protocol, body, rawCfg = DEFAULT_RECTIFIER_CONFIG
     if (nonThinkingModel) {
       if (Object.hasOwn(doc, 'thinking')) { delete doc.thinking; changed = true }
       if (Object.hasOwn(doc, 'reasoning')) { delete doc.reasoning; changed = true }
+      if (Object.hasOwn(doc, 'reasoning_effort')) { delete doc.reasoning_effort; changed = true }
     }
     if (Array.isArray(doc.input)) {
       const extraInst = []
@@ -195,7 +337,7 @@ export function rectifyRequest(protocol, body, rawCfg = DEFAULT_RECTIFIER_CONFIG
           }
           continue
         }
-        if (cfg.mergeSystemMessages && role === 'system') {
+        if (cfg.mergeSystemMessages && (role === 'system' || role === 'developer')) {
           const txt = extractText(item.content).trim()
           if (txt) extraInst.push(txt)
           changed = true
@@ -243,7 +385,7 @@ export function rectifyRequest(protocol, body, rawCfg = DEFAULT_RECTIFIER_CONFIG
       for (const entry of doc.contents) {
         if (!entry || typeof entry !== 'object') { changed = true; continue }
         const role = String(entry.role || 'user')
-        if (cfg.mergeSystemMessages && role === 'system') {
+        if (cfg.mergeSystemMessages && (role === 'system' || role === 'developer')) {
           for (const p of Array.isArray(entry.parts) ? entry.parts : []) {
             if (typeof p?.text === 'string' && p.text.trim()) extraSys.push(p)
           }
@@ -263,7 +405,7 @@ export function rectifyRequest(protocol, body, rawCfg = DEFAULT_RECTIFIER_CONFIG
           changed = true
           continue
         }
-        if (cfg.normalize_role_alternation !== false && cfg.normalizeRoleAlternation && cleaned.length && cleaned[cleaned.length - 1].role === role) {
+        if (cfg.normalizeRoleAlternation && cleaned.length && cleaned[cleaned.length - 1].role === role) {
           const prev = cleaned[cleaned.length - 1]
           prev.parts = [...(Array.isArray(prev.parts) ? prev.parts : []), ...(Array.isArray(entry.parts) ? entry.parts : [])]
           changed = true
@@ -279,17 +421,11 @@ export function rectifyRequest(protocol, body, rawCfg = DEFAULT_RECTIFIER_CONFIG
     }
   }
 
-  // 可选图片块安全降级占位：防止纯文本模型或中转站收到图片块后整段对话报错
+  // 可选图片块安全降级占位（含 tool_result.content[] 内嵌图片）
   if (cfg.stripImages && Array.isArray(doc.messages)) {
     for (const msg of doc.messages) {
       if (!msg || !Array.isArray(msg.content)) continue
-      for (let i = 0; i < msg.content.length; i++) {
-        const blk = msg.content[i]
-        if (blk && typeof blk === 'object' && (blk.type === 'image' || blk.type === 'image_url' || blk.type === 'input_image')) {
-          msg.content[i] = { type: 'text', text: '[Unsupported Image]' }
-          changed = true
-        }
-      }
+      if (stripImagesInBlocks(msg.content)) changed = true
     }
   }
 
@@ -313,28 +449,47 @@ export function detectFake200Error(bodyText) {
     return null
   }
   if (obj.type === 'error') {
-    return String(obj.error?.message || obj.message || 'upstream fake-200 error').slice(0, 240)
+    return sanitizeErrorText(obj.error?.message || obj.message || 'upstream fake-200 error').slice(0, 240)
   }
   if (obj.error && obj.error !== false) {
-    return String(obj.error?.message || (typeof obj.error === 'string' ? obj.error : 'upstream fake-200 error')).slice(0, 240)
+    return sanitizeErrorText(obj.error?.message || (typeof obj.error === 'string' ? obj.error : 'upstream fake-200 error')).slice(0, 240)
   }
   if (typeof obj.code === 'number' && (obj.code >= 400 || obj.code < 0)) {
-    return `code=${obj.code}: ${obj.msg || obj.message || 'upstream gateway code error'}`.slice(0, 240)
+    return sanitizeErrorText(`code=${obj.code}: ${obj.msg || obj.message || 'upstream gateway code error'}`).slice(0, 240)
   }
   return null
 }
 
-/** 探测流式首包（原生 JSON 错误体或 SSE `data:` 错帧）中的伪 200 错误 */
+/** 探测流式首包（原生 JSON 错误体或单/多行 SSE `data:` 错帧）中的伪 200 错误 */
 export function detectFake200InSseChunk(chunkText) {
   const direct = detectFake200Error(chunkText)
   if (direct) return direct
-  for (const line of String(chunkText || '').split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (!trimmed.startsWith('data:')) continue
-    const payload = trimmed.slice(5).trim()
-    if (!payload || payload === '[DONE]') continue
-    const hit = detectFake200Error(payload)
-    if (hit) return hit
+  let dataLines = []
+  for (const rawLine of String(chunkText || '').split(/\r?\n/)) {
+    if (!rawLine.trim()) {
+      if (dataLines.length) {
+        const payload = dataLines.join('\n').trim()
+        dataLines = []
+        if (payload && payload !== '[DONE]') {
+          const hit = detectFake200Error(payload)
+          if (hit) return hit
+        }
+      }
+      continue
+    }
+    if (rawLine.startsWith(':')) continue
+    const trimmed = rawLine.trimStart()
+    if (trimmed.startsWith('data:')) {
+      const rest = trimmed.slice(5)
+      dataLines.push(rest.startsWith(' ') ? rest.slice(1) : rest)
+    }
+  }
+  if (dataLines.length) {
+    const payload = dataLines.join('\n').trim()
+    if (payload && payload !== '[DONE]') {
+      const hit = detectFake200Error(payload)
+      if (hit) return hit
+    }
   }
   return null
 }
@@ -343,7 +498,18 @@ export function detectFake200InSseChunk(chunkText) {
 export function defaultModelPricing(model) {
   const m = String(model || '').trim().toLowerCase()
   if (!m) return { input: 1.0, output: 3.0, cacheRead: 0.1, cacheWrite: 1.0 }
-  if (m.includes('ollama') || m.includes('local') || m.includes(':')) {
+  // 仅明确本地自建（ollama/、lmstudio、local/）或显式 :free 计 $0，避免误伤 :thinking/:0/ft:*
+  if (
+    m === 'ollama'
+    || m.startsWith('ollama/')
+    || m.includes('ollama/')
+    || m === 'local'
+    || m.startsWith('local/')
+    || m.startsWith('local-')
+    || m.includes('lmstudio')
+    || m.includes('lm-studio')
+    || m.endsWith(':free')
+  ) {
     return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
   }
   if (m.includes('claude') && (m.includes('opus-4-5') || m.includes('opus-4.5') || m.includes('opus-4-6') || m.includes('opus-4.6'))) {
