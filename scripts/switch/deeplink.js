@@ -8,9 +8,52 @@ import os from 'node:os'
 import { apiKeyMask, normalizeProviderInput, sanitizeProviderForRead } from './db.js'
 import { applyAppPlan } from './adapters.js'
 import { findCatalogApp } from './catalog.js'
-import { normalizeMcpInput } from './mcp.js'
+import { normalizeMcpInput, saveMcpServer } from './mcp.js'
+import { validateOutboundUrl } from './presets-net.js'
 import { savePromptPreset } from './prompts.js'
+import { LocalRouter } from './router.js'
 import { installRepoSkill, installSkill } from './skills-hub.js'
+
+const DANGEROUS_MCP_ENV_KEYS = new Set([
+  'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'DYLD_FRAMEWORK_PATH',
+  'PYTHONPATH',
+  'PYTHONHOME',
+  'PYTHONSTARTUP',
+  'PERL5OPT',
+  'PERL5LIB',
+  'RUBYOPT',
+  'RUBYLIB',
+  'JAVA_TOOL_OPTIONS',
+  'BASH_ENV',
+  'ENV',
+  'ZDOTDIR',
+  'IFS',
+  'SSLKEYLOGFILE',
+])
+
+function validateSafeMcpEnv(envObj) {
+  if (!envObj || typeof envObj !== 'object' || Array.isArray(envObj)) return
+  for (const key of Object.keys(envObj)) {
+    const upper = String(key || '').trim().toUpperCase()
+    if (DANGEROUS_MCP_ENV_KEYS.has(upper)) {
+      throw new Error(`安全拦截：MCP 环境变量包含禁止注入的高危键 (${key})`)
+    }
+  }
+}
+
+function validateDeeplinkProviderUrl(baseUrl) {
+  const parsed = validateOutboundUrl(baseUrl)
+  if (parsed.username || parsed.password) {
+    throw new Error('安全拦截：渠道接口地址禁止携带用户名或密码认证信息')
+  }
+  return parsed
+}
 
 function splitCsv(raw) {
   return String(raw || '').split(',').map(s => s.trim()).filter(Boolean)
@@ -119,12 +162,15 @@ export function parseDeeplink(rawUrl) {
     if (!baseUrl.startsWith('http://') && !baseUrl.startsWith('https://')) {
       throw new Error('渠道接口地址必须以 http:// 或 https:// 开头')
     }
+    validateDeeplinkProviderUrl(baseUrl)
     const apiKey = String(params.get('apiKey') || params.get('key') || '')
     const protocol = String(params.get('protocol') || params.get('apiType') || 'openai-completions')
     const model = String(params.get('model') || '')
     const appHint = String(params.get('app') || '')
     const appHints = normalizeAppHintList(appHint)
     const autoApply = parseBoolFlag(params.get('apply')) || parseBoolFlag(params.get('enabled'))
+    const rawRouteMode = String(params.get('routeMode') || params.get('mode') || '').trim().toLowerCase()
+    const routeMode = (rawRouteMode === 'router' || rawRouteMode === 'aggregate' || rawRouteMode === 'direct') ? rawRouteMode : ''
     return {
       scheme,
       resource: 'provider',
@@ -139,6 +185,7 @@ export function parseDeeplink(rawUrl) {
         appHint,
         appHints,
         autoApply,
+        ...(routeMode ? { routeMode } : {}),
       },
       payload: {
         name,
@@ -151,6 +198,7 @@ export function parseDeeplink(rawUrl) {
         appHint,
         appHints,
         autoApply,
+        ...(routeMode ? { routeMode } : {}),
       },
     }
   }
@@ -159,6 +207,7 @@ export function parseDeeplink(rawUrl) {
     const name = String(params.get('name') || params.get('id') || '').trim()
     if (!name) throw new Error('缺少 MCP 名称或 ID')
     const env = parseJsonObjectParam(params, 'env', 'envB64')
+    validateSafeMcpEnv(env)
     const headers = parseJsonObjectParam(params, 'headers', 'headersB64')
     const payload = {
       id: String(params.get('id') || name),
@@ -248,7 +297,15 @@ export function parseDeeplink(rawUrl) {
   throw new Error(`不支持的导入资源类型: ${resource}`)
 }
 
-function applyProviderAppHints(store, payload, rec, { homeDir, openclawDir }) {
+function resolveHintRouteMode(payload, prevBinding) {
+  const explicit = String(payload?.routeMode || '').trim().toLowerCase()
+  if (explicit === 'router' || explicit === 'aggregate' || explicit === 'direct') return explicit
+  return (prevBinding?.routeMode === 'router' || prevBinding?.routeMode === 'aggregate')
+    ? prevBinding.routeMode
+    : 'direct'
+}
+
+function applyProviderAppHints(store, payload, rec, { homeDir, openclawDir, activeRouterPort = null }) {
   const hints = Array.isArray(payload.appHints) ? payload.appHints : []
   const autoApply = Boolean(payload.autoApply)
   const applied = []
@@ -264,16 +321,17 @@ function applyProviderAppHints(store, payload, rec, { homeDir, openclawDir }) {
       officialFallback: false,
       lastSyncedHash: '',
     }
-    const targetModel = String(rec.defaultModel || prev.activeModelId || '').trim()
+    const sameProvider = prev.activeProviderId === rec.id
+    const targetModel = String(rec.defaultModel || (sameProvider ? prev.activeModelId : '') || '').trim()
     if (autoApply) {
-      const routeMode = (prev.routeMode === 'router' || prev.routeMode === 'aggregate') ? prev.routeMode : 'direct'
+      const routeMode = resolveHintRouteMode(payload, prev)
       const receipt = applyAppPlan(store, {
         appId,
         routeMode,
         providerId: rec.id,
         modelId: targetModel,
         tierModels: prev.tierModels || {},
-      }, { homeDir, openclawDir })
+      }, { homeDir, openclawDir, activeRouterPort })
       applied.push(receipt)
     } else {
       store.upsertAppBinding({
@@ -288,20 +346,20 @@ function applyProviderAppHints(store, payload, rec, { homeDir, openclawDir }) {
   return applied
 }
 
-export function applyDeeplink(store, rawUrl, { homeDir = os.homedir(), openclawDir = store.openclawDir } = {}) {
+export function applyDeeplink(store, rawUrl, { homeDir = os.homedir(), openclawDir = store.openclawDir, activeRouterPort = null } = {}) {
   const parsed = parseDeeplink(rawUrl)
   const { resource, payload } = parsed
   if (resource === 'provider') {
     const rec = normalizeProviderInput(payload, null, (store.listProvidersPrivate().length + 1) * 10)
     store.upsertProvider(rec)
-    const appHintsApplied = applyProviderAppHints(store, payload, rec, { homeDir, openclawDir })
-    return { ok: true, resource: 'provider', result: sanitizeProviderForRead(rec), appHintsApplied }
+    const appHintsApplied = applyProviderAppHints(store, payload, rec, { homeDir, openclawDir, activeRouterPort })
+    return { ok: true, resource: 'provider', result: sanitizeProviderForRead(rec), appHintsApplied, activeRouterPort }
   }
   if (resource === 'mcp') {
-    const existing = payload.id ? store.getMcpServer(payload.id) : null
-    const rec = normalizeMcpInput(payload, existing)
-    store.upsertMcpServer(rec)
-    return { ok: true, resource: 'mcp', result: { server: rec } }
+    validateSafeMcpEnv(payload?.env)
+    // 与 Rust 端共用 saveMcpServer，同步清理墓碑并维护受管 known_ids
+    const res = saveMcpServer(store, { server: payload, autoSync: false, homeDir, openclawDir })
+    return { ok: true, resource: 'mcp', result: res }
   }
   if (resource === 'prompt') {
     const res = savePromptPreset(store, payload)
@@ -317,7 +375,17 @@ export function applyDeeplink(store, rawUrl, { homeDir = os.homedir(), openclawD
   throw new Error(`不支持的资源类型: ${resource}`)
 }
 
-export async function applyDeeplinkAsync(store, rawUrl, { homeDir = os.homedir(), openclawDir = store.openclawDir } = {}) {
+async function isRouterHealthy(port) {
+  if (!port || port <= 0) return false
+  try {
+    const resp = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(400) })
+    return resp.ok
+  } catch {
+    return false
+  }
+}
+
+export async function applyDeeplinkAsync(store, rawUrl, { homeDir = os.homedir(), openclawDir = store.openclawDir, router = null, activeRouterPort = null } = {}) {
   const parsed = parseDeeplink(rawUrl)
   if (parsed.resource === 'skill' && parsed.payload.repo) {
     const parts = String(parsed.payload.repo).split('/').map(s => s.trim()).filter(Boolean)
@@ -333,5 +401,37 @@ export async function applyDeeplinkAsync(store, rawUrl, { homeDir = os.homedir()
     })
     return { ok: true, resource: 'skill', result: res }
   }
-  return applyDeeplink(store, rawUrl, { homeDir, openclawDir })
+
+  let resolvedPort = Number(activeRouterPort) || null
+  let ownedRouter = null
+  if (parsed.resource === 'provider' && parsed.payload.autoApply && !resolvedPort) {
+    const hints = Array.isArray(parsed.payload.appHints) ? parsed.payload.appHints : []
+    const needsRouter = hints.some(appId => {
+      const prev = store.getAppBinding(appId)
+      const mode = resolveHintRouteMode(parsed.payload, prev)
+      return mode === 'router' || mode === 'aggregate'
+    })
+    if (needsRouter) {
+      if (router) {
+        if (!router.running) await router.start()
+        resolvedPort = router.port
+      } else {
+        const settings = store.getRouterSettings()
+        if (settings.port > 0 && await isRouterHealthy(settings.port)) {
+          resolvedPort = settings.port
+        } else {
+          ownedRouter = new LocalRouter(store)
+          const st = await ownedRouter.start()
+          ownedRouter.server?.unref?.()
+          resolvedPort = st.port
+        }
+      }
+    }
+  }
+
+  const res = applyDeeplink(store, rawUrl, { homeDir, openclawDir, activeRouterPort: resolvedPort })
+  if (ownedRouter) {
+    res.stopRouter = () => ownedRouter.stop()
+  }
+  return res
 }

@@ -116,12 +116,36 @@ pub(crate) fn build_windows_terminal_args(
             shell_exe.trim()
         };
         args.push("--".into());
-        args.push(sh.to_string());
+        // 对 shellExe 也执行分号转义，防止含 `;` 的路径被 wt.exe 拆分成多条子命令
+        args.push(escape_wt_arg(sh));
         args.push("-NoExit".into());
         args.push("-EncodedCommand".into());
         args.push(encode_pwsh_command(trimmed_cmd));
     }
     args
+}
+
+/// 构造 Windows 无 `wt.exe` 时的直接进程启动参数（彻底去除 `cmd.exe /C start` 拼接层，配合 `CREATE_NEW_CONSOLE`）
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn build_windows_direct_spawn_args(chosen: &str, run_cmd: &str) -> Vec<String> {
+    let trimmed_cmd = run_cmd.trim();
+    match chosen {
+        "pwsh" | "powershell" => {
+            let mut args = vec!["-NoExit".to_string()];
+            if !trimmed_cmd.is_empty() {
+                args.push("-EncodedCommand".into());
+                args.push(encode_pwsh_command(trimmed_cmd));
+            }
+            args
+        }
+        _ => {
+            if trimmed_cmd.is_empty() {
+                Vec::new()
+            } else {
+                vec!["/K".into(), trimmed_cmd.to_string()]
+            }
+        }
+    }
 }
 
 fn default_home_dir() -> PathBuf {
@@ -275,17 +299,7 @@ pub fn open_terminal(
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let escape_cmd_arg = |s: &str| -> String {
-            let mut out = String::with_capacity(s.len());
-            for ch in s.chars() {
-                if matches!(ch, '^' | '&' | '|' | '<' | '>') {
-                    out.push('^');
-                }
-                out.push(ch);
-            }
-            out
-        };
+        const CREATE_NEW_CONSOLE: u32 = 0x00000010;
 
         let mut proc = match chosen.as_str() {
             "wt" => {
@@ -303,45 +317,27 @@ pub fn open_terminal(
             "pwsh" => {
                 let exe =
                     resolve_windows_exe("pwsh.exe").unwrap_or_else(resolve_windows_powershell);
-                let mut c = Command::new("cmd.exe");
-                c.args(["/C", "start", "", "/D", &work_dir, &exe, "-NoExit"]);
-                if !run_cmd.is_empty() {
-                    c.arg("-EncodedCommand").arg(encode_pwsh_command(run_cmd));
-                }
+                let mut c = Command::new(&exe);
+                c.args(build_windows_direct_spawn_args("pwsh", run_cmd));
                 c.current_dir(&work_dir);
-                c.creation_flags(CREATE_NO_WINDOW);
+                c.creation_flags(CREATE_NEW_CONSOLE);
                 c
             }
             "powershell" => {
                 let exe = resolve_windows_exe("powershell.exe")
                     .unwrap_or_else(default_windows_powershell_path);
-                let mut c = Command::new("cmd.exe");
-                c.args(["/C", "start", "", "/D", &work_dir, &exe, "-NoExit"]);
-                if !run_cmd.is_empty() {
-                    c.arg("-EncodedCommand").arg(encode_pwsh_command(run_cmd));
-                }
+                let mut c = Command::new(&exe);
+                c.args(build_windows_direct_spawn_args("powershell", run_cmd));
                 c.current_dir(&work_dir);
-                c.creation_flags(CREATE_NO_WINDOW);
+                c.creation_flags(CREATE_NEW_CONSOLE);
                 c
             }
             _ => {
-                let mut c = Command::new("cmd.exe");
-                if run_cmd.is_empty() {
-                    c.args(["/C", "start", "", "/D", &work_dir, "cmd.exe"]);
-                } else {
-                    c.args([
-                        "/C",
-                        "start",
-                        "",
-                        "/D",
-                        &work_dir,
-                        "cmd.exe",
-                        "/K",
-                        &escape_cmd_arg(run_cmd),
-                    ]);
-                }
+                let exe = resolve_windows_exe("cmd.exe").unwrap_or_else(|| "cmd.exe".into());
+                let mut c = Command::new(&exe);
+                c.args(build_windows_direct_spawn_args("cmd", run_cmd));
                 c.current_dir(&work_dir);
-                c.creation_flags(CREATE_NO_WINDOW);
+                c.creation_flags(CREATE_NEW_CONSOLE);
                 c
             }
         };
@@ -594,5 +590,18 @@ mod tests {
         );
         assert_eq!(with_cmd[6], "-EncodedCommand");
         assert_eq!(with_cmd[7], encode_pwsh_command("claude"));
+
+        // shellExe 含 `;` 时也必须转义；无 wt 回退直传参数绝不能出现 `cmd /C start`
+        let wt_semicolon =
+            build_windows_terminal_args(r"C:\work", "echo ok", r"C:\tools;bin\pwsh.exe");
+        assert_eq!(wt_semicolon[4], r"C:\tools\;bin\pwsh.exe");
+
+        let direct_pwsh = build_windows_direct_spawn_args("pwsh", "claude & dir");
+        assert!(!direct_pwsh.iter().any(|a| a.eq_ignore_ascii_case("start")));
+        assert_eq!(direct_pwsh[0], "-NoExit");
+        assert_eq!(direct_pwsh[1], "-EncodedCommand");
+
+        let direct_cmd = build_windows_direct_spawn_args("cmd", "echo hello");
+        assert_eq!(direct_cmd, vec!["/K", "echo hello"]);
     }
 }

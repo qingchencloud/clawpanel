@@ -19,12 +19,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const RUNNER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const POST_LIFECYCLE_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const STEP_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const STEP_HARD_TIMEOUT: Duration = Duration::from_secs(600);
 const PIP_RUNNERS: [&str; 4] = ["uv", "python3", "python", "py"];
 const PROGRESS_TTL_MS: i64 = 60_000;
 const PROGRESS_MAX_ENTRIES: usize = 16;
@@ -971,7 +973,12 @@ fn tail_chars(s: &str, n: usize) -> String {
     s.chars().skip(count.saturating_sub(n)).collect()
 }
 
-fn stream_pipe_lines<R: Read>(mut reader: R, task_id: Option<String>) -> String {
+fn stream_pipe_lines_tracked<R: Read>(
+    mut reader: R,
+    task_id: Option<String>,
+    last_activity_ms: Arc<AtomicU64>,
+    epoch_base: Instant,
+) -> String {
     let mut raw_tail = String::new();
     let mut pending: Vec<u8> = Vec::with_capacity(512);
     let mut buf = [0u8; 4096];
@@ -979,6 +986,8 @@ fn stream_pipe_lines<R: Read>(mut reader: R, task_id: Option<String>) -> String 
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                let elapsed = epoch_base.elapsed().as_millis() as u64;
+                last_activity_ms.store(elapsed, Ordering::Relaxed);
                 let slice = &buf[..n];
                 let chunk_str = String::from_utf8_lossy(slice);
                 keep_tail(&mut raw_tail, &chunk_str);
@@ -1008,8 +1017,141 @@ fn stream_pipe_lines<R: Read>(mut reader: R, task_id: Option<String>) -> String 
     raw_tail
 }
 
-/// 真实执行单个步骤（并发流式读取 stdout/stderr，绝不等待进程退出再更新进度）
-fn run_step_streaming(s: &LifecycleStep, task_id: Option<&str>) -> StepOutcome {
+#[cfg(test)]
+fn stream_pipe_lines<R: Read>(reader: R, task_id: Option<String>) -> String {
+    stream_pipe_lines_tracked(
+        reader,
+        task_id,
+        Arc::new(AtomicU64::new(0)),
+        Instant::now(),
+    )
+}
+
+fn read_panel_json_from_dir(openclaw_dir: &Path) -> Option<Value> {
+    let cfg_path = openclaw_dir.join("clawpanel.json");
+    if cfg_path.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+            let clean = raw.trim_start_matches('\u{feff}');
+            if let Ok(v) = serde_json::from_str::<Value>(clean) {
+                return Some(v);
+            }
+        }
+    }
+    crate::commands::read_panel_config_value()
+}
+
+/// 采集生命周期步骤需注入的代理与 PyPI 镜像环境变量（`switch.db` `outbound_proxy` 优先于 `clawpanel.json` `networkProxy`）
+fn collect_lifecycle_env_pairs(openclaw_dir: &Path) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    let panel_cfg = read_panel_json_from_dir(openclaw_dir);
+
+    let db_proxy = super::db::open_db_at(openclaw_dir)
+        .ok()
+        .and_then(|conn| super::db::get_outbound_proxy_conn(&conn).ok());
+    let mut proxy_url = String::new();
+    let mut no_proxy = String::new();
+    if let Some(p) = db_proxy {
+        if p.get("enabled").and_then(Value::as_bool) == Some(true) {
+            if let Some(u) = p
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                proxy_url = u.to_string();
+                no_proxy = p
+                    .get("noProxy")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("localhost,127.0.0.1,::1")
+                    .to_string();
+            }
+        }
+    }
+    if proxy_url.is_empty() {
+        if let Some(cfg) = panel_cfg.as_ref() {
+            if let Some(np) = cfg.get("networkProxy") {
+                let raw = np
+                    .as_str()
+                    .or_else(|| np.as_object().and_then(|o| o.get("url")).and_then(Value::as_str))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !raw.is_empty() {
+                    proxy_url = raw.to_string();
+                    no_proxy = np
+                        .as_object()
+                        .and_then(|o| o.get("noProxy"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("localhost,127.0.0.1,::1")
+                        .to_string();
+                }
+            }
+        }
+    }
+    if proxy_url.is_empty() {
+        if let Some(u) = crate::commands::configured_proxy_url() {
+            proxy_url = u;
+            no_proxy = "localhost,127.0.0.1,::1".to_string();
+        }
+    }
+    if !proxy_url.is_empty() {
+        pairs.push(("HTTP_PROXY".into(), proxy_url.clone()));
+        pairs.push(("HTTPS_PROXY".into(), proxy_url.clone()));
+        pairs.push(("http_proxy".into(), proxy_url.clone()));
+        pairs.push(("https_proxy".into(), proxy_url));
+        if !no_proxy.is_empty() {
+            pairs.push(("NO_PROXY".into(), no_proxy.clone()));
+            pairs.push(("no_proxy".into(), no_proxy));
+        }
+    }
+
+    if let Some(mirror) = panel_cfg
+        .as_ref()
+        .and_then(|c| c.get("pypiMirror"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        pairs.push(("UV_DEFAULT_INDEX".into(), mirror.to_string()));
+        pairs.push(("PIP_INDEX_URL".into(), mirror.to_string()));
+    }
+    pairs
+}
+
+fn kill_process_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    #[cfg(target_os = "windows")]
+    {
+        let _ = crate::utils::background_command("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+    }
+    let _ = child.kill();
+}
+
+/// 带空闲超时与硬超时的单步执行器（超时后销毁整棵进程树并绝不死锁读线程）
+fn run_step_with_timeouts(
+    s: &LifecycleStep,
+    task_id: Option<&str>,
+    openclaw_dir: &Path,
+    idle_timeout: Duration,
+    hard_timeout: Duration,
+) -> StepOutcome {
     let mut cmd = if cfg!(windows) && (s.program == "npm" || s.program == "pnpm") {
         let mut c = crate::utils::background_command("cmd");
         c.args(["/d", "/c", s.program.as_str()]);
@@ -1023,6 +1165,14 @@ fn run_step_streaming(s: &LifecycleStep, task_id: Option<&str>) -> StepOutcome {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::commands::apply_proxy_env(&mut cmd);
+    for (k, v) in collect_lifecycle_env_pairs(openclaw_dir) {
+        cmd.env(k, v);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -1038,23 +1188,88 @@ fn run_step_streaming(s: &LifecycleStep, task_id: Option<&str>) -> StepOutcome {
     let stderr_pipe = child.stderr.take();
     let tid_out = task_id.map(str::to_string);
     let tid_err = task_id.map(str::to_string);
+    let epoch_base = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let out_act = last_activity_ms.clone();
+    let err_act = last_activity_ms.clone();
 
-    let out_thread = std::thread::spawn(move || {
-        stdout_pipe
-            .map(|r| stream_pipe_lines(r, tid_out))
-            .unwrap_or_default()
+    let (out_tx, out_rx) = mpsc::sync_channel::<String>(1);
+    let (err_tx, err_rx) = mpsc::sync_channel::<String>(1);
+
+    std::thread::spawn(move || {
+        let res = stdout_pipe
+            .map(|r| stream_pipe_lines_tracked(r, tid_out, out_act, epoch_base))
+            .unwrap_or_default();
+        let _ = out_tx.send(res);
     });
-    let err_thread = std::thread::spawn(move || {
-        stderr_pipe
-            .map(|r| stream_pipe_lines(r, tid_err))
-            .unwrap_or_default()
+    std::thread::spawn(move || {
+        let res = stderr_pipe
+            .map(|r| stream_pipe_lines_tracked(r, tid_err, err_act, epoch_base))
+            .unwrap_or_default();
+        let _ = err_tx.send(res);
     });
 
-    let status = child.wait();
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
+    let mut exit_status = None;
+    let mut timeout_msg: Option<String> = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                exit_status = Some(Ok(st));
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                exit_status = Some(Err(e));
+                break;
+            }
+        }
+        let elapsed = epoch_base.elapsed();
+        if !hard_timeout.is_zero() && elapsed >= hard_timeout {
+            timeout_msg = Some(format!(
+                "步骤执行硬超时：{} 总耗时超过 {}s",
+                s.program,
+                hard_timeout.as_secs().max(1)
+            ));
+            kill_process_tree(&mut child);
+            let _ = child.try_wait();
+            break;
+        }
+        let last_ms = last_activity_ms.load(Ordering::Relaxed);
+        let idle_elapsed = Duration::from_millis((elapsed.as_millis() as u64).saturating_sub(last_ms));
+        if !idle_timeout.is_zero() && idle_elapsed >= idle_timeout {
+            timeout_msg = Some(format!(
+                "步骤执行空闲超时：{} 已连续 {}s 无输出",
+                s.program,
+                idle_timeout.as_secs().max(1)
+            ));
+            kill_process_tree(&mut child);
+            let _ = child.try_wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 
-    match status {
+    let collect_wait = if timeout_msg.is_some() {
+        Duration::from_millis(300)
+    } else {
+        Duration::from_secs(2)
+    };
+    let stdout = out_rx.recv_timeout(collect_wait).unwrap_or_default();
+    let mut stderr = err_rx.recv_timeout(collect_wait).unwrap_or_default();
+    if let Some(msg) = timeout_msg {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&msg);
+        return StepOutcome {
+            ok: false,
+            code: None,
+            stdout,
+            stderr,
+        };
+    }
+
+    match exit_status.unwrap_or_else(|| child.wait()) {
         Ok(st) => StepOutcome {
             ok: st.success(),
             code: st.code(),
@@ -1072,6 +1287,17 @@ fn run_step_streaming(s: &LifecycleStep, task_id: Option<&str>) -> StepOutcome {
             },
         },
     }
+}
+
+/// 真实执行单个步骤（并发流式读取 stdout/stderr，180s 空闲超时 + 600s 单步硬超时）
+fn run_step_streaming(s: &LifecycleStep, task_id: Option<&str>) -> StepOutcome {
+    run_step_with_timeouts(
+        s,
+        task_id,
+        &crate::commands::openclaw_dir(),
+        STEP_IDLE_TIMEOUT,
+        STEP_HARD_TIMEOUT,
+    )
 }
 
 fn env_trimmed(key: &str) -> Option<String> {
@@ -2436,6 +2662,103 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("A complete log of this run"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lifecycle_timeouts_kill_tree_and_proxy_pypi_priority_work() {
+        use crate::commands::switch::db::{open_db_at, set_meta_json_conn};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "clawpanel-rs-life-timeout-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. switch.db outbound_proxy 优先于 clawpanel.json networkProxy，并透传 pypiMirror
+        std::fs::write(
+            tmp.join("clawpanel.json"),
+            r#"{"networkProxy":"http://127.0.0.1:1080","pypiMirror":"https://pypi.tuna.tsinghua.edu.cn/simple"}"#,
+        )
+        .unwrap();
+        let conn = open_db_at(&tmp).unwrap();
+        set_meta_json_conn(
+            &conn,
+            "outbound_proxy",
+            &json!({ "enabled": true, "url": "http://127.0.0.1:7899", "noProxy": "localhost,127.0.0.1" }),
+        )
+        .unwrap();
+        drop(conn);
+
+        let pairs = collect_lifecycle_env_pairs(&tmp);
+        let find_val = |k: &str| pairs.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str());
+        assert_eq!(find_val("HTTP_PROXY"), Some("http://127.0.0.1:7899"));
+        assert_eq!(find_val("HTTPS_PROXY"), Some("http://127.0.0.1:7899"));
+        assert_eq!(
+            find_val("UV_DEFAULT_INDEX"),
+            Some("https://pypi.tuna.tsinghua.edu.cn/simple")
+        );
+        assert_eq!(
+            find_val("PIP_INDEX_URL"),
+            Some("https://pypi.tuna.tsinghua.edu.cn/simple")
+        );
+
+        // 2. 空闲超时与硬超时验证（跨平台短等待命令）
+        let idle_step = if cfg!(windows) {
+            LifecycleStep {
+                program: "powershell.exe".into(),
+                args: vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep -Seconds 10".into()],
+                tolerate_failure: false,
+                only_if_prev_failed: false,
+            }
+        } else {
+            LifecycleStep {
+                program: "sh".into(),
+                args: vec!["-c".into(), "sleep 10".into()],
+                tolerate_failure: false,
+                only_if_prev_failed: false,
+            }
+        };
+        let r_idle = run_step_with_timeouts(
+            &idle_step,
+            None,
+            &tmp,
+            Duration::from_millis(250),
+            Duration::from_secs(5),
+        );
+        assert!(!r_idle.ok);
+        assert!(r_idle.stderr.contains("空闲超时"), "{}", r_idle.stderr);
+
+        let hard_step = if cfg!(windows) {
+            LifecycleStep {
+                program: "powershell.exe".into(),
+                args: vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "while ($true) { Write-Output 'tick'; Start-Sleep -Milliseconds 60 }".into(),
+                ],
+                tolerate_failure: false,
+                only_if_prev_failed: false,
+            }
+        } else {
+            LifecycleStep {
+                program: "sh".into(),
+                args: vec!["-c".into(), "while true; do echo tick; sleep 0.05; done".into()],
+                tolerate_failure: false,
+                only_if_prev_failed: false,
+            }
+        };
+        let r_hard = run_step_with_timeouts(
+            &hard_step,
+            None,
+            &tmp,
+            Duration::from_secs(5),
+            Duration::from_millis(350),
+        );
+        assert!(!r_hard.ok);
+        assert!(r_hard.stderr.contains("硬超时"), "{}", r_hard.stderr);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

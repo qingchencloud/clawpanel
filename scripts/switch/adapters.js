@@ -11,7 +11,7 @@ import path from 'node:path'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { captureSnapshot, restoreSnapshot, unifiedDiff, writeTextAtomic } from './snapshot.js'
-import { patchTomlDocument, readSimpleToml } from './toml-patch.js'
+import { formatTomlKey, patchTomlDocument, readSimpleToml } from './toml-patch.js'
 import { scanEnvConflicts } from './env-check.js'
 import { proxyAwareRequest, resolveOfficialProvider, validateOutboundUrl } from './presets-net.js'
 import { streamCheckProvider } from './probe.js'
@@ -437,6 +437,288 @@ function readJsonObjectBestEffort(filePath) {
   }
 }
 
+/** 检测文本在 JSON 字符串外是否包含 // 行注释或块注释 */
+export function hasJsoncComments(raw) {
+  const s = String(raw || '')
+  let inString = false
+  let escaped = false
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      continue
+    }
+    if (ch === '/' && (s[i + 1] === '/' || s[i + 1] === '*')) return true
+  }
+  return false
+}
+
+function jsoncSkipTrivia(s, i) {
+  while (i < s.length) {
+    const ch = s[i]
+    if (/\s/.test(ch)) { i++; continue }
+    if (ch === '/' && s[i + 1] === '/') {
+      i += 2
+      while (i < s.length && s[i] !== '\n') i++
+      continue
+    }
+    if (ch === '/' && s[i + 1] === '*') {
+      i += 2
+      while (i + 1 < s.length && !(s[i] === '*' && s[i + 1] === '/')) i++
+      i = Math.min(i + 2, s.length)
+      continue
+    }
+    break
+  }
+  return i
+}
+
+function jsoncScanStringEnd(s, start) {
+  let i = start + 1
+  let escaped = false
+  while (i < s.length) {
+    const ch = s[i]
+    if (escaped) escaped = false
+    else if (ch === '\\') escaped = true
+    else if (ch === '"') return i + 1
+    i++
+  }
+  return s.length
+}
+
+function jsoncScanCompoundEnd(s, start, openCh, closeCh) {
+  let i = start
+  let depth = 0
+  let inString = false
+  let escaped = false
+  while (i < s.length) {
+    const ch = s[i]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      i++
+      continue
+    }
+    if (ch === '"') { inString = true; i++; continue }
+    if (ch === '/' && s[i + 1] === '/') {
+      i += 2
+      while (i < s.length && s[i] !== '\n') i++
+      continue
+    }
+    if (ch === '/' && s[i + 1] === '*') {
+      i += 2
+      while (i + 1 < s.length && !(s[i] === '*' && s[i + 1] === '/')) i++
+      i = Math.min(i + 2, s.length)
+      continue
+    }
+    if (ch === openCh) depth++
+    else if (ch === closeCh) {
+      depth = Math.max(0, depth - 1)
+      if (depth === 0) return i + 1
+    }
+    i++
+  }
+  return s.length
+}
+
+function jsoncScanValueEnd(s, start) {
+  if (start >= s.length) return start
+  const ch = s[start]
+  if (ch === '"') return jsoncScanStringEnd(s, start)
+  if (ch === '{') return jsoncScanCompoundEnd(s, start, '{', '}')
+  if (ch === '[') return jsoncScanCompoundEnd(s, start, '[', ']')
+  let i = start
+  while (i < s.length) {
+    const c = s[i]
+    if (/\s/.test(c) || c === ',' || c === '}' || c === ']' || (c === '/' && (s[i + 1] === '/' || s[i + 1] === '*'))) {
+      break
+    }
+    i++
+  }
+  return i
+}
+
+function jsoncScanObjectLayout(s, openBrace) {
+  if (s[openBrace] !== '{') return null
+  let i = jsoncSkipTrivia(s, openBrace + 1)
+  const props = []
+  while (i < s.length) {
+    if (s[i] === '}') return { closeBrace: i, props }
+    if (s[i] !== '"') return null
+    const keyStart = i
+    const keyEnd = jsoncScanStringEnd(s, keyStart)
+    let key
+    try {
+      key = JSON.parse(s.slice(keyStart, keyEnd))
+    } catch {
+      return null
+    }
+    const afterKey = jsoncSkipTrivia(s, keyEnd)
+    if (s[afterKey] !== ':') return null
+    const valStart = jsoncSkipTrivia(s, afterKey + 1)
+    const valEnd = jsoncScanValueEnd(s, valStart)
+    const afterVal = jsoncSkipTrivia(s, valEnd)
+    let commaIdx = -1
+    if (s[afterVal] === ',') {
+      commaIdx = afterVal
+      i = jsoncSkipTrivia(s, afterVal + 1)
+    } else {
+      i = afterVal
+    }
+    props.push({ key, keyStart, valStart, valEnd, commaIdx })
+  }
+  return null
+}
+
+function jsoncLineIndentAt(s, pos) {
+  const nl = s.lastIndexOf('\n', pos - 1)
+  const lineStart = nl >= 0 ? nl + 1 : 0
+  const m = s.slice(lineStart, pos).match(/^[ \t]*/)
+  return m ? m[0] : ''
+}
+
+function formatJsonIndented(val, propIndent, eol) {
+  return JSON.stringify(val, null, 2).replace(/\n/g, `${eol}${propIndent}`)
+}
+
+function jsonDeepEqual(a, b) {
+  if (Object.is(a, b)) return true
+  if (typeof a !== typeof b || a === null || b === null) return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, idx) => jsonDeepEqual(v, b[idx]))
+  }
+  if (typeof a === 'object') {
+    const ka = Object.keys(a)
+    const kb = Object.keys(b)
+    return ka.length === kb.length && ka.every(k => Object.hasOwn(b, k) && jsonDeepEqual(a[k], b[k]))
+  }
+  return false
+}
+
+function collectJsoncDiffEdits(raw, objOpen, beforeObj, afterObj, parentIndent, eol, edits, seqRef) {
+  const layout = jsoncScanObjectLayout(raw, objOpen)
+  if (!layout) return false
+  const firstIndent = layout.props.length ? jsoncLineIndentAt(raw, layout.props[0].keyStart) : ''
+  const propIndent = firstIndent || `${parentIndent}  `
+
+  const existingKeys = new Set()
+  const keptProps = []
+  for (const p of layout.props) {
+    existingKeys.add(p.key)
+    if (Object.hasOwn(afterObj, p.key)) keptProps.push(p)
+  }
+
+  for (const prop of layout.props) {
+    if (Object.hasOwn(afterObj, prop.key)) continue
+    const nl = raw.lastIndexOf('\n', prop.keyStart - 1)
+    const lineStart = nl >= 0 ? nl + 1 : 0
+    const prefixWs = /^[ \t]*$/.test(raw.slice(lineStart, prop.keyStart))
+    const start = prefixWs ? lineStart : prop.keyStart
+    let end = prop.commaIdx >= 0 ? prop.commaIdx + 1 : prop.valEnd
+    const nlAfter = raw.indexOf('\n', end)
+    if (nlAfter >= 0 && raw.slice(end, nlAfter).trim() === '') {
+      end = nlAfter + 1
+    }
+    edits.push({ start, end, text: '', order: ++seqRef.n })
+  }
+
+  for (const prop of layout.props) {
+    if (!Object.hasOwn(afterObj, prop.key)) continue
+    const oldVal = beforeObj[prop.key]
+    const newVal = afterObj[prop.key]
+    if (jsonDeepEqual(oldVal, newVal)) continue
+    if (isPlainObject(oldVal) && isPlainObject(newVal) && raw[prop.valStart] === '{') {
+      if (!collectJsoncDiffEdits(raw, prop.valStart, oldVal, newVal, propIndent, eol, edits, seqRef)) {
+        return false
+      }
+      continue
+    }
+    const useIndent = jsoncLineIndentAt(raw, prop.keyStart) || propIndent
+    edits.push({
+      start: prop.valStart,
+      end: prop.valEnd,
+      text: formatJsonIndented(newVal, useIndent, eol),
+      order: ++seqRef.n,
+    })
+  }
+
+  const addedKeys = Object.keys(afterObj).filter(k => !existingKeys.has(k))
+  if (addedKeys.length) {
+    const block = addedKeys
+      .map(k => `${propIndent}${JSON.stringify(k)}: ${formatJsonIndented(afterObj[k], propIndent, eol)}`)
+      .join(`,${eol}`)
+    if (keptProps.length) {
+      const lastKept = keptProps[keptProps.length - 1]
+      if (lastKept.commaIdx < 0) {
+        edits.push({ start: lastKept.valEnd, end: lastKept.valEnd, text: ',', order: ++seqRef.n })
+      }
+      const closeNl = raw.lastIndexOf('\n', layout.closeBrace - 1)
+      const closeLineStart = closeNl >= 0 ? closeNl + 1 : layout.closeBrace
+      const insertAt = /^[ \t]*$/.test(raw.slice(closeLineStart, layout.closeBrace))
+        ? closeLineStart
+        : layout.closeBrace
+      const prefix = insertAt > 0 && !raw.slice(0, insertAt).endsWith('\n') ? eol : ''
+      edits.push({ start: insertAt, end: insertAt, text: `${prefix}${block}${eol}`, order: ++seqRef.n })
+    } else {
+      edits.push({ start: objOpen + 1, end: layout.closeBrace, text: `${eol}${block}${eol}${parentIndent}`, order: ++seqRef.n })
+    }
+  }
+  return true
+}
+
+function serializeJsonPreservingComments(beforeRaw, beforeDoc, afterDoc) {
+  const eol = String(beforeRaw || '').includes('\r\n') ? '\r\n' : '\n'
+  if (!hasJsoncComments(beforeRaw)) {
+    const pretty = JSON.stringify(afterDoc, null, 2).replace(/\n/g, eol)
+    return pretty + eol
+  }
+  if (jsonDeepEqual(beforeDoc, afterDoc)) return beforeRaw
+  if (!isPlainObject(beforeDoc) || !isPlainObject(afterDoc)) {
+    return JSON.stringify(afterDoc, null, 2) + '\n'
+  }
+  const hasBom = String(beforeRaw).startsWith('\uFEFF')
+  const clean = hasBom ? beforeRaw.slice(1) : beforeRaw
+  const rootOpen = jsoncSkipTrivia(clean, 0)
+  const edits = []
+  if (!collectJsoncDiffEdits(clean, rootOpen, beforeDoc, afterDoc, '', eol, edits, { n: 0 })) {
+    return JSON.stringify(afterDoc, null, 2) + '\n'
+  }
+  edits.sort((a, b) => (b.start - a.start) || (b.end - a.end) || (b.order - a.order))
+  let out = clean
+  for (const e of edits) {
+    out = out.slice(0, e.start) + e.text + out.slice(e.end)
+  }
+  if (out && !out.endsWith('\n')) out += eol
+  return (hasBom ? '\uFEFF' : '') + out
+}
+
+/** 局部修补 JSONC 配置（支持嵌套对象合并与 `null` 删键，保留原文件中的单行与块注释） */
+export function patchJsoncText(source, patch = {}, label = 'config.jsonc') {
+  const beforeDoc = parseJsoncObject(source, label)
+  const mergeWithNullDelete = (base, overlay) => {
+    const out = { ...base }
+    for (const [k, v] of Object.entries(overlay || {})) {
+      if (v === null) {
+        delete out[k]
+      } else if (isPlainObject(v)) {
+        out[k] = mergeWithNullDelete(isPlainObject(out[k]) ? out[k] : {}, v)
+      } else {
+        out[k] = v
+      }
+    }
+    return out
+  }
+  const afterDoc = mergeWithNullDelete(beforeDoc, patch)
+  return serializeJsonPreservingComments(source, beforeDoc, afterDoc)
+}
+
 /** 纯 JS 轻量 YAML Mapping 语法检查兜底（用于无 node_modules 的独立脚本/测试环境） */
 function fallbackValidateYamlMapping(raw, label) {
   const lines = String(raw || '').split(/\r?\n/)
@@ -654,27 +936,56 @@ function collectCommonEnvPairs(commonDoc, appId) {
 }
 
 function applyCommonTomlSnippets(beforeToml, commonDoc, appId) {
-  const appSnip = commonDoc?.apps?.[appId]
-  if (!appSnip) return beforeToml
-  if (typeof appSnip === 'string') {
-    const parsed = readSimpleToml(appSnip)
-    return patchTomlDocument(beforeToml, { root: parsed.root || {}, sections: parsed.sections || {} })
-  }
-  if (typeof appSnip === 'object' && !Array.isArray(appSnip) && Object.keys(appSnip).length > 0) {
-    const root = {}
-    const sections = {}
-    for (const [k, v] of Object.entries(appSnip)) {
-      if (v && typeof v === 'object' && !Array.isArray(v)) sections[k] = v
-      else if (v !== undefined && v !== null) root[k] = v
+  let nextToml = beforeToml
+  for (const snip of [commonDoc?.global, commonDoc?.apps?.[appId]]) {
+    if (!snip) continue
+    if (typeof snip === 'string' && snip.trim()) {
+      const parsed = readSimpleToml(snip)
+      const root = {}
+      const sections = {}
+      for (const [k, v] of Object.entries(parsed.root || {})) {
+        if (isPlainObject(v)) {
+          sections[formatTomlKey(k)] = v
+        } else if (v !== undefined && v !== null) {
+          root[k] = v
+        }
+      }
+      const entries = Array.isArray(parsed.sectionEntries)
+        ? parsed.sectionEntries
+        : Object.entries(parsed.sections || {}).map(([sec, values]) => ({
+            segments: sec.split('.'),
+            values,
+          }))
+      for (const entry of entries) {
+        const quotedPath = entry.segments.map(formatTomlKey).join('.')
+        if (quotedPath && entry.values && Object.keys(entry.values).length) {
+          sections[quotedPath] = entry.values
+        }
+      }
+      if (Object.keys(root).length || Object.keys(sections).length) {
+        nextToml = patchTomlDocument(nextToml, { root, sections })
+      }
+    } else if (typeof snip === 'object' && !Array.isArray(snip) && Object.keys(snip).length > 0) {
+      const root = {}
+      const sections = {}
+      for (const [k, v] of Object.entries(snip)) {
+        if (isPlainObject(v)) sections[formatTomlKey(k)] = v
+        else if (v !== undefined && v !== null) root[k] = v
+      }
+      if (Object.keys(root).length || Object.keys(sections).length) {
+        nextToml = patchTomlDocument(nextToml, { root, sections })
+      }
     }
-    return patchTomlDocument(beforeToml, { root, sections })
   }
-  return beforeToml
+  return nextToml
 }
 
-function isWslUncPath(filePath) {
+export function isWslUncPath(filePath) {
   const lower = String(filePath || '').trim().toLowerCase()
-  return lower.startsWith('\\\\wsl.localhost\\') || lower.startsWith('\\\\wsl$\\')
+  return lower.startsWith('\\\\wsl.localhost\\')
+    || lower.startsWith('\\\\wsl$\\')
+    || lower.startsWith('//wsl.localhost/')
+    || lower.startsWith('//wsl$/')
 }
 
 /** 保留注释与无关行的 .env 精准补丁 */
@@ -734,11 +1045,16 @@ function slugifyProvider(provider) {
 function patchYamlSection(source, sectionName, pairs = {}) {
   const eol = source.includes('\r\n') ? '\r\n' : '\n'
   const lines = source ? source.split(/\r?\n/) : []
+  if (lines.length && lines[lines.length - 1] === '') lines.pop()
   const reHeader = new RegExp(`^${sectionName}:\\s*(#.*)?$`)
+  const reScalarHeader = new RegExp(`^${sectionName}:(?:\\s+[^#].*)$`)
   let headerIdx = -1
+  let scalarHeaderIdx = -1
   let endIdx = lines.length
   for (let i = 0; i < lines.length; i++) {
-    if (reHeader.test(lines[i])) {
+    const line = lines[i]
+    if (/^\s/.test(line)) continue
+    if (reHeader.test(line)) {
       headerIdx = i
       for (let j = i + 1; j < lines.length; j++) {
         if (lines[j].trim() && !/^\s+/.test(lines[j]) && !lines[j].trim().startsWith('#')) {
@@ -748,36 +1064,69 @@ function patchYamlSection(source, sectionName, pairs = {}) {
       }
       break
     }
+    if (reScalarHeader.test(line)) {
+      scalarHeaderIdx = i
+      break
+    }
   }
   const updates = new Map()
   for (const [k, v] of Object.entries(pairs)) {
-    if (v) updates.set(k, v)
+    updates.set(k, (v === null || v === undefined || v === '') ? null : v)
   }
-  if (headerIdx < 0) {
-    if (lines.length && lines[lines.length - 1].trim() !== '') lines.push('')
-    lines.push(`${sectionName}:`)
-    for (const [k, v] of updates.entries()) lines.push(`  ${k}: ${JSON.stringify(v)}`)
+  if (scalarHeaderIdx >= 0) {
+    // 标量简写（如 `model: "gpt-4o"`）原地展开为标准子映射块，避免产生重复顶层键
+    const replacement = [`${sectionName}:`]
+    for (const [k, v] of updates.entries()) {
+      if (v !== null) replacement.push(`  ${k}: ${JSON.stringify(v)}`)
+    }
+    lines.splice(scalarHeaderIdx, 1, ...replacement)
+  } else if (headerIdx < 0) {
+    const nonEmpty = Array.from(updates.entries()).filter(([, v]) => v !== null)
+    if (nonEmpty.length) {
+      if (lines.length && lines[lines.length - 1].trim() !== '') lines.push('')
+      lines.push(`${sectionName}:`)
+      for (const [k, v] of nonEmpty) lines.push(`  ${k}: ${JSON.stringify(v)}`)
+    }
   } else {
+    // 仅操作区块的直接子缩进层级，绝不误改嵌套子孙键
+    let directIndent = '  '
     for (let i = headerIdx + 1; i < endIdx; i++) {
-      const m = lines[i].match(/^(\s+)([a-zA-Z0-9_-]+):\s*(.*)$/)
-      if (m && updates.has(m[2])) {
-        lines[i] = `${m[1]}${m[2]}: ${JSON.stringify(updates.get(m[2]))}`
-        updates.delete(m[2])
+      const t = lines[i].trim()
+      if (t && !t.startsWith('#')) {
+        directIndent = (lines[i].match(/^(\s*)/)[1]) || '  '
+        break
+      }
+    }
+    for (let i = headerIdx + 1; i < endIdx; i++) {
+      if (lines[i] === null) continue
+      const indentMatch = lines[i].match(/^(\s*)([a-zA-Z0-9_-]+):\s*(.*)$/)
+      if (!indentMatch || indentMatch[1] !== directIndent || lines[i].trimStart().startsWith('#')) continue
+      const key = indentMatch[2]
+      if (!updates.has(key)) continue
+      const nextVal = updates.get(key)
+      updates.delete(key)
+      if (nextVal === null) {
+        lines[i] = null
+      } else {
+        lines[i] = `${directIndent}${key}: ${JSON.stringify(nextVal)}`
       }
     }
     let insertAt = endIdx
-    while (insertAt > headerIdx + 1 && lines[insertAt - 1].trim() === '') insertAt--
+    while (insertAt > headerIdx + 1 && (lines[insertAt - 1] === null || lines[insertAt - 1].trim() === '')) insertAt--
     for (const [k, v] of updates.entries()) {
-      lines.splice(insertAt, 0, `  ${k}: ${JSON.stringify(v)}`)
-      insertAt++
+      if (v !== null) {
+        lines.splice(insertAt, 0, `${directIndent}${k}: ${JSON.stringify(v)}`)
+        insertAt++
+      }
     }
   }
-  const joined = lines.join(eol)
+  const filtered = lines.filter(l => l !== null)
+  const joined = filtered.join(eol)
   return joined && !joined.endsWith(eol) ? joined + eol : joined
 }
 
 function patchHermesModelYaml(source, { provider, model }) {
-  return patchYamlSection(source, 'model', { provider, default: model })
+  return patchYamlSection(source, 'model', { provider: provider || null, default: model || null })
 }
 
 function readYamlSimpleValue(source, sectionName, key) {
@@ -1108,7 +1457,7 @@ export function detectAllApps(store, opts = {}) {
     } else if (meta.id === 'antigravity') {
       configExists = Boolean(
         (paths.mcpFile && isRegularFile(paths.mcpFile))
-        || fs.existsSync(path.join(homeDir, '.gemini', 'antigravity'))
+        || fs.existsSync(path.join(paths.configDir, 'antigravity'))
       )
       if (configExists) installed = true
     } else if (['grok-build', 'claude-desktop', 'devin-desktop', 'cline', 'roo-code', 'kiro'].includes(meta.id)) {
@@ -1353,7 +1702,8 @@ export function planAppApply(store, intent, opts = {}) {
   }
   const router = store.getRouterSettings()
   const activePort = Number(opts.activeRouterPort) || router.port
-  const modelId = String(intent?.modelId || provider?.defaultModel || '').trim()
+  const firstModelId = String(provider?.models?.find(m => String(m?.id || '').trim())?.id || '').trim()
+  const modelId = String(intent?.modelId || provider?.defaultModel || firstModelId || '').trim()
   const pref = store.getAppPreference(appId)
   const commonDoc = getCommonConfig(store, appId)
   const commonEnvPairs = collectCommonEnvPairs(commonDoc, appId)
@@ -1410,6 +1760,8 @@ export function planAppApply(store, intent, opts = {}) {
       else if (!Object.hasOwn(commonEnvPairs, envK)) delete env[envK]
     }
     const nextDoc = { ...doc, env }
+    if (modelId) nextDoc.model = modelId
+    else delete nextDoc.model
     pushFile(paths.settings, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 Claude Code ${usesRouter ? '本地路由' : '直连'}配置`)
 
     if (paths.mcpFile) {
@@ -1431,7 +1783,7 @@ export function planAppApply(store, intent, opts = {}) {
     const nextToml = patchTomlDocument(preToml, {
       root: {
         model_provider: providerKey,
-        ...(modelId ? { model: modelId } : {}),
+        model: modelId || null,
       },
       sections: {
         [`model_providers.${providerKey}`]: {
@@ -1469,12 +1821,13 @@ export function planAppApply(store, intent, opts = {}) {
         ? `http://127.0.0.1:${activePort}/app/gemini-cli`
         : provider.baseUrl,
       GEMINI_API_KEY: usesRouter ? router.token : provider.apiKey,
-      ...(modelId ? { GEMINI_MODEL: modelId } : {}),
+      GEMINI_MODEL: modelId || null,
     })
     pushFile(paths.envFile, beforeEnv, nextEnv, '精准更新 Gemini CLI .env')
 
     const beforeSettings = readTextOrEmpty(paths.settings)
-    const settingsDoc = applyCommonJsonSnippets(readJsonObjectStrict(paths.settings), commonDoc, appId)
+    const beforeSettingsDoc = readJsonObjectStrict(paths.settings)
+    const settingsDoc = applyCommonJsonSnippets(beforeSettingsDoc, commonDoc, appId)
     const nextSettings = {
       ...settingsDoc,
       security: {
@@ -1485,7 +1838,12 @@ export function planAppApply(store, intent, opts = {}) {
         },
       },
     }
-    pushFile(paths.settings, beforeSettings, JSON.stringify(nextSettings, null, 2) + '\n', '确保 Gemini CLI 使用 API Key 认证模式')
+    pushFile(
+      paths.settings,
+      beforeSettings,
+      serializeJsonPreservingComments(beforeSettings, beforeSettingsDoc, nextSettings),
+      '确保 Gemini CLI 使用 API Key 认证模式'
+    )
   } else if (appId === 'qwen-code') {
     const beforeEnv = readTextOrEmpty(paths.envFile)
     const nextEnv = patchEnvFile(beforeEnv, {
@@ -1494,7 +1852,7 @@ export function planAppApply(store, intent, opts = {}) {
         ? `http://127.0.0.1:${activePort}/app/qwen-code/v1`
         : provider.baseUrl,
       OPENAI_API_KEY: usesRouter ? router.token : provider.apiKey,
-      ...(modelId ? { OPENAI_MODEL: modelId } : {}),
+      OPENAI_MODEL: modelId || null,
     })
     pushFile(paths.envFile, beforeEnv, nextEnv, '精准更新 Qwen Code .env')
 
@@ -1509,7 +1867,14 @@ export function planAppApply(store, intent, opts = {}) {
           selectedType: 'openai',
         },
       },
-      ...(modelId ? { model: { ...(settingsDoc.model || {}), name: modelId } } : {}),
+    }
+    if (modelId) {
+      nextSettings.model = { ...(settingsDoc.model && typeof settingsDoc.model === 'object' ? settingsDoc.model : {}), name: modelId }
+    } else if (nextSettings.model && typeof nextSettings.model === 'object') {
+      const nextModel = { ...nextSettings.model }
+      delete nextModel.name
+      if (Object.keys(nextModel).length) nextSettings.model = nextModel
+      else delete nextSettings.model
     }
     pushFile(paths.settings, beforeSettings, JSON.stringify(nextSettings, null, 2) + '\n', '更新 Qwen Code settings.json 认证与默认模型')
   } else if (appId === 'kimi-code') {
@@ -1520,20 +1885,22 @@ export function planAppApply(store, intent, opts = {}) {
       ? `http://127.0.0.1:${activePort}/app/kimi-code/v1`
       : provider.baseUrl
     const apiKey = usesRouter ? router.token : provider.apiKey
-    const effectiveModel = modelId || 'kimi-k2'
-    const nextToml = patchTomlDocument(preToml, {
-      root: { default_model: effectiveModel },
-      sections: {
-        [`providers.${providerKey}`]: {
-          type: 'openai_legacy',
-          base_url: baseUrl,
-          api_key: apiKey,
-        },
-        [`models.${effectiveModel}`]: {
-          provider: providerKey,
-          model: effectiveModel,
-        },
+    const sections = {
+      [`providers.${providerKey}`]: {
+        type: 'openai_legacy',
+        base_url: baseUrl,
+        api_key: apiKey,
       },
+    }
+    if (modelId) {
+      sections[`models.${formatTomlKey(modelId)}`] = {
+        provider: providerKey,
+        model: modelId,
+      }
+    }
+    const nextToml = patchTomlDocument(preToml, {
+      root: { default_model: modelId || null },
+      sections,
     })
     pushFile(paths.configToml, beforeToml, nextToml, '无损更新 Kimi Code config.toml（保留原有注释与模型表）')
   } else if (appId === 'minimax-code') {
@@ -1547,7 +1914,7 @@ export function planAppApply(store, intent, opts = {}) {
     const nextYaml = patchYamlSection(beforeYaml, 'custom_provider', {
       base_url: baseUrl,
       api_key: apiKey,
-      model: modelId,
+      model: modelId || null,
       protocol: proto,
     })
     pushFile(paths.configYaml, beforeYaml, nextYaml, '更新 MiniMax Code config.yaml 自定义渠道')
@@ -1559,19 +1926,22 @@ export function planAppApply(store, intent, opts = {}) {
       : provider.baseUrl
     const apiKey = usesRouter ? router.token : provider.apiKey
     const provName = usesRouter ? 'ClawPanel Smart Router' : provider.name
+    const nextProv = {
+      ...(doc.provider && typeof doc.provider === 'object' ? doc.provider : {}),
+      name: provName,
+      baseUrl,
+      apiKey,
+    }
+    if (modelId) nextProv.model = modelId
+    else delete nextProv.model
     const nextDoc = {
       ...doc,
       baseUrl,
       apiKey,
-      ...(modelId ? { model: modelId } : {}),
-      provider: {
-        ...(doc.provider && typeof doc.provider === 'object' ? doc.provider : {}),
-        name: provName,
-        baseUrl,
-        apiKey,
-        ...(modelId ? { model: modelId } : {}),
-      },
+      provider: nextProv,
     }
+    if (modelId) nextDoc.model = modelId
+    else delete nextDoc.model
     const appLabel = appId === 'zcode' ? 'ZCode' : (appId === 'step-code' ? 'Step Code' : 'Qoder CLI')
     pushFile(paths.settings, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 ${appLabel} settings.json 模型配置`)
   } else if (appId === 'aider') {
@@ -1584,22 +1954,29 @@ export function planAppApply(store, intent, opts = {}) {
     const formattedModel = modelId
       ? (modelId.startsWith('openai/') ? modelId : `openai/${modelId}`)
       : ''
+    const eol = before.includes('\r\n') ? '\r\n' : '\n'
     const lines = before ? before.split(/\r?\n/) : []
     if (lines.length && lines[lines.length - 1] === '') lines.pop()
     const kv = new Map([
       ['openai-api-base', baseUrl],
       ['openai-api-key', apiKey],
-      ...(formattedModel ? [['model', formattedModel]] : []),
+      ['model', formattedModel || null],
     ])
     for (let i = 0; i < lines.length; i++) {
+      if (/^\s/.test(lines[i]) || lines[i].trimStart().startsWith('#')) continue
       const m = lines[i].match(/^([a-zA-Z0-9_-]+):\s*(.*)$/)
       if (m && kv.has(m[1])) {
-        lines[i] = `${m[1]}: ${JSON.stringify(kv.get(m[1]))}`
+        const val = kv.get(m[1])
         kv.delete(m[1])
+        if (val === null) lines[i] = null
+        else lines[i] = `${m[1]}: ${JSON.stringify(val)}`
       }
     }
-    for (const [k, v] of kv.entries()) lines.push(`${k}: ${JSON.stringify(v)}`)
-    const after = lines.length ? lines.join('\n') + '\n' : ''
+    const filtered = lines.filter(l => l !== null)
+    for (const [k, v] of kv.entries()) {
+      if (v !== null) filtered.push(`${k}: ${JSON.stringify(v)}`)
+    }
+    const after = filtered.length ? filtered.join(eol) + eol : ''
     pushFile(paths.primaryConfig, before, after, '更新 Aider .aider.conf.yml 配置')
   } else if ([
     'antigravity', 'grok-build', 'claude-desktop', 'copilot-cli',
@@ -1646,6 +2023,19 @@ export function planAppApply(store, intent, opts = {}) {
           },
         },
       }
+    } else {
+      if (nextDoc.agents?.defaults?.model && typeof nextDoc.agents.defaults.model === 'object') {
+        const nextModel = { ...nextDoc.agents.defaults.model }
+        delete nextModel.primary
+        nextDoc.agents = {
+          ...nextDoc.agents,
+          defaults: {
+            ...nextDoc.agents.defaults,
+            model: nextModel,
+          },
+        }
+      }
+      warnings.push('目标线路未指定默认模型，已清除旧模型指针「agents.defaults.model.primary」，请为 OpenClaw 选择具体模型')
     }
     pushFile(paths.config, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 OpenClaw provider「${providerKey}」`)
   } else if (appId === 'hermes') {
@@ -1671,7 +2061,8 @@ export function planAppApply(store, intent, opts = {}) {
     pushFile(paths.configYaml, beforeYaml, patchHermesModelYaml(beforeYaml, { provider: targetProvider, model: modelId }), '更新 Hermes config.yaml 默认模型')
   } else if (appId === 'opencode') {
     const before = readTextOrEmpty(paths.config)
-    const doc = applyCommonJsonSnippets(readJsonObjectStrict(paths.config), commonDoc, appId)
+    const beforeDoc = readJsonObjectStrict(paths.config)
+    const doc = applyCommonJsonSnippets(beforeDoc, commonDoc, appId)
     const providerKey = usesRouter ? 'clawpanel-router' : slugifyProvider(provider)
     const modelMap = {}
     for (const m of provider?.models || []) {
@@ -1701,9 +2092,14 @@ export function planAppApply(store, intent, opts = {}) {
           models: modelMap,
         },
       },
-      ...(modelId ? { model: `${providerKey}/${modelId}` } : {}),
     }
-    pushFile(paths.config, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 OpenCode 配置「${providerKey}」`)
+    if (modelId) {
+      nextDoc.model = `${providerKey}/${modelId}`
+    } else {
+      delete nextDoc.model
+      warnings.push('目标线路未指定默认模型，已清除旧模型指针「model」，请为 OpenCode 选择具体模型')
+    }
+    pushFile(paths.config, before, serializeJsonPreservingComments(before, beforeDoc, nextDoc), `更新 OpenCode 配置「${providerKey}」`)
   } else if (appId === 'pi' || appId === 'oh-my-pi') {
     const before = readTextOrEmpty(paths.modelsJson)
     const doc = applyCommonJsonSnippets(readJsonObjectStrict(paths.modelsJson), commonDoc, appId)
@@ -1733,8 +2129,9 @@ export function planAppApply(store, intent, opts = {}) {
     const nextSet = {
       ...setDoc,
       defaultProvider: providerKey,
-      ...(modelId ? { defaultModel: modelId } : {}),
     }
+    if (modelId) nextSet.defaultModel = modelId
+    else delete nextSet.defaultModel
     pushFile(settingsPath, beforeSet, JSON.stringify(nextSet, null, 2) + '\n', `更新 ${appLabel} settings.json 默认模型`)
   } else if (appId === 'deepseek-harness') {
     const before = readTextOrEmpty(paths.primaryConfig)
@@ -1752,7 +2149,13 @@ export function planAppApply(store, intent, opts = {}) {
         : provider.baseUrl,
       apiKey: usesRouter ? router.token : provider.apiKey,
       models,
-      ...(modelId ? { defaultModel: modelId } : {}),
+    }
+    if (modelId) {
+      nextDoc.defaultModel = modelId
+      delete nextDoc.model
+    } else {
+      delete nextDoc.defaultModel
+      delete nextDoc.model
     }
     pushFile(paths.primaryConfig, before, JSON.stringify(nextDoc, null, 2) + '\n', `更新 DeepSeek Harness switch-provider.json「${providerKey}」`)
   }
@@ -1798,11 +2201,13 @@ export function applyAppPlan(store, intent, opts = {}) {
   }
 
   const prev = store.getAppBinding(plan.appId) || {}
+  const providerChanged = Boolean(plan.providerId) && plan.providerId !== prev.activeProviderId
   const binding = {
     appId: plan.appId,
     routeMode: plan.routeMode,
     activeProviderId: plan.providerId || prev.activeProviderId || '',
-    activeModelId: plan.modelId || prev.activeModelId || '',
+    // 切换了不同渠道且目标线路无默认模型时，绝不用旧渠道模型反向污染 switch.db
+    activeModelId: plan.modelId || (providerChanged ? '' : (prev.activeModelId || '')),
     tierModels: intent?.tierModels ?? prev.tierModels ?? {},
     failoverChain: Array.isArray(intent?.failoverChain) ? intent.failoverChain : (prev.failoverChain || []),
     failoverEnabled: typeof intent?.failoverEnabled === 'boolean' ? intent.failoverEnabled : (prev.failoverEnabled ?? true),
@@ -2142,6 +2547,7 @@ export function launchApp(store, { appId } = {}, opts = {}) {
       detached: true,
       stdio: 'ignore',
     })
+    child.on('error', () => {})
     child.unref()
   } else {
     const child = spawn(candidate, [], {
@@ -2149,6 +2555,7 @@ export function launchApp(store, { appId } = {}, opts = {}) {
       stdio: 'ignore',
       windowsHide: false,
     })
+    child.on('error', () => {})
     child.unref()
   }
   return { ok: true, appId: id, launchedPath: candidate }

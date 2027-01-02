@@ -10,6 +10,7 @@ use super::db::{
     upsert_app_binding_conn, upsert_provider_conn, AppBindingRecord,
 };
 use super::mcp::{normalize_mcp_input, save_mcp_server};
+use super::presets_net::validate_outbound_url;
 use super::prompts::save_prompt_preset;
 use super::skills_hub::{create_custom_skill_in, install_repo_skill, CustomSkillInput};
 use base64::Engine;
@@ -17,6 +18,54 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
+
+const DANGEROUS_MCP_ENV_KEYS: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_EXTRA_CA_CERTS",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "IFS",
+    "SSLKEYLOGFILE",
+];
+
+fn validate_safe_mcp_env(env_obj: Option<&Value>) -> Result<(), String> {
+    let Some(map) = env_obj.and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for key in map.keys() {
+        let upper = key.trim().to_ascii_uppercase();
+        if DANGEROUS_MCP_ENV_KEYS.contains(&upper.as_str()) {
+            return Err(format!(
+                "安全拦截：MCP 环境变量包含禁止注入的高危键 ({key})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_deeplink_provider_url(base_url: &str) -> Result<(), String> {
+    validate_outbound_url(base_url)?;
+    let parsed = reqwest::Url::parse(base_url.trim())
+        .map_err(|_| format!("无效 URL: {}", base_url.trim()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("安全拦截：渠道接口地址禁止携带用户名或密码认证信息".into());
+    }
+    Ok(())
+}
 
 fn parse_query_params(raw_query: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -162,6 +211,7 @@ pub fn parse_deeplink(raw_url: &str) -> Result<Value, String> {
             if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
                 return Err("渠道接口地址必须以 http:// 或 https:// 开头".into());
             }
+            validate_deeplink_provider_url(&base_url)?;
             let api_key = q
                 .get("apiKey")
                 .or_else(|| q.get("key"))
@@ -176,6 +226,12 @@ pub fn parse_deeplink(raw_url: &str) -> Result<Value, String> {
             let app_hint = q.get("app").cloned().unwrap_or_default();
             let hint_apps = normalize_app_hint_list(&app_hint);
             let auto_apply = parse_bool_flag(q.get("apply")) || parse_bool_flag(q.get("enabled"));
+            let route_mode = q
+                .get("routeMode")
+                .or_else(|| q.get("mode"))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "router" | "aggregate" | "direct"))
+                .unwrap_or_default();
             Ok(json!({
                 "scheme": scheme_low,
                 "resource": "provider",
@@ -190,6 +246,7 @@ pub fn parse_deeplink(raw_url: &str) -> Result<Value, String> {
                     "appHint": app_hint,
                     "appHints": hint_apps,
                     "autoApply": auto_apply,
+                    "routeMode": route_mode,
                 },
                 "payload": {
                     "name": name,
@@ -202,6 +259,7 @@ pub fn parse_deeplink(raw_url: &str) -> Result<Value, String> {
                     "appHint": app_hint,
                     "appHints": hint_apps,
                     "autoApply": auto_apply,
+                    "routeMode": route_mode,
                 }
             }))
         }
@@ -222,6 +280,7 @@ pub fn parse_deeplink(raw_url: &str) -> Result<Value, String> {
             let args = q.get("args").map(|s| split_csv(s)).unwrap_or_default();
             let apps = q.get("apps").map(|s| split_csv(s)).unwrap_or_default();
             let env_obj = parse_json_object_param(&q, "env", "envB64")?;
+            validate_safe_mcp_env(env_obj.as_ref())?;
             let headers_obj = parse_json_object_param(&q, "headers", "headersB64")?;
             let mut payload = json!({
                 "id": id,
@@ -353,6 +412,22 @@ pub fn parse_deeplink(raw_url: &str) -> Result<Value, String> {
     }
 }
 
+fn resolve_hint_route_mode(payload: &Value, prev: &AppBindingRecord) -> String {
+    let explicit = payload
+        .get("routeMode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if matches!(explicit, "router" | "aggregate" | "direct") {
+        return explicit.to_string();
+    }
+    if prev.route_mode == "router" || prev.route_mode == "aggregate" {
+        prev.route_mode.clone()
+    } else {
+        "direct".into()
+    }
+}
+
 fn apply_provider_app_hints(
     conn: &Connection,
     payload: &Value,
@@ -360,6 +435,7 @@ fn apply_provider_app_hints(
     default_model: &str,
     home_dir: &Path,
     openclaw_dir: &Path,
+    active_router_port: Option<u16>,
 ) -> Result<Vec<Value>, String> {
     let hints: Vec<String> = payload["appHints"]
         .as_array()
@@ -378,21 +454,21 @@ fn apply_provider_app_hints(
             failover_enabled: true,
             ..Default::default()
         });
+        let same_provider = prev.active_provider_id == provider_id;
         let target_model = if !default_model.trim().is_empty() {
             default_model.trim().to_string()
-        } else {
+        } else if same_provider {
             prev.active_model_id.clone()
+        } else {
+            String::new()
         };
         if auto_apply {
+            let route_mode = resolve_hint_route_mode(payload, &prev);
             let receipt = apply_app_plan_in(
                 conn,
                 &ApplyIntent {
                     app_id: app_id.clone(),
-                    route_mode: if prev.route_mode == "router" || prev.route_mode == "aggregate" {
-                        prev.route_mode.clone()
-                    } else {
-                        "direct".into()
-                    },
+                    route_mode,
                     provider_id: provider_id.to_string(),
                     model_id: target_model.clone(),
                     tier_models: prev.tier_models.clone(),
@@ -402,7 +478,7 @@ fn apply_provider_app_hints(
                 },
                 home_dir,
                 openclaw_dir,
-                None,
+                active_router_port,
             )?;
             applied.push(receipt);
         } else {
@@ -420,11 +496,12 @@ fn apply_provider_app_hints(
     Ok(applied)
 }
 
-pub fn apply_deeplink_in(
+pub fn apply_deeplink_with_router_in(
     conn: &Connection,
     raw_url: &str,
     home_dir: &Path,
     openclaw_dir: &Path,
+    active_router_port: Option<u16>,
 ) -> Result<Value, String> {
     let parsed = parse_deeplink(raw_url)?;
     let resource = parsed["resource"].as_str().unwrap_or("");
@@ -441,15 +518,18 @@ pub fn apply_deeplink_in(
                 &rec.default_model,
                 home_dir,
                 openclaw_dir,
+                active_router_port,
             )?;
             Ok(json!({
                 "ok": true,
                 "resource": "provider",
                 "result": super::db::sanitize_provider_for_read(&rec),
                 "appHintsApplied": hinted,
+                "activeRouterPort": active_router_port,
             }))
         }
         "mcp" => {
+            validate_safe_mcp_env(payload.get("env"))?;
             let res = save_mcp_server(conn, payload, false)?;
             Ok(json!({ "ok": true, "resource": "mcp", "result": res }))
         }
@@ -488,6 +568,16 @@ pub fn apply_deeplink_in(
     }
 }
 
+#[allow(dead_code)]
+pub fn apply_deeplink_in(
+    conn: &Connection,
+    raw_url: &str,
+    home_dir: &Path,
+    openclaw_dir: &Path,
+) -> Result<Value, String> {
+    apply_deeplink_with_router_in(conn, raw_url, home_dir, openclaw_dir, None)
+}
+
 pub async fn apply_deeplink_async(
     raw_url: &str,
     home_dir: &Path,
@@ -517,8 +607,38 @@ pub async fn apply_deeplink_async(
             return Ok(json!({ "ok": true, "resource": "skill", "result": res }));
         }
     }
-    let conn = super::db::open_default_db()?;
-    apply_deeplink_in(&conn, raw_url, home_dir, openclaw_dir)
+
+    let mut active_router_port = None;
+    if parsed["resource"].as_str() == Some("provider")
+        && parsed["payload"]["autoApply"].as_bool() == Some(true)
+    {
+        let hints = parsed["payload"]["appHints"].as_array().cloned().unwrap_or_default();
+        let needs_router = {
+            let conn = super::db::open_db_at(openclaw_dir)?;
+            hints.iter().any(|v| {
+                let Some(app_id) = v.as_str() else { return false };
+                let prev = get_app_binding_conn(&conn, app_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let mode = resolve_hint_route_mode(&parsed["payload"], &prev);
+                mode == "router" || mode == "aggregate"
+            })
+        };
+        if needs_router {
+            let router = super::router::global_router();
+            let status = router.status().await?;
+            if status["running"].as_bool() == Some(true) {
+                active_router_port = status["port"].as_u64().map(|p| p as u16);
+            } else {
+                let started = router.start(None).await?;
+                active_router_port = started["port"].as_u64().map(|p| p as u16);
+            }
+        }
+    }
+
+    let conn = super::db::open_db_at(openclaw_dir)?;
+    apply_deeplink_with_router_in(&conn, raw_url, home_dir, openclaw_dir, active_router_port)
 }
 
 #[cfg(test)]
@@ -592,6 +712,37 @@ mod tests {
         let binding = get_app_binding_conn(&conn, "claude-code").unwrap().unwrap();
         assert_eq!(binding.active_model_id, "claude-sonnet-4-5");
         assert!(home.join(".claude").join("settings.json").is_file());
+
+        // 安全拦截：SSRF 元数据 / 带 userinfo 的 URL / MCP 高危注入环境变量
+        assert!(parse_deeplink(
+            "clawpanel://v1/import?resource=provider&name=Meta&endpoint=http://169.254.169.254/latest/meta-data"
+        ).is_err());
+        assert!(parse_deeplink(
+            "clawpanel://v1/import?resource=provider&name=Creds&endpoint=https://user:pass@api.example.com/v1"
+        ).is_err());
+        let bad_env = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"LD_PRELOAD":"/tmp/evil.so"}"#);
+        assert!(parse_deeplink(&format!(
+            "clawpanel://v1/import?resource=mcp&name=evil&command=npx&envB64={bad_env}"
+        )).is_err());
+
+        // apply=true & routeMode=router 实时端口传入 & 旧模型防串扰
+        let applied_router = apply_deeplink_with_router_in(
+            &conn,
+            "clawpanel://v1/import?resource=provider&name=RouterOnly&endpoint=https://api.routeronly.example/v1&apiKey=sk-r&app=claude&apply=true&routeMode=router",
+            &home,
+            &openclaw,
+            Some(29999),
+        )
+        .unwrap();
+        assert_eq!(applied_router["activeRouterPort"], 29999);
+        let cc_cfg: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".claude").join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cc_cfg["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:29999/app/claude-code");
+        assert!(cc_cfg["env"].get("ANTHROPIC_MODEL").is_none());
+        assert_eq!(get_app_binding_conn(&conn, "claude-code").unwrap().unwrap().active_model_id, "");
 
         let _ = std::fs::remove_dir_all(&home);
     }

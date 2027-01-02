@@ -159,7 +159,7 @@
       "deepRoute": "",
       "setupRoute": "",
       "downloadUrl": "https://www.npmjs.com/package/@qwen-code/qwen-code",
-      "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": false },
+      "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": true },
       "mcpFormat": "json-mcp-servers",
       "defaultVisible": true
     },
@@ -177,7 +177,7 @@
       "deepRoute": "",
       "setupRoute": "",
       "downloadUrl": "https://www.kimi.com/coding",
-      "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": false },
+      "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": true },
       "mcpFormat": "json-mcp-servers",
       "defaultVisible": true
     },
@@ -308,7 +308,7 @@
       "deepRoute": "/dsh/dashboard",
       "setupRoute": "/dsh/dashboard",
       "downloadUrl": "https://github.com/deepseek-ai/deepseek-harness",
-      "capabilities": { "provider": true, "mcp": false, "prompt": false, "skills": false, "sessions": true },
+      "capabilities": { "provider": true, "mcp": false, "prompt": false, "skills": false, "sessions": false },
       "mcpFormat": "none",
       "defaultVisible": true
     },
@@ -471,7 +471,7 @@
       "deepRoute": "",
       "setupRoute": "",
       "downloadUrl": "https://github.com/earendil-works/pi",
-      "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": false },
+      "capabilities": { "provider": true, "mcp": true, "prompt": true, "skills": true, "sessions": true },
       "mcpFormat": "json-mcp-servers",
       "defaultVisible": true
     },

@@ -24,6 +24,7 @@ const THROTTLE_WINDOW_MS: u64 = 2000;
 
 static GLOBAL_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static EXPLICIT_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static LAST_LIGHTWEIGHT_CLOSE_MS: AtomicU64 = AtomicU64::new(0);
 static ROUTER_STATE_KNOWN: AtomicBool = AtomicBool::new(false);
 static ROUTER_RUNNING: AtomicBool = AtomicBool::new(false);
 static ROUTER_ACTIVE_PORT: AtomicU16 = AtomicU16::new(0);
@@ -32,6 +33,11 @@ static OFFICIAL_DEFAULT_MODEL: OnceLock<RwLock<String>> = OnceLock::new();
 static LAST_THROTTLED_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
 static PENDING_THROTTLED_REFRESH: AtomicBool = AtomicBool::new(false);
 static WINDOW_CREATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TRAY_HOT_SWITCH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn tray_hot_switch_lock() -> &'static tokio::sync::Mutex<()> {
+    TRAY_HOT_SWITCH_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
 fn official_model_lock() -> &'static RwLock<String> {
     OFFICIAL_DEFAULT_MODEL.get_or_init(|| RwLock::new(String::new()))
@@ -54,6 +60,27 @@ fn now_epoch_ms() -> u64 {
 /// 标记是否通过托盘「退出 ClawPanel」等显式动作退出进程
 pub fn is_explicit_exit_requested() -> bool {
     EXPLICIT_EXIT_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// 标记轻量模式主窗口刚触发关闭（用于区分关窗触发的 ExitRequested 与 Dock Quit/系统关机）
+pub fn mark_lightweight_window_closing() {
+    LAST_LIGHTWEIGHT_CLOSE_MS.store(now_epoch_ms().max(1), Ordering::SeqCst);
+}
+
+/// 消费轻量模式关闭时间窗口（1500ms 内视为关窗保持常驻，过期或显式退出均放行退出）
+pub fn consume_recent_lightweight_window_close() -> bool {
+    let ts = LAST_LIGHTWEIGHT_CLOSE_MS.swap(0, Ordering::SeqCst);
+    ts > 0 && now_epoch_ms().saturating_sub(ts) <= 1500
+}
+
+pub(crate) fn should_prevent_lightweight_exit(
+    explicit_exit: bool,
+    has_exit_code: bool,
+    lightweight_enabled: bool,
+    windows_empty: bool,
+    window_just_closed: bool,
+) -> bool {
+    !explicit_exit && !has_exit_code && lightweight_enabled && windows_empty && window_just_closed
 }
 
 fn explicit_quit(app: &AppHandle) {
@@ -543,57 +570,118 @@ fn apply_hot_switch_in_dir(
     Ok(receipt)
 }
 
-async fn perform_tray_hot_switch(app_handle: AppHandle, app_id: String, provider_id: String) {
-    let resolved = (|| -> Result<(String, String), String> {
-        let conn = crate::commands::switch::db::open_default_db()?;
-        let prev_binding = crate::commands::switch::db::get_app_binding_conn(&conn, &app_id)?;
-        let prev_mode = if let Some(b) = prev_binding.as_ref() {
-            b.route_mode.clone()
+struct TrayHotSwitchPrepared {
+    target_mode: String,
+    target_model: String,
+    tier_models: serde_json::Value,
+}
+
+fn prepare_tray_hot_switch(
+    conn: &rusqlite::Connection,
+    home_dir: &std::path::Path,
+    openclaw_dir: &std::path::Path,
+    app_id: &str,
+    provider_id: &str,
+) -> Result<TrayHotSwitchPrepared, String> {
+    let prev_binding = crate::commands::switch::db::get_app_binding_conn(conn, app_id)?;
+    let tier_models = prev_binding
+        .as_ref()
+        .map(|b| b.tier_models.clone())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let prev_mode = if let Some(b) = prev_binding.as_ref() {
+        b.route_mode.clone()
+    } else {
+        let apps = crate::commands::switch::adapters::detect_all_apps_in(
+            conn,
+            home_dir,
+            openclaw_dir,
+            false,
+        )
+        .unwrap_or_default();
+        let live_mode = apps
+            .iter()
+            .find(|a| a["id"].as_str() == Some(app_id))
+            .and_then(|a| a["liveMode"].as_str())
+            .unwrap_or("direct");
+        if live_mode == "router" {
+            "router".to_string()
         } else {
-            let apps = crate::commands::switch::adapters::detect_all_apps_in(
-                &conn,
-                &crate::commands::switch::default_home_dir(),
-                &crate::commands::openclaw_dir(),
-                false,
-            )
-            .unwrap_or_default();
-            let live_mode = apps
-                .iter()
-                .find(|a| a["id"].as_str() == Some(app_id.as_str()))
-                .and_then(|a| a["liveMode"].as_str())
-                .unwrap_or("direct");
-            if live_mode == "router" {
-                "router".to_string()
-            } else {
-                "direct".to_string()
-            }
-        };
-
-        if provider_id == "clawpanel-official" {
-            // 官方通道在 Switch Hub 中通过本地智能路由提供统一接入
-            let mode = if prev_mode == "direct" {
-                "router".to_string()
-            } else {
-                prev_mode
-            };
-            return Ok((mode, cached_official_default_model()));
+            "direct".to_string()
         }
+    };
 
-        let default_model =
-            crate::commands::switch::db::get_provider_private_conn(&conn, &provider_id)?
-                .map(|p| p.default_model.trim().to_string())
-                .ok_or_else(|| format!("未找到渠道: {provider_id}"))?;
-        Ok((prev_mode, default_model))
+    if provider_id == "clawpanel-official" {
+        // 官方通道在 Switch Hub 中通过本地智能路由提供统一接入
+        let mode = if prev_mode == "direct" {
+            "router".to_string()
+        } else {
+            prev_mode
+        };
+        return Ok(TrayHotSwitchPrepared {
+            target_mode: mode,
+            target_model: cached_official_default_model(),
+            tier_models,
+        });
+    }
+
+    let provider = crate::commands::switch::db::get_provider_private_conn(conn, provider_id)?
+        .ok_or_else(|| format!("未找到渠道: {provider_id}"))?;
+    let default_model = if !provider.default_model.trim().is_empty() {
+        provider.default_model.trim().to_string()
+    } else {
+        provider
+            .models
+            .iter()
+            .find_map(|m| m.get("id").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string()
+    };
+    let is_cross_protocol = crate::commands::switch::catalog::find_catalog_app(app_id)
+        .is_some_and(|meta| {
+            !provider.protocol.trim().is_empty() && meta.native_protocol != provider.protocol
+        });
+    // 跨协议渠道（如 OpenAI -> Claude Code）从直连自动升为本地路由模式互转
+    let target_mode = if prev_mode == "direct" && is_cross_protocol {
+        "router".to_string()
+    } else {
+        prev_mode
+    };
+    Ok(TrayHotSwitchPrepared {
+        target_mode,
+        target_model: default_model,
+        tier_models,
+    })
+}
+
+async fn perform_tray_hot_switch(app_handle: AppHandle, app_id: String, provider_id: String) {
+    // 全局异步互斥串行化，防止快速连点托盘菜单产生竞态写坏配置
+    let _hot_switch_guard = tray_hot_switch_lock().lock().await;
+
+    let resolved = (|| -> Result<TrayHotSwitchPrepared, String> {
+        let conn = crate::commands::switch::db::open_default_db()?;
+        prepare_tray_hot_switch(
+            &conn,
+            &crate::commands::switch::default_home_dir(),
+            &crate::commands::openclaw_dir(),
+            &app_id,
+            &provider_id,
+        )
     })();
 
-    let (target_mode, mut target_model) = match resolved {
-        Ok(pair) => pair,
+    let prepared = match resolved {
+        Ok(p) => p,
         Err(err) => {
             eprintln!("[tray] 热切前准备失败 ({app_id} -> {provider_id}): {err}");
             refresh_tray_menu_async(&app_handle).await;
             return;
         }
     };
+    let target_mode = prepared.target_mode;
+    let mut target_model = prepared.target_model;
+    let prev_tier_models = prepared.tier_models;
 
     if provider_id == "clawpanel-official"
         && target_model.is_empty()
@@ -631,7 +719,7 @@ async fn perform_tray_hot_switch(app_handle: AppHandle, app_id: String, provider
         .and_then(|_| r_status.get("port").and_then(|v| v.as_u64()))
         .map(|p| p as u16);
 
-    // 执行真实的 plan + snapshot + 写盘应用，确保直连模式也能改写外部 CLI 原生配置文件
+    // 执行真实的 plan + snapshot + 写盘应用，保留已有 tier_models 并同步刷新本地配置
     let apply_res = (|| -> Result<serde_json::Value, String> {
         let conn = crate::commands::switch::db::open_default_db()?;
         apply_hot_switch_in_dir(
@@ -643,7 +731,7 @@ async fn perform_tray_hot_switch(app_handle: AppHandle, app_id: String, provider
                 route_mode: target_mode.clone(),
                 provider_id: provider_id.clone(),
                 model_id: target_model.clone(),
-                tier_models: serde_json::json!({}),
+                tier_models: prev_tier_models,
                 failover_chain: None,
                 failover_enabled: None,
                 official_fallback: None,
@@ -739,6 +827,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
                 if let Some(win) = app.get_webview_window("main") {
                     if matches!(win.is_visible(), Ok(false)) {
                         crate::mark_main_window_not_ready();
+                        mark_lightweight_window_closing();
                         let _ = win.destroy();
                     }
                 }
@@ -998,6 +1087,41 @@ mod tests {
             .unwrap();
         assert_eq!(b2.active_provider_id, "p-c");
         assert_eq!(b2.active_model_id, "");
+
+        // 保留已有 tier_models，官方通道与跨协议渠道自动从 direct 升为 router
+        let mut with_tiers = b2.clone();
+        with_tiers.tier_models = serde_json::json!({ "sonnet": "claude-sonnet-4-5", "haiku": "claude-haiku-4-5" });
+        crate::commands::switch::db::upsert_app_binding_conn(&conn, &with_tiers).unwrap();
+
+        let p_openai = normalize_provider_input(
+            &serde_json::json!({
+                "id": "p-oa-cross",
+                "name": "OpenAI Cross",
+                "protocol": "openai-completions",
+                "baseUrl": "https://oa.example.com/v1",
+                "apiKey": "sk-oa-cross",
+                "models": [{ "id": "gpt-5" }],
+            }),
+            None,
+            40,
+        )
+        .unwrap();
+        crate::commands::switch::db::upsert_provider_conn(&conn, &p_openai).unwrap();
+
+        let prep_cross = prepare_tray_hot_switch(&conn, &home, &openclaw_dir, "claude-code", "p-oa-cross").unwrap();
+        assert_eq!(prep_cross.target_mode, "router");
+        assert_eq!(prep_cross.target_model, "gpt-5");
+        assert_eq!(prep_cross.tier_models["sonnet"], "claude-sonnet-4-5");
+
+        let prep_official = prepare_tray_hot_switch(&conn, &home, &openclaw_dir, "claude-code", "clawpanel-official").unwrap();
+        assert_eq!(prep_official.target_mode, "router");
+        assert_eq!(prep_official.tier_models["haiku"], "claude-haiku-4-5");
+
+        // 轻量模式退出拦截条件：仅当最近刚关闭窗口且无显式退出与非空退出码时拦截，不阻塞托盘/Dock/系统关机
+        assert!(should_prevent_lightweight_exit(false, false, true, true, true));
+        assert!(!should_prevent_lightweight_exit(true, false, true, true, true));
+        assert!(!should_prevent_lightweight_exit(false, true, true, true, true));
+        assert!(!should_prevent_lightweight_exit(false, false, true, true, false));
 
         let _ = std::fs::remove_dir_all(&home);
     }

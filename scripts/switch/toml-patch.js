@@ -9,12 +9,25 @@
  */
 
 function escapeTomlString(value) {
-  return `"${String(value)
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r')
-    .replace(/\t/g, '\\t')}"`
+  let out = '"'
+  const str = String(value)
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i]
+    const code = str.charCodeAt(i)
+    if (ch === '\\') out += '\\\\'
+    else if (ch === '"') out += '\\"'
+    else if (ch === '\b') out += '\\b'
+    else if (ch === '\f') out += '\\f'
+    else if (ch === '\n') out += '\\n'
+    else if (ch === '\r') out += '\\r'
+    else if (ch === '\t') out += '\\t'
+    else if (code < 0x20 || code === 0x7f) {
+      out += '\\u' + code.toString(16).padStart(4, '0')
+    } else {
+      out += ch
+    }
+  }
+  return out + '"'
 }
 
 export function formatTomlKey(key) {
@@ -268,15 +281,21 @@ function advanceValueState(text, state) {
         continue
       }
       if (text.startsWith('"""', i)) {
+        // TOML 允许在结束 `"""` 前附带 1~2 个内容引号（即 4/5 引号闭合，如 `"""a "b""""`）
+        let qCount = 0
+        while (i + qCount < text.length && text[i + qCount] === '"') qCount++
         inMultiBasic = false
-        i += 2
+        i += Math.min(qCount, 5) - 1
       }
       continue
     }
     if (inMultiLiteral) {
       if (text.startsWith("'''", i)) {
+        // 字面多行串同理支持 4/5 个连续单引号闭合（如 `'''a 'b'''''`）
+        let qCount = 0
+        while (i + qCount < text.length && text[i + qCount] === "'") qCount++
         inMultiLiteral = false
-        i += 2
+        i += Math.min(qCount, 5) - 1
       }
       continue
     }
@@ -326,9 +345,39 @@ function advanceValueState(text, state) {
   }
 }
 
+const TOML_KEY_ATOM = '(?:"(?:[^"\\\\]|\\\\.)*"|\'[^\']*\'|[A-Za-z0-9_-]+)'
+const TOML_ASSIGN_RE = new RegExp(`^(\\s*)(${TOML_KEY_ATOM}(?:\\s*\\.\\s*${TOML_KEY_ATOM})*)(\\s*=\\s*)(.*)$`)
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+}
+
+/** 将普通 JS 对象递归展开为标准 TOML `[section]` 行序列，避免与子表定义发生内联表冲突 */
+function expandPlainObjectToTomlLines(prefixSegs, obj, { emitOwnHeader = true } = {}) {
+  const lines = []
+  const scalars = []
+  const subTables = []
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (v === null || v === undefined) continue
+    if (isPlainObject(v)) subTables.push([k, v])
+    else scalars.push([k, v])
+  }
+  if ((emitOwnHeader || scalars.length > 0 || subTables.length === 0) && (scalars.length > 0 || subTables.length === 0)) {
+    lines.push(formatSectionHeader(prefixSegs))
+    for (const [k, v] of scalars) {
+      lines.push(`${formatTomlKey(k)} = ${formatTomlValue(v)}`)
+    }
+  }
+  for (const [k, v] of subTables) {
+    if (lines.length && lines[lines.length - 1].trim() !== '') lines.push('')
+    lines.push(...expandPlainObjectToTomlLines([...prefixSegs, k], v, { emitOwnHeader: true }))
+  }
+  return lines
+}
+
 /** 扫描从 `startIdx` 开始的键值赋值及其可能跨行的结尾行号 */
 function scanKeyAssignment(lines, startIdx) {
-  const m = lines[startIdx].match(/^(\s*)("(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+(?:\s*\.\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+))*)(\s*=\s*)(.*)$/)
+  const m = lines[startIdx].match(TOML_ASSIGN_RE)
   if (!m) return null
   let keySegs
   try {
@@ -391,7 +440,7 @@ export function patchTomlDocument(source, { root = {}, sections = {} } = {}) {
     return headers
   }
 
-  const applyToRange = (startIdx, endIdx, entries) => {
+  const applyToRange = (startIdx, endIdx, entries, currentSectionSegs = []) => {
     let curEnd = endIdx
     let insertAt = curEnd
     while (insertAt > startIdx && lines[insertAt - 1].trim() === '') insertAt--
@@ -409,6 +458,21 @@ export function patchTomlDocument(source, { root = {}, sections = {} } = {}) {
           break
         }
         idx = assign.endIdx + 1
+      }
+
+      // 若目标下级路径已存在标准 `[...]` 子表头，且写入值仍是普通对象，则跳过写内联键避免重复定义冲突
+      if (isPlainObject(val)) {
+        const childSegs = [...currentSectionSegs, key]
+        const existingHeaders = findSectionRanges()
+        const childHeader = existingHeaders.find(h => !h.isArrayTable && segmentsEqual(h.segments, childSegs))
+        if (childHeader && !found) {
+          const hIdx = existingHeaders.indexOf(childHeader)
+          const subStart = childHeader.lineIdx + 1
+          const subEnd = hIdx + 1 < existingHeaders.length ? existingHeaders[hIdx + 1].lineIdx : lines.length
+          applyToRange(subStart, subEnd, val, childSegs)
+          curEnd = Math.min(curEnd, lines.length)
+          continue
+        }
       }
 
       if (val === null || val === undefined) {
@@ -436,11 +500,109 @@ export function patchTomlDocument(source, { root = {}, sections = {} } = {}) {
     }
   }
 
+  /**
+   * 解决内联表与标准子表的冲突：
+   * 例如文件原本存在 `model_providers = { openai = { base_url = "..." } }`
+   * 或 `[model_providers]` 下已有 `clawpanel = { ... }`，当我们要写入 `[model_providers.clawpanel]` 时，
+   * 先将冲突的内联表平滑升级展开为标准 `[...]` 段落，既完整保留旧键又绝不写出重复键。
+   */
+  const upgradeConflictingInlineTables = (targetSegs) => {
+    for (;;) {
+      const headers = findSectionRanges()
+      const regionRanges = [
+        { headerSegs: [], start: 0, end: headers.length ? headers[0].lineIdx : lines.length },
+      ]
+      for (let hIdx = 0; hIdx < headers.length; hIdx++) {
+        const h = headers[hIdx]
+        if (h.isArrayTable) continue
+        if (!segmentsStartsWith(targetSegs, h.segments)) continue
+        const end = hIdx + 1 < headers.length ? headers[hIdx + 1].lineIdx : lines.length
+        regionRanges.push({ headerSegs: h.segments, start: h.lineIdx + 1, end })
+      }
+
+      let upgraded = false
+      for (const region of regionRanges) {
+        let idx = region.start
+        while (idx < region.end) {
+          const trimmed = lines[idx].trim()
+          if (!trimmed || trimmed.startsWith('#')) { idx++; continue }
+          const assign = scanKeyAssignment(lines, idx)
+          if (!assign) { idx++; continue }
+          const fullSegs = [...region.headerSegs, ...assign.keySegs]
+          // 情况 1：已有路径恰好是 targetSegs 的前缀（含相等），且其值为内联表 `{ ... }`
+          const isPrefixOfTarget = segmentsStartsWith(targetSegs, fullSegs)
+          // 情况 2：已有路径是点分键且与 targetSegs 存在祖先/子孙重叠
+          const isDottedSiblingUnderTarget = assign.keySegs.length > 1 && segmentsStartsWith(fullSegs, targetSegs)
+          if (isPrefixOfTarget || isDottedSiblingUnderTarget) {
+            let parsedVal
+            try {
+              parsedVal = parseTomlValue(assign.rawValue, false)
+            } catch {
+              parsedVal = null
+            }
+            if (isPrefixOfTarget && isPlainObject(parsedVal)) {
+              const spanCount = assign.endIdx - assign.startIdx + 1
+              const emitOwnHeader = fullSegs.length === targetSegs.length
+              const expanded = expandPlainObjectToTomlLines(fullSegs, parsedVal, { emitOwnHeader })
+              // 保留该行原有的行尾注释作为块前注释
+              if (assign.trailingComment && assign.trailingComment.trim()) {
+                expanded.unshift(assign.trailingComment.trim())
+              }
+              lines.splice(assign.startIdx, spanCount)
+              const insertPos = Math.min(region.end - spanCount, lines.length)
+              const block = expanded.length ? ['', ...expanded] : []
+              if (block.length) {
+                lines.splice(insertPos, 0, ...block)
+              }
+              upgraded = true
+              break
+            }
+            if (isDottedSiblingUnderTarget) {
+              // 同一祖先区域里可能存在多个 `a.b.x = ...` 点分键，收集并统一提升为标准子表 `[...targetSegs]`
+              const promoted = {}
+              const dropSpans = []
+              let scan = region.start
+              while (scan < region.end) {
+                const t = lines[scan].trim()
+                if (!t || t.startsWith('#')) { scan++; continue }
+                const a = scanKeyAssignment(lines, scan)
+                if (!a) { scan++; continue }
+                const f = [...region.headerSegs, ...a.keySegs]
+                if (segmentsStartsWith(f, targetSegs)) {
+                  const rem = f.slice(targetSegs.length)
+                  if (rem.length > 0) {
+                    assignNestedKey(promoted, rem, parseTomlValue(a.rawValue, false))
+                    dropSpans.push([a.startIdx, a.endIdx - a.startIdx + 1])
+                  }
+                }
+                scan = a.endIdx + 1
+              }
+              if (dropSpans.length) {
+                for (let d = dropSpans.length - 1; d >= 0; d--) {
+                  lines.splice(dropSpans[d][0], dropSpans[d][1])
+                }
+                const removedLines = dropSpans.reduce((acc, s) => acc + s[1], 0)
+                const insertPos = Math.min(region.end - removedLines, lines.length)
+                const expanded = expandPlainObjectToTomlLines(targetSegs, promoted, { emitOwnHeader: true })
+                if (expanded.length) lines.splice(insertPos, 0, '', ...expanded)
+                upgraded = true
+                break
+              }
+            }
+          }
+          idx = assign.endIdx + 1
+        }
+        if (upgraded) break
+      }
+      if (!upgraded) break
+    }
+  }
+
   // 1. 找第一个段落头，更新根级区域
   const initialHeaders = findSectionRanges()
   const rootEnd = initialHeaders.length ? initialHeaders[0].lineIdx : lines.length
   if (Object.keys(root).length > 0) {
-    applyToRange(0, rootEnd, root)
+    applyToRange(0, rootEnd, root, [])
   }
 
   // 2. 逐段落更新或追加
@@ -448,25 +610,38 @@ export function patchTomlDocument(source, { root = {}, sections = {} } = {}) {
     if (!entries || !Object.keys(entries).length) continue
     const targetSegs = splitSectionPathInput(sectionPath)
     if (!targetSegs.length) continue
+    upgradeConflictingInlineTables(targetSegs)
     const headers = findSectionRanges()
     const matchIdx = headers.findIndex(h => !h.isArrayTable && segmentsEqual(h.segments, targetSegs))
     if (matchIdx >= 0) {
       const start = headers[matchIdx].lineIdx + 1
       const end = matchIdx + 1 < headers.length ? headers[matchIdx + 1].lineIdx : lines.length
-      applyToRange(start, end, entries)
+      applyToRange(start, end, entries, targetSegs)
     } else {
       const nonNull = Object.entries(entries).filter(([, v]) => v !== null && v !== undefined)
       if (!nonNull.length) continue
       if (lines.length && lines[lines.length - 1].trim() !== '') lines.push('')
-      lines.push(formatSectionHeader(targetSegs))
-      for (const [k, v] of nonNull) {
-        lines.push(`${formatTomlKey(k)} = ${formatTomlValue(v)}`)
+      const sectionLines = expandPlainObjectToTomlLines(targetSegs, Object.fromEntries(nonNull), { emitOwnHeader: true })
+      if (sectionLines.length) {
+        lines.push(...sectionLines)
+      } else {
+        lines.push(formatSectionHeader(targetSegs))
+        for (const [k, v] of nonNull) {
+          lines.push(`${formatTomlKey(k)} = ${formatTomlValue(v)}`)
+        }
       }
     }
   }
 
-  const joined = lines.join(eol)
-  return joined.endsWith(eol) || !joined ? joined : joined + eol
+  // 清理多余连续空行并保留原文档结尾换行风格（CRLF / LF）
+  const collapsed = []
+  for (const line of lines) {
+    if (line.trim() === '' && collapsed.length && collapsed[collapsed.length - 1].trim() === '') continue
+    collapsed.push(line)
+  }
+  while (collapsed.length && collapsed[collapsed.length - 1].trim() === '') collapsed.pop()
+  const joined = collapsed.join(eol)
+  return joined ? joined + eol : ''
 }
 
 /** 无损删除指定段落名（及其子段落，例如 `mcp_servers.foo` 与 `mcp_servers.foo.env`，亦清理 `[mcp_servers]` 中的内联键） */
@@ -492,7 +667,8 @@ export function removeTomlSections(source, sectionPaths = []) {
     }
     const h = parseHeaderLine(line)
     if (h) {
-      skipping = !h.isArrayTable && shouldDropHeader(h.segments)
+      // 删除父段落时同步清理其子段落与子数组表（如 `[mcp_servers.foo]` 下的 `[[mcp_servers.foo.tools]]`）
+      skipping = shouldDropHeader(h.segments)
       currentHeaderSegs = skipping ? null : h.segments
       if (!skipping) out.push(line)
       i++
@@ -551,8 +727,11 @@ function splitTopLevelItems(inner) {
         continue
       }
       if (inner.startsWith('"""', i) && cur.length >= 3) {
-        cur += inner.slice(i + 1, i + 3)
-        i += 2
+        let qCount = 0
+        while (i + qCount < inner.length && inner[i + qCount] === '"') qCount++
+        const take = Math.min(qCount, 5)
+        cur += inner.slice(i + 1, i + take)
+        i += take - 1
         inMultiBasic = false
       }
       continue
@@ -560,8 +739,11 @@ function splitTopLevelItems(inner) {
     if (inMultiLiteral) {
       cur += ch
       if (inner.startsWith("'''", i)) {
-        cur += inner.slice(i + 1, i + 3)
-        i += 2
+        let qCount = 0
+        while (i + qCount < inner.length && inner[i + qCount] === "'") qCount++
+        const take = Math.min(qCount, 5)
+        cur += inner.slice(i + 1, i + take)
+        i += take - 1
         inMultiLiteral = false
       }
       continue
@@ -639,6 +821,16 @@ function findTopLevelEquals(item) {
   return -1
 }
 
+function isValidTomlTemporal(s) {
+  const datePart = '(\\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])'
+  const timePart = '([01]\\d|2[0-3]):([0-5]\\d):([0-5]\\d|60)(?:\\.\\d+)?'
+  const offsetPart = '(?:[Zz]|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)'
+  const fullDt = new RegExp(`^${datePart}[Tt ]${timePart}(?:${offsetPart})?$`)
+  const onlyDate = new RegExp(`^${datePart}$`)
+  const onlyTime = new RegExp(`^${timePart}$`)
+  return fullDt.test(s) || onlyDate.test(s) || onlyTime.test(s)
+}
+
 function parseTomlValue(raw, strict = false) {
   const s = String(raw ?? '').trim()
   if (!s) {
@@ -665,6 +857,9 @@ function parseTomlValue(raw, strict = false) {
   }
   if (s === 'true') return true
   if (s === 'false') return false
+  if (s === 'inf' || s === '+inf') return Infinity
+  if (s === '-inf') return -Infinity
+  if (s === 'nan' || s === '+nan' || s === '-nan') return NaN
   if (s.startsWith('[') && s.endsWith(']')) {
     const inner = s.slice(1, -1).trim()
     if (!inner) return []
@@ -686,12 +881,22 @@ function parseTomlValue(raw, strict = false) {
     }
     return obj
   }
-  const numCandidate = s.replace(/_/g, '')
-  if (/^[+-]?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(numCandidate)) {
-    const n = Number(numCandidate)
+  if (/^0x[0-9a-fA-F](?:_?[0-9a-fA-F])*$/.test(s)) {
+    return parseInt(s.slice(2).replace(/_/g, ''), 16)
+  }
+  if (/^0o[0-7](?:_?[0-7])*$/.test(s)) {
+    return parseInt(s.slice(2).replace(/_/g, ''), 8)
+  }
+  if (/^0b[01](?:_?[01])*$/.test(s)) {
+    return parseInt(s.slice(2).replace(/_/g, ''), 2)
+  }
+  const intRe = /^[+-]?(?:0|[1-9](?:_?\d)*)$/
+  const floatRe = /^[+-]?(?:0|[1-9](?:_?\d)*)(?:\.\d(?:_?\d)*(?:[eE][+-]?\d(?:_?\d)*)?|[eE][+-]?\d(?:_?\d)*)$/
+  if (intRe.test(s) || floatRe.test(s)) {
+    const n = Number(s.replace(/_/g, ''))
     if (Number.isFinite(n)) return n
   }
-  if (strict && !/^\d{4}-\d{2}-\d{2}/.test(s)) {
+  if (strict && !isValidTomlTemporal(s)) {
     throw new Error(`TOML 值语法无效: ${s}`)
   }
   return s

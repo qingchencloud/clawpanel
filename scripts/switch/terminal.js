@@ -140,14 +140,31 @@ export function buildWindowsTerminalArgs({ workDir = '', runCmd = '', shellExe =
   const args = ['new-tab', '-d', escapeWtArg(workDir)]
   const cmd = String(runCmd || '').trim()
   if (cmd) {
-    const sh = String(shellExe || '').trim() || defaultWindowsPowerShellPath()
+    const sh = escapeWtArg(String(shellExe || '').trim() || defaultWindowsPowerShellPath())
     args.push('--', sh, '-NoExit', '-EncodedCommand', encodePwshCommand(cmd))
   }
   return args
 }
 
-function escapeCmdArg(s) {
-  return String(s || '').replace(/([&|<>^])/g, '^$1')
+/** 构造 Windows 无 `wt.exe` 时直接拉起终端的启动规格（彻底绕开 `cmd.exe /C start` 拼接层） */
+export function buildWindowsDirectSpawnSpec({ chosen = 'cmd', workDir = '', runCmd = '', shellExe = '' } = {}) {
+  const cmd = String(runCmd || '').trim()
+  if (chosen === 'pwsh' || chosen === 'powershell') {
+    const exe = String(shellExe || '').trim() || defaultWindowsPowerShellPath()
+    const args = ['-NoExit']
+    if (cmd) args.push('-EncodedCommand', encodePwshCommand(cmd))
+    return { exe, args, cwd: workDir }
+  }
+  const args = cmd ? ['/K', cmd] : []
+  return { exe: String(shellExe || '').trim() || 'cmd.exe', args, cwd: workDir }
+}
+
+function spawnDetached(bin, args, opts) {
+  const child = spawn(bin, args, opts)
+  // 挂载异步 error 监听器，避免缺失终端或二进制异常时引发未捕获事件崩掉 Web 进程
+  child.on('error', () => {})
+  child.unref()
+  return child
 }
 
 export function openTerminal(store, { terminalId = '', command = '', cwd = '' } = {}) {
@@ -163,43 +180,38 @@ export function openTerminal(store, { terminalId = '', command = '', cwd = '' } 
   const opts = { cwd: workDir, detached: true, stdio: 'ignore', windowsHide: true }
 
   if (process.platform === 'win32') {
-    let child
     if (chosen === 'wt') {
       const shellExe = runCmd ? resolveWindowsPowerShell() : ''
       const args = buildWindowsTerminalArgs({ workDir, runCmd, shellExe })
-      child = spawn('wt.exe', args, opts)
+      spawnDetached('wt.exe', args, opts)
     } else if (chosen === 'pwsh' || chosen === 'powershell') {
       const exe = chosen === 'pwsh'
         ? (resolveWindowsExe('pwsh.exe') || resolveWindowsPowerShell())
         : (resolveWindowsExe('powershell.exe') || defaultWindowsPowerShellPath())
-      const args = ['/C', 'start', '', '/D', workDir, exe, '-NoExit']
-      if (runCmd) args.push('-EncodedCommand', encodePwshCommand(runCmd))
-      child = spawn('cmd.exe', args, opts)
+      const spec = buildWindowsDirectSpawnSpec({ chosen, workDir, runCmd, shellExe: exe })
+      spawnDetached(spec.exe, spec.args, { cwd: spec.cwd, detached: true, stdio: 'ignore', windowsHide: false })
     } else {
-      const args = runCmd
-        ? ['/C', 'start', '', '/D', workDir, 'cmd.exe', '/K', escapeCmdArg(runCmd)]
-        : ['/C', 'start', '', '/D', workDir, 'cmd.exe']
-      child = spawn('cmd.exe', args, opts)
+      const cmdExe = resolveWindowsExe('cmd.exe') || 'cmd.exe'
+      const spec = buildWindowsDirectSpawnSpec({ chosen: 'cmd', workDir, runCmd, shellExe: cmdExe })
+      spawnDetached(spec.exe, spec.args, { cwd: spec.cwd, detached: true, stdio: 'ignore', windowsHide: false })
     }
-    child.unref()
   } else if (process.platform === 'darwin') {
     const full = runCmd ? `cd ${shellQuote(workDir)} && ${runCmd}` : `cd ${shellQuote(workDir)}`
-    let child
     if (chosen === 'iterm2') {
       const script = `tell application "iTerm" to create window with default profile command "${full.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-      child = spawn('osascript', ['-e', script], opts)
+      spawnDetached('osascript', ['-e', script], opts)
     } else if (chosen === 'wezterm') {
       const args = ['-a', 'WezTerm', '--args', 'start', '--cwd', workDir]
       if (runCmd) args.push('--', '/bin/sh', '-lc', runCmd)
-      child = spawn('open', args, opts)
+      spawnDetached('open', args, opts)
     } else if (chosen === 'alacritty') {
       const args = ['-a', 'Alacritty', '--args', '--working-directory', workDir]
       if (runCmd) args.push('-e', '/bin/sh', '-lc', `${runCmd}; exec $SHELL`)
-      child = spawn('open', args, opts)
+      spawnDetached('open', args, opts)
     } else if (chosen === 'kitty') {
       const args = ['-a', 'kitty', '--args', '--directory', workDir]
       if (runCmd) args.push('/bin/sh', '-lc', `${runCmd}; exec $SHELL`)
-      child = spawn('open', args, opts)
+      spawnDetached('open', args, opts)
     } else if (chosen === 'warp') {
       if (runCmd) {
         try {
@@ -207,49 +219,46 @@ export function openTerminal(store, { terminalId = '', command = '', cwd = '' } 
           fs.mkdirSync(launchDir, { recursive: true })
           const yaml = `---\nname: ClawPanel Session\nwindows:\n  - tabs:\n      - layout:\n          cwd: ${JSON.stringify(workDir)}\n          commands:\n            - exec: ${JSON.stringify(runCmd)}\n`
           fs.writeFileSync(path.join(launchDir, 'clawpanel_session.yaml'), yaml, 'utf8')
-          child = spawn('open', ['warp://launch/clawpanel_session'], opts)
+          spawnDetached('open', ['warp://launch/clawpanel_session'], opts)
         } catch {
-          child = spawn('open', ['-a', 'Warp', workDir], opts)
+          spawnDetached('open', ['-a', 'Warp', workDir], opts)
         }
       } else {
-        child = spawn('open', ['-a', 'Warp', workDir], opts)
+        spawnDetached('open', ['-a', 'Warp', workDir], opts)
       }
     } else {
       const script = `tell application "Terminal" to do script "${full.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-      child = spawn('osascript', ['-e', script], opts)
+      spawnDetached('osascript', ['-e', script], opts)
     }
-    child.unref()
   } else {
-    let child
     if (chosen === 'gnome-terminal') {
       const args = ['--working-directory', workDir]
       if (runCmd) args.push('--', 'sh', '-lc', `${runCmd}; exec $SHELL`)
-      child = spawn('gnome-terminal', args, opts)
+      spawnDetached('gnome-terminal', args, opts)
     } else if (chosen === 'konsole') {
       const args = ['--workdir', workDir]
       if (runCmd) args.push('-e', 'sh', '-lc', `${runCmd}; exec $SHELL`)
-      child = spawn('konsole', args, opts)
+      spawnDetached('konsole', args, opts)
     } else if (chosen === 'wezterm') {
       const args = ['start', '--cwd', workDir]
       if (runCmd) args.push('--', 'sh', '-lc', `${runCmd}; exec $SHELL`)
-      child = spawn('wezterm', args, opts)
+      spawnDetached('wezterm', args, opts)
     } else if (chosen === 'xfce4-terminal') {
       const args = [`--working-directory=${workDir}`]
       if (runCmd) args.push('-x', 'sh', '-lc', `${runCmd}; exec $SHELL`)
-      child = spawn('xfce4-terminal', args, opts)
+      spawnDetached('xfce4-terminal', args, opts)
     } else if (chosen === 'alacritty') {
       const args = ['--working-directory', workDir]
       if (runCmd) args.push('-e', 'sh', '-lc', `${runCmd}; exec $SHELL`)
-      child = spawn('alacritty', args, opts)
+      spawnDetached('alacritty', args, opts)
     } else if (chosen === 'kitty') {
       const args = ['--directory', workDir]
       if (runCmd) args.push('sh', '-lc', `${runCmd}; exec $SHELL`)
-      child = spawn('kitty', args, opts)
+      spawnDetached('kitty', args, opts)
     } else {
       const args = runCmd ? ['-e', 'sh', '-lc', `${runCmd}; exec $SHELL`] : []
-      child = spawn(chosen, args, opts)
+      spawnDetached(chosen, args, opts)
     }
-    child.unref()
   }
 
   return { ok: true, terminal: chosen, cwd: workDir, command: runCmd }

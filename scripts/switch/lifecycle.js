@@ -20,10 +20,13 @@ import {
   resolveInstallMethod,
 } from './catalog.js'
 import { clearVersionCache, extractSemver, findBinaryInPath, readVersionFast } from './adapters.js'
+import { getOutboundProxy } from './presets-net.js'
 
 export { detectInstallSource }
 
 export const LIFECYCLE_ACTIONS = Object.freeze(['install', 'upgrade', 'reinstall', 'uninstall'])
+export const STEP_IDLE_TIMEOUT_MS = 180_000
+export const STEP_HARD_TIMEOUT_MS = 600_000
 const ACTION_LABEL = { install: '安装', upgrade: '升级', reinstall: '重新安装', uninstall: '卸载' }
 const PIP_RUNNERS = ['uv', 'python3', 'python', 'py']
 const OUTPUT_LIMIT = 64 * 1024
@@ -558,8 +561,138 @@ function keepTail(buf, chunk) {
   return next.length > OUTPUT_LIMIT ? next.slice(-OUTPUT_LIMIT) : next
 }
 
-/** 真实执行单个步骤；Windows 上 npm / pnpm 是 .cmd 脚本，经 cmd.exe /d /c 启动（参数均来自静态目录与已校验镜像，不含空格与元字符） */
-export function runLifecycleStep(s, { env = process.env, onLine = null } = {}) {
+function readPanelConfigBestEffort(openclawDir = '') {
+  const dir = String(openclawDir || '').trim() || path.join(os.homedir(), '.openclaw')
+  try {
+    const raw = fs.readFileSync(path.join(dir, 'clawpanel.json'), 'utf8').replace(/^\uFEFF/, '')
+    const doc = JSON.parse(raw)
+    return doc && typeof doc === 'object' && !Array.isArray(doc) ? doc : {}
+  } catch {
+    return {}
+  }
+}
+
+function findEnvKeyCaseInsensitive(envObj, target) {
+  const low = target.toLowerCase()
+  return Object.keys(envObj).find(k => k.toLowerCase() === low) || null
+}
+
+/** 构造生命周期子进程执行环境：增强 PATH + switch.db 代理优先回退 networkProxy + PyPI 镜像 */
+export function buildLifecycleExecEnv(baseEnv = process.env, { store = null, openclawDir = '' } = {}) {
+  const out = { ...(baseEnv || {}) }
+  const home = String(out.HOME || out.USERPROFILE || os.homedir()).trim() || os.homedir()
+  const pathKey = findEnvKeyCaseInsensitive(out, 'PATH') || 'PATH'
+  const rawPath = String(out[pathKey] || '')
+  const explicitEmptyPath = findEnvKeyCaseInsensitive(out, 'PATH') !== null && rawPath === ''
+
+  if (!explicitEmptyPath) {
+    const parts = rawPath ? rawPath.split(path.delimiter).filter(Boolean) : []
+    const seen = new Set(parts.map(p => (process.platform === 'win32' ? p.toLowerCase() : p)))
+    const pushIfExists = dir => {
+      const clean = String(dir || '').trim()
+      if (!clean) return
+      const key = process.platform === 'win32' ? clean.toLowerCase() : clean
+      if (seen.has(key)) return
+      try {
+        if (fs.statSync(clean).isDirectory()) {
+          seen.add(key)
+          parts.push(clean)
+        }
+      } catch {}
+    }
+    for (const d of isolatedBinDirs(out)) pushIfExists(d)
+    pushIfExists(path.join(home, '.local', 'bin'))
+    pushIfExists(path.join(home, '.volta', 'bin'))
+    pushIfExists(path.join(home, '.npm-global', 'bin'))
+    if (process.platform === 'win32') {
+      const appData = String(out.APPDATA || process.env.APPDATA || '').trim()
+      if (appData) pushIfExists(path.join(appData, 'npm'))
+      const localAppData = String(out.LOCALAPPDATA || process.env.LOCALAPPDATA || '').trim()
+      if (localAppData) pushIfExists(path.join(localAppData, 'Programs', 'nodejs'))
+      const pf = String(out.ProgramFiles || process.env.ProgramFiles || '').trim()
+      if (pf) pushIfExists(path.join(pf, 'nodejs'))
+    } else {
+      if (process.platform === 'darwin') pushIfExists('/opt/homebrew/bin')
+      pushIfExists('/usr/local/bin')
+    }
+    if (pathKey !== 'PATH') delete out[pathKey]
+    out.PATH = parts.join(path.delimiter)
+  }
+
+  const effectiveOpenclawDir = String(openclawDir || store?.openclawDir || '').trim()
+    || path.join(home, '.openclaw')
+  const panelCfg = readPanelConfigBestEffort(effectiveOpenclawDir)
+
+  // 代理注入优先级：switch.db outbound_proxy（enabled=true） > clawpanel.json networkProxy
+  let proxyUrl = ''
+  let noProxy = ''
+  const dbProxy = store
+    ? (typeof store.getMetaJson === 'function' ? getOutboundProxy(store) : null)
+    : null
+  if (dbProxy?.enabled && String(dbProxy.url || '').trim()) {
+    proxyUrl = String(dbProxy.url).trim()
+    noProxy = String(dbProxy.noProxy || 'localhost,127.0.0.1,::1').trim()
+  } else if (panelCfg.networkProxy) {
+    const np = panelCfg.networkProxy
+    proxyUrl = typeof np === 'string'
+      ? np.trim()
+      : (np && typeof np === 'object' ? String(np.url || '').trim() : '')
+    if (proxyUrl) {
+      noProxy = String((np && typeof np === 'object' && np.noProxy) || 'localhost,127.0.0.1,::1').trim()
+    }
+  }
+  if (proxyUrl) {
+    out.HTTP_PROXY = proxyUrl
+    out.HTTPS_PROXY = proxyUrl
+    out.http_proxy = proxyUrl
+    out.https_proxy = proxyUrl
+    if (noProxy) {
+      out.NO_PROXY = noProxy
+      out.no_proxy = noProxy
+    }
+  }
+
+  const pypiMirror = String(panelCfg.pypiMirror || '').trim()
+  if (pypiMirror) {
+    if (!out.UV_DEFAULT_INDEX) out.UV_DEFAULT_INDEX = pypiMirror
+    if (!out.PIP_INDEX_URL) out.PIP_INDEX_URL = pypiMirror
+  }
+  return out
+}
+
+function killLifecycleProcessTree(child) {
+  if (!child) return
+  if (process.platform === 'win32') {
+    if (child.pid) {
+      try {
+        spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], {
+          stdio: 'ignore',
+          windowsHide: true,
+          timeout: 3000,
+        })
+      } catch {}
+    }
+    try { child.kill('SIGKILL') } catch {}
+  } else {
+    if (child.pid) {
+      try { process.kill(-child.pid, 'SIGKILL') } catch {}
+    }
+    try { child.kill('SIGKILL') } catch {}
+  }
+  try { child.stdout?.destroy() } catch {}
+  try { child.stderr?.destroy() } catch {}
+}
+
+/** 真实执行单个步骤；支持 180s 空闲超时与 600s 单步硬超时，超时干净销毁整棵进程树防死锁 */
+export function runLifecycleStep(
+  s,
+  {
+    env = process.env,
+    onLine = null,
+    idleTimeoutMs = STEP_IDLE_TIMEOUT_MS,
+    hardTimeoutMs = STEP_HARD_TIMEOUT_MS,
+  } = {}
+) {
   return new Promise(resolve => {
     const viaCmd = process.platform === 'win32' && (s.program === 'npm' || s.program === 'pnpm')
     const file = viaCmd ? (process.env.ComSpec || 'cmd.exe') : s.program
@@ -568,6 +701,12 @@ export function runLifecycleStep(s, { env = process.env, onLine = null } = {}) {
     let stderr = ''
     let outPending = ''
     let errPending = ''
+    let settled = false
+    let idleTimer = null
+    let hardTimer = null
+    let forceCloseTimer = null
+    let timeoutReason = ''
+
     const emitChunk = (chunk, isErr) => {
       if (typeof onLine !== 'function') return
       const pending = (isErr ? errPending : outPending) + chunk
@@ -586,34 +725,83 @@ export function runLifecycleStep(s, { env = process.env, onLine = null } = {}) {
       outPending = ''
       errPending = ''
     }
+    const clearTimers = () => {
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null }
+      if (hardTimer) { clearTimeout(hardTimer); hardTimer = null }
+      if (forceCloseTimer) { clearTimeout(forceCloseTimer); forceCloseTimer = null }
+    }
+    const finish = result => {
+      if (settled) return
+      settled = true
+      clearTimers()
+      flushPending()
+      resolve(result)
+    }
+
     let child
     try {
       child = spawn(file, args, {
         env,
+        detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       })
     } catch (err) {
-      resolve({ ok: false, code: null, stdout: '', stderr: `启动 ${s.program} 失败: ${err.message}` })
+      finish({ ok: false, code: null, stdout: '', stderr: `启动 ${s.program} 失败: ${err.message}` })
       return
     }
+
+    const triggerTimeout = reason => {
+      if (settled || timeoutReason) return
+      timeoutReason = reason
+      stderr = keepTail(stderr, `${stderr && !stderr.endsWith('\n') ? '\n' : ''}${reason}\n`)
+      killLifecycleProcessTree(child)
+      // 若孙进程仍继承了管道句柄，兜底强制结算防止整条串行队列永久挂死
+      forceCloseTimer = setTimeout(() => {
+        finish({ ok: false, code: null, stdout, stderr })
+      }, 200)
+    }
+
+    const resetIdleTimer = () => {
+      if (settled || timeoutReason) return
+      if (idleTimer) clearTimeout(idleTimer)
+      if (idleTimeoutMs > 0 && Number.isFinite(idleTimeoutMs)) {
+        idleTimer = setTimeout(() => {
+          const secs = Math.max(1, Math.round(idleTimeoutMs / 1000))
+          triggerTimeout(`步骤执行空闲超时：${s.program} 已连续 ${secs}s 无输出`)
+        }, idleTimeoutMs)
+      }
+    }
+
+    resetIdleTimer()
+    if (hardTimeoutMs > 0 && Number.isFinite(hardTimeoutMs)) {
+      hardTimer = setTimeout(() => {
+        const secs = Math.max(1, Math.round(hardTimeoutMs / 1000))
+        triggerTimeout(`步骤执行硬超时：${s.program} 总耗时超过 ${secs}s`)
+      }, hardTimeoutMs)
+    }
+
     child.stdout.setEncoding('utf8')
     child.stderr.setEncoding('utf8')
     child.stdout.on('data', d => {
+      resetIdleTimer()
       stdout = keepTail(stdout, d)
       emitChunk(d, false)
     })
     child.stderr.on('data', d => {
+      resetIdleTimer()
       stderr = keepTail(stderr, d)
       emitChunk(d, true)
     })
     child.on('error', err => {
-      flushPending()
-      resolve({ ok: false, code: null, stdout, stderr: `启动 ${s.program} 失败: ${err.message}` })
+      finish({ ok: false, code: null, stdout, stderr: `启动 ${s.program} 失败: ${err.message}` })
     })
     child.on('close', code => {
-      flushPending()
-      resolve({ ok: code === 0, code, stdout, stderr })
+      if (timeoutReason) {
+        finish({ ok: false, code: null, stdout, stderr })
+      } else {
+        finish({ ok: code === 0, code, stdout, stderr })
+      }
     })
   })
 }
@@ -684,7 +872,7 @@ function isUninstallStep(s) {
 async function executeLifecycle(appId, action, opts, existingTaskId = null) {
   const {
     npmRegistry = '',
-    env = process.env,
+    env: rawEnv = process.env,
     runStep = runLifecycleStep,
     detectRunner = detectPipRunner,
     detectPipRunners = null,
@@ -692,7 +880,11 @@ async function executeLifecycle(appId, action, opts, existingTaskId = null) {
     preProbe = null,
     probeVersion = probeInstalledVersion,
     store = null,
+    openclawDir = '',
+    idleTimeoutMs = STEP_IDLE_TIMEOUT_MS,
+    hardTimeoutMs = STEP_HARD_TIMEOUT_MS,
   } = opts
+  const env = buildLifecycleExecEnv(rawEnv, { store, openclawDir })
   const id = String(appId || '').trim()
   const meta = findCatalogApp(id)
   if (!meta) throw new Error(`未知工具: ${id}`)
@@ -801,7 +993,7 @@ async function executeLifecycle(appId, action, opts, existingTaskId = null) {
         streamed = true
         appendProgressLogLines(taskId, line)
       }
-      const r = await runStep(s, { env, onLine })
+      const r = await runStep(s, { env, onLine, idleTimeoutMs, hardTimeoutMs })
       if (!streamed) {
         if (r.stdout) appendProgressLogLines(taskId, r.stdout)
         if (r.stderr) appendProgressLogLines(taskId, r.stderr)

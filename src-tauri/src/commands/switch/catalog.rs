@@ -604,9 +604,15 @@ pub fn resolve_app_paths(
             }
         }
         "antigravity" => {
+            let is_custom = custom.is_some();
             let dir = custom.unwrap_or_else(|| home_dir.join(".gemini"));
             let mcp = dir.join("config").join("mcp_config.json");
-            let shared_skills = home_dir.join(".agents").join("skills");
+            // 自定义配置目录时将主 Skills 目录隔离到 custom_config_dir/skills，默认路径保持 ~/.agents/skills
+            let shared_skills = if is_custom {
+                dir.join("skills")
+            } else {
+                home_dir.join(".agents").join("skills")
+            };
             let extra_skills = dir.join("config").join("skills");
             ResolvedAppPaths {
                 primary_config: Some(mcp.clone()),

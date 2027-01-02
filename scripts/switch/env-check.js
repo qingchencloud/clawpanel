@@ -220,8 +220,23 @@ export function commentShellEnvLine(store, { filePath, lineNumber, varName, home
   if (!lines[idx].toUpperCase().includes(String(varName || '').toUpperCase())) {
     throw new Error(`第 ${ln} 行已不包含变量 ${varName}，请刷新后重试`)
   }
-  if (!lines[idx].trimStart().startsWith('#')) {
-    lines[idx] = `# [disabled by ClawPanel] ${lines[idx]}`
+  const rawLine = lines[idx]
+  const trimmedStart = rawLine.trimStart()
+  if (!trimmedStart.startsWith('#') && !trimmedStart.startsWith(': #')) {
+    const lowerTarget = realTarget.toLowerCase()
+    const isPosixShell = !lowerTarget.endsWith('.ps1') && !lowerTarget.endsWith('.fish')
+    if (isPosixShell) {
+      // POSIX shell 的 if/then/fi 等块中若整行变 `#` 注释且块体为空会触发语法错误，统一使用 `: #` 空指令保持结构闭合
+      const singleIfOpen = rawLine.match(/^(\s*if\s+.+?;\s*then\s+)(export\s+.+)$/)
+      if (singleIfOpen && !/;\s*fi(?:\s+#.*)?$/.test(rawLine.trim())) {
+        lines[idx] = `${singleIfOpen[1]}: # [disabled by ClawPanel] ${singleIfOpen[2]}`
+      } else {
+        const indent = rawLine.slice(0, rawLine.length - trimmedStart.length)
+        lines[idx] = `${indent}: # [disabled by ClawPanel] ${trimmedStart}`
+      }
+    } else {
+      lines[idx] = `# [disabled by ClawPanel] ${rawLine}`
+    }
   }
   let next = lines.join(eol)
   if (raw.endsWith('\n') && !next.endsWith(eol)) next += eol

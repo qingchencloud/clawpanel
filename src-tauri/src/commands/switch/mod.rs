@@ -604,18 +604,56 @@ pub async fn switch_skills_list() -> Result<Value, String> {
 pub async fn switch_skills_scan_import(
     source_path: String,
     source_app_id: Option<String>,
+    install_mode: Option<String>,
 ) -> Result<Value, String> {
     let conn = db::open_default_db()?;
-    skills_hub::scan_import_skill(&conn, &source_path, source_app_id.as_deref())
+    let home = default_home_dir();
+    let openclaw_dir = crate::commands::openclaw_dir();
+    if let Some(mode) = install_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        skills_hub::scan_import_skill_with_options_in(
+            &conn,
+            std::path::Path::new(&source_path),
+            source_app_id.as_deref(),
+            None,
+            None,
+            None,
+            Some(mode),
+            &home,
+            &openclaw_dir,
+        )
+    } else {
+        skills_hub::scan_import_skill_in(
+            &conn,
+            std::path::Path::new(&source_path),
+            source_app_id.as_deref(),
+            &home,
+            &openclaw_dir,
+        )
+    }
 }
 
 #[tauri::command]
 pub async fn switch_skills_toggle(
     slug: String,
     enabled_apps: Vec<String>,
+    install_mode: Option<String>,
 ) -> Result<Value, String> {
     let conn = db::open_default_db()?;
-    skills_hub::toggle_skill_apps(&conn, &slug, &enabled_apps)
+    let home = default_home_dir();
+    let openclaw_dir = crate::commands::openclaw_dir();
+    skills_hub::toggle_skill_apps_with_mode_in(
+        &conn,
+        &slug,
+        &enabled_apps,
+        install_mode.as_deref(),
+        false,
+        &home,
+        &openclaw_dir,
+    )
 }
 
 #[tauri::command]
@@ -733,16 +771,19 @@ pub async fn switch_sessions_list(
     query: Option<String>,
     limit: Option<usize>,
 ) -> Result<Value, String> {
-    Ok(sessions::list_sessions(
-        app_id.as_deref(),
-        query.as_deref(),
-        limit.unwrap_or(60),
-    ))
+    let max_items = limit.unwrap_or(60);
+    tokio::task::spawn_blocking(move || {
+        sessions::list_sessions(app_id.as_deref(), query.as_deref(), max_items)
+    })
+    .await
+    .map_err(|e| format!("会话列表读取任务中断: {e}"))
 }
 
 #[tauri::command]
 pub async fn switch_sessions_detail(file_path: String) -> Result<Value, String> {
-    sessions::read_session_detail(&file_path)
+    tokio::task::spawn_blocking(move || sessions::read_session_detail(&file_path))
+        .await
+        .map_err(|e| format!("会话详情读取任务中断: {e}"))?
 }
 
 #[tauri::command]

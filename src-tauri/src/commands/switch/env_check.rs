@@ -394,8 +394,36 @@ pub fn comment_shell_env_line_in(
             "第 {line_number} 行已不包含变量 {var_name}，请刷新后重试"
         ));
     }
-    if !line.trim_start().starts_with('#') {
-        lines[idx] = format!("# [disabled by ClawPanel] {line}");
+    let trim_start = line.trim_start();
+    if !trim_start.starts_with('#') && !trim_start.starts_with(": #") {
+        let lower_target = target_canon.to_string_lossy().to_ascii_lowercase();
+        let is_posix_shell = !lower_target.ends_with(".ps1") && !lower_target.ends_with(".fish");
+        if is_posix_shell {
+            // POSIX shell 在 if/then/fi 等控制块内不允许空语句体，替换为 `: #` 空操作指令以保持语法闭合
+            let mut single_if_replaced = None;
+            if let Some(then_idx) = line.find("; then ") {
+                let after_then_idx = then_idx + "; then ".len();
+                let before_stmt = &line[..after_then_idx];
+                let stmt = &line[after_then_idx..];
+                let has_inline_fi = stmt.trim_end().ends_with("; fi");
+                if before_stmt.trim_start().starts_with("if ")
+                    && stmt.trim_start().starts_with("export ")
+                    && !has_inline_fi
+                {
+                    single_if_replaced = Some(format!(
+                        "{before_stmt}: # [disabled by ClawPanel] {stmt}"
+                    ));
+                }
+            }
+            if let Some(replaced) = single_if_replaced {
+                lines[idx] = replaced;
+            } else {
+                let indent = &line[..line.len() - trim_start.len()];
+                lines[idx] = format!("{indent}: # [disabled by ClawPanel] {trim_start}");
+            }
+        } else {
+            lines[idx] = format!("# [disabled by ClawPanel] {line}");
+        }
     }
     let mut next = lines.join(eol);
     if raw.ends_with('\n') && !next.ends_with(eol) {
@@ -479,6 +507,26 @@ mod tests {
         assert_eq!(res["ok"], true);
         let updated = std::fs::read_to_string(&ps_file).unwrap();
         assert!(updated.starts_with("# [disabled by ClawPanel] $env:anthropic_api_key"));
+
+        // POSIX shell rc 文件（如 .zshrc）在 if/then/fi 块内使用 `: #` 空操作保持语法闭合
+        let zshrc = home.join(".zshrc");
+        std::fs::write(
+            &zshrc,
+            "if [ -z \"$KEEP\" ]; then\n  export OPENAI_API_KEY=\"sk-posix-test-1234\"\nfi\n",
+        )
+        .unwrap();
+        let res_posix = comment_shell_env_line_in(
+            &conn,
+            &home,
+            &openclaw,
+            &zshrc.to_string_lossy(),
+            2,
+            "OPENAI_API_KEY",
+        )
+        .unwrap();
+        assert_eq!(res_posix["ok"], true);
+        let zshrc_after = std::fs::read_to_string(&zshrc).unwrap();
+        assert!(zshrc_after.contains(": # [disabled by ClawPanel] export OPENAI_API_KEY"));
 
         let _ = std::fs::remove_dir_all(&home);
     }

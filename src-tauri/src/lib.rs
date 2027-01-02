@@ -720,21 +720,8 @@ pub fn run() {
                     MAIN_PAGE_LOADED.store(false, Ordering::SeqCst);
                 }
                 tauri::webview::PageLoadEvent::Finished => {
+                    // 前端挂载后会主动调用 desktop_commands::take_pending_deeplinks() 拉取暂存深链接，此处不再盲目延时清空队列防竞态漏投递
                     MAIN_PAGE_LOADED.store(true, Ordering::SeqCst);
-                    // 兜底投递：若前端仅监听事件未调用 take_pending_deeplinks，延迟冲刷暂存深链接
-                    let has_pending = pending_deeplinks_lock()
-                        .lock()
-                        .map(|g| !g.is_empty())
-                        .unwrap_or(false);
-                    if has_pending {
-                        let app_handle = webview.app_handle().clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-                            for url in drain_pending_deeplink_urls() {
-                                let _ = app_handle.emit("switch://deeplink", url);
-                            }
-                        });
-                    }
                 }
             }
         })
@@ -744,6 +731,7 @@ pub fn run() {
                     if window.label() == "main" && switch::is_lightweight_mode_enabled() {
                         // 轻量模式：允许销毁主 WebView 释放内存，保持 Rust 路由与系统托盘常驻
                         MAIN_PAGE_LOADED.store(false, Ordering::SeqCst);
+                        tray::mark_lightweight_window_closing();
                     } else {
                         // 标准模式：关闭窗口时最小化到托盘，不退出应用
                         api.prevent_close();
@@ -752,6 +740,9 @@ pub fn run() {
                 }
                 tauri::WindowEvent::Destroyed if window.label() == "main" => {
                     MAIN_PAGE_LOADED.store(false, Ordering::SeqCst);
+                    if switch::is_lightweight_mode_enabled() {
+                        tray::mark_lightweight_window_closing();
+                    }
                 }
                 _ => {}
             }
@@ -760,11 +751,15 @@ pub fn run() {
         .expect("启动 ClawPanel 失败")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
-                let explicit_exit = code.is_some() || tray::is_explicit_exit_requested();
-                if !explicit_exit
-                    && switch::is_lightweight_mode_enabled()
-                    && app.webview_windows().is_empty()
-                {
+                let explicit_exit = tray::is_explicit_exit_requested();
+                let window_just_closed = tray::consume_recent_lightweight_window_close();
+                if tray::should_prevent_lightweight_exit(
+                    explicit_exit,
+                    code.is_some(),
+                    switch::is_lightweight_mode_enabled(),
+                    app.webview_windows().is_empty(),
+                    window_just_closed,
+                ) {
                     api.prevent_exit();
                     return;
                 }

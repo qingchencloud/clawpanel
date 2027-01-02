@@ -407,7 +407,8 @@ export function resolveAppPaths(
         primaryConfig: mcpFile,
         mcpFile,
         promptFile: path.join(dir, 'GEMINI.md'),
-        skillsDir: path.join(homeDir, '.agents', 'skills'),
+        // 自定义配置目录时将主 Skills 目录隔离到 customConfigDir/skills，默认路径保持 ~/.agents/skills 兼容历史安装
+        skillsDir: custom ? path.join(dir, 'skills') : path.join(homeDir, '.agents', 'skills'),
         extraSkillsDirs: [path.join(dir, 'config', 'skills')],
       }
     }
