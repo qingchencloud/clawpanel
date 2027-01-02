@@ -322,6 +322,17 @@ pub fn read_model_channels() -> Result<Value, String> {
 #[tauri::command]
 pub fn write_model_channels(config: Value) -> Result<Value, String> {
     let current = read_channels_private();
+    // 收集写入前由旧 model-channels.json 纳管的渠道 ID，避免误删 Switch Hub 独立新建的渠道
+    let removable_ids: std::collections::HashSet<String> = current
+        .get("channels")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|ch| ch.get("id").and_then(Value::as_str).map(|s| s.trim().to_string()))
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let normalized = normalize_channels_doc(&config, Some(&current));
     let path = channels_path();
     if path.exists() {
@@ -342,7 +353,11 @@ pub fn write_model_channels(config: Value) -> Result<Value, String> {
     }
     super::media::write_json_atomic(&path, &normalized)?;
     if let Ok(conn) = super::switch::db::open_default_db() {
-        let _ = super::switch::db::sync_legacy_channels_doc_to_db(&conn, &normalized);
+        let _ = super::switch::db::sync_legacy_channels_doc_to_db_with_options(
+            &conn,
+            &normalized,
+            Some(&removable_ids),
+        );
     }
     Ok(sanitize_doc_for_read(&normalized))
 }

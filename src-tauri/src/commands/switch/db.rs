@@ -29,6 +29,7 @@ pub const DEFAULT_ROUTER_PORT: u16 = 18799;
 
 const SCHEMA_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 
@@ -634,9 +635,24 @@ pub fn open_db_at(base_openclaw_dir: &Path) -> Result<Connection, String> {
             .map(|set| set.contains(&cache_key))
             .unwrap_or(false);
         if already_init {
-            conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
+            let schema_ok = conn
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0)
+                >= 4
+                && conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='official_accounts'",
+                        [],
+                        |_| Ok(1i64),
+                    )
+                    .is_ok();
+            if schema_ok {
+                conn.execute_batch(
+                    "PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;",
+                )
                 .map_err(|e| format!("设置 switch.db 连接参数失败: {e}"))?;
-            return Ok(conn);
+                return Ok(conn);
+            }
         }
     }
 
@@ -648,6 +664,7 @@ pub fn open_db_at(base_openclaw_dir: &Path) -> Result<Connection, String> {
     conn.execute_batch(SCHEMA_SQL)
         .map_err(|e| format!("初始化 switch.db 表结构失败: {e}"))?;
     ensure_schema_migrations(&conn)?;
+    let _ = conn.execute_batch("PRAGMA user_version = 4;");
     ensure_router_settings_row(&conn)?;
     migrate_legacy_model_channels_if_needed(&conn, &dir)?;
 
@@ -846,7 +863,16 @@ pub fn normalize_provider_input(
 
     let priority = entry
         .get("priority")
-        .and_then(Value::as_i64)
+        .and_then(|v| {
+            v.as_i64().or_else(|| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.trunc() as i64)
+            })
+        })
         .unwrap_or_else(|| current.map(|c| c.priority).unwrap_or(default_priority));
     let enabled = entry
         .get("enabled")
@@ -854,7 +880,14 @@ pub fn normalize_provider_input(
         .unwrap_or_else(|| current.map(|c| c.enabled).unwrap_or(true));
     let cost_multiplier = entry
         .get("costMultiplier")
-        .and_then(Value::as_f64)
+        .and_then(|v| {
+            v.as_f64().or_else(|| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| s.parse::<f64>().ok())
+            })
+        })
         .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1000.0)
         .unwrap_or_else(|| current.map(|c| c.cost_multiplier).unwrap_or(1.0));
     let updated_at = {
@@ -1053,14 +1086,57 @@ pub fn update_provider_balance_only(id: &str, balance_json: &Value) -> Result<bo
 
 pub fn delete_provider_conn(conn: &Connection, id: &str) -> Result<bool, String> {
     let trimmed = id.trim();
-    let affected = conn
-        .execute("DELETE FROM providers WHERE id = ?1", params![trimmed])
-        .map_err(|e| format!("删除渠道失败: {e}"))?;
-    let _ = conn.execute(
-        "UPDATE app_bindings SET active_provider_id = '' WHERE active_provider_id = ?1",
-        params![trimmed],
-    );
-    Ok(affected > 0)
+    // 使用 SAVEPOINT 保证外层无论是否已处于事务，删除渠道与清理绑定链均可原子提交/回滚
+    conn.execute_batch("SAVEPOINT sp_delete_provider;")
+        .map_err(|e| format!("开启删除渠道事务失败: {e}"))?;
+    let res = (|| -> Result<bool, String> {
+        let affected = conn
+            .execute("DELETE FROM providers WHERE id = ?1", params![trimmed])
+            .map_err(|e| format!("删除渠道失败: {e}"))?;
+        conn.execute(
+            "UPDATE app_bindings SET active_provider_id = '' WHERE active_provider_id = ?1",
+            params![trimmed],
+        )
+        .map_err(|e| format!("清理激活绑定失败: {e}"))?;
+        let mut stmt = conn
+            .prepare("SELECT app_id, failover_chain_json FROM app_bindings")
+            .map_err(|e| format!("查询故障转移链失败: {e}"))?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| format!("读取故障转移链失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("解析故障转移链失败: {e}"))?;
+        drop(stmt);
+        for (app_id, raw_chain) in rows {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw_chain) {
+                let filtered: Vec<Value> = arr
+                    .into_iter()
+                    .filter(|v| v.as_str().map(str::trim) != Some(trimmed))
+                    .collect();
+                let next_json = serde_json::to_string(&filtered).unwrap_or_else(|_| "[]".into());
+                if next_json != raw_chain {
+                    conn.execute(
+                        "UPDATE app_bindings SET failover_chain_json = ?1 WHERE app_id = ?2",
+                        params![next_json, app_id],
+                    )
+                    .map_err(|e| format!("清理故障转移链悬空 ID 失败: {e}"))?;
+                }
+            }
+        }
+        Ok(affected > 0)
+    })();
+    match res {
+        Ok(ok) => {
+            conn.execute_batch("RELEASE SAVEPOINT sp_delete_provider;")
+                .map_err(|e| format!("提交删除渠道事务失败: {e}"))?;
+            Ok(ok)
+        }
+        Err(err) => {
+            let _ = conn
+                .execute_batch("ROLLBACK TO SAVEPOINT sp_delete_provider; RELEASE SAVEPOINT sp_delete_provider;");
+            Err(err)
+        }
+    }
 }
 
 /// 对外脱敏视图（同时兼容 modelChannels 与 switch 前端字段）
@@ -1144,32 +1220,80 @@ pub fn replace_sync_state_map(conn: &Connection, sync_state: &Value) -> Result<(
     Ok(())
 }
 
+/// 替换/合并旧版 `model-channels.json` 至 SQLite（支持 `removable_ids` 保护与 `balanceSnapshot` 合并，全量包裹在单事务中）
+pub fn sync_legacy_channels_doc_to_db_with_options(
+    conn: &Connection,
+    doc: &Value,
+    removable_ids: Option<&HashSet<String>>,
+) -> Result<(), String> {
+    conn.execute_batch("SAVEPOINT sp_sync_legacy_channels;")
+        .map_err(|e| format!("开启模型渠道同步事务失败: {e}"))?;
+    let res = (|| -> Result<(), String> {
+        let existing = list_providers_private_conn(conn)?;
+        let incoming_channels = doc
+            .get("channels")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut keep_ids = HashSet::new();
+        for (idx, item) in incoming_channels.iter().take(MAX_PROVIDERS).enumerate() {
+            let id = str_of(item, "id");
+            let prev = existing.iter().find(|p| p.id == id);
+            let default_prio = prev.map(|p| p.priority).unwrap_or((idx as i64 + 1) * 10);
+            if let Ok(mut rec) = normalize_provider_input(item, prev, default_prio) {
+                // 旧版 model_channels 文档不携带 Switch 专属字段（costMultiplier / priority / balanceSnapshot），合并时保留原值
+                if let Some(p) = prev {
+                    if item.get("priority").is_none() {
+                        rec.priority = p.priority;
+                    }
+                    if item.get("costMultiplier").is_none() {
+                        rec.cost_multiplier = p.cost_multiplier;
+                    }
+                    if item.get("providerConfig").is_none() {
+                        rec.provider_config = p.provider_config.clone();
+                    } else if let Some(bal) = p.provider_config.get("balanceSnapshot").cloned() {
+                        if rec.provider_config.get("balanceSnapshot").is_none() {
+                            if let Some(obj) = rec.provider_config.as_object_mut() {
+                                obj.insert("balanceSnapshot".into(), bal);
+                            }
+                        }
+                    }
+                }
+                keep_ids.insert(rec.id.clone());
+                upsert_provider_conn(conn, &rec)?;
+            }
+        }
+        for old in existing {
+            if !keep_ids.contains(&old.id)
+                && removable_ids.is_none_or(|set| set.contains(&old.id))
+            {
+                delete_provider_conn(conn, &old.id)?;
+            }
+        }
+        if let Some(sync_state) = doc.get("syncState") {
+            replace_sync_state_map(conn, sync_state)?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("RELEASE SAVEPOINT sp_sync_legacy_channels;")
+                .map_err(|e| format!("提交模型渠道同步事务失败: {e}"))?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT sp_sync_legacy_channels; RELEASE SAVEPOINT sp_sync_legacy_channels;",
+            );
+            Err(err)
+        }
+    }
+}
+
 /// 替换全量渠道文档（供兼容旧 `write_model_channels` 原子同步至 SQLite）
+#[allow(dead_code)]
 pub fn sync_legacy_channels_doc_to_db(conn: &Connection, doc: &Value) -> Result<(), String> {
-    let existing = list_providers_private_conn(conn)?;
-    let incoming_channels = doc
-        .get("channels")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut keep_ids = HashSet::new();
-    for (idx, item) in incoming_channels.iter().take(MAX_PROVIDERS).enumerate() {
-        let id = str_of(item, "id");
-        let prev = existing.iter().find(|p| p.id == id);
-        if let Ok(rec) = normalize_provider_input(item, prev, (idx as i64 + 1) * 10) {
-            keep_ids.insert(rec.id.clone());
-            upsert_provider_conn(conn, &rec)?;
-        }
-    }
-    for old in existing {
-        if !keep_ids.contains(&old.id) {
-            delete_provider_conn(conn, &old.id)?;
-        }
-    }
-    if let Some(sync_state) = doc.get("syncState") {
-        replace_sync_state_map(conn, sync_state)?;
-    }
-    Ok(())
+    sync_legacy_channels_doc_to_db_with_options(conn, doc, None)
 }
 
 pub fn get_router_settings_conn(conn: &Connection) -> Result<RouterSettings, String> {
@@ -1414,59 +1538,83 @@ pub fn get_snapshot_conn(conn: &Connection, id: &str) -> Result<Option<SnapshotR
     .map_err(|e| format!("查询快照失败: {e}"))
 }
 
-/// 按 `(app_id, file_path)` 分组裁剪旧快照：
-/// - 永久保留每个文件最早一次写入前的原始基线快照（绝不淘汰）；
+fn normalize_snapshot_path_key(raw: &str) -> String {
+    let unified = raw.trim().replace('\\', "/");
+    let collapsed = unified.trim_end_matches('/').to_string();
+    #[cfg(windows)]
+    {
+        collapsed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        collapsed
+    }
+}
+
+/// 按 `(app_id, 规范化 file_path)` 分组裁剪旧快照：
+/// - 永久保留每个文件最早一次 `ABSENT` 快照与首份真实非 `ABSENT` 原始基线快照（绝不淘汰）；
 /// - `before-restore:` 快照与常规快照配额隔离（各文件最多保留最新 10 条 `before-restore:`）；
 /// - 常规快照每个文件最多保留 `MAX_SNAPSHOTS_PER_APP` 条（含基线）。
 pub fn prune_old_snapshots_conn(conn: &Connection, app_id: &str) -> Result<Vec<String>, String> {
-    let mut file_stmt = conn
-        .prepare("SELECT DISTINCT file_path FROM config_snapshots WHERE app_id = ?1")
-        .map_err(|e| format!("查询快照文件路径失败: {e}"))?;
-    let file_paths: Vec<String> = file_stmt
-        .query_map(params![app_id], |r| r.get::<_, String>(0))
-        .map_err(|e| format!("读取快照文件路径失败: {e}"))?
-        .filter_map(Result::ok)
-        .collect();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, file_path, sha256_before, backup_rel_path, reason FROM config_snapshots
+             WHERE app_id = ?1
+             ORDER BY created_at ASC, rowid ASC",
+        )
+        .map_err(|e| format!("清理旧快照查询失败: {e}"))?;
+    let all_rows: Vec<(String, String, String, String, String)> = stmt
+        .query_map(params![app_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|e| format!("读取旧快照失败: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("解析旧快照失败: {e}"))?;
+
+    let mut groups: std::collections::BTreeMap<String, Vec<(String, String, String, String)>> =
+        std::collections::BTreeMap::new();
+    for (id, file_path, sha, rel, reason) in all_rows {
+        groups
+            .entry(normalize_snapshot_path_key(&file_path))
+            .or_default()
+            .push((id, sha, rel, reason));
+    }
 
     let mut removed_paths = Vec::new();
-    let regular_non_baseline_cap = MAX_SNAPSHOTS_PER_APP.saturating_sub(1);
     const MAX_RESTORE_SNAPSHOTS_PER_FILE: usize = 10;
 
-    for file_path in file_paths {
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, backup_rel_path, reason FROM config_snapshots
-                 WHERE app_id = ?1 AND file_path = ?2
-                 ORDER BY created_at ASC, rowid ASC",
-            )
-            .map_err(|e| format!("清理旧快照查询失败: {e}"))?;
-        let rows: Vec<(String, String, String)> = stmt
-            .query_map(params![app_id, &file_path], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|e| format!("读取旧快照失败: {e}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("解析旧快照失败: {e}"))?;
-
+    for (_norm_path, rows) in groups {
         if rows.is_empty() {
             continue;
         }
-        // 最早一条非 before-restore 的快照作为永久基线（若全是 before-restore 则取最早一条）
-        let baseline_id = rows
+        let mut protected_ids = HashSet::new();
+        // 保护首份真实非 ABSENT 快照作为永久配置基线
+        if let Some((id, _, _, _)) = rows
             .iter()
-            .find(|(_, _, reason)| !reason.starts_with("before-restore:"))
+            .find(|(_, sha, _, reason)| !reason.starts_with("before-restore:") && sha != "ABSENT")
+        {
+            protected_ids.insert(id.clone());
+        }
+        // 同时保留首条非 before-restore 记录（如首次即为 ABSENT 建档记录）
+        if let Some((id, _, _, _)) = rows
+            .iter()
+            .find(|(_, _, _, reason)| !reason.starts_with("before-restore:"))
             .or_else(|| rows.first())
-            .map(|(id, _, _)| id.clone())
-            .unwrap_or_default();
+        {
+            protected_ids.insert(id.clone());
+        }
 
+        let regular_non_baseline_cap = MAX_SNAPSHOTS_PER_APP.saturating_sub(protected_ids.len());
         let mut regular_kept = 0usize;
         let mut restore_kept = 0usize;
-        for (id, rel, reason) in rows.into_iter().rev() {
-            if id == baseline_id {
+        for (id, _sha, rel, reason) in rows.into_iter().rev() {
+            if protected_ids.contains(&id) {
                 continue;
             }
             if reason.starts_with("before-restore:") {
@@ -1609,17 +1757,19 @@ pub fn query_traffic_conn(
         items.push(row.map_err(|e| format!("解析流量日志失败: {e}"))?);
     }
 
-    let today_prefix = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    let summary = query_today_summary_conn(conn, &today_prefix)?;
+    let summary = query_local_today_summary_conn(conn)?;
     Ok(json!({
         "items": items,
         "today": summary,
     }))
 }
 
-pub fn query_today_summary_conn(conn: &Connection, day_prefix: &str) -> Result<Value, String> {
-    let like = format!("{day_prefix}%");
-    conn.query_row(
+fn summarize_today_rows<P: rusqlite::Params>(
+    conn: &Connection,
+    where_clause: &str,
+    params: P,
+) -> Result<Value, String> {
+    let sql = format!(
         "SELECT
             COUNT(*),
             COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0),
@@ -1630,38 +1780,63 @@ pub fn query_today_summary_conn(conn: &Connection, day_prefix: &str) -> Result<V
             COALESCE(SUM(cache_write_tokens), 0),
             COALESCE(SUM(estimated_cost_usd), 0.0),
             COALESCE(SUM(is_failover), 0)
-         FROM request_logs WHERE created_at LIKE ?1",
-        params![like],
-        |r| {
-            let total: i64 = r.get(0)?;
-            let ok: i64 = r.get(1)?;
-            let avg_ttfb: f64 = r.get(2)?;
-            let input_tokens: i64 = r.get(3)?;
-            let output_tokens: i64 = r.get(4)?;
-            let cache_read_tokens: i64 = r.get(5)?;
-            let cache_write_tokens: i64 = r.get(6)?;
-            let cost_usd: f64 = r.get(7)?;
-            let failovers: i64 = r.get(8)?;
-            let success_rate = if total > 0 {
-                ((ok as f64 / total as f64) * 1000.0).round() / 10.0
-            } else {
-                100.0
-            };
-            Ok(json!({
-                "requests": total,
-                "successCount": ok,
-                "successRate": success_rate,
-                "avgTtfbMs": avg_ttfb.round() as i64,
-                "inputTokens": input_tokens,
-                "outputTokens": output_tokens,
-                "cacheReadTokens": cache_read_tokens,
-                "cacheWriteTokens": cache_write_tokens,
-                "estimatedCostUsd": (cost_usd * 10000.0).round() / 10000.0,
-                "failoverCount": failovers,
-            }))
-        },
-    )
+         FROM request_logs WHERE {where_clause}"
+    );
+    conn.query_row(&sql, params, |r| {
+        let total: i64 = r.get(0)?;
+        let ok: i64 = r.get(1)?;
+        let avg_ttfb: f64 = r.get(2)?;
+        let input_tokens: i64 = r.get(3)?;
+        let output_tokens: i64 = r.get(4)?;
+        let cache_read_tokens: i64 = r.get(5)?;
+        let cache_write_tokens: i64 = r.get(6)?;
+        let cost_usd: f64 = r.get(7)?;
+        let failovers: i64 = r.get(8)?;
+        let success_rate = if total > 0 {
+            ((ok as f64 / total as f64) * 1000.0).round() / 10.0
+        } else {
+            100.0
+        };
+        Ok(json!({
+            "requests": total,
+            "successCount": ok,
+            "successRate": success_rate,
+            "avgTtfbMs": avg_ttfb.round() as i64,
+            "inputTokens": input_tokens,
+            "outputTokens": output_tokens,
+            "cacheReadTokens": cache_read_tokens,
+            "cacheWriteTokens": cache_write_tokens,
+            "estimatedCostUsd": (cost_usd * 10000.0).round() / 10000.0,
+            "failoverCount": failovers,
+        }))
+    })
     .map_err(|e| format!("汇总今日流量失败: {e}"))
+}
+
+pub fn query_local_today_summary_conn(conn: &Connection) -> Result<Value, String> {
+    let today_local = chrono::Local::now().date_naive();
+    if let Some(naive_start) = today_local.and_hms_opt(0, 0, 0) {
+        if let Some(local_start) = naive_start.and_local_timezone(chrono::Local).earliest() {
+            let start_utc = local_start
+                .with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let end_utc = (local_start + chrono::Duration::days(1))
+                .with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            return summarize_today_rows(
+                conn,
+                "created_at >= ?1 AND created_at < ?2",
+                params![start_utc, end_utc],
+            );
+        }
+    }
+    let fallback_prefix = chrono::Local::now().format("%Y-%m-%d").to_string();
+    query_today_summary_conn(conn, &fallback_prefix)
+}
+
+pub fn query_today_summary_conn(conn: &Connection, day_prefix: &str) -> Result<Value, String> {
+    let like = format!("{day_prefix}%");
+    summarize_today_rows(conn, "created_at LIKE ?1", params![like])
 }
 
 pub fn list_app_preferences_conn(conn: &Connection) -> Result<Vec<AppPreferenceRecord>, String> {
@@ -2137,35 +2312,117 @@ pub fn upsert_skill_registry_conn(
     } else {
         rec.updated_at.clone()
     };
-    conn.execute(
-        "INSERT INTO skill_registry (
-            id, slug, name, description, source_type, source_url, store_rel_path,
-            enabled_apps_json, install_mode, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-         ON CONFLICT(slug) DO UPDATE SET
-            name = excluded.name,
-            description = excluded.description,
-            source_type = excluded.source_type,
-            source_url = excluded.source_url,
-            store_rel_path = excluded.store_rel_path,
-            enabled_apps_json = excluded.enabled_apps_json,
-            install_mode = excluded.install_mode,
-            updated_at = excluded.updated_at",
-        params![
-            rec.id.trim(),
-            rec.slug.trim(),
-            rec.name.trim(),
-            rec.description.trim(),
-            rec.source_type.trim(),
-            rec.source_url.trim(),
-            rec.store_rel_path.trim(),
-            serde_json::to_string(&rec.enabled_apps).unwrap_or_else(|_| "[]".into()),
-            rec.install_mode.trim(),
-            updated,
-        ],
-    )
-    .map_err(|e| format!("保存 Skill 注册记录失败: {e}"))?;
-    Ok(())
+    let clean_id = rec.id.trim();
+    let clean_slug = rec.slug.trim();
+    let enabled_json = serde_json::to_string(&rec.enabled_apps).unwrap_or_else(|_| "[]".into());
+
+    // 先按 id/slug 原子查找与合并，消除 (id PRIMARY KEY, slug UNIQUE) 双唯一键交叉冲突
+    conn.execute_batch("SAVEPOINT sp_upsert_skill_registry;")
+        .map_err(|e| format!("开启 Skill 事务失败: {e}"))?;
+    let res = (|| -> Result<(), String> {
+        let by_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM skill_registry WHERE id = ?1",
+                params![clean_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("查询 Skill 主键失败: {e}"))?;
+        let by_slug: Option<String> = conn
+            .query_row(
+                "SELECT id FROM skill_registry WHERE slug = ?1",
+                params![clean_slug],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("查询 Skill slug 失败: {e}"))?;
+
+        if let Some(ref slug_owner_id) = by_slug {
+            if by_id.as_deref() == Some(clean_id) && slug_owner_id != clean_id {
+                // 两行分别占用了 id 与 slug：先移走旧 slug 占位行再更新同 id 行
+                conn.execute(
+                    "DELETE FROM skill_registry WHERE id = ?1",
+                    params![slug_owner_id],
+                )
+                .map_err(|e| format!("合并冲突 Skill 记录失败: {e}"))?;
+            }
+        }
+
+        if by_id.is_some() {
+            conn.execute(
+                "UPDATE skill_registry SET
+                    slug = ?1, name = ?2, description = ?3, source_type = ?4, source_url = ?5,
+                    store_rel_path = ?6, enabled_apps_json = ?7, install_mode = ?8, updated_at = ?9
+                 WHERE id = ?10",
+                params![
+                    clean_slug,
+                    rec.name.trim(),
+                    rec.description.trim(),
+                    rec.source_type.trim(),
+                    rec.source_url.trim(),
+                    rec.store_rel_path.trim(),
+                    enabled_json,
+                    rec.install_mode.trim(),
+                    updated,
+                    clean_id,
+                ],
+            )
+            .map_err(|e| format!("更新 Skill 注册记录失败: {e}"))?;
+        } else if by_slug.is_some() {
+            conn.execute(
+                "UPDATE skill_registry SET
+                    name = ?1, description = ?2, source_type = ?3, source_url = ?4,
+                    store_rel_path = ?5, enabled_apps_json = ?6, install_mode = ?7, updated_at = ?8
+                 WHERE slug = ?9",
+                params![
+                    rec.name.trim(),
+                    rec.description.trim(),
+                    rec.source_type.trim(),
+                    rec.source_url.trim(),
+                    rec.store_rel_path.trim(),
+                    enabled_json,
+                    rec.install_mode.trim(),
+                    updated,
+                    clean_slug,
+                ],
+            )
+            .map_err(|e| format!("更新 Skill 注册记录失败: {e}"))?;
+        } else {
+            conn.execute(
+                "INSERT INTO skill_registry (
+                    id, slug, name, description, source_type, source_url, store_rel_path,
+                    enabled_apps_json, install_mode, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    clean_id,
+                    clean_slug,
+                    rec.name.trim(),
+                    rec.description.trim(),
+                    rec.source_type.trim(),
+                    rec.source_url.trim(),
+                    rec.store_rel_path.trim(),
+                    enabled_json,
+                    rec.install_mode.trim(),
+                    updated,
+                ],
+            )
+            .map_err(|e| format!("保存 Skill 注册记录失败: {e}"))?;
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("RELEASE SAVEPOINT sp_upsert_skill_registry;")
+                .map_err(|e| format!("提交 Skill 事务失败: {e}"))?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT sp_upsert_skill_registry; RELEASE SAVEPOINT sp_upsert_skill_registry;",
+            );
+            Err(err)
+        }
+    }
 }
 
 pub fn delete_skill_registry_conn(conn: &Connection, slug_or_id: &str) -> Result<bool, String> {
@@ -3085,6 +3342,172 @@ mod tests {
         let all_time = query_traffic_analytics_conn(&conn, 3650).unwrap();
         assert_eq!(all_time["summary"]["requests"], 3);
         assert_eq!(all_time["byModel"][0]["modelId"], "claude-opus-4-6");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redteam_sync_legacy_protects_switch_channels_delete_cleans_chain_and_skill_dual_unique_merges() {
+        let dir = temp_openclaw_dir("redteam-db");
+        let conn = open_db_at(&dir).unwrap();
+
+        // 1. 字符串优先级/倍率解析对等 + PRAGMA synchronous = NORMAL
+        let sync_mode: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync_mode, 1);
+
+        let p_legacy = normalize_provider_input(
+            &json!({
+                "id": "ch-legacy-1",
+                "name": "Legacy",
+                "baseUrl": "https://api.example.com/v1",
+                "apiKey": "sk-leg-1",
+                "priority": "25",
+                "costMultiplier": "1.75",
+                "providerConfig": { "balanceSnapshot": { "remaining": 99.0 } },
+                "models": [{ "id": "gpt-4o" }]
+            }),
+            None,
+            10,
+        )
+        .unwrap();
+        assert_eq!(p_legacy.priority, 25);
+        assert!((p_legacy.cost_multiplier - 1.75).abs() < 1e-6);
+        upsert_provider_conn(&conn, &p_legacy).unwrap();
+
+        let p_switch = normalize_provider_input(
+            &json!({
+                "id": "sw-added-1",
+                "name": "Switch Hub",
+                "baseUrl": "https://api.anthropic.com/v1",
+                "apiKey": "sk-sw-1",
+                "models": [{ "id": "claude-sonnet-4" }]
+            }),
+            None,
+            20,
+        )
+        .unwrap();
+        upsert_provider_conn(&conn, &p_switch).unwrap();
+
+        // 2. write_model_channels 风格的 removable_ids 保护 Switch 新增渠道并合并保留 balanceSnapshot
+        let mut removable = HashSet::new();
+        removable.insert("ch-legacy-1".to_string());
+        sync_legacy_channels_doc_to_db_with_options(
+            &conn,
+            &json!({
+                "channels": [{
+                    "id": "ch-legacy-1",
+                    "name": "Legacy Updated",
+                    "baseUrl": "https://api.example.com/v1",
+                    "apiKey": "__KEEP__",
+                    "models": [{ "id": "gpt-4o" }]
+                }]
+            }),
+            Some(&removable),
+        )
+        .unwrap();
+        assert!(get_provider_private_conn(&conn, "sw-added-1")
+            .unwrap()
+            .is_some());
+        let leg_after = get_provider_private_conn(&conn, "ch-legacy-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(leg_after.provider_config["balanceSnapshot"]["remaining"], 99.0);
+        assert_eq!(leg_after.priority, 25);
+
+        // 3. delete_provider_conn 原子清理 failover_chain_json 悬空 ID
+        upsert_app_binding_conn(
+            &conn,
+            &AppBindingRecord {
+                app_id: "claude-code".into(),
+                route_mode: "router".into(),
+                active_provider_id: "sw-added-1".into(),
+                active_model_id: String::new(),
+                tier_models: json!({}),
+                failover_chain: vec!["sw-added-1".into(), "ch-legacy-1".into()],
+                failover_enabled: true,
+                official_fallback: false,
+                last_synced_hash: String::new(),
+                updated_at: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(delete_provider_conn(&conn, "sw-added-1").unwrap());
+        let binding = get_app_binding_conn(&conn, "claude-code").unwrap().unwrap();
+        assert_eq!(binding.active_provider_id, "");
+        assert_eq!(binding.failover_chain, vec!["ch-legacy-1".to_string()]);
+
+        // 4. skill_registry (id, slug) 双唯一键变更不报错
+        upsert_skill_registry_conn(
+            &conn,
+            &SkillRegistryRecord {
+                id: "sk-1".into(),
+                slug: "slug-old".into(),
+                name: "Skill One".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_skill_registry_conn(
+            &conn,
+            &SkillRegistryRecord {
+                id: "sk-1".into(),
+                slug: "slug-new".into(),
+                name: "Skill One Renamed".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let all_skills = list_skill_registry_conn(&conn).unwrap();
+        assert_eq!(all_skills.len(), 1);
+        assert_eq!(all_skills[0].slug, "slug-new");
+
+        // 5. ABSENT 快照不挤掉首份真实非 ABSENT 基线快照
+        insert_snapshot_conn(
+            &conn,
+            &SnapshotRecord {
+                id: "snap-absent".into(),
+                app_id: "codex".into(),
+                file_path: "/tmp/codex-cfg.toml".into(),
+                sha256_before: "ABSENT".into(),
+                backup_rel_path: "codex/snap-absent.bak".into(),
+                reason: "apply:first".into(),
+                created_at: "2026-01-01T00:00:00.000Z".into(),
+            },
+        )
+        .unwrap();
+        insert_snapshot_conn(
+            &conn,
+            &SnapshotRecord {
+                id: "snap-real-1".into(),
+                app_id: "codex".into(),
+                file_path: "/tmp/codex-cfg.toml".into(),
+                sha256_before: "deadbeef".into(),
+                backup_rel_path: "codex/snap-real-1.bak".into(),
+                reason: "apply:second".into(),
+                created_at: "2026-01-01T00:01:00.000Z".into(),
+            },
+        )
+        .unwrap();
+        for i in 1..=35 {
+            insert_snapshot_conn(
+                &conn,
+                &SnapshotRecord {
+                    id: format!("snap-c-{i:02}"),
+                    app_id: "codex".into(),
+                    file_path: "/tmp/codex-cfg.toml".into(),
+                    sha256_before: format!("h-{i}"),
+                    backup_rel_path: format!("codex/snap-c-{i:02}.bak"),
+                    reason: "apply:update".into(),
+                    created_at: format!("2026-01-02T00:00:{i:02}.000Z"),
+                },
+            )
+            .unwrap();
+        }
+        let _ = prune_old_snapshots_conn(&conn, "codex").unwrap();
+        assert!(get_snapshot_conn(&conn, "snap-absent").unwrap().is_some());
+        assert!(get_snapshot_conn(&conn, "snap-real-1").unwrap().is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -17,6 +17,7 @@ const MAX_TRAFFIC_LOGS = 20000
 
 const SCHEMA_SQL = `
 PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
 PRAGMA foreign_keys = ON;
 
@@ -559,11 +560,39 @@ export class SwitchStore {
     return Number(info.changes || 0) > 0
   }
 
+  runInTransaction(fn) {
+    // 使用随机名称 SAVEPOINT，支持顶层与嵌套事务安全组合
+    const sp = `sp_${crypto.randomBytes(4).toString('hex')}`
+    this.db.exec(`SAVEPOINT ${sp}`)
+    try {
+      const out = fn()
+      this.db.exec(`RELEASE SAVEPOINT ${sp}`)
+      return out
+    } catch (err) {
+      try { this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`) } catch {}
+      throw err
+    }
+  }
+
   deleteProvider(id) {
     const trimmed = String(id || '').trim()
-    const info = this.db.prepare('DELETE FROM providers WHERE id = ?').run(trimmed)
-    this.db.prepare("UPDATE app_bindings SET active_provider_id = '' WHERE active_provider_id = ?").run(trimmed)
-    return info.changes > 0
+    return this.runInTransaction(() => {
+      const info = this.db.prepare('DELETE FROM providers WHERE id = ?').run(trimmed)
+      this.db.prepare("UPDATE app_bindings SET active_provider_id = '' WHERE active_provider_id = ?").run(trimmed)
+      const bindings = this.db.prepare('SELECT app_id, failover_chain_json FROM app_bindings').all()
+      for (const b of bindings) {
+        try {
+          const parsed = JSON.parse(b.failover_chain_json || '[]')
+          if (!Array.isArray(parsed)) continue
+          const filtered = parsed.filter(item => String(item || '').trim() !== trimmed)
+          const nextJson = JSON.stringify(filtered)
+          if (nextJson !== b.failover_chain_json) {
+            this.db.prepare('UPDATE app_bindings SET failover_chain_json = ? WHERE app_id = ?').run(nextJson, b.app_id)
+          }
+        } catch {}
+      }
+      return info.changes > 0
+    })
   }
 
   readSyncStateMap() {
@@ -577,43 +606,45 @@ export class SwitchStore {
   }
 
   syncLegacyChannelsDoc(doc, { removableIds = null } = {}) {
-    const existing = this.listProvidersPrivate()
-    const incoming = Array.isArray(doc?.channels) ? doc.channels : []
-    const keep = new Set()
-    incoming.slice(0, MAX_PROVIDERS).forEach((item, idx) => {
-      const prev = existing.find(p => p.id === String(item?.id || '').trim()) || null
-      try {
-        const rec = normalizeProviderInput(item, prev, prev?.priority ?? (idx + 1) * 10)
-        // 旧版 model_channels 文档不携带 Switch 专属字段（costMultiplier / priority / balanceSnapshot），合并时保留原值
-        if (prev) {
-          if (item?.priority === undefined) rec.priority = prev.priority
-          if (item?.costMultiplier === undefined) rec.costMultiplier = prev.costMultiplier
-          if (item?.providerConfig === undefined && prev.providerConfig) {
-            rec.providerConfig = { ...prev.providerConfig }
-          } else if (prev.providerConfig?.balanceSnapshot !== undefined && rec.providerConfig?.balanceSnapshot === undefined) {
-            rec.providerConfig = { ...rec.providerConfig, balanceSnapshot: prev.providerConfig.balanceSnapshot }
+    return this.runInTransaction(() => {
+      const existing = this.listProvidersPrivate()
+      const incoming = Array.isArray(doc?.channels) ? doc.channels : []
+      const keep = new Set()
+      incoming.slice(0, MAX_PROVIDERS).forEach((item, idx) => {
+        const prev = existing.find(p => p.id === String(item?.id || '').trim()) || null
+        try {
+          const rec = normalizeProviderInput(item, prev, prev?.priority ?? (idx + 1) * 10)
+          // 旧版 model_channels 文档不携带 Switch 专属字段（costMultiplier / priority / balanceSnapshot），合并时保留原值
+          if (prev) {
+            if (item?.priority === undefined) rec.priority = prev.priority
+            if (item?.costMultiplier === undefined) rec.costMultiplier = prev.costMultiplier
+            if (item?.providerConfig === undefined && prev.providerConfig) {
+              rec.providerConfig = { ...prev.providerConfig }
+            } else if (prev.providerConfig?.balanceSnapshot !== undefined && rec.providerConfig?.balanceSnapshot === undefined) {
+              rec.providerConfig = { ...rec.providerConfig, balanceSnapshot: prev.providerConfig.balanceSnapshot }
+            }
+          }
+          keep.add(rec.id)
+          this.upsertProvider(rec)
+        } catch {}
+      })
+      for (const old of existing) {
+        if (!keep.has(old.id) && (!removableIds || removableIds.has(old.id))) {
+          this.deleteProvider(old.id)
+        }
+      }
+      if (doc?.syncState && typeof doc.syncState === 'object') {
+        this.db.prepare('DELETE FROM sync_state').run()
+        for (const [target, entries] of Object.entries(doc.syncState)) {
+          if (!entries || typeof entries !== 'object') continue
+          for (const [channelId, state] of Object.entries(entries)) {
+            this.db.prepare(
+              'INSERT OR REPLACE INTO sync_state (target, channel_id, state_json) VALUES (?, ?, ?)'
+            ).run(target, channelId, JSON.stringify(state))
           }
         }
-        keep.add(rec.id)
-        this.upsertProvider(rec)
-      } catch {}
+      }
     })
-    for (const old of existing) {
-      if (!keep.has(old.id) && (!removableIds || removableIds.has(old.id))) {
-        this.deleteProvider(old.id)
-      }
-    }
-    if (doc?.syncState && typeof doc.syncState === 'object') {
-      this.db.prepare('DELETE FROM sync_state').run()
-      for (const [target, entries] of Object.entries(doc.syncState)) {
-        if (!entries || typeof entries !== 'object') continue
-        for (const [channelId, state] of Object.entries(entries)) {
-          this.db.prepare(
-            'INSERT OR REPLACE INTO sync_state (target, channel_id, state_json) VALUES (?, ?, ?)'
-          ).run(target, channelId, JSON.stringify(state))
-        }
-      }
-    }
   }
 
   getRouterSettings() {
@@ -755,28 +786,42 @@ export class SwitchStore {
     }
   }
 
-  /** 按 (app_id, file_path) 分组裁剪旧快照：永久保留最早基线，隔离 before-restore 配额 */
+  /** 按 (app_id, 规范化 file_path) 分组裁剪旧快照：永久保留首份 ABSENT 及首份真实非 ABSENT 基线，隔离 before-restore 配额 */
   pruneOldSnapshots(appId) {
-    const filePaths = this.db.prepare(
-      'SELECT DISTINCT file_path FROM config_snapshots WHERE app_id = ?'
-    ).all(appId).map(r => r.file_path)
+    const normalizeSnapPath = raw => {
+      const s = String(raw || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+      return process.platform === 'win32' ? s.toLowerCase() : s
+    }
+    const allRows = this.db.prepare(
+      `SELECT id, file_path, sha256_before, backup_rel_path, reason FROM config_snapshots
+       WHERE app_id = ?
+       ORDER BY created_at ASC, rowid ASC`
+    ).all(appId)
+
+    const groups = new Map()
+    for (const r of allRows) {
+      const key = normalizeSnapPath(r.file_path)
+      if (!groups.has(key)) groups.set(key, [])
+      groups.get(key).push(r)
+    }
 
     const removed = []
-    const regularCap = Math.max(0, MAX_SNAPSHOTS_PER_APP - 1)
     const maxRestorePerFile = 10
 
-    for (const filePath of filePaths) {
-      const rows = this.db.prepare(
-        `SELECT id, backup_rel_path, reason FROM config_snapshots
-         WHERE app_id = ? AND file_path = ?
-         ORDER BY created_at ASC, rowid ASC`
-      ).all(appId, filePath)
+    for (const rows of groups.values()) {
       if (!rows.length) continue
-      const baseline = rows.find(r => !String(r.reason || '').startsWith('before-restore:')) || rows[0]
+      const protectedIds = new Set()
+      // 永久保护首份真实非 ABSENT 快照作为配置基线，避免新建文件场景下首条 ABSENT 挤掉首个有效配置
+      const realBaseline = rows.find(r => !String(r.reason || '').startsWith('before-restore:') && r.sha256_before !== 'ABSENT')
+      if (realBaseline) protectedIds.add(realBaseline.id)
+      const earliestBaseline = rows.find(r => !String(r.reason || '').startsWith('before-restore:')) || rows[0]
+      if (earliestBaseline) protectedIds.add(earliestBaseline.id)
+
+      const regularCap = Math.max(0, MAX_SNAPSHOTS_PER_APP - protectedIds.size)
       let regularKept = 0
       let restoreKept = 0
       for (const r of [...rows].reverse()) {
-        if (r.id === baseline.id) continue
+        if (protectedIds.has(r.id)) continue
         if (String(r.reason || '').startsWith('before-restore:')) {
           if (restoreKept < maxRestorePerFile) {
             restoreKept++
@@ -804,7 +849,7 @@ export class SwitchStore {
       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     ).run(
       createdAt,
-      entry.appId || 'default',
+      String(entry.appId || '').trim(),
       entry.providerId || '',
       entry.providerName || '',
       entry.modelId || '',
@@ -878,7 +923,20 @@ export class SwitchStore {
     return { items, today: this.queryTodaySummary() }
   }
 
-  queryTodaySummary(dayPrefix = new Date().toISOString().slice(0, 10)) {
+  queryTodaySummary(dayPrefix = null) {
+    let whereSql
+    let params
+    if (dayPrefix) {
+      whereSql = 'created_at LIKE ?'
+      params = [`${dayPrefix}%`]
+    } else {
+      // 对齐本地时区零点区间 [startLocal, startLocal+1d)，避免 UTC 日期漂移
+      const startLocal = new Date()
+      startLocal.setHours(0, 0, 0, 0)
+      const endLocal = new Date(startLocal.getTime() + 86400_000)
+      whereSql = 'created_at >= ? AND created_at < ?'
+      params = [startLocal.toISOString(), endLocal.toISOString()]
+    }
     const r = this.db.prepare(
       `SELECT
         COUNT(*) AS total,
@@ -890,8 +948,8 @@ export class SwitchStore {
         COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
         COALESCE(SUM(estimated_cost_usd), 0.0) AS cost_usd,
         COALESCE(SUM(is_failover), 0) AS failovers
-       FROM request_logs WHERE created_at LIKE ?`
-    ).get(`${dayPrefix}%`)
+       FROM request_logs WHERE ${whereSql}`
+    ).get(...params)
     const total = Number(r?.total || 0)
     const okCount = Number(r?.ok_count || 0)
     return {
@@ -1223,32 +1281,47 @@ export class SwitchStore {
   }
 
   upsertSkillRegistry(rec) {
-    this.db.prepare(
-      `INSERT INTO skill_registry (
-        id, slug, name, description, source_type, source_url, store_rel_path,
-        enabled_apps_json, install_mode, updated_at
-       ) VALUES (?,?,?,?,?,?,?,?,?,?)
-       ON CONFLICT(slug) DO UPDATE SET
-        name = excluded.name,
-        description = excluded.description,
-        source_type = excluded.source_type,
-        source_url = excluded.source_url,
-        store_rel_path = excluded.store_rel_path,
-        enabled_apps_json = excluded.enabled_apps_json,
-        install_mode = excluded.install_mode,
-        updated_at = excluded.updated_at`
-    ).run(
-      String(rec.id || '').trim(),
-      String(rec.slug || '').trim(),
-      String(rec.name || '').trim(),
-      String(rec.description || '').trim(),
-      String(rec.sourceType || 'local').trim(),
-      String(rec.sourceUrl || '').trim(),
-      String(rec.storeRelPath || '').trim(),
-      JSON.stringify(Array.isArray(rec.enabledApps) ? rec.enabledApps.map(String) : []),
-      String(rec.installMode || 'symlink').trim(),
-      rec.updatedAt || new Date().toISOString()
-    )
+    const cleanId = String(rec.id || '').trim()
+    const cleanSlug = String(rec.slug || '').trim()
+    const name = String(rec.name || '').trim()
+    const description = String(rec.description || '').trim()
+    const sourceType = String(rec.sourceType || 'local').trim()
+    const sourceUrl = String(rec.sourceUrl || '').trim()
+    const storeRelPath = String(rec.storeRelPath || '').trim()
+    const enabledAppsJson = JSON.stringify(Array.isArray(rec.enabledApps) ? rec.enabledApps.map(String) : [])
+    const installMode = String(rec.installMode || 'symlink').trim()
+    const updatedAt = rec.updatedAt || new Date().toISOString()
+
+    // 事务内先按 id/slug 查找并消解交叉冲突，避免 id PRIMARY KEY 与 slug UNIQUE 双重约束冲突
+    this.runInTransaction(() => {
+      const byId = this.db.prepare('SELECT id FROM skill_registry WHERE id = ?').get(cleanId)
+      const bySlug = this.db.prepare('SELECT id FROM skill_registry WHERE slug = ?').get(cleanSlug)
+      if (bySlug && byId && bySlug.id !== cleanId) {
+        this.db.prepare('DELETE FROM skill_registry WHERE id = ?').run(bySlug.id)
+      }
+      if (byId) {
+        this.db.prepare(
+          `UPDATE skill_registry SET
+            slug = ?, name = ?, description = ?, source_type = ?, source_url = ?,
+            store_rel_path = ?, enabled_apps_json = ?, install_mode = ?, updated_at = ?
+           WHERE id = ?`
+        ).run(cleanSlug, name, description, sourceType, sourceUrl, storeRelPath, enabledAppsJson, installMode, updatedAt, cleanId)
+      } else if (bySlug) {
+        this.db.prepare(
+          `UPDATE skill_registry SET
+            name = ?, description = ?, source_type = ?, source_url = ?,
+            store_rel_path = ?, enabled_apps_json = ?, install_mode = ?, updated_at = ?
+           WHERE slug = ?`
+        ).run(name, description, sourceType, sourceUrl, storeRelPath, enabledAppsJson, installMode, updatedAt, cleanSlug)
+      } else {
+        this.db.prepare(
+          `INSERT INTO skill_registry (
+            id, slug, name, description, source_type, source_url, store_rel_path,
+            enabled_apps_json, install_mode, updated_at
+           ) VALUES (?,?,?,?,?,?,?,?,?,?)`
+        ).run(cleanId, cleanSlug, name, description, sourceType, sourceUrl, storeRelPath, enabledAppsJson, installMode, updatedAt)
+      }
+    })
   }
 
   deleteSkillRegistry(slugOrId) {

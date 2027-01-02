@@ -78,14 +78,32 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
   let storePromise = null
   let storeInstance = null
   let routerInstance = null
+  let activeDir = ''
+  let lastPlatformWeb = null
+
+  function resolveDesiredDir() {
+    const raw = typeof getOpenclawDir === 'function' ? getOpenclawDir() : ''
+    return String(raw || '').trim()
+  }
 
   async function ensureReady() {
-    if (storeInstance && routerInstance) return { store: storeInstance, router: routerInstance }
+    const desiredDir = resolveDesiredDir()
+    if (storeInstance && routerInstance && activeDir === desiredDir) {
+      return { store: storeInstance, router: routerInstance }
+    }
+    if (storeInstance && routerInstance && activeDir !== desiredDir) {
+      if (routerInstance.platformWeb) lastPlatformWeb = routerInstance.platformWeb
+      await dispose()
+    }
     if (!storePromise) {
+      const targetDir = resolveDesiredDir()
       storePromise = (async () => {
-        const dir = typeof getOpenclawDir === 'function' ? getOpenclawDir() : undefined
-        const store = await openSwitchStore(dir)
+        const store = await openSwitchStore(targetDir || undefined)
         const router = new LocalRouter(store)
+        if (lastPlatformWeb && typeof router.setPlatformWeb === 'function') {
+          router.setPlatformWeb(lastPlatformWeb)
+        }
+        activeDir = targetDir
         storeInstance = store
         routerInstance = router
         return { store, router }
@@ -110,6 +128,7 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
   }
 
   async function dispose() {
+    if (routerInstance?.platformWeb) lastPlatformWeb = routerInstance.platformWeb
     try {
       if (routerInstance) await routerInstance.stop()
     } catch {}
@@ -119,6 +138,7 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
     routerInstance = null
     storeInstance = null
     storePromise = null
+    activeDir = ''
   }
 
   function getRouterTokenSync() {
@@ -448,14 +468,14 @@ export function createSwitchRuntime({ getOpenclawDir, getNpmRegistry } = {}) {
       return listSkillsOverview(store)
     },
 
-    async switch_skills_scan_import({ sourcePath, sourceAppId = '' } = {}) {
+    async switch_skills_scan_import({ sourcePath, sourceAppId = '', installMode = '' } = {}) {
       const { store } = await ensureReady()
-      return scanImportSkill(store, { sourcePath, sourceAppId })
+      return scanImportSkill(store, { sourcePath, sourceAppId, installMode })
     },
 
-    async switch_skills_toggle({ slug, enabledApps = [] } = {}) {
+    async switch_skills_toggle({ slug, enabledApps = [], installMode = '' } = {}) {
       const { store } = await ensureReady()
-      return toggleSkillApps(store, { slug, enabledApps })
+      return toggleSkillApps(store, { slug, enabledApps, installMode })
     },
 
     async switch_skills_install({ payload } = {}) {

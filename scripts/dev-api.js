@@ -8,7 +8,8 @@ import { sanitizeOpenCodeStorage } from './opencode-proxy.js'
 import path from 'path'
 import os from 'os'
 import { homedir, networkInterfaces } from 'os'
-import { execSync, spawn, spawnSync, execFile } from 'child_process'
+import { execSync, execFileSync, spawn, spawnSync, execFile } from 'child_process'
+import { StringDecoder } from 'string_decoder'
 import { fileURLToPath } from 'url'
 import net from 'net'
 import http from 'http'
@@ -2851,10 +2852,32 @@ function trackWebEmbedConnection(session, close) {
   return () => connections.delete(close)
 }
 
-// 登录限速：防暴力破解（IP 级别，5次失败后锁定60秒）
-const _loginAttempts = new Map() // ip → { count, lockedUntil }
+// 登录限速：防暴力破解（绑定真实 socket.remoteAddress，5 次失败后锁定 60 秒，带空闲 TTL 与容量上限）
+const _loginAttempts = new Map() // ip → { count, lockedUntil, lastAttemptAt }
 const MAX_LOGIN_ATTEMPTS = 5
 const LOCKOUT_DURATION = 60 * 1000 // 60s
+const LOGIN_ATTEMPT_IDLE_TTL = 10 * 60 * 1000 // 10m
+const MAX_LOGIN_ATTEMPT_ENTRIES = 2048
+
+function getClientIp(req) {
+  // 严禁盲信未经可信代理验证的 X-Forwarded-For，避免伪造请求头绕过限速
+  return String(req?.socket?.remoteAddress || 'unknown').trim()
+}
+
+function pruneLoginAttempts(now = Date.now()) {
+  for (const [ip, record] of _loginAttempts) {
+    if (record.lockedUntil && now >= record.lockedUntil) {
+      _loginAttempts.delete(ip)
+    } else if (!record.lockedUntil && now - (record.lastAttemptAt || 0) >= LOGIN_ATTEMPT_IDLE_TTL) {
+      _loginAttempts.delete(ip)
+    }
+  }
+  while (_loginAttempts.size > MAX_LOGIN_ATTEMPT_ENTRIES) {
+    const oldestKey = _loginAttempts.keys().next().value
+    if (oldestKey === undefined) break
+    _loginAttempts.delete(oldestKey)
+  }
+}
 
 function checkLoginRateLimit(ip) {
   const now = Date.now()
@@ -2864,20 +2887,31 @@ function checkLoginRateLimit(ip) {
     const remaining = Math.ceil((record.lockedUntil - now) / 1000)
     return `登录失败次数过多，请 ${remaining} 秒后再试`
   }
-  if (record.lockedUntil && now >= record.lockedUntil) {
+  if ((record.lockedUntil && now >= record.lockedUntil) || (!record.lockedUntil && now - (record.lastAttemptAt || 0) >= LOGIN_ATTEMPT_IDLE_TTL)) {
     _loginAttempts.delete(ip)
   }
   return null
 }
 
 function recordLoginFailure(ip) {
-  const record = _loginAttempts.get(ip) || { count: 0, lockedUntil: null }
-  record.count++
-  if (record.count >= MAX_LOGIN_ATTEMPTS) {
-    record.lockedUntil = Date.now() + LOCKOUT_DURATION
+  const now = Date.now()
+  const existing = _loginAttempts.get(ip)
+  const record = existing
+    ? { ...existing, lastAttemptAt: now }
+    : { count: 0, lockedUntil: null, lastAttemptAt: now }
+  if (record.lockedUntil && now >= record.lockedUntil) {
+    record.lockedUntil = null
     record.count = 0
   }
+  record.count++
+  if (record.count >= MAX_LOGIN_ATTEMPTS) {
+    record.lockedUntil = now + LOCKOUT_DURATION
+    record.count = 0
+  }
+  // 删除后重插以维护 LRU 插入顺序，配合容量上限防内存增长
+  _loginAttempts.delete(ip)
   _loginAttempts.set(ip, record)
+  pruneLoginAttempts(now)
 }
 
 function clearLoginAttempts(ip) {
@@ -2957,9 +2991,19 @@ function writePanelConfigFile(config) {
       delete nextConfig[key]
     }
   }
+  if (typeof nextConfig.remoteAdminToken === 'string') {
+    const trimmed = nextConfig.remoteAdminToken.trim()
+    if (trimmed) nextConfig.remoteAdminToken = trimmed
+    else delete nextConfig.remoteAdminToken
+  } else if (nextConfig.remoteAdminToken == null) {
+    delete nextConfig.remoteAdminToken
+  }
   const panelDir = path.dirname(PANEL_CONFIG_PATH)
   if (!fs.existsSync(panelDir)) fs.mkdirSync(panelDir, { recursive: true })
   fs.writeFileSync(PANEL_CONFIG_PATH, JSON.stringify(nextConfig, null, 2))
+  if (!isWindows) {
+    try { fs.chmodSync(PANEL_CONFIG_PATH, 0o600) } catch {}
+  }
   invalidateConfigCache()
   applyOpenclawPathConfig(nextConfig)
 }
@@ -3057,30 +3101,77 @@ function safeTimingEqual(a, b) {
   return crypto.timingSafeEqual(ha, hb)
 }
 
-function isAuthenticated(req) {
-  const pw = getAccessPassword()
-  if (!pw) return true // 未设密码，放行
+function getRemoteAdminToken(cfg = readPanelConfig()) {
+  return String(cfg?.remoteAdminToken || process.env.CLAWPANEL_REMOTE_ADMIN_TOKEN || '').trim()
+}
+
+function isMustChangePassword(cfg = readPanelConfig()) {
+  if (!cfg || cfg.ignoreRisk) return false
+  const pw = String(cfg.accessPassword || '')
+  if (!pw) return false
+  return pw === '123456' || Boolean(cfg.mustChangePassword)
+}
+
+function isSameOriginRequest(req, originStr) {
+  const rawOrigin = String(originStr || '').trim()
+  if (!rawOrigin) return true
+  let parsed
+  try { parsed = new URL(rawOrigin) } catch { return false }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+  const reqHost = String(req?.headers?.host || '').trim().toLowerCase()
+  if (!reqHost) return false
+  return parsed.host.toLowerCase() === reqHost
+}
+
+function authenticateRequest(req) {
+  const cfg = readPanelConfig()
+  const pw = String(cfg.accessPassword || '')
+  const remoteToken = getRemoteAdminToken(cfg)
   const authHeader = String(req?.headers?.authorization || '').trim()
   if (/^bearer\s+/i.test(authHeader)) {
     const bearer = authHeader.replace(/^bearer\s+/i, '').trim()
     if (bearer) {
       const session = _sessions.get(bearer)
-      if (session && Date.now() <= session.expires) return true
+      if (session && Date.now() <= session.expires) return { ok: true, method: 'session' }
       if (session) _sessions.delete(bearer)
-      if (safeTimingEqual(bearer, pw)) return true
-      const routerToken = _switchRuntime.getRouterTokenSync?.() || ''
-      if (routerToken && safeTimingEqual(bearer, routerToken)) return true
+
+      // 未设密码且无远程管理令牌时仅放行；若配置了密码或令牌，所有 Bearer 口令校验统一受速率限制
+      if (!pw && !remoteToken) return { ok: true, method: 'open' }
+
+      const clientIp = getClientIp(req)
+      const rateLimitErr = checkLoginRateLimit(clientIp)
+      if (rateLimitErr) return { ok: false, rateLimited: rateLimitErr }
+
+      if (remoteToken && safeTimingEqual(bearer, remoteToken)) {
+        clearLoginAttempts(clientIp)
+        return { ok: true, method: 'remote_admin_token' }
+      }
+      if (pw && safeTimingEqual(bearer, pw)) {
+        clearLoginAttempts(clientIp)
+        return { ok: true, method: 'password_bearer' }
+      }
+      recordLoginFailure(clientIp)
+      return { ok: false }
     }
   }
+  if (!pw) return { ok: true, method: 'open' }
+  // 跨站请求的 Cookie 不予采信（配合 SameSite=Strict 与 CORS 收口实现双保险）
+  const reqOrigin = String(req?.headers?.origin || '').trim()
+  if (reqOrigin && !isSameOriginRequest(req, reqOrigin)) return { ok: false }
+
   const cookies = parseCookies(req)
   const token = cookies.clawpanel_session
-  if (!token) return false
+  if (!token) return { ok: false }
   const session = _sessions.get(token)
   if (!session || Date.now() > session.expires) {
     _sessions.delete(token)
-    return false
+    return { ok: false }
   }
-  return true
+  return { ok: true, method: 'session' }
+}
+
+function isAuthenticated(req) {
+  return authenticateRequest(req).ok
 }
 
 function checkPasswordStrength(pw) {
@@ -3092,24 +3183,123 @@ function checkPasswordStrength(pw) {
   return null // 通过
 }
 
+function canonicalizePathWithMissingTail(targetPath) {
+  const abs = path.resolve(String(targetPath || ''))
+  const tail = []
+  let cur = abs
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur)
+    if (parent === cur) break
+    tail.push(path.basename(cur))
+    cur = parent
+  }
+  let realBase = cur
+  try {
+    realBase = fs.realpathSync.native?.(cur) || fs.realpathSync(cur)
+  } catch {}
+  return tail.length ? path.join(realBase, ...tail.reverse()) : realBase
+}
+
+function assertPathInside(rootDir, targetPath, { allowRoot = false, label = '' } = {}) {
+  const rawRoot = String(rootDir || '')
+  const rawTarget = String(targetPath || '')
+  if (!rawRoot || !rawTarget || rawTarget.includes('\0')) {
+    throw new Error('非法路径参数')
+  }
+  const canonRoot = canonicalizePathWithMissingTail(rawRoot)
+  const resolvedTarget = path.isAbsolute(rawTarget) ? rawTarget : path.resolve(canonRoot, rawTarget)
+  const canonTarget = canonicalizePathWithMissingTail(resolvedTarget)
+  const rel = path.relative(canonRoot, canonTarget)
+  const inside = allowRoot
+    ? (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)))
+    : (rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel))
+  if (!inside) {
+    throw new Error(`路径越权：不允许访问 ${label || rootDir} 之外的路径`)
+  }
+  return canonTarget
+}
+
+function assertSafePathId(id, label = '标识') {
+  const val = String(id ?? '').trim()
+  if (!val || val === '.' || val === '..' || /[\/\\\0\r\n]|\.\./.test(val)) {
+    throw new Error(`${label} 包含非法路径字符`)
+  }
+  return val
+}
+
+function readFileTailLines(filePath, maxLines = 100) {
+  const limit = Math.max(1, Math.min(10000, Math.floor(Number(maxLines) || 100)))
+  const stat = fs.statSync(filePath)
+  const total = stat.size
+  if (total === 0) return ''
+  // 有界尾读：最多读取末尾 2MB，避免大日志触发 OOM 且零 Shell 调用
+  const windowBytes = Math.min(total, 2 * 1024 * 1024)
+  const start = total - windowBytes
+  const buf = Buffer.allocUnsafe(windowBytes)
+  const fd = fs.openSync(filePath, 'r')
+  let bytesRead = 0
+  try {
+    bytesRead = fs.readSync(fd, buf, 0, windowBytes, start)
+  } finally {
+    fs.closeSync(fd)
+  }
+  const text = buf.subarray(0, bytesRead).toString('utf8')
+  const lines = text.split(/\r?\n/)
+  if (start > 0 && lines.length > 1) lines.shift()
+  return lines.slice(-limit).join('\n')
+}
+
 function isUnsafePath(p) {
   return !p || p.includes('..') || p.includes('\0') || path.isAbsolute(p)
 }
 
-const MAX_BODY_SIZE = 1024 * 1024 // 1MB
+const MAX_BODY_SIZE = 32 * 1024 * 1024 // 32MB，兼容完整包与 Skill ZIP 导入
+
+function createBodyError(message, statusCode, code) {
+  return Object.assign(new Error(message), { statusCode, code })
+}
 
 function readBody(req) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    const decoder = new StringDecoder('utf8')
     let body = ''
     let size = 0
+    let settled = false
+
+    const fail = (err) => {
+      if (settled) return
+      settled = true
+      try { req.pause() } catch {}
+      reject(err)
+    }
+
     req.on('data', chunk => {
+      if (settled) return
       size += chunk.length
-      if (size > MAX_BODY_SIZE) { req.destroy(); resolve({}); return }
-      body += chunk
+      if (size > MAX_BODY_SIZE) {
+        fail(createBodyError('请求体超过 32MB 上限', 413, 'PAYLOAD_TOO_LARGE'))
+        return
+      }
+      body += decoder.write(chunk)
     })
     req.on('end', () => {
-      try { resolve(JSON.parse(body || '{}')) }
-      catch { resolve({}) }
+      if (settled) return
+      body += decoder.end()
+      if (!body.trim()) {
+        settled = true
+        resolve({})
+        return
+      }
+      try {
+        const parsed = JSON.parse(body)
+        settled = true
+        resolve(parsed && typeof parsed === 'object' ? parsed : {})
+      } catch {
+        fail(createBodyError('请求体 JSON 格式无效', 400, 'INVALID_JSON'))
+      }
+    })
+    req.on('error', (err) => {
+      fail(createBodyError(`读取请求体失败: ${err?.message || err}`, 400, 'BODY_READ_ERROR'))
     })
   })
 }
@@ -15490,14 +15680,9 @@ const handlers = {
       'config-audit': 'config-audit.log',
     }
     const file = logFiles[logName] || logFiles['gateway']
-    const logPath = path.join(LOGS_DIR, file)
+    const logPath = assertPathInside(LOGS_DIR, path.join(LOGS_DIR, file), { label: '日志目录' })
     if (!fs.existsSync(logPath)) return ''
-    try {
-      return execSync(`tail -${lines} "${logPath}" 2>&1`, { windowsHide: true }).toString()
-    } catch {
-      const content = fs.readFileSync(logPath, 'utf8')
-      return content.split('\n').slice(-lines).join('\n')
-    }
+    return readFileTailLines(logPath, lines)
   },
 
   search_log({ logName, query, maxResults = 50 }) {
@@ -16369,34 +16554,37 @@ const handlers = {
   },
 
   assistant_save_image({ id, data }) {
+    const safeId = assertSafePathId(id, '图片 ID')
     const dir = path.join(OPENCLAW_DIR, 'clawpanel', 'images')
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
     const pureB64 = data.includes(',') ? data.split(',')[1] : data
     const ext = data.startsWith('data:image/png') ? 'png'
       : data.startsWith('data:image/gif') ? 'gif'
       : data.startsWith('data:image/webp') ? 'webp' : 'jpg'
-    const filepath = path.join(dir, `${id}.${ext}`)
+    const filepath = assertPathInside(dir, path.join(dir, `${safeId}.${ext}`), { label: '图片目录' })
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
     fs.writeFileSync(filepath, Buffer.from(pureB64, 'base64'))
     return filepath
   },
 
   assistant_load_image({ id }) {
+    const safeId = assertSafePathId(id, '图片 ID')
     const dir = path.join(OPENCLAW_DIR, 'clawpanel', 'images')
     for (const ext of ['jpg', 'png', 'gif', 'webp', 'jpeg']) {
-      const filepath = path.join(dir, `${id}.${ext}`)
+      const filepath = assertPathInside(dir, path.join(dir, `${safeId}.${ext}`), { label: '图片目录' })
       if (fs.existsSync(filepath)) {
         const bytes = fs.readFileSync(filepath)
         const mime = ext === 'png' ? 'image/png' : ext === 'gif' ? 'image/gif' : ext === 'webp' ? 'image/webp' : 'image/jpeg'
         return `data:${mime};base64,${bytes.toString('base64')}`
       }
     }
-    throw new Error(`图片 ${id} 不存在`)
+    throw new Error(`图片 ${safeId} 不存在`)
   },
 
   assistant_delete_image({ id }) {
+    const safeId = assertSafePathId(id, '图片 ID')
     const dir = path.join(OPENCLAW_DIR, 'clawpanel', 'images')
     for (const ext of ['jpg', 'png', 'gif', 'webp', 'jpeg']) {
-      const filepath = path.join(dir, `${id}.${ext}`)
+      const filepath = assertPathInside(dir, path.join(dir, `${safeId}.${ext}`), { label: '图片目录' })
       if (fs.existsSync(filepath)) fs.unlinkSync(filepath)
     }
     return null
@@ -16835,19 +17023,26 @@ const handlers = {
   },
 
   assistant_list_processes({ filter }) {
+    const safeFilter = filter == null ? '' : String(filter).trim()
+    if (safeFilter.length > 128 || /[\0\r\n"]/.test(safeFilter)) {
+      throw new Error('进程过滤关键词包含非法字符')
+    }
     try {
       if (isWindows) {
-        const cmd = filter
-          ? `tasklist /FI "IMAGENAME eq ${filter}*" /FO CSV /NH 2>nul`
-          : 'tasklist /FO CSV /NH 2>nul | more +1'
-        const output = execSync(cmd, { timeout: 5000, windowsHide: true }).toString().trim()
-        return output || '（无匹配进程）'
+        // 使用 execFileSync 参数数组并在 JS 侧二次过滤，避免 tasklist/more shell 注入
+        const args = safeFilter ? ['/FI', `IMAGENAME eq ${safeFilter}*`, '/FO', 'CSV', '/NH'] : ['/FO', 'CSV', '/NH']
+        const output = execFileSync('tasklist', args, { timeout: 5000, windowsHide: true, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }).trim()
+        if (safeFilter) return output || '（无匹配进程）'
+        const lines = output.split(/\r?\n/).filter(Boolean)
+        return lines.slice(0, 20).join('\n') || '（无匹配进程）'
       } else {
-        const cmd = filter
-          ? `ps aux | head -1 && ps aux | grep -i "${filter}" | grep -v grep`
-          : 'ps aux | head -20'
-        const output = execSync(cmd, { timeout: 5000 }).toString().trim()
-        return output || '（无匹配进程）'
+        const raw = execFileSync('ps', ['aux'], { timeout: 5000, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 })
+        const lines = raw.split(/\r?\n/).filter(Boolean)
+        if (!lines.length) return '（无匹配进程）'
+        if (!safeFilter) return lines.slice(0, 20).join('\n')
+        const needle = safeFilter.toLowerCase()
+        const matched = lines.slice(1).filter(l => l.toLowerCase().includes(needle))
+        return matched.length ? [lines[0], ...matched].join('\n') : '（无匹配进程）'
       }
     } catch (e) {
       return e.stdout?.toString() || '（无匹配进程）'
@@ -16855,22 +17050,34 @@ const handlers = {
   },
 
   assistant_check_port({ port }) {
-    if (!port) throw new Error('端口号不能为空')
+    if (port === undefined || port === null || port === '') throw new Error('端口号不能为空')
+    const portNum = Number(port)
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error('端口号必须是 1-65535 之间的整数')
+    }
+    const portRe = new RegExp(`:${portNum}(?:\\s|$)`)
     try {
       if (isWindows) {
-        const output = execSync(`netstat -ano | findstr :${port}`, { timeout: 5000, windowsHide: true }).toString().trim()
-        return output ? `端口 ${port} 已被占用（正在监听）\n${output}` : `端口 ${port} 未被占用（空闲）`
+        const raw = execFileSync('netstat', ['-ano'], { timeout: 5000, windowsHide: true, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 })
+        const matched = raw.split(/\r?\n/).filter(l => portRe.test(l)).join('\n').trim()
+        return matched ? `端口 ${portNum} 已被占用（正在监听）\n${matched}` : `端口 ${portNum} 未被占用（空闲）`
       } else {
-        const output = execSync(`ss -tlnp 'sport = :${port}' 2>/dev/null || lsof -i :${port} 2>/dev/null`, { timeout: 5000 }).toString().trim()
-        // ss 输出第一行是表头，需要检查是否有第二行
-        const lines = output.split('\n').filter(l => l.trim())
-        if (lines.length > 1 || output.includes(`:${port}`)) {
-          return `端口 ${port} 已被占用（正在监听）\n${output}`
+        let output = ''
+        try {
+          output = execFileSync('ss', ['-tlnp', `sport = :${portNum}`], { timeout: 5000, encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 }).trim()
+        } catch {
+          try {
+            output = execFileSync('lsof', ['-i', `:${portNum}`], { timeout: 5000, encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 }).trim()
+          } catch { output = '' }
         }
-        return `端口 ${port} 未被占用（空闲）`
+        const lines = output.split('\n').filter(l => l.trim())
+        if (lines.length > 1 || portRe.test(output)) {
+          return `端口 ${portNum} 已被占用（正在监听）\n${output}`
+        }
+        return `端口 ${portNum} 未被占用（空闲）`
       }
     } catch {
-      return `端口 ${port} 未被占用（空闲）`
+      return `端口 ${portNum} 未被占用（空闲）`
     }
   },
 
@@ -16994,7 +17201,11 @@ const handlers = {
 
   write_panel_config({ config }) {
     const previous = readPanelConfig()
-    writePanelConfigFile(config)
+    const next = config && typeof config === 'object' && !Array.isArray(config) ? { ...config } : {}
+    if (typeof next.accessPassword === 'string' && next.accessPassword && next.accessPassword !== previous.accessPassword && next.accessPassword !== '123456') {
+      delete next.mustChangePassword
+    }
+    writePanelConfigFile(next)
     if (webEmbedAuthChanged(previous, readPanelConfig())) revokeWebEmbedCapabilities()
     return true
   },
@@ -17188,8 +17399,13 @@ const handlers = {
   auth_login() { throw new Error('由中间件处理') },
   auth_logout() { throw new Error('由中间件处理') },
   auth_set_password({ password }) {
+    const nextPassword = typeof password === 'string' ? password : ''
+    const weakErr = checkPasswordStrength(nextPassword)
+    if (weakErr) throw createBodyError(weakErr, 400, 'WEAK_PASSWORD')
     const cfg = readPanelConfig()
-    cfg.accessPassword = password || ''
+    cfg.accessPassword = nextPassword
+    delete cfg.mustChangePassword
+    delete cfg.ignoreRisk
     writePanelConfigFile(cfg)
     // 清除所有 session（密码变更后强制重新登录）
     _sessions.clear()
@@ -17226,11 +17442,13 @@ const handlers = {
   },
 
   write_env_file({ path: p, config }) {
+    if (!p || typeof p !== 'string') throw new Error('文件路径不能为空')
     const expanded = p.startsWith('~/') ? path.join(homedir(), p.slice(2)) : p
-    if (!expanded.startsWith(OPENCLAW_DIR)) throw new Error(`只允许写入 ${OPENCLAW_DIR} 下的文件`)
-    const dir = path.dirname(expanded)
+    // 先校验目标规范路径位于 OPENCLAW_DIR 沙箱内，再创建父目录与写入文件
+    const resolved = assertPathInside(OPENCLAW_DIR, expanded, { label: OPENCLAW_DIR })
+    const dir = path.dirname(resolved)
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
-    fs.writeFileSync(expanded, config)
+    fs.writeFileSync(resolved, config ?? '')
     return true
   },
 
@@ -18592,10 +18810,7 @@ const handlers = {
   },
   _validateFsPath(rel) {
     const root = handlers._hermesHome()
-    const target = rel ? path.resolve(root, rel) : root
-    const canonRoot = fs.realpathSync.native?.(root) || root
-    if (!target.startsWith(canonRoot)) throw new Error(`路径不能跳出 ${root}`)
-    return target
+    return assertPathInside(root, rel || '.', { allowRoot: true, label: root })
   },
   async hermes_fs_list({ path: p = '' } = {}) {
     const target = handlers._validateFsPath(p)
@@ -19594,18 +19809,23 @@ const handlers = {
   },
 
   async hermes_logs_read({ name, lines = 200, level } = {}) {
-    if (!name) throw new Error('log file name is required')
-    const args = ['logs', name, '-n', String(lines)]
-    if (level) args.push('--level', level)
+    const safeName = assertSafePathId(name, 'Invalid log file name')
+    if (safeName.startsWith('-')) throw new Error('Invalid log file name')
+    const safeLines = Math.max(1, Math.min(10000, Math.floor(Number(lines) || 200)))
+    const safeLevel = level ? String(level).trim() : ''
+    if (safeLevel && !/^[a-zA-Z0-9_-]{1,32}$/.test(safeLevel)) {
+      throw new Error('Invalid log level')
+    }
+    const args = ['logs', safeName, '-n', String(safeLines)]
+    if (safeLevel) args.push('--level', safeLevel)
     const r = await runHermesSilent('hermes', args)
     if (!r.ok) {
-      // Fallback: direct file read
-      const logPath = path.join(hermesHome(), 'logs', name)
-      if (!fs.existsSync(logPath)) throw new Error(`Log file not found: ${name}`)
-      const content = fs.readFileSync(logPath, 'utf8')
-      const allLines = content.split('\n')
-      const tail = allLines.slice(-lines)
-      return tail.map(line => {
+      // 降级直读必须先做目录沙箱校验与有界尾读
+      const logsDir = path.join(hermesHome(), 'logs')
+      const logPath = assertPathInside(logsDir, path.join(logsDir, safeName), { label: logsDir })
+      if (!fs.existsSync(logPath)) throw new Error(`Log file not found: ${safeName}`)
+      const tailText = readFileTailLines(logPath, safeLines)
+      return tailText.split(/\r?\n/).map(line => {
         const m = line.match(/^(\S+\s+\S+)\s+(\w+)\s+(.*)/)
         return m ? { timestamp: m[1], level: m[2], message: m[3], raw: line } : { raw: line }
       }).filter(e => e.raw.trim())
@@ -19742,10 +19962,9 @@ const handlers = {
   },
 
   hermes_skill_detail({ filePath } = {}) {
-    if (!filePath) throw new Error('filePath is required')
+    if (!filePath || typeof filePath !== 'string') throw new Error('filePath is required')
     const skillsDir = path.join(hermesHome(), 'skills')
-    const resolved = path.resolve(filePath)
-    if (!resolved.startsWith(skillsDir)) throw new Error('Access denied')
+    const resolved = assertPathInside(skillsDir, filePath, { label: 'skills' })
     if (!fs.existsSync(resolved)) throw new Error('Skill file not found')
     return fs.readFileSync(resolved, 'utf8')
   },
@@ -19784,16 +20003,14 @@ const handlers = {
   },
 
   hermes_skill_write({ filePath, content } = {}) {
-    if (!filePath) throw new Error('filePath is required')
+    if (!filePath || typeof filePath !== 'string') throw new Error('filePath is required')
     if (content == null) throw new Error('content is required')
     const skillsDir = path.join(hermesHome(), 'skills')
-    const targetAbs = path.isAbsolute(filePath) ? filePath : path.join(skillsDir, filePath)
-    const parent = path.dirname(targetAbs)
+    // 先于 mkdirSync 完成完整沙箱校验（含现有父级符号链接解析），杜绝越权建目录
+    const resolvedTarget = assertPathInside(skillsDir, filePath, { label: 'skills' })
+    const parent = path.dirname(resolvedTarget)
     fs.mkdirSync(parent, { recursive: true })
-    const parentReal = fs.realpathSync(parent)
-    const skillsReal = fs.realpathSync(skillsDir)
-    if (!parentReal.startsWith(skillsReal)) throw new Error('Access denied')
-    fs.writeFileSync(targetAbs, content, 'utf8')
+    fs.writeFileSync(resolvedTarget, content, 'utf8')
     return 'ok'
   },
 
@@ -19837,22 +20054,15 @@ const handlers = {
   },
 
   hermes_logs_download({ name, saveToDisk = false } = {}) {
-    if (!name) throw new Error('log file name is required')
-    // Reject traversal (mirror the Rust-side check)
-    if (name.includes('..') || name.includes('/') || name.includes('\\')) {
-      throw new Error('Invalid log file name')
-    }
+    const safeNameInput = assertSafePathId(name, 'Invalid log file name')
     const logsDir = path.join(hermesHome(), 'logs')
-    const filePath = path.join(logsDir, name)
-    const resolved = fs.realpathSync(filePath)
-    const canonDir = fs.realpathSync(logsDir)
-    if (!resolved.startsWith(canonDir)) throw new Error('Access denied')
+    const resolved = assertPathInside(logsDir, path.join(logsDir, safeNameInput), { label: 'logs' })
     const content = fs.readFileSync(resolved, 'utf8')
     if (!saveToDisk) return content
     const outDir = path.join(os.homedir(), 'Downloads', 'ClawPanel')
     fs.mkdirSync(outDir, { recursive: true })
-    const safeName = name.replace(/[\\/:*?"<>|]/g, '_')
-    const outPath = path.join(outDir, safeName)
+    const safeName = safeNameInput.replace(/[\\/:*?"<>|]/g, '_')
+    const outPath = assertPathInside(outDir, path.join(outDir, safeName), { label: outDir })
     fs.writeFileSync(outPath, content)
     return { path: outPath }
   },
@@ -20336,16 +20546,16 @@ function _tcpProbe(host, port, timeoutMs) {
 
 // === Vite 插件 ===
 
-// 初始化：密码检测 + 启动日志 + 定时清理
+// 初始化：高熵一次性口令初始化 + 启动日志 + 定时清理
 function _initApi() {
   const cfg = readPanelConfig()
   if (!cfg.accessPassword && !cfg.ignoreRisk) {
-    cfg.accessPassword = '123456'
+    // 首次无密码启动时生成高熵随机一次性口令，仅输出至服务端控制台，禁止使用静态弱口令 123456
+    const initPassword = crypto.randomBytes(9).toString('base64url')
+    cfg.accessPassword = initPassword
     cfg.mustChangePassword = true
-    if (!fs.existsSync(OPENCLAW_DIR)) fs.mkdirSync(OPENCLAW_DIR, { recursive: true })
-    fs.writeFileSync(PANEL_CONFIG_PATH, JSON.stringify(cfg, null, 2))
-    invalidateConfigCache()
-    console.log('[api] ⚠️  首次启动，默认访问密码: 123456')
+    writePanelConfigFile(cfg)
+    console.log(`[api] ⚠️  首次启动，已生成一次性初始密码（仅在此控制台输出）: ${initPassword}`)
     console.log('[api] ⚠️  首次登录后将强制要求修改密码')
   }
   const pw = getAccessPassword()
@@ -20367,9 +20577,7 @@ function _initApi() {
     for (const [token, session] of _sessions) {
       if (now > session.expires) _sessions.delete(token)
     }
-    for (const [ip, record] of _loginAttempts) {
-      if (record.lockedUntil && now >= record.lockedUntil) _loginAttempts.delete(ip)
-    }
+    pruneLoginAttempts(now)
   }, 10 * 60 * 1000)
 }
 
@@ -20652,6 +20860,43 @@ async function _handleHermesAgentRunStream(req, res, args = {}) {
   }
 }
 
+const MUST_CHANGE_PASSWORD_ALLOWLIST = new Set([
+  'health',
+  'auth_check',
+  'auth_login',
+  'auth_logout',
+  'auth_change_password',
+  'auth_set_password',
+  'auth_ignore_risk',
+])
+
+function sendJson(res, statusCode, payload) {
+  res.statusCode = statusCode
+  res.setHeader('Content-Type', 'application/json')
+  res.end(JSON.stringify(payload))
+}
+
+function buildSessionCookie(token, maxAgeSec, req) {
+  const isHttps = Boolean(req?.socket?.encrypted || String(req?.headers?.['x-forwarded-proto'] || '').toLowerCase() === 'https')
+  return `clawpanel_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSec}${isHttps ? '; Secure' : ''}`
+}
+
+async function readJsonArgs(req, res) {
+  try {
+    return await readBody(req)
+  } catch (err) {
+    const status = err?.statusCode || 400
+    sendJson(res, status, { error: err?.message || '请求体解析失败', code: err?.code || 'BAD_REQUEST' })
+    return null
+  }
+}
+
+function isOriginExplicitlyAllowed(reqOrigin) {
+  const raw = String(process.env.CLAWPANEL_ALLOWED_ORIGINS || '').trim()
+  if (!raw || !reqOrigin) return false
+  return raw.split(',').map(s => s.trim()).filter(Boolean).includes(reqOrigin)
+}
+
 // API 中间件（dev server 和 preview server 共用）
 async function _apiMiddleware(req, res, next) {
   if (isOpenCodeEmbedRequest(req.url)) {
@@ -20664,32 +20909,65 @@ async function _apiMiddleware(req, res, next) {
   }
   if (!req.url?.startsWith('/__api/')) return next()
 
-  // 远程跨域（含 credentials + Bearer Token）需回显精确 Origin 并声明 Vary: Origin
+  const cmd = req.url.slice(7).split('?')[0]
   const reqOrigin = String(req.headers?.origin || '').trim()
-  if (reqOrigin) {
+  const sameOrigin = isSameOriginRequest(req, reqOrigin)
+  const allowlistedOrigin = isOriginExplicitlyAllowed(reqOrigin)
+  const hasExplicitBearer = /^bearer\s+\S+/i.test(String(req.headers?.authorization || '').trim())
+
+  // 严禁回显任意 Origin + Allow-Credentials: true；仅对同源/白名单或显式 Bearer 预检放行且不开启凭证跨域
+  if (reqOrigin && (sameOrigin || allowlistedOrigin)) {
     res.setHeader('Access-Control-Allow-Origin', reqOrigin)
     res.setHeader('Vary', 'Origin')
-    res.setHeader('Access-Control-Allow-Credentials', 'true')
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS')
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+  } else if (reqOrigin && req.method === 'OPTIONS') {
+    const acrh = String(req.headers['access-control-request-headers'] || '')
+      .split(',')
+      .map(s => s.trim().toLowerCase())
+    if (acrh.includes('authorization')) {
+      res.setHeader('Access-Control-Allow-Origin', '*')
+      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS')
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+    } else {
+      sendJson(res, 403, { error: '禁止未授权跨站预检', code: 'CORS_FORBIDDEN' })
+      return
+    }
+  } else if (reqOrigin && !sameOrigin && !allowlistedOrigin && cmd !== 'health') {
+    // 跨域请求必须携带显式 Authorization: Bearer，禁止依赖 Cookie 或无密码状态跨站调用
+    if (!hasExplicitBearer) {
+      sendJson(res, 403, { error: '禁止跨站携带凭证访问管理接口', code: 'CORS_FORBIDDEN' })
+      return
+    }
+    res.setHeader('Access-Control-Allow-Origin', '*')
   }
+
   if (req.method === 'OPTIONS') {
     res.statusCode = 204
     res.end()
     return
   }
 
-  const cmd = req.url.slice(7).split('?')[0]
-
-  // --- 健康检查（前端用于检测后端是否在线） ---
+  // --- 健康检查（唯一允许只读 GET 的接口） ---
   if (cmd === 'health') {
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify({
+    sendJson(res, 200, {
       ok: true,
       ts: Date.now(),
       backendVersion: PANEL_VERSION,
       apiContractVersion: 1,
-    }))
+    })
+    return
+  }
+
+  // 除只读 health 外，其余 /__api/* 一律强制 POST + application/json，阻断 GET/form CSRF
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST')
+    sendJson(res, 405, { error: '管理接口仅支持 POST 请求', code: 'METHOD_NOT_ALLOWED' })
+    return
+  }
+  const contentType = String(req.headers['content-type'] || '').trim().toLowerCase()
+  if (!contentType.startsWith('application/json')) {
+    sendJson(res, 415, { error: 'Content-Type 必须为 application/json', code: 'UNSUPPORTED_MEDIA_TYPE' })
     return
   }
 
@@ -20697,129 +20975,143 @@ async function _apiMiddleware(req, res, next) {
   if (cmd === 'auth_check') {
     const cfg = readPanelConfig()
     const pw = cfg.accessPassword || ''
-    const isDefault = pw === '123456'
-    const resp = {
+    const auth = authenticateRequest(req)
+    // 严禁在免鉴权 auth_check 中回传任何 defaultPassword 明文
+    sendJson(res, 200, {
       required: !!pw,
-      authenticated: !pw || isAuthenticated(req),
-      mustChangePassword: isDefault,
-    }
-    if (isDefault) resp.defaultPassword = '123456'
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify(resp))
+      authenticated: !pw || auth.ok,
+      mustChangePassword: isMustChangePassword(cfg),
+    })
     return
   }
 
   if (cmd === 'auth_login') {
-    const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress || ''
+    const clientIp = getClientIp(req)
     const rateLimitErr = checkLoginRateLimit(clientIp)
     if (rateLimitErr) {
-      res.statusCode = 429
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: rateLimitErr }))
+      sendJson(res, 429, { error: rateLimitErr, code: 'RATE_LIMITED' })
       return
     }
-    const args = await readBody(req)
+    const args = await readJsonArgs(req, res)
+    if (args === null) return
     const cfg = readPanelConfig()
     const pw = cfg.accessPassword || ''
     if (!pw) {
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ success: true }))
+      sendJson(res, 200, { success: true })
       return
     }
-    if (args.password !== pw) {
+    if (!safeTimingEqual(args.password, pw)) {
       recordLoginFailure(clientIp)
-      res.statusCode = 401
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: '密码错误' }))
+      sendJson(res, 401, { error: '密码错误' })
       return
     }
     clearLoginAttempts(clientIp)
     const token = crypto.randomUUID()
     _sessions.set(token, { expires: Date.now() + SESSION_TTL })
-    res.setHeader('Set-Cookie', `clawpanel_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL / 1000}`)
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify({ success: true, mustChangePassword: !!cfg.mustChangePassword }))
+    res.setHeader('Set-Cookie', buildSessionCookie(token, SESSION_TTL / 1000, req))
+    sendJson(res, 200, { success: true, mustChangePassword: isMustChangePassword(cfg) })
+    return
+  }
+
+  if (cmd === 'auth_logout') {
+    const cookies = parseCookies(req)
+    const session = _sessions.get(cookies.clawpanel_session)
+    if (cookies.clawpanel_session) _sessions.delete(cookies.clawpanel_session)
+    // 无密码模式的放行不等于已登录；无效/过期 Cookie 的 logout 不得撤销他人能力。
+    if (session && Date.now() <= session.expires) revokeWebEmbedCapabilities()
+    res.setHeader('Set-Cookie', buildSessionCookie('', 0, req))
+    sendJson(res, 200, { success: true })
+    return
+  }
+
+  // 默认口令/首次改密门禁：未改密前拦截除白名单外的一切管理命令
+  if (isMustChangePassword(readPanelConfig()) && !MUST_CHANGE_PASSWORD_ALLOWLIST.has(cmd)) {
+    sendJson(res, 403, { error: '首次使用请先修改默认密码', code: 'PASSWORD_CHANGE_REQUIRED' })
     return
   }
 
   if (cmd === 'auth_change_password') {
-    const args = await readBody(req)
     const cfg = readPanelConfig()
     const pw = cfg.accessPassword || ''
-    if (pw && !isAuthenticated(req)) {
-      res.statusCode = 401
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: '未登录' }))
+    const auth = pw ? authenticateRequest(req) : { ok: true, method: 'open' }
+    if (auth.rateLimited) {
+      sendJson(res, 429, { error: auth.rateLimited, code: 'RATE_LIMITED' })
       return
     }
-    if (pw && args.oldPassword !== pw) {
-      res.statusCode = 400
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: '当前密码错误' }))
+    if (pw && !auth.ok) {
+      sendJson(res, 401, { error: '未登录', code: 'AUTH_REQUIRED' })
+      return
+    }
+    if (auth.method === 'remote_admin_token') {
+      sendJson(res, 403, { error: 'remoteAdminToken 无权修改面板密码', code: 'TOKEN_SCOPE_DENIED' })
+      return
+    }
+    const args = await readJsonArgs(req, res)
+    if (args === null) return
+    if (pw && !safeTimingEqual(args.oldPassword, pw)) {
+      sendJson(res, 400, { error: '当前密码错误' })
       return
     }
     const weakErr = checkPasswordStrength(args.newPassword)
     if (weakErr) {
-      res.statusCode = 400
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: weakErr }))
+      sendJson(res, 400, { error: weakErr })
       return
     }
-    if (args.newPassword === pw) {
-      res.statusCode = 400
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: '新密码不能与旧密码相同' }))
+    if (pw && safeTimingEqual(args.newPassword, pw)) {
+      sendJson(res, 400, { error: '新密码不能与旧密码相同' })
       return
     }
     cfg.accessPassword = args.newPassword
     delete cfg.mustChangePassword
     delete cfg.ignoreRisk
-    fs.writeFileSync(PANEL_CONFIG_PATH, JSON.stringify(cfg, null, 2))
-    invalidateConfigCache()
+    writePanelConfigFile(cfg)
     _sessions.clear()
     revokeWebEmbedCapabilities()
     const token = crypto.randomUUID()
     _sessions.set(token, { expires: Date.now() + SESSION_TTL })
-    res.setHeader('Set-Cookie', `clawpanel_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL / 1000}`)
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify({ success: true }))
+    res.setHeader('Set-Cookie', buildSessionCookie(token, SESSION_TTL / 1000, req))
+    sendJson(res, 200, { success: true })
     return
   }
 
   if (cmd === 'auth_status') {
     const cfg = readPanelConfig()
-    if (cfg.accessPassword && !isAuthenticated(req)) {
-      res.statusCode = 401
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: '未登录' }))
+    const auth = cfg.accessPassword ? authenticateRequest(req) : { ok: true, method: 'open' }
+    if (auth.rateLimited) {
+      sendJson(res, 429, { error: auth.rateLimited, code: 'RATE_LIMITED' })
       return
     }
-    const isDefault = cfg.accessPassword === '123456'
-    const result = {
+    if (cfg.accessPassword && !auth.ok) {
+      sendJson(res, 401, { error: '未登录', code: 'AUTH_REQUIRED' })
+      return
+    }
+    sendJson(res, 200, {
       hasPassword: !!cfg.accessPassword,
-      mustChangePassword: isDefault,
+      mustChangePassword: isMustChangePassword(cfg),
       ignoreRisk: !!cfg.ignoreRisk,
-    }
-    if (isDefault) {
-      result.defaultPassword = '123456'
-    }
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify(result))
+      hasRemoteAdminToken: !!getRemoteAdminToken(cfg),
+    })
     return
   }
 
   if (cmd === 'auth_ignore_risk') {
-    if (!isAuthenticated(req)) {
-      res.statusCode = 401
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: '未登录' }))
+    const auth0 = authenticateRequest(req)
+    if (auth0.rateLimited) {
+      sendJson(res, 429, { error: auth0.rateLimited, code: 'RATE_LIMITED' })
       return
     }
-    const args = await readBody(req)
+    if (!auth0.ok) {
+      sendJson(res, 401, { error: '未登录', code: 'AUTH_REQUIRED' })
+      return
+    }
+    if (auth0.method === 'remote_admin_token') {
+      sendJson(res, 403, { error: 'remoteAdminToken 无权关闭认证保护', code: 'TOKEN_SCOPE_DENIED' })
+      return
+    }
+    const args = await readJsonArgs(req, res)
+    if (args === null) return
     if (!isAuthenticated(req)) {
-      res.statusCode = 401
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: '未登录' }))
+      sendJson(res, 401, { error: '未登录', code: 'AUTH_REQUIRED' })
       return
     }
     const cfg = readPanelConfig()
@@ -20832,38 +21124,32 @@ async function _apiMiddleware(req, res, next) {
     } else {
       delete cfg.ignoreRisk
     }
-    fs.writeFileSync(PANEL_CONFIG_PATH, JSON.stringify(cfg, null, 2))
-    invalidateConfigCache()
+    writePanelConfigFile(cfg)
     if (webEmbedAuthChanged(previous, cfg)) revokeWebEmbedCapabilities()
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify({ success: true }))
-    return
-  }
-
-  if (cmd === 'auth_logout') {
-    const cookies = parseCookies(req)
-    const session = _sessions.get(cookies.clawpanel_session)
-    if (cookies.clawpanel_session) _sessions.delete(cookies.clawpanel_session)
-    // 无密码模式的放行不等于已登录；无效/过期 Cookie 的 logout 不得撤销他人能力。
-    if (session && Date.now() <= session.expires) revokeWebEmbedCapabilities()
-    res.setHeader('Set-Cookie', 'clawpanel_session=; Path=/; HttpOnly; Max-Age=0')
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify({ success: true }))
+    sendJson(res, 200, { success: true })
     return
   }
 
   // --- 认证中间件：非豁免接口必须校验 ---
-  if (!isAuthenticated(req)) {
-    res.statusCode = 401
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify({ error: '未登录', code: 'AUTH_REQUIRED' }))
+  const auth = authenticateRequest(req)
+  if (auth.rateLimited) {
+    sendJson(res, 429, { error: auth.rateLimited, code: 'RATE_LIMITED' })
+    return
+  }
+  if (!auth.ok) {
+    sendJson(res, 401, { error: '未登录', code: 'AUTH_REQUIRED' })
+    return
+  }
+  if (auth.method === 'remote_admin_token' && !cmd.startsWith('switch_')) {
+    sendJson(res, 403, { error: 'remoteAdminToken 仅限访问 switch_* 接口', code: 'TOKEN_SCOPE_DENIED' })
     return
   }
 
   const activeInst = getActiveInstance()
 
   if (cmd === 'channel_plugin_install_stream' || cmd === 'channel_action_stream') {
-    const args = await readBody(req)
+    const args = await readJsonArgs(req, res)
+    if (args === null) return
     if (activeInst.type !== 'local' && activeInst.endpoint && !ALWAYS_LOCAL.has(cmd)) {
       await proxyStreamToInstance(activeInst, cmd, args, req, res)
     } else {
@@ -20889,7 +21175,8 @@ async function _apiMiddleware(req, res, next) {
   }
 
   if (cmd === 'hermes_agent_run_stream') {
-    const args = await readBody(req)
+    const args = await readJsonArgs(req, res)
+    if (args === null) return
     if (activeInst.type !== 'local' && activeInst.endpoint && !ALWAYS_LOCAL.has(cmd)) {
       await proxyStreamToInstance(activeInst, cmd, args, req, res)
     } else {
@@ -20901,14 +21188,12 @@ async function _apiMiddleware(req, res, next) {
   // --- 实例代理：非 ALWAYS_LOCAL 命令，活跃实例非本机时代理转发 ---
   if (activeInst.type !== 'local' && activeInst.endpoint && !ALWAYS_LOCAL.has(cmd)) {
     try {
-      const args = await readBody(req)
+      const args = await readJsonArgs(req, res)
+      if (args === null) return
       const result = await proxyToInstance(activeInst, cmd, args)
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify(result))
+      sendJson(res, 200, result)
     } catch (e) {
-      res.statusCode = 502
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: `实例「${activeInst.name}」不可达: ${e.message}` }))
+      sendJson(res, 502, { error: `实例「${activeInst.name}」不可达: ${e.message}` })
     }
     return
   }
@@ -20916,31 +21201,26 @@ async function _apiMiddleware(req, res, next) {
   const handler = handlers[cmd]
 
   if (!handler) {
-    res.statusCode = 404
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify({ error: `未实现的命令: ${cmd}` }))
+    sendJson(res, 404, { error: `未实现的命令: ${cmd}` })
     return
   }
 
   try {
     const authGeneration = _webEmbedAuthGeneration
-    const args = await readBody(req)
+    const args = await readJsonArgs(req, res)
+    if (args === null) return
     const embedCommand = cmd === 'dsh_embed_session' || cmd === 'opencode_embed_session'
     if ((embedCommand && authGeneration !== _webEmbedAuthGeneration)
       || ((embedCommand || cmd === 'auth_set_password' || cmd === 'write_panel_config') && !isAuthenticated(req))) {
-      res.statusCode = 401
-      res.setHeader('Content-Type', 'application/json')
-      res.end(JSON.stringify({ error: '面板认证状态已更新，请重新登录或刷新工作台' }))
+      sendJson(res, 401, { error: '面板认证状态已更新，请重新登录或刷新工作台' })
       return
     }
     // Hermes 启动/聊天等 handler 会调用同表方法，保持对象方法的 this 绑定。
     const result = await handler.call(handlers, args)
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify(result))
+    sendJson(res, 200, result)
   } catch (e) {
-    res.statusCode = e.code === 'EMBED_AUTH_CHANGED' ? 401 : 500
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify({ error: e.message || String(e) }))
+    const status = e.code === 'EMBED_AUTH_CHANGED' ? 401 : (e.statusCode || 500)
+    sendJson(res, status, { error: e.message || String(e), ...(e.code ? { code: e.code } : {}) })
   }
 }
 

@@ -4,6 +4,7 @@
  * 与 Rust 桌面端 `presets_net.rs` 共用 `scripts/switch/provider-presets.json` 并保持 100% 契约对等。
  */
 
+import dns from 'node:dns'
 import fs from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
@@ -12,6 +13,7 @@ import tls from 'node:tls'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isKeepSentinel, normalizeProtocol } from './db.js'
+import { ensurePlatformWebForDir, getPlatformWebForDir } from '../platform-web.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PRESETS_PATH = path.join(__dirname, 'provider-presets.json')
@@ -140,7 +142,24 @@ export function shouldBypassProxy(targetHost, noProxyStr, targetPort = '') {
   return false
 }
 
-/** 校验外部 URL 防护 SSRF（拦截云元数据 IP 与链路本地元数据段，仍允许本地 Ollama/vLLM 回环） */
+function isBlockedMetadataIp(rawIp) {
+  const ip = String(rawIp || '').trim().replace(/^\[|\]$/g, '').toLowerCase()
+  if (!net.isIP(ip)) return false
+  return (
+    matchCidr(ip, '169.254.0.0/16')
+    || matchCidr(ip, '100.100.100.200/32')
+    || matchCidr(ip, 'fe80::/10')
+    || matchCidr(ip, 'fd00::/8')
+    || matchCidr(ip, '::ffff:169.254.0.0/112')
+    || matchCidr(ip, '::ffff:100.100.100.200/128')
+    || matchCidr(ip, '::169.254.0.0/112')
+    || matchCidr(ip, '::100.100.100.200/128')
+    || matchCidr(ip, '64:ff9b::/96')
+    || matchCidr(ip, '64:ff9b:1::/48')
+  )
+}
+
+/** 校验外部 URL 防护 SSRF（拦截云元数据 IP、NAT64/IPv4-mapped 与链路本地元数据段，仍允许本地 Ollama/vLLM 回环） */
 export function validateOutboundUrl(rawUrl) {
   const trimmed = String(rawUrl || '').trim()
   let parsed
@@ -167,18 +186,27 @@ export function validateOutboundUrl(rawUrl) {
   ) {
     throw new Error(`安全拦截：禁止访问云元数据地址 (${host})`)
   }
-  if (net.isIP(host)) {
-    if (
-      matchCidr(host, '169.254.0.0/16')
-      || matchCidr(host, '100.100.100.200/32')
-      || matchCidr(host, 'fe80::/10')
-      || matchCidr(host, 'fd00::/8')
-      || matchCidr(host, '::ffff:169.254.0.0/112')
-    ) {
-      throw new Error(`安全拦截：禁止访问元数据或链路本地保留地址 (${host})`)
-    }
+  if (net.isIP(host) && isBlockedMetadataIp(host)) {
+    throw new Error(`安全拦截：禁止访问元数据或链路本地保留地址 (${host})`)
   }
   return parsed
+}
+
+async function assertSafeResolvedHost(hostname) {
+  const host = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase()
+  if (!host || net.isIP(host)) return
+  let records
+  try {
+    records = await dns.promises.lookup(host, { all: true, verbatim: true })
+  } catch {
+    // 解析失败交由后续实际请求给出统一网络错误
+    return
+  }
+  for (const rec of records || []) {
+    if (rec?.address && isBlockedMetadataIp(rec.address)) {
+      throw new Error(`安全拦截：域名 ${host} 解析指向元数据或保留地址 (${rec.address})`)
+    }
+  }
 }
 
 function makeAbortError(msg = 'The operation was aborted') {
@@ -258,15 +286,33 @@ const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
  * - 启用代理时通过 ReadableStream 逐块实时转发 HTTP / HTTPS CONNECT 隧道，严禁 Buffer.concat 整包缓存；
  * - 完整支持 AbortSignal、TLS 握手超时与 204/304 空体状态码。
  */
-export async function proxyAwareFetch(store, url, init = {}) {
+const MAX_OUTBOUND_REDIRECTS = 5
+const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+const SENSITIVE_REDIRECT_HEADERS = new Set(['authorization', 'x-api-key', 'api-key', 'cookie', 'proxy-authorization'])
+
+function stripSensitiveHeadersForCrossOrigin(headersObj) {
+  if (!headersObj || typeof headersObj !== 'object') return {}
+  const cleaned = {}
+  for (const [k, v] of Object.entries(headersObj)) {
+    if (!SENSITIVE_REDIRECT_HEADERS.has(k.toLowerCase())) {
+      cleaned[k] = v
+    }
+  }
+  return cleaned
+}
+
+async function singleHopProxyAwareFetch(store, url, init = {}) {
   const signal = init.signal || null
   if (signal?.aborted) throw makeAbortError()
 
+  const parsed = validateOutboundUrl(url)
   const proxyCfg = store ? getOutboundProxy(store) : { enabled: false }
-  const parsed = new URL(url)
   const targetPort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80')
   if (!proxyCfg?.enabled || !proxyCfg?.url || shouldBypassProxy(parsed.hostname, proxyCfg.noProxy, targetPort)) {
-    return fetch(url, init)
+    await assertSafeResolvedHost(parsed.hostname)
+    // 禁用底层自动 30x 跳转，交由外层逐跳执行 validateOutboundUrl
+    return fetch(url, { ...init, redirect: 'manual' })
   }
 
   if (/^socks5h?:\/\//i.test(proxyCfg.url)) {
@@ -432,7 +478,70 @@ export async function proxyAwareFetch(store, url, init = {}) {
   })
 }
 
-export async function proxyAwareRequest(store, targetUrl, { method = 'GET', headers = {}, body = null, timeoutMs = 20000 } = {}) {
+export async function proxyAwareFetch(store, url, init = {}) {
+  const redirectPolicy = init.redirect || 'follow'
+  let currentUrl = String(url || '')
+  let currentInit = { ...init, redirect: 'manual' }
+  const maxRedirects = Number.isInteger(init.maxRedirects) ? Math.max(0, Math.min(5, init.maxRedirects)) : MAX_OUTBOUND_REDIRECTS
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const resp = await singleHopProxyAwareFetch(store, currentUrl, currentInit)
+    if (redirectPolicy === 'manual' || !REDIRECT_STATUSES.has(resp.status)) {
+      return resp
+    }
+    const location = resp.headers.get('location')
+    if (!location) return resp
+    try { await resp.body?.cancel?.() } catch {}
+    if (redirectPolicy === 'error') {
+      throw new Error(`安全拦截：请求被重定向且策略禁止跳转 (${resp.status})`)
+    }
+    if (hop >= maxRedirects) {
+      throw new Error(`出站请求重定向次数超过上限 (${maxRedirects})`)
+    }
+    const prevParsed = new URL(currentUrl)
+    const nextUrl = new URL(location, currentUrl).toString()
+    const nextParsed = validateOutboundUrl(nextUrl)
+    const crossOrigin = prevParsed.origin !== nextParsed.origin
+    const curMethod = String(currentInit.method || 'GET').toUpperCase()
+    const shouldDropToGet = (resp.status === 301 || resp.status === 302 || resp.status === 303)
+      && curMethod !== 'GET' && curMethod !== 'HEAD'
+    currentInit = {
+      ...currentInit,
+      method: shouldDropToGet ? 'GET' : curMethod,
+      body: shouldDropToGet ? undefined : currentInit.body,
+      headers: crossOrigin ? stripSensitiveHeadersForCrossOrigin(currentInit.headers) : currentInit.headers,
+    }
+    currentUrl = nextUrl
+  }
+  throw new Error(`出站请求重定向次数超过上限 (${maxRedirects})`)
+}
+
+async function readResponseBufferBounded(resp, maxBytes = DEFAULT_MAX_RESPONSE_BYTES) {
+  if (!resp.body) return Buffer.alloc(0)
+  const limit = Math.max(1024, Number(maxBytes) || DEFAULT_MAX_RESPONSE_BYTES)
+  const reader = resp.body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value && value.byteLength) {
+        total += value.byteLength
+        if (total > limit) {
+          try { await reader.cancel() } catch {}
+          throw new Error(`响应体超过 ${limit} 字节上限`)
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
+      }
+    }
+    return Buffer.concat(chunks, total)
+  } finally {
+    try { reader.releaseLock() } catch {}
+  }
+}
+
+export async function proxyAwareRequest(store, targetUrl, { method = 'GET', headers = {}, body = null, timeoutMs = 20000, maxBytes = DEFAULT_MAX_RESPONSE_BYTES, redirect = 'follow' } = {}) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
@@ -442,8 +551,9 @@ export async function proxyAwareRequest(store, targetUrl, { method = 'GET', head
       body: body != null ? body : undefined,
       signal: controller.signal,
       connectTimeoutMs: Math.min(timeoutMs, 15000),
+      redirect,
     })
-    const buf = Buffer.from(await resp.arrayBuffer())
+    const buf = await readResponseBufferBounded(resp, maxBytes)
     return {
       status: resp.status,
       ok: resp.ok,
@@ -515,47 +625,15 @@ export function resolveProviderApiKey(provider, openclawDir = '') {
   throw new Error(`渠道「${provider.name || provider.id}」引用的环境变量 ${id} 未在 openclaw.json env、.env 或进程环境中配置`)
 }
 
-/** 从 ~/.openclaw/clawpanel.json 或 openclaw.json 解析 ClawPanel 官方通道（Node Web/Headless 端） */
+/** 解析 ClawPanel 官方通道（优先读取 Web Vault 绑定态，回退 openclaw.json，不再读取无效 clawpanel.json 幽灵分支） */
 export function resolveOfficialProvider(store) {
   const dir = store?.openclawDir || ''
   if (!dir) return null
-  const panelDoc = readJsonRelaxed(path.join(dir, 'clawpanel.json'))
-  if (panelDoc && typeof panelDoc === 'object') {
-    const sec = panelDoc.officialChannel || panelDoc.official || panelDoc.officialGateway || panelDoc.platform || null
-    const apiKey = String(
-      sec?.apiKey || sec?.token || sec?.accessToken || panelDoc.officialToken || panelDoc.platformToken || ''
-    ).trim()
-    if (apiKey) {
-      const baseUrl = String(
-        sec?.baseUrl || sec?.gatewayUrl || sec?.endpoint || panelDoc.officialBaseUrl || 'https://claw.qt.cool/v1'
-      ).trim().replace(/\/+$/, '')
-      const protocol = normalizeProtocol(sec?.protocol || 'openai-completions')
-      const rawModels = Array.isArray(sec?.models)
-        ? sec.models
-        : (Array.isArray(sec?.eligible_model_ids) ? sec.eligible_model_ids : [])
-      const models = rawModels
-        .map(m => (typeof m === 'string' ? { id: m } : (m?.id ? m : null)))
-        .filter(Boolean)
-      const defaultModel = String(sec?.defaultModel || models[0]?.id || '').trim()
-      return {
-        id: 'clawpanel-official',
-        name: 'ClawPanel 官方通道',
-        presetKey: 'clawpanel-official',
-        protocol,
-        baseUrl,
-        authMode: 'official_vault',
-        apiKey,
-        apiKeyRef: null,
-        providerConfig: {},
-        models,
-        defaultModel,
-        priority: 0,
-        enabled: true,
-        credentialVersion: 0,
-        costMultiplier: 1.0,
-      }
-    }
-  }
+  const vaultFile = path.join(dir, 'clawpanel', 'platform-vault.enc.json')
+  const pw = getPlatformWebForDir(dir) || (fs.existsSync(vaultFile) ? ensurePlatformWebForDir(dir) : null)
+  const fromVault = pw?.getOfficialRouterProvider?.() || null
+  if (fromVault) return fromVault
+
   const ocDoc = readJsonRelaxed(path.join(dir, 'openclaw.json'))
   const entry = ocDoc?.models?.providers?.['clawpanel-official']
   if (entry && typeof entry === 'object' && entry.baseUrl && entry.apiKey && !String(entry.baseUrl).startsWith('http://127.0.0.1:1/')) {
@@ -825,13 +903,19 @@ export async function queryProviderBalance(store, req = {}) {
     remaining = used != null ? Math.max(0, total - used) : total
   }
 
-  const currency = String(
-    (cfgOverride.currencyPath ? extractJsonPath(doc, cfgOverride.currencyPath) : '')
-    || (tpl.currencyPath ? extractJsonPath(doc, tpl.currencyPath) : '')
-    || cfgOverride.currency
-    || tpl.currency
+  const sanitizeCurrency = raw => {
+    if (typeof raw !== 'string') return ''
+    const trimmed = raw.trim()
+    return /^[A-Za-z0-9$¥€£₩₹฿₿._-]{1,16}$/.test(trimmed) ? trimmed : ''
+  }
+  const extractedCurrency =
+    (cfgOverride.currencyPath ? sanitizeCurrency(extractJsonPath(doc, cfgOverride.currencyPath)) : '')
+    || (tpl.currencyPath ? sanitizeCurrency(extractJsonPath(doc, tpl.currencyPath)) : '')
+  const currency =
+    extractedCurrency
+    || sanitizeCurrency(cfgOverride.currency)
+    || sanitizeCurrency(tpl.currency)
     || 'USD'
-  )
   const sym = currency === 'CNY' ? '¥' : '$'
   const summary = remaining != null && total != null
     ? `${sym}${remaining.toFixed(2)} / ${sym}${total.toFixed(2)}`

@@ -7,12 +7,71 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { apiKeyMask, isKeepSentinel, normalizeProviderInput } from './db.js'
-import { proxyAwareRequest } from './presets-net.js'
+import { proxyAwareRequest, validateOutboundUrl } from './presets-net.js'
+import { writeTextAtomic } from './snapshot.js'
 
 const BUNDLE_FORMAT = 'clawpanel-switch-bundle-v1'
 const PBKDF2_ITERS = 100_000
+const MIN_PBKDF2_ITERS = 10_000
+const MAX_PBKDF2_ITERS = 5_000_000
 const WEBDAV_META_KEY = 'webdav_sync_config'
 const MAX_PRE_IMPORT_BACKUPS = 10
+const WEBDAV_MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+
+function stripUrlCredentials(rawUrl) {
+  const s = String(rawUrl || '').trim()
+  if (!s) return ''
+  try {
+    const u = new URL(s)
+    if (u.username || u.password) {
+      u.username = ''
+      u.password = ''
+      return u.toString().replace(/\/+$/, s.endsWith('/') ? '/' : '')
+    }
+  } catch {}
+  return s
+}
+
+function redactProviderConfigSecrets(cfg) {
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return {}
+  const next = JSON.parse(JSON.stringify(cfg))
+  if (next.headers && typeof next.headers === 'object') next.headers = {}
+  if (next.balanceConfig && typeof next.balanceConfig === 'object' && !Array.isArray(next.balanceConfig)) {
+    if (next.balanceConfig.headers && typeof next.balanceConfig.headers === 'object') {
+      next.balanceConfig.headers = {}
+    }
+  }
+  return next
+}
+
+function validateWebdavRemotePath(rawPath) {
+  const input = String(rawPath ?? 'clawpanel-switch-bundle.json').trim()
+  if (!input || input === '/') return 'clawpanel-switch-bundle.json'
+  if (input.includes('\0') || input.includes('\\') || input.includes('?') || input.includes('#')) {
+    throw new Error('WebDAV 远端路径包含非法字符（禁止 \\ ? # 或空字节）')
+  }
+  const normalized = input.replace(/^\/+/, '')
+  const segments = normalized.split('/').filter(Boolean)
+  if (!segments.length) return 'clawpanel-switch-bundle.json'
+  for (const seg of segments) {
+    let decoded = seg
+    try { decoded = decodeURIComponent(seg) } catch {}
+    if (seg === '.' || seg === '..' || decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\') || decoded.includes('\0')) {
+      throw new Error(`WebDAV 远端路径不允许包含目录穿越段: ${seg}`)
+    }
+  }
+  return segments.join('/')
+}
+
+function buildWebdavTargetUrl(baseUrl, remotePath) {
+  const cleanBase = String(baseUrl || '').trim().replace(/\/+$/, '')
+  validateOutboundUrl(cleanBase)
+  const cleanRemote = validateWebdavRemotePath(remotePath)
+  const encodedPath = cleanRemote.split('/').map(seg => encodeURIComponent(seg)).join('/')
+  const fullUrl = `${cleanBase}/${encodedPath}`
+  validateOutboundUrl(fullUrl)
+  return { baseUrl: cleanBase, remotePath: cleanRemote, fullUrl }
+}
 
 function prunePreImportBackups(backupDir) {
   try {
@@ -26,14 +85,14 @@ function prunePreImportBackups(backupDir) {
   } catch {}
 }
 
-function deriveKey(passphrase, salt) {
-  return crypto.pbkdf2Sync(String(passphrase), salt, PBKDF2_ITERS, 32, 'sha256')
+function deriveKey(passphrase, salt, iterations = PBKDF2_ITERS) {
+  return crypto.pbkdf2Sync(String(passphrase), salt, iterations, 32, 'sha256')
 }
 
 export function encryptJsonPayload(plainJson, passphrase) {
   const salt = crypto.randomBytes(16)
   const iv = crypto.randomBytes(12)
-  const key = deriveKey(passphrase, salt)
+  const key = deriveKey(passphrase, salt, PBKDF2_ITERS)
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv)
   const enc = Buffer.concat([cipher.update(String(plainJson), 'utf8'), cipher.final()])
   const tag = cipher.getAuthTag()
@@ -52,13 +111,24 @@ export function encryptJsonPayload(plainJson, passphrase) {
 
 export function decryptJsonPayload(envelope, passphrase) {
   if (!passphrase) throw new Error('该备份包已加密，请输入解密口令')
+  if (envelope?.kdf && envelope.kdf !== 'pbkdf2-sha256') {
+    throw new Error(`不支持的 KDF 算法: ${envelope.kdf}`)
+  }
+  if (envelope?.cipher && envelope.cipher !== 'aes-256-gcm') {
+    throw new Error(`不支持的加密算法: ${envelope.cipher}`)
+  }
+  const rawIters = envelope?.iterations
+  const iterations = rawIters == null ? PBKDF2_ITERS : Number(rawIters)
+  if (!Number.isInteger(iterations) || iterations < MIN_PBKDF2_ITERS || iterations > MAX_PBKDF2_ITERS) {
+    throw new Error(`备份包 KDF 迭代次数无效: ${rawIters}`)
+  }
   const salt = Buffer.from(String(envelope?.saltB64 || ''), 'base64')
   const iv = Buffer.from(String(envelope?.ivB64 || ''), 'base64')
   const combined = Buffer.from(String(envelope?.ciphertextB64 || ''), 'base64')
-  if (iv.length !== 12 || combined.length < 16) throw new Error('备份包密文格式无效')
+  if (salt.length < 8 || iv.length !== 12 || combined.length < 16) throw new Error('备份包密文格式无效')
   const enc = combined.subarray(0, combined.length - 16)
   const tag = combined.subarray(combined.length - 16)
-  const key = deriveKey(passphrase, salt)
+  const key = deriveKey(passphrase, salt, iterations)
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv)
   decipher.setAuthTag(tag)
   let plain
@@ -72,16 +142,27 @@ export function decryptJsonPayload(envelope, passphrase) {
 
 export function exportBundle(store, { passphrase = '', includeSecrets = false } = {}) {
   const keepSecrets = Boolean(passphrase) || Boolean(includeSecrets)
-  const providers = store.listProvidersPrivate().map(p => (keepSecrets ? p : { ...p, apiKey: '' }))
+  const providers = store.listProvidersPrivate().map(p => (
+    keepSecrets
+      ? p
+      : { ...p, apiKey: '', providerConfig: redactProviderConfigSecrets(p.providerConfig) }
+  ))
   const routerSettings = store.getRouterSettings()
   const officialAccounts = store.listOfficialAccounts().map(acc => (
     keepSecrets ? acc : { ...acc, snapshotJson: {} }
   ))
+  const mcpServers = store.listMcpServers().map(m => (
+    keepSecrets ? m : { ...m, env: {}, headers: {} }
+  ))
+  const rawProxy = store.getMetaJson('outbound_proxy') || {}
+  const outboundProxy = keepSecrets
+    ? rawProxy
+    : { ...rawProxy, ...(rawProxy.url ? { url: stripUrlCredentials(rawProxy.url) } : {}) }
   const payload = {
     providers,
     appBindings: store.listAppBindings(),
     appPreferences: store.listAppPreferences(),
-    mcpServers: store.listMcpServers(),
+    mcpServers,
     promptPresets: store.listPromptPresets(),
     modelPricing: store.listModelPricing(),
     rectifier: store.getMetaJson('router_rectifier') || {},
@@ -90,7 +171,7 @@ export function exportBundle(store, { passphrase = '', includeSecrets = false } 
     skillRegistry: store.listSkillRegistry(),
     skillRepos: store.getMetaJson('skill_repos') || [],
     officialAccounts,
-    outboundProxy: store.getMetaJson('outbound_proxy') || {},
+    outboundProxy,
     commonConfigSnippets: store.getMetaJson('common_config_snippets') || {},
   }
   if (passphrase) return encryptJsonPayload(JSON.stringify(payload), passphrase)
@@ -111,13 +192,13 @@ export function importBundle(store, { bundleText, passphrase = '' } = {}) {
   }
   if (envelope?.format !== BUNDLE_FORMAT) throw new Error('不支持的备份包格式版本')
 
-  // 导入前自动保留本地备份，并自动裁剪保留最新 10 份
+  // 导入前自动保留脱敏本地备份（0600 权限原子落盘），并自动裁剪保留最新 10 份
   try {
     const backupDir = path.join(store.dir, 'backups')
     fs.mkdirSync(backupDir, { recursive: true })
     const pre = exportBundle(store, { passphrase: '', includeSecrets: false })
     const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 23)
-    fs.writeFileSync(path.join(backupDir, `pre-import-${ts}.json`), JSON.stringify(pre, null, 2), 'utf8')
+    writeTextAtomic(path.join(backupDir, `pre-import-${ts}.json`), JSON.stringify(pre, null, 2), { sensitive: true })
     prunePreImportBackups(backupDir)
   } catch {}
 
@@ -137,123 +218,156 @@ export function importBundle(store, { bundleText, passphrase = '' } = {}) {
   }
   const warnings = []
 
-  if (Array.isArray(data.providers)) {
-    data.providers.forEach((item, idx) => {
-      try {
-        const existing = item?.id ? store.getProviderPrivate(item.id) : null
-        const rec = normalizeProviderInput(item, existing, (idx + 1) * 10)
-        store.upsertProvider(rec)
-        imported.providers++
-      } catch (err) {
-        warnings.push(`跳过无效渠道 #${idx + 1}: ${err.message || String(err)}`)
-      }
-    })
-  }
-  if (Array.isArray(data.appBindings)) {
-    data.appBindings.forEach((b, idx) => {
-      if (b && typeof b === 'object' && String(b.appId || '').trim()) {
-        store.upsertAppBinding(b)
-        imported.bindings++
-      } else {
-        warnings.push(`跳过无效应用绑定 #${idx + 1}`)
-      }
-    })
-  }
-  if (Array.isArray(data.appPreferences)) {
-    data.appPreferences.forEach((p, idx) => {
-      if (p && typeof p === 'object' && String(p.appId || '').trim()) {
-        store.upsertAppPreference(p)
-        imported.preferences++
-      } else {
-        warnings.push(`跳过无效应用偏好 #${idx + 1}`)
-      }
-    })
-  }
-  if (Array.isArray(data.mcpServers)) {
-    data.mcpServers.forEach((m, idx) => {
-      if (m && typeof m === 'object' && String(m.id || '').trim()) {
-        store.upsertMcpServer(m)
-        imported.mcpServers++
-      } else {
-        warnings.push(`跳过无效 MCP 记录 #${idx + 1}`)
-      }
-    })
-  }
-  if (Array.isArray(data.promptPresets)) {
-    data.promptPresets.forEach((p, idx) => {
-      if (p && typeof p === 'object' && String(p.id || '').trim()) {
-        store.upsertPromptPreset(p)
-        imported.promptPresets++
-      } else {
-        warnings.push(`跳过无效 Prompt 预设 #${idx + 1}`)
-      }
-    })
-  }
-  if (Array.isArray(data.modelPricing)) {
-    data.modelPricing.forEach((mp, idx) => {
-      if (mp && typeof mp === 'object' && String(mp.modelPattern || '').trim()) {
-        store.upsertModelPricing(mp)
-        imported.modelPricing++
-      } else {
-        warnings.push(`跳过无效模型定价条目 #${idx + 1}`)
-      }
-    })
-  }
-  if (Array.isArray(data.skillRegistry)) {
-    data.skillRegistry.forEach((sk, idx) => {
-      if (sk && typeof sk === 'object' && String(sk.slug || '').trim() && String(sk.id || '').trim()) {
-        store.upsertSkillRegistry(sk)
-        imported.skillRegistry++
-      } else {
-        warnings.push(`跳过无效 Skill 记录 #${idx + 1}`)
-      }
-    })
-  }
-  if (Array.isArray(data.officialAccounts)) {
-    data.officialAccounts.forEach((acc, idx) => {
-      if (acc && typeof acc === 'object' && String(acc.id || '').trim() && String(acc.service || '').trim()) {
-        let next = { ...acc }
-        const emptySnap = !next.snapshotJson || (typeof next.snapshotJson === 'object' && !Object.keys(next.snapshotJson).length)
-        if (emptySnap) {
-          const existing = store.getOfficialAccount(next.id)
-          if (existing?.snapshotJson) next.snapshotJson = existing.snapshotJson
+  const runImportTx = typeof store.runInTransaction === 'function'
+    ? fn => store.runInTransaction(fn)
+    : fn => {
+        store.db.exec('BEGIN IMMEDIATE')
+        try {
+          const out = fn()
+          store.db.exec('COMMIT')
+          return out
+        } catch (err) {
+          try { store.db.exec('ROLLBACK') } catch {}
+          throw err
         }
-        store.upsertOfficialAccount(next)
-        imported.officialAccounts++
-      } else {
-        warnings.push(`跳过无效官方账号 #${idx + 1}`)
       }
-    })
-  }
-  if (data.routerSettings && typeof data.routerSettings === 'object' && !Array.isArray(data.routerSettings)) {
-    const cur = store.getRouterSettings()
-    const port = Number(data.routerSettings.port)
-    const thr = Number(data.routerSettings.failoverThreshold)
-    const cd = Number(data.routerSettings.cooldownSecs)
-    store.saveRouterSettings({
-      port: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : cur.port,
-      token: String(data.routerSettings.token || '').trim() || cur.token,
-      autoStart: typeof data.routerSettings.autoStart === 'boolean' ? data.routerSettings.autoStart : cur.autoStart,
-      failoverThreshold: Number.isInteger(thr) && thr >= 1 && thr <= 20 ? thr : cur.failoverThreshold,
-      cooldownSecs: Number.isInteger(cd) && cd >= 5 && cd <= 600 ? cd : cur.cooldownSecs,
-    })
-    imported.routerSettings = 1
-  }
-  if (Array.isArray(data.skillRepos) && data.skillRepos.length) {
-    store.setMetaJson('skill_repos', data.skillRepos)
-  }
-  if (data.outboundProxy && typeof data.outboundProxy === 'object' && Object.keys(data.outboundProxy).length) {
-    store.setMetaJson('outbound_proxy', data.outboundProxy)
-  }
-  if (data.commonConfigSnippets && typeof data.commonConfigSnippets === 'object' && Object.keys(data.commonConfigSnippets).length) {
-    store.setMetaJson('common_config_snippets', data.commonConfigSnippets)
-  }
-  if (data.rectifier && typeof data.rectifier === 'object' && Object.keys(data.rectifier).length) {
-    store.setMetaJson('router_rectifier', data.rectifier)
-  }
-  if (data.pricingPrefs && typeof data.pricingPrefs === 'object' && Object.keys(data.pricingPrefs).length) {
-    store.setMetaJson('pricing_prefs', data.pricingPrefs)
-  }
+
+  runImportTx(() => {
+    if (Array.isArray(data.providers)) {
+      data.providers.forEach((item, idx) => {
+        try {
+          const existing = item?.id ? store.getProviderPrivate(item.id) : null
+          const rec = normalizeProviderInput(item, existing, (idx + 1) * 10)
+          store.upsertProvider(rec)
+          imported.providers++
+        } catch (err) {
+          warnings.push(`跳过无效渠道 #${idx + 1}: ${err.message || String(err)}`)
+        }
+      })
+    }
+    if (Array.isArray(data.appBindings)) {
+      data.appBindings.forEach((b, idx) => {
+        if (b && typeof b === 'object' && String(b.appId || '').trim()) {
+          store.upsertAppBinding(b)
+          imported.bindings++
+        } else {
+          warnings.push(`跳过无效应用绑定 #${idx + 1}`)
+        }
+      })
+    }
+    if (Array.isArray(data.appPreferences)) {
+      data.appPreferences.forEach((p, idx) => {
+        if (p && typeof p === 'object' && String(p.appId || '').trim()) {
+          store.upsertAppPreference(p)
+          imported.preferences++
+        } else {
+          warnings.push(`跳过无效应用偏好 #${idx + 1}`)
+        }
+      })
+    }
+    if (Array.isArray(data.mcpServers)) {
+      data.mcpServers.forEach((m, idx) => {
+        if (m && typeof m === 'object' && String(m.id || '').trim()) {
+          store.upsertMcpServer(m)
+          imported.mcpServers++
+        } else {
+          warnings.push(`跳过无效 MCP 记录 #${idx + 1}`)
+        }
+      })
+    }
+    if (Array.isArray(data.promptPresets)) {
+      data.promptPresets.forEach((p, idx) => {
+        if (p && typeof p === 'object' && String(p.id || '').trim()) {
+          store.upsertPromptPreset(p)
+          imported.promptPresets++
+        } else {
+          warnings.push(`跳过无效 Prompt 预设 #${idx + 1}`)
+        }
+      })
+    }
+    if (Array.isArray(data.modelPricing)) {
+      data.modelPricing.forEach((mp, idx) => {
+        if (mp && typeof mp === 'object' && String(mp.modelPattern || '').trim()) {
+          store.upsertModelPricing(mp)
+          imported.modelPricing++
+        } else {
+          warnings.push(`跳过无效模型定价条目 #${idx + 1}`)
+        }
+      })
+    }
+    if (Array.isArray(data.skillRegistry)) {
+      data.skillRegistry.forEach((sk, idx) => {
+        if (sk && typeof sk === 'object' && String(sk.slug || '').trim() && String(sk.id || '').trim()) {
+          store.upsertSkillRegistry(sk)
+          imported.skillRegistry++
+        } else {
+          warnings.push(`跳过无效 Skill 记录 #${idx + 1}`)
+        }
+      })
+    }
+    if (Array.isArray(data.officialAccounts)) {
+      // 同 service 多条 isActive: true 时仅收敛保留最后一条激活，避免双激活裂脑
+      const lastActiveByService = new Map()
+      for (const acc of data.officialAccounts) {
+        const sid = String(acc?.id || '').trim()
+        const svc = String(acc?.service || '').trim()
+        if (acc && typeof acc === 'object' && sid && svc && acc.isActive) {
+          lastActiveByService.set(svc, sid)
+        }
+      }
+      data.officialAccounts.forEach((acc, idx) => {
+        if (acc && typeof acc === 'object' && String(acc.id || '').trim() && String(acc.service || '').trim()) {
+          const svc = String(acc.service).trim()
+          const sid = String(acc.id).trim()
+          let next = {
+            ...acc,
+            isActive: Boolean(acc.isActive) && lastActiveByService.get(svc) === sid,
+          }
+          const emptySnap = !next.snapshotJson || (typeof next.snapshotJson === 'object' && !Object.keys(next.snapshotJson).length)
+          if (emptySnap) {
+            const existing = store.getOfficialAccount(next.id)
+            if (existing?.snapshotJson) next.snapshotJson = existing.snapshotJson
+          }
+          if (next.isActive) {
+            store.db.prepare('UPDATE official_accounts SET is_active = 0 WHERE service = ? AND id != ?').run(svc, sid)
+          }
+          store.upsertOfficialAccount(next)
+          imported.officialAccounts++
+        } else {
+          warnings.push(`跳过无效官方账号 #${idx + 1}`)
+        }
+      })
+    }
+    if (data.routerSettings && typeof data.routerSettings === 'object' && !Array.isArray(data.routerSettings)) {
+      const cur = store.getRouterSettings()
+      const port = Number(data.routerSettings.port)
+      const thr = Number(data.routerSettings.failoverThreshold)
+      const cd = Number(data.routerSettings.cooldownSecs)
+      store.saveRouterSettings({
+        port: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : cur.port,
+        token: String(data.routerSettings.token || '').trim() || cur.token,
+        autoStart: typeof data.routerSettings.autoStart === 'boolean' ? data.routerSettings.autoStart : cur.autoStart,
+        failoverThreshold: Number.isInteger(thr) && thr >= 1 && thr <= 20 ? thr : cur.failoverThreshold,
+        cooldownSecs: Number.isInteger(cd) && cd >= 5 && cd <= 600 ? cd : cur.cooldownSecs,
+      })
+      imported.routerSettings = 1
+    }
+    if (Array.isArray(data.skillRepos) && data.skillRepos.length) {
+      store.setMetaJson('skill_repos', data.skillRepos)
+    }
+    if (data.outboundProxy && typeof data.outboundProxy === 'object' && Object.keys(data.outboundProxy).length) {
+      store.setMetaJson('outbound_proxy', data.outboundProxy)
+    }
+    if (data.commonConfigSnippets && typeof data.commonConfigSnippets === 'object' && Object.keys(data.commonConfigSnippets).length) {
+      store.setMetaJson('common_config_snippets', data.commonConfigSnippets)
+    }
+    if (data.rectifier && typeof data.rectifier === 'object' && Object.keys(data.rectifier).length) {
+      store.setMetaJson('router_rectifier', data.rectifier)
+    }
+    if (data.pricingPrefs && typeof data.pricingPrefs === 'object' && Object.keys(data.pricingPrefs).length) {
+      store.setMetaJson('pricing_prefs', data.pricingPrefs)
+    }
+  })
   return { ok: true, imported, warnings }
 }
 
@@ -275,9 +389,7 @@ export function saveWebdavConfig(store, input = {}) {
   const url = input?.url !== undefined
     ? String(input.url || '').trim().replace(/\/+$/, '')
     : String(prev.url || '').trim().replace(/\/+$/, '')
-  if (url && !url.startsWith('http://') && !url.startsWith('https://')) {
-    throw new Error('WebDAV 地址必须以 http:// 或 https:// 开头')
-  }
+  if (url) validateOutboundUrl(url)
   const username = input?.username !== undefined
     ? String(input.username || '').trim()
     : String(prev.username || '').trim()
@@ -288,8 +400,8 @@ export function saveWebdavConfig(store, input = {}) {
     ? ''
     : (isKeepSentinel(input?.encryptPassphrase) ? (prev.encryptPassphrase || '') : String(input.encryptPassphrase))
   const remotePath = input?.remotePath !== undefined
-    ? (String(input.remotePath || 'clawpanel-switch-bundle.json').trim().replace(/^\/+/, '') || 'clawpanel-switch-bundle.json')
-    : (String(prev.remotePath || 'clawpanel-switch-bundle.json').trim().replace(/^\/+/, '') || 'clawpanel-switch-bundle.json')
+    ? validateWebdavRemotePath(input.remotePath)
+    : validateWebdavRemotePath(prev.remotePath || 'clawpanel-switch-bundle.json')
   store.setMetaJson(WEBDAV_META_KEY, {
     url,
     username,
@@ -310,11 +422,13 @@ function webdavAuthHeaders(cfg) {
 }
 
 async function ensureWebdavParentDirs(store, baseUrl, remotePath, cfg) {
-  const segments = String(remotePath || '').split('/').filter(Boolean)
+  const cleanRemote = validateWebdavRemotePath(remotePath)
+  const segments = cleanRemote.split('/').filter(Boolean)
   if (segments.length <= 1) return
   let acc = baseUrl.replace(/\/+$/, '')
   for (const seg of segments.slice(0, -1)) {
-    acc += `/${seg}`
+    acc += `/${encodeURIComponent(seg)}`
+    validateOutboundUrl(acc)
     const resp = await proxyAwareRequest(store, acc, {
       method: 'MKCOL',
       headers: webdavAuthHeaders(cfg),
@@ -339,9 +453,7 @@ export async function testWebdavConnection(store, configOverride = null) {
     : saved
   const baseUrl = String(cfg.url || '').trim().replace(/\/+$/, '')
   if (!baseUrl) throw new Error('请先配置 WebDAV 服务器地址')
-  if (!baseUrl.startsWith('http://') && !baseUrl.startsWith('https://')) {
-    throw new Error('WebDAV 地址必须以 http:// 或 https:// 开头')
-  }
+  validateOutboundUrl(baseUrl)
   let resp = await proxyAwareRequest(store, baseUrl, {
     method: 'PROPFIND',
     headers: { Depth: '0', ...webdavAuthHeaders(cfg) },
@@ -361,9 +473,7 @@ export async function testWebdavConnection(store, configOverride = null) {
 export async function webdavPush(store) {
   const cfg = store.getMetaJson(WEBDAV_META_KEY) || {}
   if (!cfg.url) throw new Error('请先配置 WebDAV 服务器地址')
-  const baseUrl = cfg.url.replace(/\/+$/, '')
-  const remotePath = (cfg.remotePath || 'clawpanel-switch-bundle.json').replace(/^\/+/, '')
-  const fullUrl = `${baseUrl}/${remotePath}`
+  const { baseUrl, remotePath, fullUrl } = buildWebdavTargetUrl(cfg.url, cfg.remotePath)
   await ensureWebdavParentDirs(store, baseUrl, remotePath, cfg)
   const bundle = exportBundle(store, { passphrase: cfg.encryptPassphrase || '', includeSecrets: false })
   const resp = await proxyAwareRequest(store, fullUrl, {
@@ -381,11 +491,12 @@ export async function webdavPush(store) {
 export async function webdavPull(store) {
   const cfg = store.getMetaJson(WEBDAV_META_KEY) || {}
   if (!cfg.url) throw new Error('请先配置 WebDAV 服务器地址')
-  const fullUrl = `${cfg.url.replace(/\/+$/, '')}/${(cfg.remotePath || 'clawpanel-switch-bundle.json').replace(/^\/+/, '')}`
+  const { fullUrl } = buildWebdavTargetUrl(cfg.url, cfg.remotePath)
   const resp = await proxyAwareRequest(store, fullUrl, {
     method: 'GET',
     headers: webdavAuthHeaders(cfg),
     timeoutMs: 20000,
+    maxBytes: WEBDAV_MAX_RESPONSE_BYTES,
   })
   if (!resp.ok) throw new Error(`WebDAV 拉取失败 (HTTP ${resp.status})`)
   const text = resp.text

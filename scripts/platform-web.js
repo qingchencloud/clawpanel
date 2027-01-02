@@ -488,24 +488,280 @@ function readLinuxMachineId() {
   return ''
 }
 
-export function deriveMachineVaultKey(vaultDir, secretOverride = '') {
+export function deriveMachineVaultKey(vaultDir, secretOverride = '', options = {}) {
+  const resolvedDir = path.resolve(vaultDir)
   const override = String(secretOverride || process.env.CLAWPANEL_PLATFORM_VAULT_SECRET || '').trim()
-  const parts = override
-    ? [override, path.resolve(vaultDir)]
-    : [
-        readLinuxMachineId(),
-        os.hostname(),
-        os.userInfo().username,
-        os.homedir(),
-        process.platform,
-        process.arch,
-        process.env.COMPUTERNAME || '',
-        process.env.USERDOMAIN || '',
-        path.resolve(vaultDir),
-      ]
+  let parts
+  if (override) {
+    parts = [override, resolvedDir]
+  } else {
+    const legacyParts = [
+      readLinuxMachineId(),
+      os.hostname(),
+      os.userInfo().username,
+      os.homedir(),
+      process.platform,
+      process.arch,
+      process.env.COMPUTERNAME || '',
+      process.env.USERDOMAIN || '',
+      resolvedDir,
+    ]
+    if (options?.legacyOnly) {
+      parts = legacyParts
+    } else {
+      const keyFileSecret = readOrCreateVaultKeySecret(resolvedDir, { create: options?.createKeyFile !== false })
+      parts = [keyFileSecret, ...legacyParts]
+    }
+  }
   const ikm = Buffer.from(parts.join('|'), 'utf8')
-  const salt = Buffer.from(`clawpanel-vault:${path.resolve(vaultDir)}`, 'utf8')
+  const salt = Buffer.from(`clawpanel-vault:${resolvedDir}`, 'utf8')
   return Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from('clawpanel-platform-vault-v1', 'utf8'), 32))
+}
+
+function readOrCreateVaultKeySecret(vaultDir, { create = true } = {}) {
+  const keyPath = path.join(vaultDir, 'platform-vault.key')
+  if (fs.existsSync(vaultDir)) assertNotSymlink(vaultDir)
+  if (assertNotSymlink(keyPath)) {
+    const existing = fs.readFileSync(keyPath, 'utf8').trim()
+    if (existing.length >= 32) return existing
+    throw new Error('platform_storage_corrupt')
+  }
+  if (!create) return ''
+  try {
+    fs.mkdirSync(vaultDir, { recursive: true, mode: 0o700 })
+    assertNotSymlink(vaultDir)
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(vaultDir, 0o700) } catch {}
+    }
+    const secret = crypto.randomBytes(32).toString('base64')
+    try {
+      fs.writeFileSync(keyPath, secret, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(keyPath, 0o600) } catch {}
+      }
+      return secret
+    } catch (err) {
+      if (err?.code === 'EEXIST' && assertNotSymlink(keyPath)) {
+        const raced = fs.readFileSync(keyPath, 'utf8').trim()
+        if (raced.length >= 32) return raced
+      }
+      throw err
+    }
+  } catch (err) {
+    if (err?.message === 'platform_storage_unavailable' || err?.message === 'platform_storage_corrupt') throw err
+    throw new Error('platform_storage_unavailable')
+  }
+}
+
+function assertSafeDirectory(dirPath) {
+  const abs = path.resolve(dirPath)
+  if (!path.isAbsolute(abs) || abs.includes('\0')) throw new Error('platform_poster_save_unavailable')
+  const parsed = path.parse(abs)
+  const rest = abs.slice(parsed.root.length).split(path.sep).filter(Boolean)
+  let cur = parsed.root
+  for (const part of rest) {
+    if (part === '.' || part === '..') throw new Error('platform_poster_save_unavailable')
+    cur = path.join(cur, part)
+    if (!fs.existsSync(cur)) {
+      fs.mkdirSync(cur, { mode: 0o755 })
+    }
+    const st = fs.lstatSync(cur)
+    if (!st.isDirectory() || st.isSymbolicLink()) {
+      throw new Error('platform_poster_save_unavailable')
+    }
+  }
+  return abs
+}
+
+function isValidPngBytes(bytes, expectedW, expectedH, maxBytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length > maxBytes || bytes.length < 45) return false
+  if (!bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return false
+  if (!bytes.subarray(8, 16).equals(Buffer.from([0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]))) return false
+  const w = bytes.readUInt32BE(16)
+  const h = bytes.readUInt32BE(20)
+  if (w !== expectedW || h !== expectedH) return false
+  let at = 8
+  let ended = false
+  while (at + 12 <= bytes.length) {
+    const len = bytes.readUInt32BE(at)
+    const end = at + 12 + len
+    if (end > bytes.length) return false
+    if (bytes.subarray(at + 4, at + 8).toString('ascii') === 'IEND') {
+      ended = len === 0 && end === bytes.length
+      break
+    }
+    at = end
+  }
+  return ended
+}
+
+function validateModelRequestBody(body, isCliEngine = false) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new Error('invalid_official_request')
+  }
+  if (!isCliEngine) {
+    const allowed = new Set([
+      'model', 'messages', 'stream', 'stream_options', 'max_tokens', 'max_completion_tokens',
+      'temperature', 'top_p', 'stop', 'tools', 'tool_choice', 'n', 'parallel_tool_calls',
+    ])
+    for (const k of Object.keys(body)) {
+      if (!allowed.has(k)) throw new Error('unsupported_official_request')
+    }
+  }
+  if (typeof body.model !== 'string' || !body.model || body.model.length > 128) {
+    throw new Error('invalid_official_request')
+  }
+  const maxMsgs = isCliEngine ? 4096 : 256
+  if (!Array.isArray(body.messages) || body.messages.length === 0 || body.messages.length > maxMsgs) {
+    throw new Error('invalid_official_request')
+  }
+  for (const m of body.messages) {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) throw new Error('invalid_official_request')
+    const role = m.role
+    if (isCliEngine) {
+      if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(role)) throw new Error('unsupported_official_request')
+      const validContent = typeof m.content === 'string'
+        || Array.isArray(m.content)
+        || (m.content === null && ((role === 'assistant' && (Array.isArray(m.tool_calls) || (m.function_call && typeof m.function_call === 'object'))) || role === 'tool'))
+      if (!validContent) throw new Error('unsupported_official_request')
+    } else {
+      if (!['system', 'user', 'assistant', 'tool'].includes(role)) throw new Error('unsupported_official_request')
+      const validContent = typeof m.content === 'string' || (role === 'assistant' && Array.isArray(m.tool_calls) && m.content === null)
+      if (!validContent) throw new Error('unsupported_official_request')
+    }
+  }
+  if (body.n !== undefined && body.n !== 1) throw new Error('unsupported_official_request')
+  if (isCliEngine) {
+    if (body.parallel_tool_calls !== undefined && typeof body.parallel_tool_calls !== 'boolean') {
+      throw new Error('invalid_official_request')
+    }
+  } else if (body.parallel_tool_calls !== undefined && body.parallel_tool_calls !== false) {
+    throw new Error('unsupported_official_request')
+  }
+  if (body.stream !== undefined && typeof body.stream !== 'boolean') throw new Error('invalid_official_request')
+  if (!isCliEngine && body.max_tokens !== undefined && body.max_completion_tokens !== undefined) {
+    throw new Error('invalid_official_request')
+  }
+  const maxTok = isCliEngine ? 1_000_000 : 8192
+  for (const key of ['max_tokens', 'max_completion_tokens']) {
+    if (body[key] !== undefined && (!Number.isInteger(body[key]) || body[key] < 1 || body[key] > maxTok)) {
+      throw new Error('invalid_official_request')
+    }
+  }
+  const maxTools = isCliEngine ? 512 : 32
+  if (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.length > maxTools)) {
+    throw new Error('invalid_official_request')
+  }
+}
+
+function unavailablePosterView() {
+  const benefit = { available: false, status: 'unavailable', amount_micro_cny: null, valid_hours: null }
+  return {
+    available: false,
+    status: 'unavailable',
+    server_time: new Date().toISOString(),
+    invite_code: null,
+    invite_url: null,
+    qr_url: null,
+    promotion: {
+      status: 'unavailable',
+      copy: { title_zh: '', subtitle_zh: '', title_en: '', subtitle_en: '' },
+      registration: benefit,
+      referral: {
+        available: false, status: 'unavailable', campaign_id: null, rules_version: null,
+        starts_at: null, ends_at: null, inviter_amount_micro_cny: null, invitee_amount_micro_cny: null,
+        valid_hours: null, qualification_days: null, successful_requests_required: null,
+        distinct_utc_dates_required: null, observation_seconds: null,
+        per_member_daily_referral_limit: null, reward_expiry_from_issuance: null,
+      },
+    },
+  }
+}
+
+function projectPosterView(raw, origin) {
+  if (!raw || typeof raw !== 'object' || typeof raw.available !== 'boolean') return null
+  const validStatus = s => typeof s === 'string' && ['active', 'not_open', 'upcoming', 'ended', 'unavailable'].includes(s)
+  const safeStr = (v, max) => (typeof v === 'string' && [...v].length <= max && !/\p{Cc}/u.test(v) ? v : null)
+  const safeTs = v => (v === null ? null : (typeof v === 'string' && Number.isFinite(Date.parse(v)) ? v : undefined))
+  const safeInt = (v, min, max) => (v === null ? null : (Number.isSafeInteger(v) && v >= min && v <= max ? v : undefined))
+  const safeAmt = v => {
+    if (v === null) return null
+    if (typeof v !== 'string' || !/^\d{1,13}$/.test(v) || (v.length > 1 && v.startsWith('0'))) return undefined
+    const n = Number(v)
+    return Number.isFinite(n) && n <= 1_000_000_000_000 ? v : undefined
+  }
+
+  if (!validStatus(raw.status)) return null
+  const serverTime = safeTs(raw.server_time)
+  if (serverTime === undefined) return null
+  const promo = raw.promotion
+  if (!promo || typeof promo !== 'object' || !validStatus(promo.status)) return null
+  const copy = {}
+  for (const [k, lim] of [['title_zh', 80], ['subtitle_zh', 240], ['title_en', 80], ['subtitle_en', 240]]) {
+    const val = safeStr(promo.copy?.[k], lim)
+    if (val === null) return null
+    copy[k] = val
+  }
+  const reg = promo.registration
+  if (!reg || typeof reg !== 'object' || typeof reg.available !== 'boolean' || !validStatus(reg.status)) return null
+  const regAmt = safeAmt(reg.amount_micro_cny)
+  const regHrs = safeInt(reg.valid_hours, 1, 8760)
+  if (regAmt === undefined || regHrs === undefined) return null
+  if (reg.available && (regAmt === null || regHrs === null)) return null
+
+  const ref = promo.referral
+  if (!ref || typeof ref !== 'object' || typeof ref.available !== 'boolean' || !validStatus(ref.status)) return null
+  const refOut = {
+    available: ref.available,
+    status: ref.status,
+    campaign_id: ref.campaign_id === null ? null : safeStr(ref.campaign_id, 128),
+    rules_version: ref.rules_version === null ? null : safeStr(ref.rules_version, 128),
+    starts_at: safeTs(ref.starts_at),
+    ends_at: safeTs(ref.ends_at),
+    inviter_amount_micro_cny: safeAmt(ref.inviter_amount_micro_cny),
+    invitee_amount_micro_cny: safeAmt(ref.invitee_amount_micro_cny),
+    valid_hours: safeInt(ref.valid_hours, 1, 8760),
+    qualification_days: safeInt(ref.qualification_days, 1, 365),
+    successful_requests_required: safeInt(ref.successful_requests_required, 1, 10000),
+    distinct_utc_dates_required: safeInt(ref.distinct_utc_dates_required, 1, 365),
+    observation_seconds: safeInt(ref.observation_seconds, 0, 2592000),
+    per_member_daily_referral_limit: safeInt(ref.per_member_daily_referral_limit, 0, 1000000),
+    reward_expiry_from_issuance: ref.reward_expiry_from_issuance === null ? null : (typeof ref.reward_expiry_from_issuance === 'boolean' ? ref.reward_expiry_from_issuance : undefined),
+  }
+  if (Object.values(refOut).some(v => v === undefined)) return null
+  if (ref.campaign_id !== null && refOut.campaign_id === null) return null
+  if (ref.rules_version !== null && refOut.rules_version === null) return null
+  if (refOut.available && (refOut.status !== 'active' || ['campaign_id', 'rules_version', 'starts_at', 'ends_at', 'inviter_amount_micro_cny', 'invitee_amount_micro_cny', 'valid_hours', 'qualification_days', 'successful_requests_required', 'distinct_utc_dates_required', 'observation_seconds'].some(k => refOut[k] === null))) {
+    return null
+  }
+
+  const view = {
+    available: raw.available,
+    status: raw.status,
+    server_time: serverTime,
+    invite_code: null,
+    invite_url: null,
+    qr_url: null,
+    promotion: {
+      status: promo.status,
+      copy,
+      registration: { available: reg.available, status: reg.status, amount_micro_cny: regAmt, valid_hours: regHrs },
+      referral: refOut,
+    },
+  }
+  if (raw.invite_code !== null || raw.invite_url !== null) {
+    const code = raw.invite_code
+    if (typeof code !== 'string' || code.length < 6 || code.length > 64 || !/^[A-Za-z0-9_-]+$/.test(code)) return null
+    const expected = `${origin}/member?invite=${code}`
+    if (raw.invite_url !== expected || raw.qr_url !== '/api/v1/member/invitation-poster/qr.png') return null
+    view.invite_code = code
+    view.invite_url = expected
+    view.qr_url = '/api/v1/member/invitation-poster/qr.png'
+  }
+  if (view.available && (view.status !== 'active' || view.invite_url === null || !view.promotion.referral.available)) {
+    return null
+  }
+  return view
 }
 
 function assertNotSymlink(targetPath) {
@@ -788,6 +1044,9 @@ export function createPlatformWebRuntime({
     refreshSequence: 0,
     modelSession: null,
     callbackServer: null,
+    pendingCallback: null,
+    authTaskPromise: null,
+    operations: [],
   }
 
   function currentOpenclawDir() {
@@ -798,10 +1057,12 @@ export function createPlatformWebRuntime({
   function vaultPaths() {
     const baseDir = currentOpenclawDir()
     const clawpanelDir = path.join(baseDir, 'clawpanel')
+    const originHash = crypto.createHash('sha256').update(origin, 'utf8').digest('hex').slice(0, 16)
     return {
       baseDir,
       clawpanelDir,
       vaultPath: path.join(clawpanelDir, 'platform-vault.enc.json'),
+      journalPath: path.join(clawpanelDir, `requests-${originHash}.json`),
     }
   }
 
@@ -838,15 +1099,52 @@ export function createPlatformWebRuntime({
     state.error = null
     state.updatedAt = null
     state.modelSession = null
+    state.pendingCallback = null
+    state.authTaskPromise = null
+    state.operations = []
   }
 
   function closeCallbackServer() {
+    state.pendingCallback = null
     if (state.callbackServer) {
       const srv = state.callbackServer
       state.callbackServer = null
       activeServers.delete(srv)
       try { srv.closeAllConnections?.() } catch {}
       try { srv.close() } catch {}
+    }
+  }
+
+  function readJournalFromDisk() {
+    const { clawpanelDir, journalPath } = vaultPaths()
+    if (fs.existsSync(clawpanelDir)) assertNotSymlink(clawpanelDir)
+    if (!assertNotSymlink(journalPath)) return []
+    try {
+      const raw = fs.readFileSync(journalPath, 'utf8')
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? parsed : []
+    } catch {
+      return []
+    }
+  }
+
+  function saveJournal(operations) {
+    const { clawpanelDir, journalPath } = vaultPaths()
+    try {
+      fs.mkdirSync(clawpanelDir, { recursive: true, mode: 0o700 })
+      assertNotSymlink(clawpanelDir)
+      assertNotSymlink(journalPath)
+      const tmp = `${journalPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
+      fs.writeFileSync(tmp, JSON.stringify(operations), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(tmp, 0o600) } catch {}
+      }
+      fs.renameSync(tmp, journalPath)
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(journalPath, 0o600) } catch {}
+      }
+    } catch {
+      throw new Error('platform_journal_unavailable')
     }
   }
 
@@ -866,10 +1164,27 @@ export function createPlatformWebRuntime({
     } catch {
       throw new Error('platform_storage_corrupt')
     }
-    const keyBuf = deriveMachineVaultKey(clawpanelDir, vaultSecret)
-    const vault = decryptVaultPayload(envelope, keyBuf)
+    const keyFileExists = fs.existsSync(path.join(clawpanelDir, 'platform-vault.key'))
+    let vault = null
+    let migratedFromLegacy = false
+    if (vaultSecret || keyFileExists) {
+      const keyBuf = deriveMachineVaultKey(clawpanelDir, vaultSecret, { createKeyFile: false })
+      vault = decryptVaultPayload(envelope, keyBuf)
+    } else {
+      try {
+        const legacyKey = deriveMachineVaultKey(clawpanelDir, '', { legacyOnly: true })
+        vault = decryptVaultPayload(envelope, legacyKey)
+        migratedFromLegacy = true
+      } catch {
+        const keyBuf = deriveMachineVaultKey(clawpanelDir, vaultSecret, { createKeyFile: false })
+        vault = decryptVaultPayload(envelope, keyBuf)
+      }
+    }
     // Verify key can instantiate private KeyObject
     crypto.createPrivateKey({ key: vault.private_key_jwk, format: 'jwk' })
+    if (migratedFromLegacy) {
+      saveVault(vault)
+    }
     return vault
   }
 
@@ -882,7 +1197,7 @@ export function createPlatformWebRuntime({
         try { fs.chmodSync(clawpanelDir, 0o700) } catch {}
       }
       assertNotSymlink(vaultPath)
-      const keyBuf = deriveMachineVaultKey(clawpanelDir, vaultSecret)
+      const keyBuf = deriveMachineVaultKey(clawpanelDir, vaultSecret, { createKeyFile: true })
       const envelope = encryptVaultPayload(vault, keyBuf)
       const tmp = `${vaultPath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
       fs.writeFileSync(tmp, JSON.stringify(envelope), { encoding: 'utf8', mode: 0o600, flag: 'wx' })
@@ -909,6 +1224,7 @@ export function createPlatformWebRuntime({
       vault = generateFreshVault()
       saveVault(vault)
     }
+    state.operations = readJournalFromDisk()
     if (vault) {
       if (vault.refresh_pending) {
         if (vault.credential) enqueueRevocation(vault, vault.credential)
@@ -951,6 +1267,20 @@ export function createPlatformWebRuntime({
       state.vault && (state.vault.pending_revoke || (state.vault.pending_revocations || []).length > 0)
     )
     const waitingAuth = ['authorizing', 'binding', 'reauthorizing'].includes(state.phase)
+    const activeMemberId = state.member?.member_id || state.vault?.member_id || null
+    const pendingRequests = activeMemberId
+      ? state.operations
+          .filter(op => op.memberId === activeMemberId && !['settled', 'released'].includes(op.state))
+          .map(op => ({
+            operationId: op.operationId,
+            requestId: op.requestId || null,
+            state: op.state,
+            replyComplete: Boolean(op.replyComplete),
+            cancellationRequested: Boolean(op.cancellationRequested),
+            runtime: op.runtime || 'assistant',
+            admissionRejected: Boolean(op.admissionRejected),
+          }))
+      : []
     return {
       supported: true,
       epoch: state.epoch,
@@ -973,7 +1303,7 @@ export function createPlatformWebRuntime({
       updatedAt: state.updatedAt,
       revocationPending,
       retryAfterSeconds,
-      pendingRequests: [],
+      pendingRequests,
     }
   }
 
@@ -1434,10 +1764,31 @@ export function createPlatformWebRuntime({
     activeServers.add(server)
     const { port } = server.address()
     const redirectUri = `http://127.0.0.1:${port}/oauth/callback`
+    state.pendingCallback = {
+      epoch,
+      expectedState,
+      expectedHost: `127.0.0.1:${port}`,
+      redirectUri,
+      resolveCode(code) {
+        if (!settled) {
+          settled = true
+          state.pendingCallback = null
+          resolveCode(code)
+        }
+      },
+      rejectCode(err) {
+        if (!settled) {
+          settled = true
+          state.pendingCallback = null
+          rejectCode(err)
+        }
+      },
+    }
     const timer = setTimeout(() => {
       activeTimers.delete(timer)
       if (!settled) {
         settled = true
+        state.pendingCallback = null
         rejectCode(new Error('platform_authorization_timeout'))
       }
     }, Math.max(50, deadlineMs - Date.now()))
@@ -1450,6 +1801,7 @@ export function createPlatformWebRuntime({
       } finally {
         clearTimeout(timer)
         activeTimers.delete(timer)
+        state.pendingCallback = null
         if (state.callbackServer === server) closeCallbackServer()
         else {
           activeServers.delete(server)
@@ -1464,6 +1816,7 @@ export function createPlatformWebRuntime({
       abort(err) {
         clearTimeout(timer)
         activeTimers.delete(timer)
+        state.pendingCallback = null
         if (!settled) {
           settled = true
           rejectCode(err instanceof Error ? err : new Error(String(err || 'platform_connection_cancelled')))
@@ -1680,7 +2033,7 @@ export function createPlatformWebRuntime({
     }
 
     // Background completion task: wait for callback or poll rejection/expiration
-    void (async () => {
+    state.authTaskPromise = (async () => {
       let pollingActive = true
       let currentSleep = null
       const pollLoop = (async () => {
@@ -2369,11 +2722,370 @@ export function createPlatformWebRuntime({
     return snapshot()
   }
 
+  async function readInvitationPoster() {
+    if (!state.loaded) load(false)
+    if (!state.vault?.credential) throw new Error('platform_login_required')
+    const memberId = state.member?.member_id || state.vault?.member_id
+    if (!memberId) throw new Error('platform_login_required')
+    const epoch = state.epoch
+    let view = unavailablePosterView()
+    let qrBytes = null
+    try {
+      const rawView = await resource(epoch, 'GET', '/api/v1/member/invitation-poster')
+      const projected = projectPosterView(rawView, origin)
+      if (!projected) throw new Error('platform_poster_unavailable')
+      view = projected
+      if (view.available) {
+        const { keyPair, credential } = await refreshPlatformToken(epoch)
+        const wireQr = await sendRequest({
+          keyPair,
+          token: credential.access_token,
+          audience: PLATFORM_AUD,
+          method: 'GET',
+          reqPath: '/api/v1/member/invitation-poster/qr.png',
+          streamResponse: true,
+          challengeStatus: 401,
+        })
+        if (wireQr.status !== 200 || !wireQr.response) {
+          throw new Error(wireQr.error || 'platform_poster_unavailable')
+        }
+        const ct = String(wireQr.headers.get('content-type') || '').split(';')[0].trim()
+        if (ct !== 'image/png') throw new Error('platform_poster_unavailable')
+        const ab = await wireQr.response.arrayBuffer()
+        if (ab.byteLength > 1024 * 1024) throw new Error('platform_poster_unavailable')
+        const buf = Buffer.from(ab)
+        if (!isValidPngBytes(buf, 512, 512, 1024 * 1024)) throw new Error('platform_poster_unavailable')
+        qrBytes = buf
+      }
+    } catch (err) {
+      const msg = err?.message || ''
+      if (['invalid_token', 'insufficient_scope', 'platform_account_changed', 'platform_login_required', 'platform_reauthorization_required', 'platform_key_unavailable'].includes(msg) || msg.startsWith('platform_storage')) {
+        throw err
+      }
+      view = unavailablePosterView()
+      qrBytes = null
+    }
+    const normalized = { ...view }
+    delete normalized.server_time
+    const qrDigest = qrBytes ? crypto.createHash('sha256').update(qrBytes).digest('base64url') : null
+    const revision = crypto.createHash('sha256')
+      .update(JSON.stringify({ epoch, member: memberId, view: normalized, qr: qrDigest }), 'utf8')
+      .digest('base64url')
+    return {
+      epoch,
+      memberId,
+      origin,
+      revision,
+      view,
+      qrDataUrl: qrBytes ? `data:image/png;base64,${qrBytes.toString('base64')}` : null,
+    }
+  }
+
+  async function saveInvitationPoster(args = {}) {
+    if (!state.loaded) load(false)
+    const epoch = args?.epoch
+    const member = args?.memberId
+    const revision = args?.revision
+    const template = args?.template
+    const language = args?.language
+    const encoded = args?.pngBase64
+    if (!Number.isSafeInteger(epoch) || typeof member !== 'string' || !member) throw new Error('invalid_platform_arguments')
+    if (typeof revision !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(revision)) throw new Error('invalid_platform_arguments')
+    if (!['warm', 'dark', 'paper'].includes(template) || !['zh', 'en'].includes(language)) throw new Error('invalid_platform_arguments')
+    const maxB64Len = Math.ceil((8 * 1024 * 1024) / 3) * 4
+    if (typeof encoded !== 'string' || !encoded || encoded.length > maxB64Len) throw new Error('platform_poster_png_invalid')
+    const bytes = Buffer.from(encoded, 'base64')
+    if (bytes.toString('base64') !== encoded || !isValidPngBytes(bytes, 1080, 1440, 8 * 1024 * 1024)) {
+      throw new Error('platform_poster_png_invalid')
+    }
+    const fresh = await readInvitationPoster()
+    if (fresh.epoch !== epoch || fresh.memberId !== member) throw new Error('platform_account_changed')
+    if (fresh.revision !== revision) return { status: 'updated', poster: fresh }
+    if (fresh.view?.available !== true) throw new Error('platform_poster_unavailable')
+
+    const customSave = process.env.CLAWPANEL_PLATFORM_POSTER_SAVE_DIR
+    const { baseDir } = vaultPaths()
+    const targetDir = customSave
+      ? assertSafeDirectory(customSave)
+      : assertSafeDirectory(path.join(os.homedir(), 'Downloads', 'ClawPanel', 'Invitations'))
+    if (customSave && !path.resolve(targetDir).startsWith(path.resolve(baseDir) + path.sep)) {
+      throw new Error('platform_poster_save_unavailable')
+    }
+    if (state.epoch !== epoch || (state.member?.member_id || state.vault?.member_id) !== member || !state.vault?.credential) {
+      throw new Error('platform_account_changed')
+    }
+    const filePath = path.join(targetDir, `ClawPanel-invitation-${template}-${language}-${randomId()}.png`)
+    try {
+      fs.writeFileSync(filePath, bytes, { mode: 0o600, flag: 'wx' })
+    } catch {
+      try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath) } catch {}
+      throw new Error('platform_poster_save_unavailable')
+    }
+    return { status: 'saved', path: filePath }
+  }
+
+  function clearOutstanding(epoch, opId) {
+    if (state.epoch !== epoch || !state.vault) return
+    const nextOp = state.operations.find(op => op.operationId !== opId && !['settled', 'released'].includes(op.state))
+    if (state.vault.outstanding_operation === opId) {
+      state.vault.outstanding_operation = nextOp ? nextOp.operationId : null
+      saveVault(state.vault)
+    }
+  }
+
+  function markOperation(epoch, opId, { requestId, opState, replyComplete, admissionRejected } = {}) {
+    if (state.epoch !== epoch) throw new Error('platform_account_changed')
+    const op = state.operations.find(o => o.operationId === opId)
+    if (!op) return
+    if (requestId !== undefined && requestId !== null) op.requestId = requestId
+    if (opState !== undefined && opState !== null) op.state = opState
+    if (replyComplete !== undefined && replyComplete !== null) op.replyComplete = Boolean(replyComplete)
+    if (admissionRejected !== undefined && admissionRejected !== null) op.admissionRejected = Boolean(admissionRejected)
+    saveJournal(state.operations)
+  }
+
+  async function executeModelOperation(epoch, opId) {
+    const op = state.operations.find(o => o.operationId === opId)
+    if (!op) return
+    try {
+      const bodyObj = JSON.parse(op.bodyJson)
+      const session = await getModelCredential(epoch, bodyObj.model, op.runtime || 'assistant')
+      const keyPair = vaultKeyPair()
+      const wire = await sendRequest({
+        keyPair,
+        token: session.token,
+        audience: MODEL_AUD,
+        method: 'POST',
+        reqPath: '/v1/chat/completions',
+        body: op.bodyJson,
+        contentType: 'application/json',
+        businessKey: opId,
+        challengeStatus: 401,
+        streamResponse: true,
+      })
+      if (wire.status === 429) captureRetryAfter(epoch, wire.headers)
+      const headerReqId = wire.headers?.get?.('x-model-request-id')
+      let reqId = headerReqId && safeId(headerReqId) ? headerReqId : null
+      if (!reqId) {
+        const loc = wire.headers?.get?.('location')
+        if (loc) {
+          try {
+            const locUrl = new URL(loc, origin)
+            if (locUrl.origin === origin && locUrl.pathname.startsWith('/api/v1/model-requests/')) {
+              const cand = locUrl.pathname.slice('/api/v1/model-requests/'.length)
+              if (safeId(cand)) reqId = cand
+            }
+          } catch {}
+        }
+      }
+      if (reqId) {
+        markOperation(epoch, opId, { requestId: reqId, opState: 'dispatching' })
+      }
+      const hasRef = Boolean(wire.headers?.get?.('x-model-request-id') || wire.headers?.get?.('location'))
+      if (wire.error) {
+        const rejected = !hasRef && wire.status >= 400 && wire.status < 500
+        if (rejected) {
+          markOperation(epoch, opId, { opState: 'released', replyComplete: false, admissionRejected: true })
+          clearOutstanding(epoch, opId)
+        } else {
+          markOperation(epoch, opId, { opState: 'unknown', replyComplete: false })
+        }
+        return
+      }
+      if (wire.response) {
+        if (bodyObj.stream) {
+          await wire.response.text().catch(() => '')
+          markOperation(epoch, opId, { opState: 'settled', replyComplete: true })
+          clearOutstanding(epoch, opId)
+        } else {
+          const text = await wire.response.text()
+          const parsed = JSON.parse(text)
+          if (Array.isArray(parsed?.choices) && parsed?.usage && typeof parsed.usage === 'object') {
+            markOperation(epoch, opId, { opState: 'settled', replyComplete: true })
+            clearOutstanding(epoch, opId)
+          } else {
+            markOperation(epoch, opId, { opState: 'unknown', replyComplete: false })
+          }
+        }
+      }
+    } catch {
+      const existing = state.operations.find(o => o.operationId === opId)
+      if (existing && !['settled', 'released'].includes(existing.state)) {
+        try { markOperation(epoch, opId, { opState: 'unknown', replyComplete: false }) } catch {}
+      }
+    }
+  }
+
+  async function sendModelOperation(args = {}) {
+    if (!state.loaded) load(false)
+    const id = args?.operationId
+    if (!safeId(id)) throw new Error('invalid_operation_id')
+    const body = args?.body
+    validateModelRequestBody(body, false)
+    const rawJson = JSON.stringify(body)
+    if (Buffer.byteLength(rawJson, 'utf8') > 1024 * 1024) throw new Error('official_request_too_large')
+    const bodyHash = crypto.createHash('sha256').update(rawJson, 'utf8').digest('hex')
+
+    const epoch = await withMutex('refresh', async () => {
+      if (state.phase !== 'bound') throw new Error('platform_binding_required')
+      const memberId = state.vault?.member_id || state.member?.member_id
+      if (!memberId) throw new Error('platform_login_required')
+
+      const old = state.operations.find(op => op.operationId === id)
+      if (old) {
+        if (old.memberId !== memberId || old.bodyHash !== bodyHash || (old.runtime || 'assistant') !== 'assistant') {
+          throw new Error('idempotency_conflict')
+        }
+        return {
+          replay: {
+            epoch: state.epoch,
+            operationId: id,
+            accepted: false,
+            requestId: old.requestId || null,
+            state: old.state,
+            replyComplete: Boolean(old.replyComplete),
+            recoveryRequired: true,
+          },
+        }
+      }
+      if (state.operations.some(op => op.memberId === memberId && !['settled', 'released'].includes(op.state))) {
+        throw new Error('official_request_recovery_required')
+      }
+      if (state.platformStatus?.fixture_mode === false && state.platformStatus?.real_upstream_enabled === false) {
+        throw new Error('upstream_disabled')
+      }
+      if (state.operations.length >= 96) {
+        let remove = state.operations.length - 64
+        state.operations = state.operations.filter(op => {
+          if (remove > 0 && ['settled', 'released'].includes(op.state)) {
+            remove -= 1
+            return false
+          }
+          return true
+        })
+      }
+      if (state.operations.length >= 128) throw new Error('platform_journal_limit')
+
+      state.vault.outstanding_operation = id
+      saveVault(state.vault)
+      state.operations.push({
+        operationId: id,
+        memberId,
+        epoch: state.epoch,
+        bodyHash,
+        requestId: null,
+        state: 'preparing',
+        replyComplete: false,
+        cancellationRequested: false,
+        cancelKey: randomId(),
+        runtime: 'assistant',
+        admissionRejected: false,
+        bodyJson: rawJson,
+      })
+      saveJournal(state.operations)
+      return { epoch: state.epoch }
+    })
+
+    if (epoch.replay) return epoch.replay
+    void executeModelOperation(epoch.epoch, id)
+    return { epoch: epoch.epoch, operationId: id, accepted: true }
+  }
+
+  async function controlModelOperation(operationId, cancel = false) {
+    if (!state.loaded) load(false)
+    if (!safeId(operationId)) throw new Error('invalid_operation_id')
+    const memberId = state.vault?.member_id || state.member?.member_id
+    if (!memberId) throw new Error('platform_login_required')
+    const epoch = state.epoch
+    const op = state.operations.find(o => o.operationId === operationId && o.memberId === memberId)
+    if (!op) throw new Error('platform_request_not_found')
+    if (cancel) {
+      op.cancellationRequested = true
+      saveJournal(state.operations)
+    }
+    if (!op.requestId) throw new Error('official_request_id_unknown')
+    const reqPath = `/api/v1/model-requests/${op.requestId}${cancel ? '/cancel' : ''}`
+    let value
+    try {
+      value = await resource(
+        epoch,
+        cancel ? 'POST' : 'GET',
+        reqPath,
+        cancel ? JSON.stringify({ reason: 'user_cancelled' }) : null,
+        cancel ? op.cancelKey : null
+      )
+    } catch (err) {
+      if (op.admissionRejected && err?.message === 'not_found') {
+        throw new Error('official_request_not_created')
+      }
+      throw err
+    }
+    if (value?.request_id !== op.requestId) throw new Error('platform_request_id_invalid')
+    if (!['reserved', 'dispatching', 'streaming', 'reconciling', 'settled', 'released'].includes(value?.state)) {
+      throw new Error('platform_response_invalid')
+    }
+    markOperation(epoch, operationId, { opState: value.state })
+    if (['settled', 'released'].includes(value.state)) {
+      clearOutstanding(epoch, operationId)
+    }
+    return project(value, [
+      'request_id', 'state', 'cancellation_requested', 'public_reason_code', 'created_at', 'updated_at',
+    ])
+  }
+
+  async function submitCallback(args = {}) {
+    if (!state.loaded) load(false)
+    const pending = state.pendingCallback
+    if (!pending || pending.epoch !== state.epoch) {
+      throw new Error('platform_callback_not_pending')
+    }
+    let code = String(args?.code || '').trim()
+    let cbState = String(args?.state || '').trim()
+    let iss = String(args?.iss || '').trim()
+    let errParam = String(args?.error || '').trim()
+    if (args?.callbackUrl) {
+      let parsed
+      try {
+        parsed = new URL(String(args.callbackUrl).trim())
+      } catch {
+        throw new Error('platform_callback_rejected')
+      }
+      if (parsed.pathname !== '/oauth/callback' || parsed.hash) {
+        throw new Error('platform_callback_rejected')
+      }
+      code = parsed.searchParams.get('code') || ''
+      cbState = parsed.searchParams.get('state') || ''
+      iss = parsed.searchParams.get('iss') || ''
+      errParam = parsed.searchParams.get('error') || ''
+    }
+    if (cbState !== pending.expectedState || (iss && iss !== origin)) {
+      throw new Error('platform_callback_rejected')
+    }
+    if (errParam) {
+      if (errParam === 'access_denied') {
+        pending.rejectCode(new Error('platform_authorization_denied'))
+        throw new Error('platform_authorization_denied')
+      }
+      throw new Error('platform_callback_rejected')
+    }
+    if (!code || code.length > 1024) {
+      throw new Error('platform_callback_rejected')
+    }
+    pending.resolveCode(code)
+    try { await state.authTaskPromise } catch {}
+    return snapshot()
+  }
+
   async function dispatch(command, args = {}) {
     syncDirChange()
     switch (command) {
       case 'public_benefits':
         return fetchPublicBenefits()
+      case 'read_invitation_poster':
+      case 'get_invitation_poster':
+        return readInvitationPoster()
+      case 'save_invitation_poster':
+        return saveInvitationPoster(args || {})
       case 'snapshot':
         if (!state.loaded) {
           try { load(false) } catch (err) { fail(state.epoch, err) }
@@ -2385,6 +3097,8 @@ export function createPlatformWebRuntime({
         return beginLogin(args?.deviceName, args?.language)
       case 'login_cancel':
         return cancelLogin()
+      case 'submit_callback':
+        return submitCallback(args || {})
       case 'bind':
         return beginBinding(args?.deviceName, args?.language)
       case 'refresh': {
@@ -2400,6 +3114,12 @@ export function createPlatformWebRuntime({
       }
       case 'models':
         return fetchModels(args?.modelId || null)
+      case 'send':
+        return sendModelOperation(args || {})
+      case 'cancel':
+        return controlModelOperation(args?.operationId, true)
+      case 'recover':
+        return controlModelOperation(args?.operationId, false)
       case 'logout':
         return logout(Boolean(args?.localOnly), false)
       case 'unbind':
@@ -2417,13 +3137,19 @@ export function createPlatformWebRuntime({
   const handlers = {
     platform_call: ({ command, args } = {}) => dispatch(command, args || {}),
     platform_public_benefits: () => dispatch('public_benefits', {}),
+    platform_read_invitation_poster: () => dispatch('read_invitation_poster', {}),
+    platform_save_invitation_poster: (args = {}) => dispatch('save_invitation_poster', args),
     platform_snapshot: () => dispatch('snapshot', {}),
     platform_restore: () => dispatch('restore', {}),
     platform_login: (args = {}) => dispatch('login', args),
     platform_login_cancel: () => dispatch('login_cancel', {}),
+    platform_submit_callback: (args = {}) => dispatch('submit_callback', args),
     platform_bind: (args = {}) => dispatch('bind', args),
     platform_refresh: () => dispatch('refresh', {}),
     platform_models: (args = {}) => dispatch('models', args),
+    platform_send: (args = {}) => dispatch('send', args),
+    platform_cancel: (args = {}) => dispatch('cancel', args),
+    platform_recover: (args = {}) => dispatch('recover', args),
     platform_logout: (args = {}) => dispatch('logout', args),
     platform_unbind: () => dispatch('unbind', {}),
     platform_open_member: (args = {}) => dispatch('open_member', args),

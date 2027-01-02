@@ -106,6 +106,66 @@ fn read_claude_keychain_macos() -> Option<Value> {
     None
 }
 
+fn write_claude_keychain_macos(doc: &Value) -> (bool, Option<String>) {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(payload) = serde_json::to_string(doc) else {
+            return (false, Some("序列化 Claude Keychain 凭据失败".into()));
+        };
+        let account_name = std::env::var("USER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "claude".into());
+        for service_name in ["Claude Code-credentials", "Claude Code"] {
+            let exists = std::process::Command::new("security")
+                .args(["find-generic-password", "-s", service_name])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !exists {
+                continue;
+            }
+            match std::process::Command::new("security")
+                .args([
+                    "add-generic-password",
+                    "-U",
+                    "-s",
+                    service_name,
+                    "-a",
+                    &account_name,
+                    "-w",
+                    &payload,
+                ])
+                .output()
+            {
+                Ok(out) if out.status.success() => return (true, None),
+                Ok(out) => {
+                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return (
+                        false,
+                        Some(format!(
+                            "已写入磁盘凭证文件，但同步更新 macOS Keychain ({service_name}) 失败，请确认钥匙串权限或只读限制: {msg}"
+                        )),
+                    );
+                }
+                Err(e) => {
+                    return (
+                        false,
+                        Some(format!(
+                            "已写入磁盘凭证文件，但无法调用 security 更新 macOS Keychain ({service_name}): {e}"
+                        )),
+                    );
+                }
+            }
+        }
+        return (false, None);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = doc;
+        (false, None)
+    }
+}
+
 fn read_live_credential_doc(service: &str, cred_path: &Path) -> Option<Value> {
     if cred_path.is_file() {
         let raw = std::fs::read_to_string(cred_path).ok()?;
@@ -180,6 +240,8 @@ pub fn list_accounts_in(
             let exists = p.is_file() || live_doc.is_some();
             let (handle, mask) = if let Some(doc) = live_doc {
                 summarize_credential_json(&doc)
+            } else if exists {
+                (String::new(), "已存在（非 JSON）".to_string())
             } else {
                 (String::new(), String::new())
             };
@@ -248,7 +310,14 @@ pub fn capture_current_account_in(
     let id = matched
         .as_ref()
         .map(|m| m.id.clone())
-        .unwrap_or_else(|| format!("acc-{}-{}", service, chrono::Utc::now().timestamp_millis()));
+        .unwrap_or_else(|| {
+            format!(
+                "acc-{}-{}-{:04x}",
+                service,
+                chrono::Utc::now().timestamp_millis(),
+                rand::random::<u16>()
+            )
+        });
     let clean_notes = if !notes.trim().is_empty() {
         notes.trim().to_string()
     } else {
@@ -289,7 +358,13 @@ pub fn save_account_in(
     let id = existing
         .as_ref()
         .map(|e| e.id.clone())
-        .unwrap_or_else(|| format!("acc-{service}-{}", chrono::Utc::now().timestamp_millis()));
+        .unwrap_or_else(|| {
+            format!(
+                "acc-{service}-{}-{:04x}",
+                chrono::Utc::now().timestamp_millis(),
+                rand::random::<u16>()
+            )
+        });
     let label = payload
         .get("label")
         .and_then(Value::as_str)
@@ -312,8 +387,12 @@ pub fn save_account_in(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        serde_json::from_str::<Value>(raw_json)
-            .map_err(|e| format!("粘贴的凭证 JSON 格式无效: {e}"))?
+        let parsed = serde_json::from_str::<Value>(raw_json)
+            .map_err(|e| format!("粘贴的凭证 JSON 格式无效: {e}"))?;
+        if !parsed.is_object() {
+            return Err("粘贴的凭证 JSON 必须是 JSON 对象".into());
+        }
+        parsed
     } else if let Some(tok) = payload
         .get("token")
         .and_then(Value::as_str)
@@ -397,17 +476,27 @@ pub fn activate_account_in(
         serde_json::to_string_pretty(&rec.snapshot_json).map_err(|e| e.to_string())?
     );
     write_text_atomic(&target, &content, true)?;
+    let (keychain_synced, keychain_warning) = if rec.service == "claude" {
+        write_claude_keychain_macos(&rec.snapshot_json)
+    } else {
+        (false, None)
+    };
     set_active_official_account_conn(conn, &rec.service, &rec.id)?;
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "snapshotId": snap.id,
         "targetPath": target.to_string_lossy(),
+        "keychainSynced": keychain_synced,
         "account": sanitize_account(&OfficialAccountRecord {
             credential_path: target.to_string_lossy().into_owned(),
             is_active: true,
             ..rec
         }),
-    }))
+    });
+    if let Some(warn) = keychain_warning {
+        out["keychainWarning"] = json!(warn);
+    }
+    Ok(out)
 }
 
 pub fn delete_account_in(conn: &Connection, id: &str) -> Result<Value, String> {
@@ -522,6 +611,17 @@ mod tests {
             .unwrap();
         assert_eq!(gm_rec.snapshot_json["access_token"], "ya29.gem");
         assert_eq!(gm_rec.snapshot_json["token_type"], "Bearer");
+
+        // 非对象 credentialJson 拒绝 & 非 JSON live.mask 对等 Node
+        assert!(save_account_in(
+            &conn,
+            &home,
+            &json!({"service":"codex","label":"Arr","credentialJson":"[1,2,3]"})
+        )
+        .is_err());
+        std::fs::write(&auth_path, "not-valid-json").unwrap();
+        let listed = list_accounts_in(&conn, &home, Some("codex")).unwrap();
+        assert_eq!(listed["live"]["codex"]["mask"], "已存在（非 JSON）");
 
         let _ = std::fs::remove_dir_all(&home);
     }

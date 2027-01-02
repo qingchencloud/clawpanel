@@ -82,39 +82,82 @@ function isWslUncPath(filePath) {
   )
 }
 
+function resolveWriteTarget(filePath) {
+  // 若目标为符号链接（Stow/Chezmoi/Nix dotfiles），原子替换锚定至真实文件目标，绝不破坏软链
+  try {
+    const stat = fs.lstatSync(filePath)
+    if (stat.isSymbolicLink()) {
+      try {
+        return fs.realpathSync(filePath)
+      } catch {
+        const linkTarget = fs.readlinkSync(filePath)
+        return path.isAbsolute(linkTarget) ? linkTarget : path.resolve(path.dirname(filePath), linkTarget)
+      }
+    }
+  } catch {}
+  return filePath
+}
+
+function validateBackupRelPath(rootDir, relPath) {
+  const trimmed = String(relPath || '').trim()
+  if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\') || path.isAbsolute(trimmed)) {
+    throw new Error(`快照相对路径非法: ${relPath}`)
+  }
+  const segs = trimmed.split('/')
+  if (segs.some(s => !s || s === '.' || s === '..')) {
+    throw new Error(`快照相对路径包含非法跳转段: ${relPath}`)
+  }
+  const resolvedRoot = path.resolve(rootDir)
+  const full = path.resolve(resolvedRoot, trimmed)
+  const rel = path.relative(resolvedRoot, full)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('快照备份路径逃逸快照根目录')
+  }
+  if (fs.existsSync(full)) {
+    const realRoot = fs.realpathSync(resolvedRoot)
+    const realFull = fs.realpathSync(full)
+    const realRel = path.relative(realRoot, realFull)
+    if (!realRel || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      throw new Error('快照备份路径通过符号链接逃逸快照根目录')
+    }
+  }
+  return full
+}
+
 export function writeTextAtomic(filePath, content, { sensitive = true } = {}) {
-  const parent = path.dirname(filePath)
+  const resolvedPath = resolveWriteTarget(filePath)
+  const parent = path.dirname(resolvedPath)
   fs.mkdirSync(parent, { recursive: true })
   const suffix = crypto.randomBytes(4).toString('hex')
-  const baseName = path.basename(filePath)
+  const baseName = path.basename(resolvedPath)
   const tmp = path.join(parent, `.${baseName}.${process.pid}.${suffix}.tmp`)
   fs.writeFileSync(tmp, content, 'utf8')
   if (sensitive && process.platform !== 'win32') {
     try { fs.chmodSync(tmp, 0o600) } catch {}
   }
   try {
-    fs.renameSync(tmp, filePath)
+    fs.renameSync(tmp, resolvedPath)
   } catch (err) {
-    if (isWslUncPath(filePath)) {
+    if (isWslUncPath(resolvedPath)) {
       try { fs.unlinkSync(tmp) } catch {}
-      fs.writeFileSync(filePath, content, 'utf8')
+      fs.writeFileSync(resolvedPath, content, 'utf8')
       return
     }
-    if (process.platform === 'win32' && fs.existsSync(filePath)) {
+    if (process.platform === 'win32' && fs.existsSync(resolvedPath)) {
       const bakTmp = path.join(parent, `.${baseName}.${process.pid}.${suffix}.bak-tmp`)
       try { if (fs.existsSync(bakTmp)) fs.unlinkSync(bakTmp) } catch {}
       try {
-        fs.renameSync(filePath, bakTmp)
+        fs.renameSync(resolvedPath, bakTmp)
       } catch (bakErr) {
         try { fs.unlinkSync(tmp) } catch {}
         throw new Error(`备份原文件失败（原文件未受损）: ${err.message} / ${bakErr.message}`)
       }
       try {
-        fs.renameSync(tmp, filePath)
+        fs.renameSync(tmp, resolvedPath)
         try { fs.unlinkSync(bakTmp) } catch {}
         return
       } catch (repErr) {
-        try { fs.renameSync(bakTmp, filePath) } catch {}
+        try { fs.renameSync(bakTmp, resolvedPath) } catch {}
         try { fs.unlinkSync(tmp) } catch {}
         throw new Error(`替换目标文件失败（已回滚原文件）: ${repErr.message}`)
       }
@@ -165,9 +208,14 @@ export function restoreSnapshot(store, snapshotId) {
   const snap = store.getSnapshot(snapshotId)
   if (!snap) throw new Error(`快照不存在: ${snapshotId}`)
   const root = snapshotsRootIn(store.openclawDir)
-  const backupPath = path.join(root, snap.backupRelPath)
+  const backupPath = validateBackupRelPath(root, snap.backupRelPath)
 
-  try { captureSnapshot(store, snap.appId, snap.filePath, `before-restore:${snapshotId}`) } catch {}
+  // 恢复前强保障创建当前现场快照，失败则立即中止恢复防不可逆丢失
+  try {
+    captureSnapshot(store, snap.appId, snap.filePath, `before-restore:${snapshotId}`)
+  } catch (err) {
+    throw new Error(`恢复前备份当前现场失败，已安全中止恢复: ${err?.message || err}`)
+  }
 
   if (snap.sha256Before === 'ABSENT') {
     if (fs.existsSync(snap.filePath)) fs.unlinkSync(snap.filePath)

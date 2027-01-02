@@ -138,8 +138,61 @@ fn is_wsl_unc_path(path: &Path) -> bool {
         || lower.starts_with("//wsl$/")
 }
 
-/// 原子写入文本文件（同目录临时文件 + 安全备份替换，兼容 WSL UNC 原地回退，Unix 保留或设置 0600 权限）
+fn resolve_write_target(path: &Path) -> Result<PathBuf, String> {
+    // 若目标本身是符号链接（如 Stow/Chezmoi/Nix dotfiles），将原子替换锚定至真实目标，防止 rename 摧毁软链
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if let Ok(canon) = std::fs::canonicalize(path) {
+                return Ok(canon);
+            }
+            let link_target = std::fs::read_link(path)
+                .map_err(|e| format!("读取软链目标失败 ({}): {e}", path.display()))?;
+            if link_target.is_absolute() {
+                Ok(link_target)
+            } else if let Some(p) = path.parent() {
+                Ok(p.join(link_target))
+            } else {
+                Ok(link_target)
+            }
+        }
+        _ => Ok(path.to_path_buf()),
+    }
+}
+
+fn validate_backup_rel_path(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
+        return Err("快照相对路径非法".into());
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return Err("快照路径不允许为绝对路径".into());
+    }
+    let mut depth = 0usize;
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(_) => depth += 1,
+            _ => return Err(format!("快照相对路径包含非法跳转段: {trimmed}")),
+        }
+    }
+    if depth == 0 {
+        return Err("快照相对路径不能为空".into());
+    }
+    let full = root.join(rel);
+    if let (Ok(canon_root), Ok(canon_full)) =
+        (std::fs::canonicalize(root), std::fs::canonicalize(&full))
+    {
+        if !canon_full.starts_with(&canon_root) {
+            return Err("快照备份路径逃逸快照根目录".into());
+        }
+    }
+    Ok(full)
+}
+
+/// 原子写入文本文件（保留 dotfiles 符号链接目标、同目录临时文件 + 安全备份替换，Unix 保留或设置 0600 权限）
 pub fn write_text_atomic(path: &Path, content: &str, sensitive: bool) -> Result<(), String> {
+    let resolved_path = resolve_write_target(path)?;
+    let path = resolved_path.as_path();
     let parent = path
         .parent()
         .ok_or_else(|| format!("目标路径缺少父目录: {}", path.display()))?;
@@ -254,7 +307,7 @@ pub fn capture_snapshot(
     Ok(record)
 }
 
-/// 一键恢复指定快照（恢复前自动先拍一份当前态快照，防止误恢复不可逆）
+/// 一键恢复指定快照（恢复前强保障创建当前态快照并校验路径边界，防止路径逃逸与不可逆破坏）
 pub fn restore_snapshot(
     conn: &Connection,
     base_openclaw_dir: &Path,
@@ -263,16 +316,18 @@ pub fn restore_snapshot(
     let snap = get_snapshot_conn(conn, snapshot_id)?
         .ok_or_else(|| format!("快照不存在: {snapshot_id}"))?;
     let target = PathBuf::from(&snap.file_path);
-    let backup_path = snapshots_root_in(base_openclaw_dir).join(&snap.backup_rel_path);
+    let root = snapshots_root_in(base_openclaw_dir);
+    let backup_path = validate_backup_rel_path(&root, &snap.backup_rel_path)?;
 
-    // 恢复前留一份当前现场快照
-    let _ = capture_snapshot(
+    // 恢复前留一份当前现场快照；若创建保护快照失败立即中止，避免不可逆覆盖
+    capture_snapshot(
         conn,
         base_openclaw_dir,
         &snap.app_id,
         &target,
         &format!("before-restore:{snapshot_id}"),
-    );
+    )
+    .map_err(|e| format!("恢复前备份当前现场失败，已安全中止恢复: {e}"))?;
 
     if snap.sha256_before == "ABSENT" {
         if target.exists() {
@@ -350,6 +405,58 @@ mod tests {
         assert!(!is_wsl_unc_path(Path::new(
             r"C:\Users\test\.claude\settings.json"
         )));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redteam_rejects_backup_path_traversal_and_aborts_on_before_restore_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "clawpanel-snap-redteam-{}-{}",
+            std::process::id(),
+            new_snapshot_id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = open_db_at(&root).unwrap();
+
+        let target = root.join("settings.json");
+        std::fs::write(&target, "{\"v\":1}\n").unwrap();
+        let snap = capture_snapshot(&conn, &root, "claude-code", &target, "apply").unwrap();
+
+        // 1. 校验 backup_rel_path 逃逸被拦截
+        let mut evil = snap.clone();
+        evil.id = "snap-evil".into();
+        evil.backup_rel_path = "../../outside.bak".into();
+        crate::commands::switch::db::insert_snapshot_conn(&conn, &evil).unwrap();
+        let err = restore_snapshot(&conn, &root, "snap-evil").unwrap_err();
+        assert!(err.contains("非法") || err.contains("逃逸"));
+
+        // 2. before-restore 快照失败时必须中止恢复而不改写现有文件
+        std::fs::write(&target, "{\"v\":2}\n").unwrap();
+        let app_bak_dir = snapshots_root_in(&root).join("claude-code");
+        let hold_dir = root.join("hold-bak");
+        std::fs::rename(&app_bak_dir, &hold_dir).unwrap();
+        std::fs::write(&app_bak_dir, "blocking-file").unwrap();
+        let abort_err = restore_snapshot(&conn, &root, &snap.id).unwrap_err();
+        assert!(abort_err.contains("中止恢复"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"v\":2}\n");
+
+        #[cfg(unix)]
+        {
+            let real_file = root.join("dotfiles-settings.json");
+            let sym_file = root.join("symlink-settings.json");
+            std::fs::write(&real_file, "old").unwrap();
+            std::os::unix::fs::symlink(&real_file, &sym_file).unwrap();
+            write_text_atomic(&sym_file, "new-via-symlink", true).unwrap();
+            assert!(std::fs::symlink_metadata(&sym_file)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                std::fs::read_to_string(&real_file).unwrap(),
+                "new-via-symlink"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

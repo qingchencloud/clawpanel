@@ -5,6 +5,7 @@
  * 捕获本机登录凭据为命名槽位 -> 一键切换生效前强制 SHA-256 快照 -> 列表永不回传明文 Token。
  */
 
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -64,6 +65,37 @@ function readClaudeKeychainMacos() {
     } catch {}
   }
   return null
+}
+
+function writeClaudeKeychainMacos(doc) {
+  if (process.platform !== 'darwin') return { synced: false, warning: '' }
+  const payload = JSON.stringify(doc)
+  const accountName = String(process.env.USER || os.userInfo()?.username || 'claude').trim() || 'claude'
+  for (const serviceName of ['Claude Code-credentials', 'Claude Code']) {
+    try {
+      execFileSync('security', ['find-generic-password', '-s', serviceName], {
+        encoding: 'utf8',
+        timeout: 2500,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+    } catch {
+      continue
+    }
+    try {
+      execFileSync('security', ['add-generic-password', '-U', '-s', serviceName, '-a', accountName, '-w', payload], {
+        encoding: 'utf8',
+        timeout: 2500,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      return { synced: true, warning: '' }
+    } catch (err) {
+      return {
+        synced: false,
+        warning: `已写入磁盘凭证文件，但同步更新 macOS Keychain (${serviceName}) 失败，请检查钥匙串写入权限或只读限制: ${err?.message || err}`,
+      }
+    }
+  }
+  return { synced: false, warning: '' }
 }
 
 function readLiveCredentialDoc(service, credPath) {
@@ -177,7 +209,7 @@ export function captureCurrentAccount(store, { service, label = '', notes = '', 
     || matched?.label?.trim()
     || handle
     || `${service}-${new Date().toISOString().slice(5, 16)}`
-  const id = matched?.id || `acc-${service}-${Date.now()}`
+  const id = matched?.id || `acc-${service}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`
   const rec = {
     id,
     service,
@@ -210,6 +242,9 @@ export function saveAccount(store, payload = {}, { homeDir = os.homedir() } = {}
     } catch (err) {
       throw new Error(`粘贴的凭证 JSON 格式无效: ${err.message}`)
     }
+    if (!snapshotJson || typeof snapshotJson !== 'object' || Array.isArray(snapshotJson)) {
+      throw new Error('粘贴的凭证 JSON 必须是 JSON 对象')
+    }
   } else if (token) {
     if (service === 'codex') snapshotJson = { OPENAI_API_KEY: token }
     else if (service === 'xai') snapshotJson = { apiKey: token }
@@ -225,7 +260,7 @@ export function saveAccount(store, payload = {}, { homeDir = os.homedir() } = {}
 
   const { handle: detectedHandle } = summarizeCredentialDoc(snapshotJson)
   const rec = {
-    id: existing?.id || `acc-${service}-${Date.now()}`,
+    id: existing?.id || `acc-${service}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
     service,
     label,
     handle: String(payload?.handle || '').trim() || detectedHandle,
@@ -259,13 +294,17 @@ export function activateAccount(store, { id, homeDir = os.homedir() } = {}) {
   }
   const snap = captureSnapshot(store, `account-${rec.service}`, target, `切换官方账号至「${rec.label}」前自动快照`)
   writeTextAtomic(target, JSON.stringify(rec.snapshotJson, null, 2) + '\n', { sensitive: true })
+  const kc = rec.service === 'claude' ? writeClaudeKeychainMacos(rec.snapshotJson) : { synced: false, warning: '' }
   store.setActiveOfficialAccount(rec.service, rec.id)
-  return {
+  const out = {
     ok: true,
     snapshotId: snap.id,
     targetPath: target,
+    keychainSynced: kc.synced,
     account: sanitizeAccount({ ...rec, credentialPath: target, isActive: true }),
   }
+  if (kc.warning) out.keychainWarning = kc.warning
+  return out
 }
 
 export function deleteAccount(store, { id } = {}) {

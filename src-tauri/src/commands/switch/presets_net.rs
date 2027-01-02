@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const PRESETS_JSON: &str = include_str!("../../../../scripts/switch/provider-presets.json");
@@ -68,7 +68,43 @@ pub fn save_outbound_proxy(conn: &Connection, cfg: &Value) -> Result<Value, Stri
     Ok(normalized)
 }
 
-/// 复用按代理配置与超时键缓存的共享 `reqwest::Client`（`timeout_secs=None` 用于长流式路由）
+const MAX_OUTBOUND_REDIRECTS: usize = 5;
+pub(crate) const MAX_API_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_PROBE_RESPONSE_BYTES: usize = 256 * 1024;
+
+struct SsrfGuardedDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfGuardedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name
+                .as_str()
+                .trim_matches(|c| c == '[' || c == ']')
+                .to_ascii_lowercase();
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?
+                .collect();
+            for addr in &addrs {
+                if is_blocked_metadata_ip(addr.ip()) {
+                    let err: Box<dyn std::error::Error + Send + Sync> =
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "安全拦截：域名 {host} 解析指向元数据或保留地址 ({})",
+                                addr.ip()
+                            ),
+                        ));
+                    return Err(err);
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// 复用按代理配置与超时键缓存的共享 `reqwest::Client`（禁用自动 30x 重定向并钉扎 DNS 防护，防 SSRF 绕过）
 pub(crate) fn get_cached_http_client_for_proxy(
     proxy_cfg: &Value,
     timeout_secs: Option<u64>,
@@ -116,7 +152,10 @@ pub(crate) fn get_cached_http_client_for_proxy(
         }
     }
 
-    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(15));
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(SsrfGuardedDnsResolver));
     if let Some(secs) = timeout_secs {
         builder = builder.timeout(Duration::from_secs(secs.max(3)));
     }
@@ -139,6 +178,121 @@ pub(crate) fn get_cached_http_client_for_proxy(
         guard.insert(key, client.clone());
     }
     Ok(client)
+}
+
+/// 逐块读取有界 HTTP 响应体，超出字节上限立即截断并报错防 OOM
+pub(crate) async fn read_response_text_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let limit = max_bytes.max(1024);
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取响应数据流失败: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(format!("响应体超过 {limit} 字节上限"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn is_sensitive_redirect_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization" | "x-api-key" | "api-key" | "cookie" | "proxy-authorization"
+    )
+}
+
+fn url_origin_tuple(url: &reqwest::Url) -> (String, String, Option<u16>) {
+    (
+        url.scheme().to_ascii_lowercase(),
+        url.host_str().unwrap_or("").to_ascii_lowercase(),
+        url.port_or_known_default(),
+    )
+}
+
+/// 带逐跳 SSRF 校验的手工重定向请求执行器（最多 5 跳，跨源自动剥离认证头）
+pub(crate) async fn send_with_safe_redirects(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    headers: &[(String, String)],
+    bearer_token: Option<&str>,
+    basic_auth: Option<(&str, &str)>,
+    body: Option<Vec<u8>>,
+) -> Result<reqwest::Response, String> {
+    let mut cur_url = url.to_string();
+    let mut cur_method = method;
+    let mut cur_headers: Vec<(String, String)> = headers.to_vec();
+    let mut cur_bearer = bearer_token.map(str::to_string);
+    let mut cur_basic = basic_auth.map(|(u, p)| (u.to_string(), p.to_string()));
+    let mut cur_body = body;
+
+    for hop in 0..=MAX_OUTBOUND_REDIRECTS {
+        validate_outbound_url(&cur_url)?;
+        let parsed_cur =
+            reqwest::Url::parse(&cur_url).map_err(|e| format!("无效出站 URL ({cur_url}): {e}"))?;
+        let mut req = client.request(cur_method.clone(), &cur_url);
+        for (k, v) in &cur_headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(tok) = cur_bearer.as_deref().filter(|s| !s.is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        if let Some((u, p)) = cur_basic.as_ref() {
+            if !u.is_empty() || !p.is_empty() {
+                req = req.basic_auth(u, Some(p));
+            }
+        }
+        if let Some(bytes) = cur_body.as_ref() {
+            req = req.body(bytes.clone());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("出站请求失败 ({cur_url}): {e}"))?;
+        let status = resp.status().as_u16();
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(resp);
+        }
+        let Some(loc_val) = resp.headers().get(reqwest::header::LOCATION) else {
+            return Ok(resp);
+        };
+        let loc_str = loc_val
+            .to_str()
+            .map_err(|_| "重定向 Location 头包含非法非 ASCII 字符".to_string())?;
+        if hop >= MAX_OUTBOUND_REDIRECTS {
+            return Err(format!(
+                "出站请求重定向次数超过上限 ({MAX_OUTBOUND_REDIRECTS})"
+            ));
+        }
+        let next_parsed = parsed_cur
+            .join(loc_str)
+            .map_err(|e| format!("解析重定向地址失败 ({loc_str}): {e}"))?;
+        let next_url = next_parsed.to_string();
+        validate_outbound_url(&next_url)?;
+
+        if url_origin_tuple(&parsed_cur) != url_origin_tuple(&next_parsed) {
+            cur_bearer = None;
+            cur_basic = None;
+            cur_headers.retain(|(k, _)| !is_sensitive_redirect_header(k));
+        }
+        if matches!(status, 301 | 302 | 303)
+            && cur_method != reqwest::Method::GET
+            && cur_method != reqwest::Method::HEAD
+        {
+            cur_method = reqwest::Method::GET;
+            cur_body = None;
+        }
+        cur_url = next_url;
+    }
+    Err(format!(
+        "出站请求重定向次数超过上限 ({MAX_OUTBOUND_REDIRECTS})"
+    ))
 }
 
 pub(crate) fn get_cached_http_client(
@@ -200,6 +354,19 @@ fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
                 return is_blocked_metadata_v4(mapped);
             }
             let segs = v6.segments();
+            // 拦截 IPv4 兼容段 ::x.x.x.x
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+                let embedded = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+                if is_blocked_metadata_v4(embedded) {
+                    return true;
+                }
+            }
+            // 拦截 NAT64 64:ff9b::/96 与 64:ff9b:1::/48，防止经 NAT64 转换绕过 IPv4 元数据封禁
+            if (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0])
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+            {
+                return true;
+            }
             // 仅拦截链路本地 fe80::/10 与 ULA 元数据段 fd00::/8（保留 ::1 回环）
             (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xff00) == 0xfd00
         }
@@ -308,12 +475,12 @@ pub(crate) fn resolve_provider_api_key(
     ))
 }
 
-/// 将官网通道连接信息构造为标准 `ProviderRecord`（支持桌面真实 vault 与隔离测试模式）
+/// 将官网通道连接信息构造为标准 `ProviderRecord`（生产态仅读取原生 platform vault；仅测试隔离目录兼容测试夹具）
 pub(crate) async fn resolve_official_provider(
     isolated_openclaw_dir: Option<&Path>,
 ) -> Result<ProviderRecord, String> {
     if let Some(dir) = isolated_openclaw_dir {
-        // 测试/便携隔离目录：读取目录下 clawpanel.json 或 openclaw.json 里的官方通道声明
+        // 测试/便携隔离目录：兼容既有单元测试夹具与 openclaw.json 官方通道条目
         let panel_path = dir.join("clawpanel.json");
         if let Ok(raw) = std::fs::read_to_string(&panel_path) {
             if let Some(doc) = crate::commands::config::parse_json_relaxed(&raw) {
@@ -677,14 +844,32 @@ pub async fn fetch_provider_models(req: &Value) -> Result<Value, String> {
 
     let (url, builder) = build_models_probe_request(&client, &base_url, &protocol, &api_key);
     let started = Instant::now();
-    let resp = builder
+    let built = builder
         .header("accept", "application/json")
-        .send()
-        .await
-        .map_err(|e| format!("拉取上游模型失败 ({url}): {e}"))?;
+        .build()
+        .map_err(|e| format!("构造上游模型请求失败 ({url}): {e}"))?;
+    let mut req_headers: Vec<(String, String)> = Vec::new();
+    for (k, v) in built.headers() {
+        if let Ok(vs) = v.to_str() {
+            req_headers.push((k.as_str().to_string(), vs.to_string()));
+        }
+    }
+    let resp = send_with_safe_redirects(
+        &client,
+        built.method().clone(),
+        built.url().as_str(),
+        &req_headers,
+        None,
+        None,
+        None,
+    )
+    .await
+    .map_err(|e| format!("拉取上游模型失败 ({url}): {e}"))?;
     let status = resp.status().as_u16();
     let latency_ms = started.elapsed().as_millis() as u64;
-    let body_text = resp.text().await.unwrap_or_default();
+    let body_text = read_response_text_bounded(resp, MAX_API_RESPONSE_BYTES)
+        .await
+        .unwrap_or_default();
     if status >= 400 {
         let preview: String = body_text.chars().take(240).collect();
         return Err(format!("上游返回 HTTP {status}: {preview}"));
@@ -929,31 +1114,41 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
         .unwrap_or("bearer");
 
     let extra_headers = cfg_override.get("headers").and_then(Value::as_object);
-    let apply_auth = |mut b: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
-        b = match auth_mode {
-            "x-api-key" => b.header("x-api-key", &api_key),
-            _ => b.bearer_auth(&api_key),
-        };
-        if let Some(hdrs) = extra_headers {
-            for (k, v) in hdrs {
+    let build_auth_headers = || -> Vec<(String, String)> {
+        let mut hdrs = vec![("accept".to_string(), "application/json".to_string())];
+        if auth_mode == "x-api-key" {
+            if !api_key.is_empty() {
+                hdrs.push(("x-api-key".to_string(), api_key.clone()));
+            }
+        } else if !api_key.is_empty() {
+            hdrs.push(("authorization".to_string(), format!("Bearer {api_key}")));
+        }
+        if let Some(extra) = extra_headers {
+            for (k, v) in extra {
                 if let Some(s) = v.as_str() {
-                    b = b.header(k.as_str(), s);
+                    hdrs.push((k.clone(), s.to_string()));
                 }
             }
         }
-        b
+        hdrs
     };
 
-    let resp = apply_auth(
-        client
-            .get(&primary_url)
-            .header("accept", "application/json"),
+    let req_hdrs = build_auth_headers();
+    let resp = send_with_safe_redirects(
+        &client,
+        reqwest::Method::GET,
+        &primary_url,
+        &req_hdrs,
+        None,
+        None,
+        None,
     )
-    .send()
     .await
     .map_err(|e| format!("余额请求失败: {e}"))?;
     let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
+    let text = read_response_text_bounded(resp, MAX_API_RESPONSE_BYTES)
+        .await
+        .unwrap_or_default();
     if status >= 400 {
         let snippet: String = text.chars().take(180).collect();
         return Err(format!("余额接口返回 HTTP {status}: {snippet}"));
@@ -978,12 +1173,19 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
             .replace("{{origin}}", &origin)
             .replace("{{baseUrl}}", &base_url);
         if validate_outbound_url(&sec_url).is_ok() {
-            if let Ok(sr) = apply_auth(client.get(&sec_url).header("accept", "application/json"))
-                .send()
-                .await
+            if let Ok(sr) = send_with_safe_redirects(
+                &client,
+                reqwest::Method::GET,
+                &sec_url,
+                &req_hdrs,
+                None,
+                None,
+                None,
+            )
+            .await
             {
                 if sr.status().is_success() {
-                    if let Ok(st) = sr.text().await {
+                    if let Ok(st) = read_response_text_bounded(sr, MAX_API_RESPONSE_BYTES).await {
                         secondary_doc = serde_json::from_str(&st).ok();
                     }
                 }
@@ -998,13 +1200,21 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
                 let start = today - chrono::Duration::days(90);
                 let end = today + chrono::Duration::days(1);
                 let dated_url = format!("{sec_url}?start_date={start}&end_date={end}");
-                if let Ok(sr) =
-                    apply_auth(client.get(&dated_url).header("accept", "application/json"))
-                        .send()
-                        .await
+                if let Ok(sr) = send_with_safe_redirects(
+                    &client,
+                    reqwest::Method::GET,
+                    &dated_url,
+                    &req_hdrs,
+                    None,
+                    None,
+                    None,
+                )
+                .await
                 {
                     if sr.status().is_success() {
-                        if let Ok(st) = sr.text().await {
+                        if let Ok(st) =
+                            read_response_text_bounded(sr, MAX_API_RESPONSE_BYTES).await
+                        {
                             secondary_doc = serde_json::from_str(&st).ok();
                         }
                     }
@@ -1044,22 +1254,42 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
             _ => None,
         });
 
+    let sanitize_currency = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim();
+        let valid = !trimmed.is_empty()
+            && trimmed.chars().count() <= 16
+            && trimmed.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '$' | '¥' | '€' | '£' | '₩' | '₹' | '฿' | '₿' | '.' | '_' | '-')
+            });
+        valid.then(|| trimmed.to_string())
+    };
     let currency = cfg_override
         .get("currencyPath")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .and_then(|cp| extract_json_path(&doc, cp))
         .and_then(Value::as_str)
+        .and_then(sanitize_currency)
         .or_else(|| {
             tpl.get("currencyPath")
                 .and_then(Value::as_str)
                 .and_then(|cp| extract_json_path(&doc, cp))
                 .and_then(Value::as_str)
+                .and_then(sanitize_currency)
         })
-        .or_else(|| cfg_override.get("currency").and_then(Value::as_str))
-        .or_else(|| tpl.get("currency").and_then(Value::as_str))
-        .unwrap_or("USD")
-        .to_string();
+        .or_else(|| {
+            cfg_override
+                .get("currency")
+                .and_then(Value::as_str)
+                .and_then(sanitize_currency)
+        })
+        .or_else(|| {
+            tpl.get("currency")
+                .and_then(Value::as_str)
+                .and_then(sanitize_currency)
+        })
+        .unwrap_or_else(|| "USD".to_string());
 
     let sym = if currency == "CNY" { "¥" } else { "$" };
     let summary = match (remaining, total) {
@@ -1332,7 +1562,9 @@ pub async fn detect_provider_protocol_in(
             match b.send().await {
                 Ok(resp) => {
                     let st = resp.status().as_u16();
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = read_response_text_bounded(resp, MAX_PROBE_RESPONSE_BYTES)
+                        .await
+                        .unwrap_or_default();
                     let (ok, tier) = classify_http_probe(st, &text);
                     if ok {
                         let mut model_count = 0usize;
@@ -1390,7 +1622,9 @@ pub async fn detect_provider_protocol_in(
                         }
                         if let Ok(r2) = cb.send().await {
                             let st2 = r2.status().as_u16();
-                            let t2 = r2.text().await.unwrap_or_default();
+                            let t2 = read_response_text_bounded(r2, MAX_PROBE_RESPONSE_BYTES)
+                                .await
+                                .unwrap_or_default();
                             let (ok2, tier2) = classify_http_probe(st2, &t2);
                             if tier2 > 0 || norm.v1_base == norm.base_root {
                                 return ProtoProbeCandidate {
@@ -1414,7 +1648,9 @@ pub async fn detect_provider_protocol_in(
                             }
                             if let Ok(r3) = cb3.send().await {
                                 let st3 = r3.status().as_u16();
-                                let t3 = r3.text().await.unwrap_or_default();
+                                let t3 = read_response_text_bounded(r3, MAX_PROBE_RESPONSE_BYTES)
+                                    .await
+                                    .unwrap_or_default();
                                 let (ok3, tier3) = classify_http_probe(st3, &t3);
                                 return ProtoProbeCandidate {
                                     protocol: "openai-completions",
@@ -1487,7 +1723,9 @@ pub async fn detect_provider_protocol_in(
             match b.send().await {
                 Ok(resp) => {
                     let st = resp.status().as_u16();
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = read_response_text_bounded(resp, MAX_PROBE_RESPONSE_BYTES)
+                        .await
+                        .unwrap_or_default();
                     let (ok, tier) = classify_http_probe(st, &text);
                     if tier == 0
                         && (st == 404 || st == 405)
@@ -1504,7 +1742,9 @@ pub async fn detect_provider_protocol_in(
                         }
                         if let Ok(r2) = rb.send().await {
                             let st2 = r2.status().as_u16();
-                            let t2 = r2.text().await.unwrap_or_default();
+                            let t2 = read_response_text_bounded(r2, MAX_PROBE_RESPONSE_BYTES)
+                                .await
+                                .unwrap_or_default();
                             let (ok2, tier2) = classify_http_probe(st2, &t2);
                             return ProtoProbeCandidate {
                                 protocol: "openai-responses",
@@ -1564,7 +1804,9 @@ pub async fn detect_provider_protocol_in(
             match b.send().await {
                 Ok(resp) => {
                     let st = resp.status().as_u16();
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = read_response_text_bounded(resp, MAX_PROBE_RESPONSE_BYTES)
+                        .await
+                        .unwrap_or_default();
                     let (ok, tier) = classify_http_probe(st, &text);
                     if ok {
                         let mut model_count = 0usize;
@@ -1615,7 +1857,9 @@ pub async fn detect_provider_protocol_in(
                         }
                         if let Ok(r2) = mb.send().await {
                             let st2 = r2.status().as_u16();
-                            let t2 = r2.text().await.unwrap_or_default();
+                            let t2 = read_response_text_bounded(r2, MAX_PROBE_RESPONSE_BYTES)
+                                .await
+                                .unwrap_or_default();
                             let (ok2, tier2) = classify_http_probe(st2, &t2);
                             return ProtoProbeCandidate {
                                 protocol: "anthropic-messages",
@@ -1678,7 +1922,9 @@ pub async fn detect_provider_protocol_in(
             {
                 Ok(resp) => {
                     let st = resp.status().as_u16();
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = read_response_text_bounded(resp, MAX_PROBE_RESPONSE_BYTES)
+                        .await
+                        .unwrap_or_default();
                     let (ok, tier) = classify_http_probe(st, &text);
                     let mut model_count = 0usize;
                     if ok {
@@ -1901,6 +2147,29 @@ mod tests {
         assert_eq!(res_gem["wasNormalized"], true);
         assert_eq!(res_gem["normalizedUrl"], format!("{base}/v1beta"));
         assert_eq!(res_gem["recommendedProtocol"], "google-generative-ai");
+
+        // SSRF 与重定向拦截验证
+        assert!(validate_outbound_url("http://[::ffff:100.100.100.200]/latest").is_err());
+        assert!(validate_outbound_url("http://[64:ff9b::a9fe:a9fe]/latest").is_err());
+        assert!(validate_outbound_url("http://[64:ff9b::6464:64c8]/latest").is_err());
+
+        let redirect_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let rport = redirect_listener.local_addr().unwrap().port();
+        let r_app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { axum::response::Redirect::temporary("http://169.254.169.254/latest") }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(redirect_listener, r_app).await;
+        });
+        let redir_err = fetch_provider_models(&json!({
+            "baseUrl": format!("http://127.0.0.1:{rport}/v1"),
+            "apiKey": "sk-test"
+        }))
+        .await
+        .unwrap_err();
+        assert!(redir_err.contains("安全拦截"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -332,24 +332,65 @@ pub fn read_panel_config_value() -> Option<serde_json::Value> {
     None
 }
 
-pub fn configured_proxy_url() -> Option<String> {
-    let value = read_panel_config_value()?;
-    let raw = value
-        .get("networkProxy")
-        .and_then(|entry| {
-            if let Some(obj) = entry.as_object() {
-                obj.get("url").and_then(|v| v.as_str())
-            } else {
-                entry.as_str()
+/// 统一出站代理第一事实源：优先读取 `switch.db` 的 `meta.outbound_proxy`，仅当未设置时回退 `clawpanel.json.networkProxy`
+fn resolve_proxy_settings() -> (Option<String>, String, bool) {
+    if let Ok(conn) = switch::db::open_default_db() {
+        if let Ok(Some(meta_proxy)) = switch::db::get_meta_json_conn(&conn, "outbound_proxy") {
+            let enabled = meta_proxy
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let url = meta_proxy
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let no_proxy = meta_proxy
+                .get("noProxy")
+                .and_then(|v| v.as_str())
+                .unwrap_or("localhost,127.0.0.1,::1")
+                .trim()
+                .to_string();
+            let model_requests = meta_proxy
+                .get("proxyModelRequests")
+                .and_then(|v| v.as_bool())
+                .or_else(|| {
+                    read_panel_config_value()
+                        .and_then(|v| v.get("networkProxy")?.get("proxyModelRequests")?.as_bool())
+                })
+                .unwrap_or(false);
+            if enabled && !url.is_empty() {
+                return (Some(url), no_proxy, model_requests);
             }
-        })?
-        .trim()
-        .to_string();
-    if raw.is_empty() {
-        None
-    } else {
-        Some(raw)
+            return (None, no_proxy, model_requests);
+        }
     }
+
+    let value = read_panel_config_value();
+    let model_requests = value
+        .as_ref()
+        .and_then(|v| v.get("networkProxy")?.get("proxyModelRequests")?.as_bool())
+        .unwrap_or(false);
+    let url = value
+        .as_ref()
+        .and_then(|v| {
+            v.get("networkProxy").and_then(|entry| {
+                if let Some(obj) = entry.as_object() {
+                    obj.get("url").and_then(|u| u.as_str())
+                } else {
+                    entry.as_str()
+                }
+            })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (url, "localhost,127.0.0.1,::1".to_string(), model_requests)
+}
+
+pub fn configured_proxy_url() -> Option<String> {
+    resolve_proxy_settings().0
 }
 
 fn should_bypass_proxy_host(host: &str) -> bool {
@@ -382,9 +423,7 @@ pub fn build_http_client_no_proxy(
     timeout: Duration,
     user_agent: Option<&str>,
 ) -> Result<reqwest::Client, String> {
-    let use_proxy = read_panel_config_value()
-        .and_then(|v| v.get("networkProxy")?.get("proxyModelRequests")?.as_bool())
-        .unwrap_or(false);
+    let (_, _, use_proxy) = resolve_proxy_settings();
     build_http_client_opt(timeout, user_agent, use_proxy, true, None)
 }
 
@@ -393,9 +432,7 @@ pub fn build_http_client_no_proxy_no_redirect(
     user_agent: Option<&str>,
     retry: Option<reqwest::retry::Builder>,
 ) -> Result<reqwest::Client, String> {
-    let use_proxy = read_panel_config_value()
-        .and_then(|v| v.get("networkProxy")?.get("proxyModelRequests")?.as_bool())
-        .unwrap_or(false);
+    let (_, _, use_proxy) = resolve_proxy_settings();
     build_http_client_opt(timeout, user_agent, use_proxy, false, retry)
 }
 
@@ -421,11 +458,21 @@ fn build_http_client_opt(
         builder = builder.user_agent(ua);
     }
     if use_proxy {
-        if let Some(proxy_url) = configured_proxy_url() {
+        let (proxy_opt, no_proxy_csv, _) = resolve_proxy_settings();
+        if let Some(proxy_url) = proxy_opt {
+            let no_proxy_entries: Vec<String> = no_proxy_csv
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
             let proxy_value = proxy_url.clone();
             builder = builder.proxy(reqwest::Proxy::custom(move |url| {
-                let host = url.host_str().unwrap_or("");
-                if should_bypass_proxy_host(host) {
+                let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+                if should_bypass_proxy_host(&host)
+                    || no_proxy_entries
+                        .iter()
+                        .any(|rule| host == *rule || (rule.starts_with('.') && host.ends_with(rule)))
+                {
                     None
                 } else {
                     Some(proxy_value.clone())
@@ -437,24 +484,36 @@ fn build_http_client_opt(
 }
 
 pub fn apply_proxy_env(cmd: &mut std::process::Command) {
-    if let Some(proxy_url) = configured_proxy_url() {
+    let (proxy_opt, no_proxy_csv, _) = resolve_proxy_settings();
+    if let Some(proxy_url) = proxy_opt {
+        let no_proxy_val = if no_proxy_csv.is_empty() {
+            "localhost,127.0.0.1,::1".to_string()
+        } else {
+            no_proxy_csv
+        };
         cmd.env("HTTP_PROXY", &proxy_url)
             .env("HTTPS_PROXY", &proxy_url)
             .env("http_proxy", &proxy_url)
             .env("https_proxy", &proxy_url)
-            .env("NO_PROXY", "localhost,127.0.0.1,::1")
-            .env("no_proxy", "localhost,127.0.0.1,::1");
+            .env("NO_PROXY", &no_proxy_val)
+            .env("no_proxy", &no_proxy_val);
     }
 }
 
 pub fn apply_proxy_env_tokio(cmd: &mut tokio::process::Command) {
-    if let Some(proxy_url) = configured_proxy_url() {
+    let (proxy_opt, no_proxy_csv, _) = resolve_proxy_settings();
+    if let Some(proxy_url) = proxy_opt {
+        let no_proxy_val = if no_proxy_csv.is_empty() {
+            "localhost,127.0.0.1,::1".to_string()
+        } else {
+            no_proxy_csv
+        };
         cmd.env("HTTP_PROXY", &proxy_url)
             .env("HTTPS_PROXY", &proxy_url)
             .env("http_proxy", &proxy_url)
             .env("https_proxy", &proxy_url)
-            .env("NO_PROXY", "localhost,127.0.0.1,::1")
-            .env("no_proxy", "localhost,127.0.0.1,::1");
+            .env("NO_PROXY", &no_proxy_val)
+            .env("no_proxy", &no_proxy_val);
     }
 }
 
