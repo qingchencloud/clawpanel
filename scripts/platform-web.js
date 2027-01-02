@@ -1336,7 +1336,8 @@ export function createPlatformWebRuntime({
       }
       if (token) headers.Authorization = `DPoP ${token}`
       if (businessKey) headers['Idempotency-Key'] = businessKey
-      const bodyBuf = body != null ? (Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8')) : null
+      const bodyText = body != null ? (typeof body === 'string' ? body : (Buffer.isBuffer(body) ? body.toString('utf8') : String(body))) : null
+      const bodyBuf = bodyText != null ? Buffer.from(bodyText, 'utf8') : null
       if (upperMethod !== 'GET' && bodyBuf != null) {
         headers['Content-Type'] = contentType
         headers['Content-Length'] = String(bodyBuf.length)
@@ -1347,14 +1348,15 @@ export function createPlatformWebRuntime({
         resp = await customFetch(url.toString(), {
           method: upperMethod,
           headers,
-          // 传入独立 ArrayBuffer 副本，避免 Node 25 undici 复用或重试时触发 slab Buffer detached 异常
-          body: upperMethod !== 'GET' && bodyBuf != null ? Uint8Array.from(bodyBuf) : undefined,
+          // 传入 UTF-8 string，避免 Node 25 undici 在 401 重试或提取体时对二进制视图触发 detached ArrayBuffer 异常
+          body: upperMethod !== 'GET' && bodyText != null ? bodyText : undefined,
           redirect: 'manual',
           signal: signal || AbortSignal.timeout(120_000),
         })
       } catch (err) {
         if (err?.name === 'AbortError' && signal?.aborted) throw err
-        if (err instanceof TypeError && /detached ArrayBuffer/i.test(String(err.message || ''))) throw err
+        const errText = `${err?.message || ''} ${err?.cause?.message || ''}`
+        if (err instanceof TypeError && /detached ArrayBuffer/i.test(errText)) throw err
         throw new Error('platform_offline')
       }
 
