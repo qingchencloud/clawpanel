@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 const COS_BASE: &str = "https://skillhub-1388575217.cos.ap-guangzhou.myqcloud.com";
 const API_BASE: &str = "https://lightmake.site/api/v1";
 const INDEX_TTL: Duration = Duration::from_secs(600); // 10 分钟缓存
+const MAX_ZIP_COMPRESSED_BYTES: usize = 25 * 1024 * 1024;
 const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_ZIP_FILES: usize = 2000;
 
@@ -167,20 +168,50 @@ pub async fn fetch_index() -> Result<Vec<SkillHubItem>, String> {
     Ok(items)
 }
 
-/// 下载 Skill zip（COS 镜像优先，回退主站 API）
+/// 流式读取 HTTP 响应体并强制执行字节上限，拒绝先整包读入内存再校验导致的 OOM
+async fn read_response_bytes_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "{label} 大小 ({len} 字节) 超过 {}MB 安全上限",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes).min(1024 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("{label} 流式读取失败: {e}"))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "{label} 响应体积超过 {}MB 安全上限，已中止下载",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// 下载 Skill zip（COS 镜像优先，回退主站 API；流式限制 <= 25MB）
 pub async fn download_zip(slug: &str) -> Result<Vec<u8>, String> {
     let c = client()?;
     // 1. 优先 COS 镜像（国内 CDN）
     let cos_url = format!("{}/skills/{}.zip", COS_BASE, urlencoding::encode(slug));
-    match c.get(&cos_url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            return resp
-                .bytes()
-                .await
-                .map(|b| b.to_vec())
-                .map_err(|e| format!("COS 下载读取失败: {e}"));
+    if let Ok(resp) = c.get(&cos_url).send().await {
+        if resp.status().is_success() {
+            return read_response_bytes_limited(resp, MAX_ZIP_COMPRESSED_BYTES, "COS 技能包").await;
         }
-        _ => {}
     }
     // 2. 回退主站 API
     let api_url = format!("{}/download?slug={}", API_BASE, urlencoding::encode(slug));
@@ -192,10 +223,7 @@ pub async fn download_zip(slug: &str) -> Result<Vec<u8>, String> {
     if !resp.status().is_success() {
         return Err(format!("下载失败: HTTP {}", resp.status()));
     }
-    resp.bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("下载读取失败: {e}"))
+    read_response_bytes_limited(resp, MAX_ZIP_COMPRESSED_BYTES, "SkillHub 技能包").await
 }
 
 /// 下载并安装 Skill：zip → 解压到 skills_dir/{slug}/
@@ -399,5 +427,40 @@ mod tests {
         assert!(target.join("KEEP.txt").is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn download_zip_enforces_25mb_streaming_cap() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    26 * 1024 * 1024
+                );
+                let _ = stream.write_all(header.as_bytes());
+            }
+        });
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt.block_on(async {
+            let client = reqwest::Client::new();
+            let resp = client
+                .get(format!("http://{addr}/big.zip"))
+                .send()
+                .await
+                .unwrap();
+            read_response_bytes_limited(resp, MAX_ZIP_COMPRESSED_BYTES, "测试压缩包")
+                .await
+                .unwrap_err()
+        });
+        assert!(err.contains("25MB"));
+        let _ = handle.join();
     }
 }

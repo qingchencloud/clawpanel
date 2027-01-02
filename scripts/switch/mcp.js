@@ -8,6 +8,7 @@
  * - 物理路径合并先于 `appIds` 过滤（防止单独同步 Codex 误删 ChatGPT 的共享配置）
  * - `meta["mcp_tombstones"]` 持久化删除墓碑，写入强制 `sensitive: true`（Unix `0600`）
  */
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -111,8 +112,11 @@ function canonicalPathKey(p) {
 }
 
 export function sanitizeMcpId(raw) {
-  const cleaned = String(raw || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')
-  return cleaned || 'mcp-server'
+  const trimmedRaw = String(raw || '').trim()
+  const cleaned = trimmedRaw.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')
+  if (cleaned) return cleaned
+  const hex = crypto.createHash('sha256').update(trimmedRaw, 'utf8').digest('hex').slice(0, 6)
+  return `mcp-${hex}`
 }
 
 function scalarToEnvString(v) {
@@ -192,35 +196,49 @@ export function normalizeMcpInput(input, existing = null) {
   }
 }
 
-function encodeJsonMcpEntry(rec, geminiStyle) {
+const JSON_MANAGED_KEYS = ['command', 'args', 'env', 'url', 'httpUrl', 'serverUrl', 'type', 'headers']
+const OPENCODE_MANAGED_KEYS = ['type', 'command', 'environment', 'url', 'headers']
+const YAML_MANAGED_KEYS = ['command', 'args', 'env', 'url', 'httpUrl', 'serverUrl', 'headers', 'type']
+
+function encodeJsonMcpEntry(rec, geminiStyle, existing = null) {
+  const out = existing && typeof existing === 'object' && !Array.isArray(existing)
+    ? { ...existing }
+    : {}
+  for (const k of JSON_MANAGED_KEYS) delete out[k]
   if (rec.transport === 'stdio') {
-    const out = { command: rec.command }
+    out.command = rec.command
     if (rec.args?.length) out.args = rec.args
     if (rec.env && Object.keys(rec.env).length) out.env = rec.env
     return out
   }
   if (geminiStyle) {
-    const out = rec.transport === 'http' ? { httpUrl: rec.url } : { url: rec.url }
+    if (rec.transport === 'http') out.httpUrl = rec.url
+    else out.url = rec.url
     if (rec.headers && Object.keys(rec.headers).length) out.headers = rec.headers
     return out
   }
-  const out = { type: rec.transport, url: rec.url }
+  out.type = rec.transport
+  out.url = rec.url
   if (rec.headers && Object.keys(rec.headers).length) out.headers = rec.headers
   return out
 }
 
-function encodeOpencodeMcpEntry(rec) {
+function encodeOpencodeMcpEntry(rec, existing = null) {
+  const out = existing && typeof existing === 'object' && !Array.isArray(existing)
+    ? { ...existing }
+    : {}
+  for (const k of OPENCODE_MANAGED_KEYS) delete out[k]
   if (rec.transport === 'stdio') {
-    const out = {
-      type: 'local',
-      command: [rec.command, ...(rec.args || [])],
-      enabled: true,
-    }
+    out.type = 'local'
+    out.command = [rec.command, ...(rec.args || [])]
     if (rec.env && Object.keys(rec.env).length) out.environment = rec.env
-    return out
+  } else {
+    out.type = 'remote'
+    out.url = rec.url
+    if (rec.headers && Object.keys(rec.headers).length) out.headers = rec.headers
   }
-  const out = { type: 'remote', url: rec.url, enabled: true }
-  if (rec.headers && Object.keys(rec.headers).length) out.headers = rec.headers
+  // 保留既有的 enabled（如 enabled: false），仅缺省时默认设为 true
+  if (!Object.hasOwn(out, 'enabled')) out.enabled = true
   return out
 }
 
@@ -391,30 +409,30 @@ function parseYamlInlineMapFallback(raw) {
   return out
 }
 
-/** 从纯文本 YAML 行中提取顶级键值并严格校验基础语法（无 `yaml` 包时的等价回退） */
+/** 从纯文本 YAML 行中提取顶级键值并严格校验基础语法，同时保留非托管条目原文行与未知扩展属性行（无 `yaml` 包时的等价回退） */
 function parseHermesYamlFallback(source) {
   const clean = String(source || '').replace(/^\uFEFF/, '')
   const lines = clean.split(/\r?\n/)
   const out = []
   let inMcp = false
-  let mcpIndent = -1
   let cur = null
   let srvIndent = -1
   let propIndent = -1
   let subMode = null // 'args' | 'env' | 'headers'
   let subIndent = -1
+  let curExtraProp = false
   let mcpLineIdx = -1
   let mcpEndIdx = -1
 
   const flush = () => {
     if (!cur) return
     const cmd = String(cur.command || '').trim()
-    const url = String(cur.url || '').trim()
+    const url = String(cur.url || cur.httpUrl || cur.serverUrl || '').trim()
     if (cmd || url) {
       out.push({
         id: sanitizeMcpId(cur.id),
         name: cur.id,
-        transport: cmd ? 'stdio' : inferRemoteTransport(cur.type, url, false),
+        transport: cmd ? 'stdio' : inferRemoteTransport(cur.type, url, cur.httpUrl !== undefined),
         command: cmd,
         args: cur.args || [],
         env: cur.env || {},
@@ -424,12 +442,15 @@ function parseHermesYamlFallback(source) {
         description: '',
         tags: ['imported'],
         updatedAt: new Date().toISOString(),
+        _rawLines: cur.rawLines,
+        _extraLines: cur.extraLines,
       })
     }
     cur = null
     propIndent = -1
     subMode = null
     subIndent = -1
+    curExtraProp = false
   }
 
   let hasTopMapping = false
@@ -439,7 +460,10 @@ function parseHermesYamlFallback(source) {
       throw new Error(`Hermes config.yaml 第 ${idx + 1} 行包含非法制表符缩进`)
     }
     const trimmed = rawLine.trim()
-    if (!trimmed || trimmed.startsWith('#') || trimmed === '---' || trimmed === '...') continue
+    if (!trimmed || trimmed.startsWith('#') || trimmed === '---' || trimmed === '...') {
+      if (inMcp && cur) cur.rawLines.push(rawLine)
+      continue
+    }
     const indent = rawLine.match(/^(\s*)/)[1].length
 
     if (indent === 0) {
@@ -462,7 +486,6 @@ function parseHermesYamlFallback(source) {
       const topKey = String(parseYamlScalarFallback(mTop[1])).trim()
       if (topKey === 'mcp_servers') {
         inMcp = true
-        mcpIndent = 0
         mcpLineIdx = idx
         const rest = String(mTop[2] || '').replace(/\s+#.*$/, '').trim()
         if (rest && rest !== '{}' && rest !== 'null' && rest !== '~') {
@@ -489,12 +512,12 @@ function parseHermesYamlFallback(source) {
       if (trimmed.startsWith('-')) {
         throw new Error('Hermes config.yaml 中 mcp_servers 必须是映射而非数组')
       }
-      const mSrv = rawLine.match(/^\s+([A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*:(?:\s*(.*))?$/)
+      const mSrv = rawLine.match(/^\s+([A-Za-z0-9_.-]+|"[^"]+"|'[^']+'|[^:\s][^:]*)\s*:(?:\s*(.*))?$/)
       if (!mSrv) throw new Error(`Hermes config.yaml 第 ${idx + 1} 行语法无效: ${trimmed}`)
       flush()
       srvIndent = indent
-      const rawId = String(parseYamlScalarFallback(mSrv[1])).trim()
-      cur = { id: rawId, args: [], env: {}, headers: {} }
+      const rawId = String(parseYamlScalarFallback(mSrv[1]))
+      cur = { id: rawId, args: [], env: {}, headers: {}, rawLines: [rawLine], extraLines: [] }
       const rest = String(mSrv[2] || '').replace(/\s+#.*$/, '').trim()
       if (rest && rest !== '{}' && rest !== 'null' && rest !== '~') {
         throw new Error(`Hermes config.yaml 第 ${idx + 1} 行服务配置格式无效`)
@@ -503,6 +526,8 @@ function parseHermesYamlFallback(source) {
     }
 
     if (!cur) continue
+    cur.rawLines.push(rawLine)
+
     if (subMode && trimmed.startsWith('- ') && (subIndent < 0 || indent >= propIndent)) {
       if (subMode !== 'args') {
         throw new Error(`Hermes config.yaml 第 ${idx + 1} 行 ${subMode} 不能是列表`)
@@ -525,25 +550,37 @@ function parseHermesYamlFallback(source) {
         ? rawVal
         : rawVal.replace(/\s+#.*$/, '').trim()
 
-      if ((k === 'env' || k === 'headers') && (!valNoComment || valNoComment === '{}' || valNoComment === 'null' || valNoComment === '~')) {
-        if (valNoComment !== '{}') subMode = k
-        continue
+      if (YAML_MANAGED_KEYS.includes(k)) {
+        curExtraProp = false
+        if ((k === 'env' || k === 'headers') && (!valNoComment || valNoComment === '{}' || valNoComment === 'null' || valNoComment === '~')) {
+          if (valNoComment !== '{}') subMode = k
+          continue
+        }
+        if ((k === 'env' || k === 'headers') && valNoComment.startsWith('{')) {
+          cur[k] = parseYamlInlineMapFallback(valNoComment)
+          continue
+        }
+        if (k === 'args' && (!valNoComment || valNoComment === 'null' || valNoComment === '~')) {
+          subMode = 'args'
+          continue
+        }
+        if (k === 'args' && valNoComment.startsWith('[')) {
+          cur.args = parseYamlInlineArrayFallback(valNoComment)
+          continue
+        }
+        if (k === 'command' || k === 'url' || k === 'httpUrl' || k === 'serverUrl' || k === 'type') {
+          cur[k] = String(parseYamlScalarFallback(valNoComment))
+        }
+      } else {
+        // 记录未管理扩展字段（如 timeout / disabled / autoApprove / 嵌套块），回写时原样保留
+        curExtraProp = true
+        cur.extraLines.push({ indent, rawLine })
       }
-      if ((k === 'env' || k === 'headers') && valNoComment.startsWith('{')) {
-        cur[k] = parseYamlInlineMapFallback(valNoComment)
-        continue
-      }
-      if (k === 'args' && (!valNoComment || valNoComment === 'null' || valNoComment === '~')) {
-        subMode = 'args'
-        continue
-      }
-      if (k === 'args' && valNoComment.startsWith('[')) {
-        cur.args = parseYamlInlineArrayFallback(valNoComment)
-        continue
-      }
-      if (k === 'command' || k === 'url' || k === 'type') {
-        cur[k] = String(parseYamlScalarFallback(valNoComment))
-      }
+      continue
+    }
+
+    if (curExtraProp) {
+      cur.extraLines.push({ indent, rawLine })
       continue
     }
 
@@ -560,15 +597,19 @@ function parseHermesYamlFallback(source) {
   return { entries: out, mcpLineIdx, mcpEndIdx, lines }
 }
 
-function buildHermesEntryPlain(rec) {
+function buildHermesEntryPlain(rec, existingObj = null) {
+  const obj = existingObj && typeof existingObj === 'object' && !Array.isArray(existingObj)
+    ? { ...existingObj }
+    : {}
+  for (const k of YAML_MANAGED_KEYS) delete obj[k]
   if (rec.transport === 'stdio') {
-    const obj = { command: rec.command }
+    obj.command = rec.command
     if (rec.args?.length) obj.args = [...rec.args]
     if (rec.env && Object.keys(rec.env).length) obj.env = { ...rec.env }
-    return obj
+  } else {
+    obj.url = rec.url
+    if (rec.headers && Object.keys(rec.headers).length) obj.headers = { ...rec.headers }
   }
-  const obj = { url: rec.url }
-  if (rec.headers && Object.keys(rec.headers).length) obj.headers = { ...rec.headers }
   return obj
 }
 
@@ -577,7 +618,7 @@ function parseHermesMcpYamlStrict(source) {
   if (!clean.trim()) return []
   const YAML = getYamlPackage()
   if (!YAML) {
-    return parseHermesYamlFallback(clean).entries
+    return parseHermesYamlFallback(clean).entries.map(({ _rawLines, _extraLines, ...rest }) => rest)
   }
   const doc = YAML.parseDocument(clean)
   if (doc.errors?.length) {
@@ -605,7 +646,7 @@ function parseHermesMcpYamlStrict(source) {
     if (!cmd && !url) continue
     out.push({
       id: sanitizeMcpId(rawId),
-      name: String(rawId || '').trim(),
+      name: String(rawId || ''),
       transport: cmd ? 'stdio' : inferRemoteTransport(val.type, url, val.httpUrl !== undefined),
       command: cmd,
       args: Array.isArray(val.args) ? val.args.filter(x => x !== undefined && x !== null).map(scalarToEnvString) : [],
@@ -629,7 +670,7 @@ function renderYamlScalar(val) {
   return s
 }
 
-/** 渲染 Hermes YAML（优先使用 `yaml` AST 保留全部注释与缩进，无包时走纯 JS 等价无损块替换） */
+/** 渲染 Hermes YAML（优先使用 `yaml` AST 保留注释与扩展字段；无包时亦原样保留非托管键与扩展字段） */
 function renderHermesMcpYaml(source, desired, managedIds) {
   const clean = String(source || '').replace(/^\uFEFF/, '')
   const eol = clean.includes('\r\n') ? '\r\n' : '\n'
@@ -662,28 +703,72 @@ function renderHermesMcpYaml(source, desired, managedIds) {
     }
     serversNode.flow = false
 
-    for (const mid of managedIds) {
-      if (!desiredIds.has(mid)) {
-        serversNode.delete(mid)
-      }
-    }
-    // 清理被规范化前的原始大小写/特殊字符键名，防导入后产生双份重复项
+    // 仅针对精确出现在 managedIds 中的原键/显式别名删除，绝不按 sanitizeMcpId 碰撞误删
+    const aliasOriginals = new Map()
     if (Array.isArray(serversNode.items)) {
-      const toDeleteRaw = []
-      for (const pair of serversNode.items) {
-        const k = String(pair?.key?.value ?? pair?.key ?? '')
-        if (!k) continue
-        const sid = sanitizeMcpId(k)
-        if (k !== sid && (desiredIds.has(sid) || managedIds.has(sid))) {
-          toDeleteRaw.push(k)
+      const existingKeys = serversNode.items
+        .map(pair => String(pair?.key?.value ?? pair?.key ?? ''))
+        .filter(Boolean)
+      for (const key of existingKeys) {
+        if (managedIds.has(key) && !desiredIds.has(key)) {
+          const sid = sanitizeMcpId(key)
+          if (desiredIds.has(sid) && !aliasOriginals.has(sid)) {
+            const oldNode = serversNode.get(key, true)
+            if (oldNode && YAML.isMap(oldNode)) aliasOriginals.set(sid, oldNode)
+          }
+          serversNode.delete(key)
         }
       }
-      for (const rawKey of toDeleteRaw) serversNode.delete(rawKey)
     }
+
     for (const rec of desired) {
-      const node = doc.createNode(buildHermesEntryPlain(rec))
-      node.flow = false
-      serversNode.set(rec.id, node)
+      let targetNode = serversNode.get(rec.id, true)
+      if (!targetNode || !YAML.isMap(targetNode)) {
+        const migrated = aliasOriginals.get(rec.id)
+        if (migrated && YAML.isMap(migrated)) {
+          targetNode = migrated
+        } else {
+          targetNode = doc.createNode({})
+        }
+        serversNode.set(rec.id, targetNode)
+      }
+      targetNode.flow = false
+      // 就地更新托管字段，完整保留 timeout / disabled / autoApprove 等未管理字段及行内注释
+      for (const mk of YAML_MANAGED_KEYS) {
+        if (mk === 'command' || mk === 'args' || mk === 'env' || mk === 'url' || mk === 'headers') continue
+        targetNode.delete(mk)
+      }
+      if (rec.transport === 'stdio') {
+        targetNode.delete('url')
+        targetNode.delete('headers')
+        targetNode.set('command', rec.command)
+        if (rec.args?.length) {
+          const argsNode = doc.createNode([...rec.args])
+          argsNode.flow = false
+          targetNode.set('args', argsNode)
+        } else {
+          targetNode.delete('args')
+        }
+        if (rec.env && Object.keys(rec.env).length) {
+          const envNode = doc.createNode({ ...rec.env })
+          envNode.flow = false
+          targetNode.set('env', envNode)
+        } else {
+          targetNode.delete('env')
+        }
+      } else {
+        targetNode.delete('command')
+        targetNode.delete('args')
+        targetNode.delete('env')
+        targetNode.set('url', rec.url)
+        if (rec.headers && Object.keys(rec.headers).length) {
+          const hdrNode = doc.createNode({ ...rec.headers })
+          hdrNode.flow = false
+          targetNode.set('headers', hdrNode)
+        } else {
+          targetNode.delete('headers')
+        }
+      }
     }
     if (!serversNode.items || serversNode.items.length === 0) {
       doc.delete('mcp_servers')
@@ -694,15 +779,25 @@ function renderHermesMcpYaml(source, desired, managedIds) {
     return out
   }
 
-  // 纯 JS 无依赖回退路径（保持注释、多行 block args、支持 `mcp_servers: {}` 且不产生重复键）
+  // 纯 JS 无依赖回退路径：原样保留未纳管条目原键、注释与扩展字段
   const parsed = parseHermesYamlFallback(clean)
-  const merged = new Map()
+  const preservedUnmanaged = []
+  const existingByIdOrAlias = new Map()
   for (const item of parsed.entries) {
-    const isManaged = managedIds.has(item.id) || (item.name && managedIds.has(item.name))
-    const rawCollidesWithDesired = item.name !== item.id && desiredIds.has(item.id)
-    if (!isManaged && !rawCollidesWithDesired) merged.set(item.id, item)
+    const isManaged = managedIds.has(item.name)
+    if (isManaged && !desiredIds.has(item.name)) {
+      const sid = sanitizeMcpId(item.name)
+      if (desiredIds.has(sid) && !existingByIdOrAlias.has(sid)) {
+        existingByIdOrAlias.set(sid, item)
+      }
+      continue
+    }
+    if (desiredIds.has(item.name)) {
+      existingByIdOrAlias.set(item.name, item)
+      continue
+    }
+    preservedUnmanaged.push(item)
   }
-  for (const item of desired) merged.set(item.id, item)
 
   const lines = clean ? clean.split(/\r?\n/) : []
   const kept = parsed.mcpLineIdx >= 0
@@ -710,10 +805,13 @@ function renderHermesMcpYaml(source, desired, managedIds) {
     : [...lines]
   while (kept.length && kept[kept.length - 1].trim() === '') kept.pop()
 
-  if (merged.size > 0) {
+  if (preservedUnmanaged.length > 0 || desired.length > 0) {
     if (kept.length) kept.push('')
     kept.push('mcp_servers:')
-    for (const rec of merged.values()) {
+    for (const unm of preservedUnmanaged) {
+      for (const rl of (unm._rawLines || [])) kept.push(rl)
+    }
+    for (const rec of desired) {
       kept.push(`  ${renderYamlScalar(rec.id)}:`)
       if (rec.transport === 'stdio') {
         kept.push(`    command: ${renderYamlScalar(rec.command)}`)
@@ -734,6 +832,14 @@ function renderHermesMcpYaml(source, desired, managedIds) {
           for (const [k, v] of Object.entries(rec.headers)) {
             kept.push(`      ${renderYamlScalar(k)}: ${renderYamlScalar(v)}`)
           }
+        }
+      }
+      const prev = existingByIdOrAlias.get(rec.id)
+      if (prev?._extraLines?.length) {
+        const basePropIndent = prev._extraLines[0].indent
+        for (const ex of prev._extraLines) {
+          const delta = Math.max(0, ex.indent - basePropIndent)
+          kept.push(`${' '.repeat(4 + delta)}${ex.rawLine.trimStart()}`)
         }
       }
     }
@@ -758,7 +864,7 @@ export function parseMcpFromFormatStrict(format, source) {
       : inferRemoteTransport(obj.type, url, obj.httpUrl !== undefined)
     return {
       id: sanitizeMcpId(idRaw),
-      name: String(idRaw || '').trim(),
+      name: String(idRaw || ''),
       transport,
       command: cmd,
       args: Array.isArray(obj.args) ? obj.args.filter(x => x !== undefined && x !== null).map(scalarToEnvString) : [],
@@ -833,6 +939,22 @@ export function parseMcpFromFormatStrict(format, source) {
       return serverMap.get(rawId)
     }
 
+    // 兼容根级内联表 `mcp_servers = { a = { command = "npx" } }`
+    if (parsed.root && Object.hasOwn(parsed.root, 'mcp_servers')) {
+      const rootMcp = parsed.root.mcp_servers
+      if (rootMcp !== null && (typeof rootMcp !== 'object' || Array.isArray(rootMcp))) {
+        throw new Error('config.toml 中 mcp_servers 不是有效表')
+      }
+      for (const [k, v] of Object.entries(rootMcp || {})) {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          const slot = ensureSec(k)
+          Object.assign(slot.sec, v)
+          if (v.env && typeof v.env === 'object' && !Array.isArray(v.env)) Object.assign(slot.env, v.env)
+          if (v.http_headers && typeof v.http_headers === 'object' && !Array.isArray(v.http_headers)) Object.assign(slot.headers, v.http_headers)
+        }
+      }
+    }
+
     for (const entry of (parsed.sectionEntries || [])) {
       const segs = entry.segments
       if (segs[0] !== 'mcp_servers') continue
@@ -896,21 +1018,278 @@ export function parseMcpFromFormat(format, source) {
   }
 }
 
+function skipWsAndJsoncComments(src, idx) {
+  let i = idx
+  while (i < src.length) {
+    const ch = src[i]
+    if (/\s/.test(ch)) {
+      i++
+      continue
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      i += 2
+      while (i < src.length && src[i] !== '\n') i++
+      continue
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2
+      while (i + 1 < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++
+      i = Math.min(src.length, i + 2)
+      continue
+    }
+    break
+  }
+  return i
+}
+
+function scanJsonStringEnd(src, start) {
+  if (src[start] !== '"') return -1
+  let i = start + 1
+  while (i < src.length) {
+    if (src[i] === '\\') { i += 2; continue }
+    if (src[i] === '"') return i + 1
+    i++
+  }
+  return -1
+}
+
+function scanJsoncValueEnd(src, start) {
+  if (start >= src.length) return -1
+  const ch = src[start]
+  if (ch === '"') return scanJsonStringEnd(src, start)
+  if (ch === '{' || ch === '[') {
+    let i = start
+    let depth = 0
+    while (i < src.length) {
+      const c = src[i]
+      if (c === '"') {
+        const end = scanJsonStringEnd(src, i)
+        if (end < 0) return -1
+        i = end
+        continue
+      }
+      if (c === '/' && src[i + 1] === '/') {
+        i += 2
+        while (i < src.length && src[i] !== '\n') i++
+        continue
+      }
+      if (c === '/' && src[i + 1] === '*') {
+        i += 2
+        while (i + 1 < src.length && !(src[i] === '*' && src[i + 1] === '/')) i++
+        i = Math.min(src.length, i + 2)
+        continue
+      }
+      if (c === '{' || c === '[') depth++
+      else if (c === '}' || c === ']') {
+        depth--
+        if (depth === 0) return i + 1
+      }
+      i++
+    }
+    return -1
+  }
+  let i = start
+  while (i < src.length) {
+    const c = src[i]
+    if (/\s/.test(c) || c === ',' || c === '}' || c === ']' || c === '/') break
+    i++
+  }
+  return i > start ? i : -1
+}
+
+function scanJsoncObjectProps(src, objStart, objEnd) {
+  if (objStart >= objEnd || src[objStart] !== '{') return null
+  const props = []
+  let i = skipWsAndJsoncComments(src, objStart + 1)
+  while (i < objEnd - 1) {
+    if (src[i] === '}') break
+    if (src[i] !== '"') return null
+    const keyStart = i
+    const keyEnd = scanJsonStringEnd(src, keyStart)
+    if (keyEnd < 0) return null
+    let key
+    try { key = JSON.parse(src.slice(keyStart, keyEnd)) } catch { return null }
+    const colon = skipWsAndJsoncComments(src, keyEnd)
+    if (src[colon] !== ':') return null
+    const valStart = skipWsAndJsoncComments(src, colon + 1)
+    const valEnd = scanJsoncValueEnd(src, valStart)
+    if (valEnd < 0) return null
+    const afterVal = skipWsAndJsoncComments(src, valEnd)
+    let commaPos = -1
+    let nextPos = afterVal
+    if (src[afterVal] === ',') {
+      commaPos = afterVal
+      nextPos = skipWsAndJsoncComments(src, afterVal + 1)
+    }
+    props.push({ key, keyStart, valStart, valEnd, commaPos })
+    i = nextPos
+  }
+  return props
+}
+
+function formatIndentedJson(val, indent, eol) {
+  const lines = JSON.stringify(val, null, 2).split('\n')
+  return lines.map((line, idx) => (idx === 0 ? line : (line ? indent + line : ''))).join(eol)
+}
+
+function lineIndentAt(src, pos) {
+  const lineStart = src.lastIndexOf('\n', pos - 1) + 1
+  const m = src.slice(lineStart, pos).match(/^[ \t]*/)
+  return m ? m[0] : ''
+}
+
+function lineSpanIfIsolated(src, start, end) {
+  const lineStart = src.lastIndexOf('\n', start - 1) + 1
+  const prefixWs = /^[ \t]*$/.test(src.slice(lineStart, start))
+  let delEnd = end
+  while (delEnd < src.length && (src[delEnd] === ' ' || src[delEnd] === '\t')) delEnd++
+  let suffixWs = true
+  if (src[delEnd] === '\r') delEnd++
+  if (src[delEnd] === '\n') delEnd++
+  else if (delEnd < src.length) suffixWs = false
+  return prefixWs && suffixWs ? [lineStart, delEnd] : [start, end]
+}
+
+function applyStringEdits(src, edits) {
+  const sorted = [...edits].sort((a, b) => (b[0] - a[0]) || (b[1] - a[1]))
+  let out = src
+  for (const [s, e, rep] of sorted) {
+    if (s <= e && e <= out.length) {
+      out = out.slice(0, s) + rep + out.slice(e)
+    }
+  }
+  return out
+}
+
+function deepJsonEqual(a, b) {
+  if (a === b) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a) !== Array.isArray(b)) return false
+  if (Array.isArray(a)) {
+    return a.length === b.length && a.every((v, i) => deepJsonEqual(v, b[i]))
+  }
+  const ka = Object.keys(a)
+  const kb = Object.keys(b)
+  return ka.length === kb.length && ka.every(k => Object.hasOwn(b, k) && deepJsonEqual(a[k], b[k]))
+}
+
+function verifyPatchedJsonOrJsonc(candidate, expectedDoc, wasStrictJson, label) {
+  try {
+    const clean = candidate.replace(/^\uFEFF/, '')
+    const parsed = wasStrictJson ? JSON.parse(clean) : parseJsoncObjectStrict(clean, label)
+    return deepJsonEqual(parsed, expectedDoc)
+  } catch {
+    return false
+  }
+}
+
+/** 尽可能减少 JSONC 无关键扰动：优先局部修补目标容器键，完整保留注释与其余键格式 */
+function patchJsoncContainerSurgical(source, containerKey, targetMap, expectedDoc, label) {
+  const cleanNoBom = String(source || '').replace(/^\uFEFF/, '')
+  if (!cleanNoBom.trim()) return JSON.stringify(expectedDoc, null, 2) + '\n'
+  let wasStrictJson = false
+  try { JSON.parse(cleanNoBom); wasStrictJson = true } catch {}
+  const eol = source.includes('\r\n') ? '\r\n' : '\n'
+  const bomOffset = source.startsWith('\uFEFF') ? 1 : 0
+  const rootStart = skipWsAndJsoncComments(source, bomOffset)
+  const rootEnd = scanJsoncValueEnd(source, rootStart)
+  const rootProps = rootEnd > rootStart ? scanJsoncObjectProps(source, rootStart, rootEnd) : null
+
+  if (rootProps) {
+    const targetProp = rootProps.find(p => p.key === containerKey)
+    if (targetProp) {
+      const outerIndent = lineIndentAt(source, targetProp.keyStart)
+      if (source[targetProp.valStart] === '{') {
+        const innerProps = scanJsoncObjectProps(source, targetProp.valStart, targetProp.valEnd)
+        if (innerProps) {
+          const existingKeys = new Set(innerProps.map(p => p.key))
+          const addedEntries = Object.entries(targetMap).filter(([k]) => !existingKeys.has(k))
+          const keptCount = innerProps.filter(p => Object.hasOwn(targetMap, p.key)).length
+
+          let candidateInner
+          if (keptCount === 0) {
+            const formatted = formatIndentedJson(targetMap, outerIndent, eol)
+            candidateInner = applyStringEdits(source, [[targetProp.valStart, targetProp.valEnd, formatted]])
+          } else {
+            const entryIndent = (innerProps[0] && lineIndentAt(source, innerProps[0].keyStart)) || `${outerIndent}  `
+            const edits = []
+            let lastKept = null
+            for (const prop of innerProps) {
+              if (Object.hasOwn(targetMap, prop.key)) {
+                lastKept = prop
+                let unchanged = false
+                try {
+                  const oldVal = JSON.parse(stripJsonc(source.slice(prop.valStart, prop.valEnd)))
+                  unchanged = deepJsonEqual(oldVal, targetMap[prop.key])
+                } catch {}
+                if (!unchanged) {
+                  edits.push([prop.valStart, prop.valEnd, formatIndentedJson(targetMap[prop.key], entryIndent, eol)])
+                }
+              } else {
+                const end = prop.commaPos >= 0 ? prop.commaPos + 1 : prop.valEnd
+                const [ds, de] = lineSpanIfIsolated(source, prop.keyStart, end)
+                edits.push([ds, de, ''])
+              }
+            }
+            if (lastKept) {
+              if (!addedEntries.length) {
+                if (wasStrictJson && lastKept.commaPos >= 0) {
+                  edits.push([lastKept.commaPos, lastKept.commaPos + 1, ''])
+                }
+              } else {
+                const addedBlocks = addedEntries.map(([k, v]) => `${entryIndent}${JSON.stringify(k)}: ${formatIndentedJson(v, entryIndent, eol)}`)
+                const joined = addedBlocks.join(`,${eol}`)
+                if (lastKept.commaPos >= 0) {
+                  edits.push([lastKept.commaPos + 1, lastKept.commaPos + 1, `${eol}${joined}`])
+                } else {
+                  edits.push([lastKept.valEnd, lastKept.valEnd, `,${eol}${joined}`])
+                }
+              }
+            }
+            candidateInner = applyStringEdits(source, edits)
+          }
+          if (verifyPatchedJsonOrJsonc(candidateInner, expectedDoc, wasStrictJson, label)) {
+            return candidateInner
+          }
+        }
+      }
+      const formatted = formatIndentedJson(targetMap, outerIndent, eol)
+      const candidateOuter = applyStringEdits(source, [[targetProp.valStart, targetProp.valEnd, formatted]])
+      if (verifyPatchedJsonOrJsonc(candidateOuter, expectedDoc, wasStrictJson, label)) {
+        return candidateOuter
+      }
+    } else {
+      const rootIndent = lineIndentAt(source, rootStart)
+      const propIndent = (rootProps[0] && lineIndentAt(source, rootProps[0].keyStart)) || `${rootIndent}  `
+      const insertion = `${propIndent}${JSON.stringify(containerKey)}: ${formatIndentedJson(targetMap, propIndent, eol)}`
+      let candidate
+      if (rootProps.length) {
+        const last = rootProps[rootProps.length - 1]
+        if (last.commaPos >= 0) {
+          candidate = applyStringEdits(source, [[last.commaPos + 1, last.commaPos + 1, `${eol}${insertion}`]])
+        } else {
+          candidate = applyStringEdits(source, [[last.valEnd, last.valEnd, `,${eol}${insertion}`]])
+        }
+      } else {
+        candidate = `${rootIndent}{${eol}${insertion}${eol}${rootIndent}}${eol}`
+      }
+      if (verifyPatchedJsonOrJsonc(candidate, expectedDoc, wasStrictJson, label)) {
+        return candidate
+      }
+    }
+  }
+  return JSON.stringify(expectedDoc, null, 2) + '\n'
+}
+
 export function renderMcpForFormat(format, source, desired, managedIds) {
   const srcText = String(source || '')
   // 先严格校验输入文件，确保任何 JSON/YAML/TOML 语法错误绝不回落为空白覆盖原有配置
   const existingEntries = parseMcpFromFormatStrict(format, srcText)
   const desiredIds = new Set(desired.map(s => s.id))
 
-  // 无目标 MCP 且文件中不存在任何托管条目（含原始大小写别名）时，逐字节保留原文件
+  // 无目标 MCP 且文件中不存在任何精确匹配的托管原键时，逐字节保留原文件
   if (!desired.length) {
-    let hasManagedToRemove = false
-    for (const entry of existingEntries) {
-      if (managedIds.has(entry.id) || (entry.name && managedIds.has(entry.name))) {
-        hasManagedToRemove = true
-        break
-      }
-    }
+    const hasManagedToRemove = existingEntries.some(entry => entry.name && managedIds.has(entry.name))
     if (!hasManagedToRemove) return srcText
   }
 
@@ -919,54 +1298,155 @@ export function renderMcpForFormat(format, source, desired, managedIds) {
     const map = doc.mcpServers && typeof doc.mcpServers === 'object' && !Array.isArray(doc.mcpServers)
       ? { ...doc.mcpServers }
       : {}
+    const aliasOriginals = new Map()
     for (const key of Object.keys(map)) {
-      const sid = sanitizeMcpId(key)
-      if (managedIds.has(key) || (managedIds.has(sid) && !desiredIds.has(key)) || (key !== sid && desiredIds.has(sid))) {
-        if (!desiredIds.has(key)) delete map[key]
+      if (managedIds.has(key) && !desiredIds.has(key)) {
+        const sid = sanitizeMcpId(key)
+        if (desiredIds.has(sid) && !aliasOriginals.has(sid)) {
+          aliasOriginals.set(sid, map[key])
+        }
+        delete map[key]
       }
     }
     const geminiStyle = format === 'gemini-json'
-    for (const rec of desired) map[rec.id] = encodeJsonMcpEntry(rec, geminiStyle)
-    return JSON.stringify({ ...doc, mcpServers: map }, null, 2) + '\n'
+    for (const rec of desired) {
+      const existingObj = Object.hasOwn(map, rec.id) ? map[rec.id] : aliasOriginals.get(rec.id)
+      map[rec.id] = encodeJsonMcpEntry(rec, geminiStyle, existingObj)
+    }
+    const expectedDoc = { ...doc, mcpServers: map }
+    return patchJsoncContainerSurgical(srcText, 'mcpServers', map, expectedDoc, format)
   }
   if (format === 'opencode-json') {
     const doc = parseJsoncObjectStrict(srcText, 'OpenCode opencode.json')
     const map = doc.mcp && typeof doc.mcp === 'object' && !Array.isArray(doc.mcp)
       ? { ...doc.mcp }
       : {}
+    const aliasOriginals = new Map()
     for (const key of Object.keys(map)) {
-      const sid = sanitizeMcpId(key)
-      if (managedIds.has(key) || (managedIds.has(sid) && !desiredIds.has(key)) || (key !== sid && desiredIds.has(sid))) {
-        if (!desiredIds.has(key)) delete map[key]
+      if (managedIds.has(key) && !desiredIds.has(key)) {
+        const sid = sanitizeMcpId(key)
+        if (desiredIds.has(sid) && !aliasOriginals.has(sid)) {
+          aliasOriginals.set(sid, map[key])
+        }
+        delete map[key]
       }
     }
-    for (const rec of desired) map[rec.id] = encodeOpencodeMcpEntry(rec)
-    return JSON.stringify({ ...doc, mcp: map }, null, 2) + '\n'
+    for (const rec of desired) {
+      const existingObj = Object.hasOwn(map, rec.id) ? map[rec.id] : aliasOriginals.get(rec.id)
+      map[rec.id] = encodeOpencodeMcpEntry(rec, existingObj)
+    }
+    const expectedDoc = { ...doc, mcp: map }
+    return patchJsoncContainerSurgical(srcText, 'mcp', map, expectedDoc, 'OpenCode opencode.json')
   }
   if (format === 'codex-toml') {
-    // 收集被托管 ID 及同名规范化原始键名（如导入前为 "My.Server" 规范化为 "my-server"）
+    let workingText = srcText
+    const parsed = readSimpleToml(workingText, { strict: true })
+
+    // 若存在根级内联表 `mcp_servers = { ... }`，先升级为标准 `[mcp_servers.<k>]` 表，保留全部未管理条目及扩展字段
+    if (parsed.root && Object.hasOwn(parsed.root, 'mcp_servers')) {
+      const rootMcp = parsed.root.mcp_servers
+      if (rootMcp !== null && (typeof rootMcp !== 'object' || Array.isArray(rootMcp))) {
+        throw new Error('config.toml 中 mcp_servers 不是有效表')
+      }
+      const upgradeSections = {}
+      for (const [k, v] of Object.entries(rootMcp || {})) {
+        if (!v || typeof v !== 'object' || Array.isArray(v)) continue
+        const qk = formatTomlKey(k)
+        const base = `mcp_servers.${qk}`
+        const topVals = {}
+        for (const [fk, fv] of Object.entries(v)) {
+          if (fk === 'env' && fv && typeof fv === 'object' && !Array.isArray(fv)) {
+            upgradeSections[`${base}.env`] = { ...fv }
+          } else if (fk === 'http_headers' && fv && typeof fv === 'object' && !Array.isArray(fv)) {
+            upgradeSections[`${base}.http_headers`] = { ...fv }
+          } else {
+            topVals[fk] = fv
+          }
+        }
+        upgradeSections[base] = topVals
+      }
+      workingText = patchTomlDocument(workingText, { root: { mcp_servers: null }, sections: upgradeSections })
+    }
+
+    const refreshed = readSimpleToml(workingText, { strict: true })
     const removeSegs = []
-    for (const mid of managedIds) removeSegs.push(['mcp_servers', mid])
-    for (const entry of existingEntries) {
-      if (entry.name && (managedIds.has(entry.id) || desiredIds.has(entry.id)) && entry.name !== entry.id) {
-        removeSegs.push(['mcp_servers', entry.name])
+    const migratedExtras = new Map()
+    const inlineSectionKeys = new Set()
+
+    const collectTomlExtras = (srcObj, targetId) => {
+      if (!srcObj || typeof srcObj !== 'object' || Array.isArray(srcObj)) return
+      const extras = {}
+      for (const [fk, fv] of Object.entries(srcObj)) {
+        if (!['command', 'args', 'env', 'url', 'http_headers', 'type'].includes(fk)) {
+          extras[fk] = fv
+        }
+      }
+      if (Object.keys(extras).length && !migratedExtras.has(targetId)) {
+        migratedExtras.set(targetId, extras)
       }
     }
-    let next = removeTomlSections(srcText, removeSegs)
+
+    for (const entry of (refreshed.sectionEntries || [])) {
+      const segs = entry.segments
+      if (segs[0] !== 'mcp_servers') continue
+      if (segs.length === 1) {
+        for (const [k, v] of Object.entries(entry.values || {})) {
+          if (managedIds.has(k) && !desiredIds.has(k)) {
+            const sid = sanitizeMcpId(k)
+            if (desiredIds.has(sid)) collectTomlExtras(v, sid)
+            removeSegs.push(['mcp_servers', k])
+          } else if (desiredIds.has(k)) {
+            collectTomlExtras(v, k)
+            inlineSectionKeys.add(k)
+            removeSegs.push(['mcp_servers', k])
+          }
+        }
+      } else if (segs.length === 2) {
+        const key = segs[1]
+        if (managedIds.has(key) && !desiredIds.has(key)) {
+          const sid = sanitizeMcpId(key)
+          if (desiredIds.has(sid)) collectTomlExtras(entry.values, sid)
+          removeSegs.push(['mcp_servers', key])
+        }
+      }
+    }
+
+    // 清理将被新写入服务器替换的 env / http_headers 子表，保留其主表上的 startup_timeout_sec / env_vars 等未知字段
+    for (const rec of desired) {
+      removeSegs.push(['mcp_servers', rec.id, 'env'])
+      removeSegs.push(['mcp_servers', rec.id, 'http_headers'])
+    }
+
+    let next = removeSegs.length ? removeTomlSections(workingText, removeSegs) : workingText
     const sections = {}
     for (const rec of desired) {
       const quotedId = formatTomlKey(rec.id)
       const basePath = `mcp_servers.${quotedId}`
+      const preserved = migratedExtras.get(rec.id) || {}
       if (rec.transport === 'stdio') {
         sections[basePath] = {
+          ...preserved,
           command: rec.command,
-          ...(rec.args?.length ? { args: rec.args } : {}),
+          args: rec.args?.length ? rec.args : null,
+          env: null,
+          url: null,
+          http_headers: null,
+          type: null,
         }
         if (rec.env && Object.keys(rec.env).length) {
           sections[`${basePath}.env`] = { ...rec.env }
         }
       } else {
-        sections[basePath] = { url: rec.url }
+        const urlPathSse = String(rec.url || '').split(/[?#]/)[0].replace(/\/+$/, '').toLowerCase().endsWith('/sse')
+        sections[basePath] = {
+          ...preserved,
+          url: rec.url,
+          command: null,
+          args: null,
+          env: null,
+          http_headers: null,
+          type: (rec.transport === 'sse' && !urlPathSse) ? 'sse' : null,
+        }
         if (rec.headers && Object.keys(rec.headers).length) {
           sections[`${basePath}.http_headers`] = { ...rec.headers }
         }
@@ -1057,6 +1537,7 @@ function pruneResolvedTombstones(store, servers, { homeDir, openclawDir } = {}) 
   const stillOnDisk = new Set()
   if (candidates.size > 0) {
     const prefs = new Map(store.listAppPreferences().map(p => [p.appId, p]))
+    const aliasSnap = readRawAliasMap(store)
     const visited = new Set()
     for (const meta of APP_CATALOG) {
       if (!meta.capabilities?.mcp || meta.mcpFormat === 'none') continue
@@ -1067,9 +1548,15 @@ function pruneResolvedTombstones(store, servers, { homeDir, openclawDir } = {}) 
       visited.add(key)
       try {
         const raw = fs.readFileSync(paths.mcpFile, 'utf8')
-        for (const rec of parseMcpFromFormat(meta.mcpFormat, raw)) {
-          if (candidates.has(rec.id)) stillOnDisk.add(rec.id)
-          if (rec.name && candidates.has(rec.name)) stillOnDisk.add(rec.name)
+        for (const rec of parseMcpFromFormatStrict(meta.mcpFormat, raw)) {
+          if (rec.name && candidates.has(rec.name)) {
+            stillOnDisk.add(rec.name)
+            for (const [mainId, rawList] of Object.entries(aliasSnap)) {
+              if (Array.isArray(rawList) && rawList.includes(rec.name) && candidates.has(mainId)) {
+                stillOnDisk.add(mainId)
+              }
+            }
+          }
         }
       } catch {
         // 无法读取时保守保留对应墓碑
@@ -1099,14 +1586,54 @@ function pruneResolvedTombstones(store, servers, { homeDir, openclawDir } = {}) 
   if (aliasChanged) writeRawAliasMap(store, aliasMap)
 }
 
+function buildMcpPathToSiblings(prefs, { homeDir, openclawDir }) {
+  const map = new Map()
+  for (const meta of APP_CATALOG) {
+    if (!meta.capabilities?.mcp || meta.mcpFormat === 'none') continue
+    const paths = resolveAppPaths(meta.id, { homeDir, openclawDir, pref: prefs.get(meta.id) || null })
+    if (!paths.mcpFile) continue
+    const key = canonicalPathKey(paths.mcpFile)
+    if (!map.has(key)) map.set(key, [])
+    map.get(key).push(meta.id)
+  }
+  return map
+}
+
+function syncMcpSharedSiblings(store, enabledApps, prevEnabledApps, { homeDir, openclawDir }) {
+  const prefs = new Map(store.listAppPreferences().map(p => [p.appId, p]))
+  const siblingsMap = buildMcpPathToSiblings(prefs, { homeDir, openclawDir })
+  const prevSet = new Set(Array.isArray(prevEnabledApps) ? prevEnabledApps : [])
+  const rawSet = new Set(enabledApps || [])
+  const nextSet = new Set(rawSet)
+  const warnings = []
+
+  for (const siblings of siblingsMap.values()) {
+    if (siblings.length <= 1) continue
+    const anyRemoved = Array.isArray(prevEnabledApps) && siblings.some(s => prevSet.has(s) && !rawSet.has(s))
+    const anyAdded = siblings.some(s => !prevSet.has(s) && rawSet.has(s))
+    const anyPresent = siblings.some(s => rawSet.has(s))
+    if (anyRemoved && !anyAdded) {
+      for (const s of siblings) nextSet.delete(s)
+      if (anyPresent) warnings.push(`${siblings.join(' / ')} 共享同一 MCP 配置文件，已同步取消勾选`)
+    } else if (anyPresent) {
+      const missingSome = siblings.some(s => !rawSet.has(s))
+      for (const s of siblings) nextSet.add(s)
+      if (missingSome) warnings.push(`${siblings.join(' / ')} 共享同一 MCP 配置文件，已同步启用`)
+    }
+  }
+  return { enabledApps: Array.from(nextSet).sort(), warnings }
+}
+
 export function saveMcpServer(store, { server, autoSync = false, homeDir = os.homedir(), openclawDir = store.openclawDir } = {}) {
   const existing = server?.id ? store.getMcpServer(server.id) : null
   const rec = normalizeMcpInput(server, existing)
+  const linked = syncMcpSharedSiblings(store, rec.enabledApps, existing ? existing.enabledApps : null, { homeDir, openclawDir })
+  rec.enabledApps = linked.enabledApps
   store.upsertMcpServer(rec)
   clearTombstoneId(store, rec.id)
   writeMetaStringList(store, META_MCP_KNOWN_IDS, [...readMetaStringList(store, META_MCP_KNOWN_IDS), rec.id])
   const sync = autoSync ? applyMcpSync(store, { homeDir, openclawDir }) : null
-  return { server: rec, sync }
+  return { server: rec, sync, warnings: linked.warnings }
 }
 
 export function deleteMcpServer(store, { id, autoSync = false, homeDir = os.homedir(), openclawDir = store.openclawDir } = {}) {
@@ -1169,6 +1696,13 @@ export function planMcpSync(store, { appIds = null, extraRemovedIds = null, home
     if (exists) before = fs.readFileSync(g.path, 'utf8')
     const desired = Array.from(g.desiredIds).map(id => serverMap.get(id)).filter(Boolean)
     const after = renderMcpForFormat(g.format, before, desired, managedIds)
+    const warnings = []
+    if (g.appIds.length > 1) {
+      const partial = desired.filter(s => !g.appIds.every(a => (s.enabledApps || []).includes(a))).map(s => s.id)
+      if (partial.length) {
+        warnings.push(`${g.appIds.join(' 与 ')} 共用配置文件 ${g.path}：${partial.join(', ')} 启用状态将同步影响上述全部共享应用`)
+      }
+    }
     planned.push({
       appIds: g.appIds,
       path: g.path,
@@ -1178,6 +1712,7 @@ export function planMcpSync(store, { appIds = null, extraRemovedIds = null, home
       after,
       diff: unifiedDiff(path.basename(g.path), before, after),
       serverCount: desired.length,
+      warnings,
     })
   }
   return planned
@@ -1188,12 +1723,23 @@ export function applyMcpSync(store, opts = {}) {
   const openclawDir = opts.openclawDir || store.openclawDir
   const plan = planMcpSync(store, { ...opts, homeDir, openclawDir })
   const snapshots = []
+  const rollbackSnaps = []
   const filesWritten = []
+  const warnings = []
   try {
     for (const item of plan) {
+      if (Array.isArray(item.warnings)) warnings.push(...item.warnings)
       if (!item.changed) continue
-      const snap = captureSnapshot(store, item.appIds[0] || 'mcp', item.path, 'mcp:sync')
-      snapshots.push(snap)
+      let firstSnap = true
+      // 为共享同一物理配置文件的所有关联应用均登记快照所属权
+      for (const owner of (item.appIds?.length ? item.appIds : ['mcp'])) {
+        const snap = captureSnapshot(store, owner, item.path, 'mcp:sync')
+        if (firstSnap) {
+          rollbackSnaps.push(snap)
+          firstSnap = false
+        }
+        snapshots.push(snap)
+      }
       // MCP 配置常含 API Key / Bearer Token，Unix 下强制保持 0600 敏感权限
       writeTextAtomic(item.path, item.after, { sensitive: true })
       const readback = fs.readFileSync(item.path, 'utf8')
@@ -1201,7 +1747,7 @@ export function applyMcpSync(store, opts = {}) {
       filesWritten.push(item.path)
     }
   } catch (err) {
-    for (const snap of snapshots.reverse()) {
+    for (const snap of rollbackSnaps.reverse()) {
       try { restoreSnapshot(store, snap.id) } catch {}
     }
     throw err
@@ -1214,6 +1760,7 @@ export function applyMcpSync(store, opts = {}) {
     ok: true,
     filesWritten,
     snapshots,
+    warnings,
     plan: plan.map(({ after, ...rest }) => rest),
   }
 }
@@ -1221,9 +1768,11 @@ export function applyMcpSync(store, opts = {}) {
 export function importMcpFromApps(store, { appIds = null, homeDir = os.homedir(), openclawDir = store.openclawDir } = {}) {
   const prefs = new Map(store.listAppPreferences().map(p => [p.appId, p]))
   const filter = Array.isArray(appIds) && appIds.length ? new Set(appIds) : null
+  const siblingsMap = buildMcpPathToSiblings(prefs, { homeDir, openclawDir })
   let imported = 0
   let merged = 0
   const scannedApps = []
+  const visitedFiles = new Set()
   const aliasMap = readRawAliasMap(store)
   let aliasChanged = false
   const importedIds = []
@@ -1233,10 +1782,16 @@ export function importMcpFromApps(store, { appIds = null, homeDir = os.homedir()
     if (filter && !filter.has(meta.id)) continue
     const paths = resolveAppPaths(meta.id, { homeDir, openclawDir, pref: prefs.get(meta.id) || null })
     if (!paths.mcpFile || !fs.existsSync(paths.mcpFile)) continue
+    const pkey = canonicalPathKey(paths.mcpFile)
+    if (visitedFiles.has(pkey)) continue
+    visitedFiles.add(pkey)
     const raw = fs.readFileSync(paths.mcpFile, 'utf8')
     const found = parseMcpFromFormatStrict(meta.mcpFormat, raw)
     if (!found.length) continue
-    scannedApps.push(meta.id)
+    const fileOwners = siblingsMap.get(pkey) || [meta.id]
+    for (const owner of fileOwners) {
+      if (!scannedApps.includes(owner)) scannedApps.push(owner)
+    }
     for (const rec of found) {
       if (rec.name && rec.name !== rec.id) {
         const list = Array.isArray(aliasMap[rec.id]) ? aliasMap[rec.id] : []
@@ -1251,9 +1806,11 @@ export function importMcpFromApps(store, { appIds = null, homeDir = os.homedir()
       const existing = store.getMcpServer(rec.id)
       if (existing) {
         let changed = false
-        if (!existing.enabledApps.includes(meta.id)) {
-          existing.enabledApps = Array.from(new Set([...existing.enabledApps, meta.id])).sort()
-          changed = true
+        for (const owner of fileOwners) {
+          if (!existing.enabledApps.includes(owner)) {
+            existing.enabledApps = Array.from(new Set([...existing.enabledApps, owner])).sort()
+            changed = true
+          }
         }
         for (const [ek, ev] of Object.entries(rec.env || {})) {
           if (ev && !existing.env?.[ek]) {
@@ -1272,7 +1829,7 @@ export function importMcpFromApps(store, { appIds = null, homeDir = os.homedir()
           merged++
         }
       } else {
-        rec.enabledApps = [meta.id]
+        rec.enabledApps = Array.from(new Set(fileOwners)).sort()
         store.upsertMcpServer(rec)
         imported++
       }

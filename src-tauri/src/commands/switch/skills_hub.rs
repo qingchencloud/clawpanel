@@ -17,6 +17,7 @@ use super::db::{
 use futures_util::future::join_all;
 use rusqlite::Connection;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -27,6 +28,10 @@ const MAX_ZIP_COMPRESSED_BYTES: usize = 25 * 1024 * 1024;
 const MAX_ZIP_UNCOMPRESSED_BYTES: usize = 50 * 1024 * 1024;
 const MAX_ZIP_FILES: usize = 2000;
 const MAX_REPO_SKILL_FILES: usize = 500;
+const MAX_REPO_SINGLE_FILE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_REPO_TOTAL_BYTES: usize = 25 * 1024 * 1024;
+const MAX_REPO_TREE_JSON_BYTES: usize = 25 * 1024 * 1024;
+const MAX_REPO_PREVIEW_MD_BYTES: usize = 1024 * 1024;
 
 fn default_home_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -159,7 +164,16 @@ pub fn parse_skill_frontmatter(skill_dir: &Path, fallback_slug: &str) -> (String
     (name, desc)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_dir_recursive_inner(
+    src: &Path,
+    dst: &Path,
+    root_key: &str,
+    depth: usize,
+    visited: &mut HashSet<String>,
+) -> Result<(), String> {
+    if depth == 0 {
+        return Err(format!("Skill 目录递归深度超限（疑似循环链接）: {}", src.display()));
+    }
     std::fs::create_dir_all(dst).map_err(|e| format!("创建目录失败 {}: {e}", dst.display()))?;
     for entry in
         std::fs::read_dir(src).map_err(|e| format!("读取目录失败 {}: {e}", src.display()))?
@@ -172,13 +186,43 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         let from = entry.path();
         let to = dst.join(&fname);
         let meta = std::fs::symlink_metadata(&from).map_err(|e| e.to_string())?;
-        if meta.file_type().is_dir() {
-            copy_dir_recursive(&from, &to)?;
+        if meta.file_type().is_symlink() || is_link_or_reparse(&from) {
+            // 仅允许仓库内部有效软链，严禁逃逸出 Skill 根目录或自环
+            let resolved = std::fs::canonicalize(&from)
+                .map_err(|e| format!("Skill 包含无效符号链接 {}: {e}", from.display()))?;
+            let target_key = canonical_dir_key(&resolved);
+            let inside = target_key.starts_with(&format!("{root_key}/"));
+            if !inside {
+                return Err(format!(
+                    "Skill 包含逃逸出仓库目录的符号链接，已拒绝复制: {}",
+                    from.display()
+                ));
+            }
+            if resolved.is_dir() {
+                if !visited.insert(target_key) {
+                    return Err(format!("Skill 包含循环目录符号链接: {}", from.display()));
+                }
+                copy_dir_recursive_inner(&resolved, &to, root_key, depth - 1, visited)?;
+            } else if resolved.is_file() {
+                std::fs::copy(&resolved, &to)
+                    .map_err(|e| format!("复制内部软链文件失败 {}: {e}", to.display()))?;
+            }
+        } else if meta.file_type().is_dir() {
+            let dir_key = canonical_dir_key(&from);
+            visited.insert(dir_key);
+            copy_dir_recursive_inner(&from, &to, root_key, depth - 1, visited)?;
         } else if meta.file_type().is_file() {
             std::fs::copy(&from, &to).map_err(|e| format!("复制文件失败 {}: {e}", to.display()))?;
         }
     }
     Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    let root_key = canonical_dir_key(src);
+    let mut visited = HashSet::new();
+    visited.insert(root_key.clone());
+    copy_dir_recursive_inner(src, dst, &root_key, 32, &mut visited)
 }
 
 /// 先在暂存目录构建完整内容，再借助临时备份完成原子替换，失败回滚旧目录
@@ -526,6 +570,11 @@ pub fn scan_import_skill_with_options_in(
 
     let existing = get_skill_by_slug_conn(conn, &slug)?;
     let (name, description) = parse_skill_frontmatter(&dest, &slug);
+    let prefs: HashMap<String, AppPreferenceRecord> = list_app_preferences_conn(conn)?
+        .into_iter()
+        .map(|p| (p.app_id.clone(), p))
+        .collect();
+    let skills_siblings = build_skills_path_to_siblings(&prefs, home_dir, openclaw_dir)?;
 
     let mut enabled_set: BTreeSet<String> = existing
         .as_ref()
@@ -533,7 +582,22 @@ pub fn scan_import_skill_with_options_in(
         .unwrap_or_default();
     if let Some(app_id) = source_app_id.map(str::trim).filter(|s| !s.is_empty()) {
         if find_catalog_app(app_id).is_some_and(|a| a.capabilities.skills) {
-            enabled_set.insert(app_id.to_string());
+            if let Ok(paths) = resolve_app_paths(app_id, home_dir, openclaw_dir, prefs.get(app_id)) {
+                if let Some(sdir) = paths.skills_dir {
+                    let key = canonical_dir_key(&sdir);
+                    if let Some(sibs) = skills_siblings.get(&key) {
+                        for sib in sibs {
+                            enabled_set.insert(sib.clone());
+                        }
+                    } else {
+                        enabled_set.insert(app_id.to_string());
+                    }
+                } else {
+                    enabled_set.insert(app_id.to_string());
+                }
+            } else {
+                enabled_set.insert(app_id.to_string());
+            }
         }
     }
     let chosen_mode = if let Some(m) = install_mode.filter(|s| !s.trim().is_empty()) {
@@ -603,6 +667,28 @@ pub fn scan_import_skill_in(
     )
 }
 
+/// 统计物理 `skills_dir` 映射的共享兄弟应用列表（如 `codex` 与 `chatgpt` 共用 `~/.codex/skills`）
+fn build_skills_path_to_siblings(
+    prefs: &HashMap<String, AppPreferenceRecord>,
+    home_dir: &Path,
+    openclaw_dir: &Path,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for meta in app_catalog() {
+        if !meta.capabilities.skills {
+            continue;
+        }
+        let paths = resolve_app_paths(&meta.id, home_dir, openclaw_dir, prefs.get(&meta.id))?;
+        let Some(sdir) = paths.skills_dir else {
+            continue;
+        };
+        map.entry(canonical_dir_key(&sdir))
+            .or_default()
+            .push(meta.id.clone());
+    }
+    Ok(map)
+}
+
 pub fn toggle_skill_apps_with_mode_in(
     conn: &Connection,
     slug: &str,
@@ -623,13 +709,47 @@ pub fn toggle_skill_apps_with_mode_in(
         .into_iter()
         .map(|p| (p.app_id.clone(), p))
         .collect();
-    let desired: BTreeSet<String> = enabled_apps
+    let skills_siblings = build_skills_path_to_siblings(&prefs, home_dir, openclaw_dir)?;
+    let prev_enabled: BTreeSet<String> = rec.enabled_apps.iter().cloned().collect();
+    let raw_desired: BTreeSet<String> = enabled_apps
         .iter()
         .map(|s| s.trim().to_string())
         .filter(|s| find_catalog_app(s).is_some_and(|a| a.capabilities.skills))
         .collect();
 
     let mut warnings = Vec::new();
+    // 对共享同一物理 skills_dir 的兄弟应用（如 codex <-> chatgpt）执行对称联动：
+    // 任意兄弟被取消且无兄弟被新增时整组停用；否则任一兄弟启用即整组启用
+    let mut desired = raw_desired.clone();
+    for siblings in skills_siblings.values() {
+        if siblings.len() <= 1 {
+            continue;
+        }
+        let any_removed = siblings
+            .iter()
+            .any(|s| prev_enabled.contains(s) && !raw_desired.contains(s));
+        let any_added = siblings
+            .iter()
+            .any(|s| !prev_enabled.contains(s) && raw_desired.contains(s));
+        let any_present = siblings.iter().any(|s| raw_desired.contains(s));
+        if any_removed && !any_added {
+            let kept_before = any_present;
+            for s in siblings {
+                desired.remove(s);
+            }
+            if kept_before {
+                warnings.push(format!(
+                    "{} 共享同一 Skills 目录，已同步取消分发",
+                    siblings.join(" / ")
+                ));
+            }
+        } else if any_present {
+            for s in siblings {
+                desired.insert(s.clone());
+            }
+        }
+    }
+
     let prev_mode = normalize_install_mode(Some(&rec.install_mode), "symlink");
     let target_mode = install_mode
         .filter(|s| !s.trim().is_empty())
@@ -638,7 +758,8 @@ pub fn toggle_skill_apps_with_mode_in(
     let mode_changed = install_mode.is_some() && target_mode != prev_mode;
     let mut used_mode = target_mode.clone();
 
-    // 针对所有之前启用但现在取消的应用，安全清理托管链接/副本
+    // 针对所有之前启用但现在取消的应用，按物理目标去重后安全清理托管链接/副本
+    let mut cleaned_target_keys = HashSet::new();
     for old_app in &rec.enabled_apps {
         if desired.contains(old_app) {
             continue;
@@ -651,6 +772,9 @@ pub fn toggle_skill_apps_with_mode_in(
             continue;
         };
         let target = sdir.join(&rec.slug);
+        if !cleaned_target_keys.insert(canonical_dir_key(&target)) {
+            continue;
+        }
         if target.exists() || is_link_or_reparse(&target) {
             match remove_managed_target(&target) {
                 Ok(true) => {}
@@ -670,24 +794,48 @@ pub fn toggle_skill_apps_with_mode_in(
         }
     }
 
-    // 针对本次启用的应用分发链接或托管副本
+    // 针对本次启用的应用按物理路径去重分发（共享目录仅落地一次，所有兄弟共用结果）
     let mut final_enabled = BTreeSet::new();
+    let mut path_outcomes: HashMap<String, Result<String, String>> = HashMap::new();
     for app_id in &desired {
         let paths = resolve_app_paths(app_id, home_dir, openclaw_dir, prefs.get(app_id))?;
         let Some(sdir) = paths.skills_dir else {
             continue;
         };
         let target = sdir.join(&rec.slug);
+        let tkey = canonical_dir_key(&target);
+        if let Some(prev_res) = path_outcomes.get(&tkey) {
+            match prev_res {
+                Ok(mode) => {
+                    used_mode = mode.clone();
+                    final_enabled.insert(app_id.clone());
+                }
+                Err(_) => {
+                    if target.exists() {
+                        final_enabled.insert(app_id.clone());
+                    }
+                }
+            }
+            continue;
+        }
+
         let exists = std::fs::symlink_metadata(&target).is_ok();
         let is_managed =
             exists && (is_link_or_reparse(&target) || target.join(MANAGED_MARKER).is_file());
 
         if exists && !is_managed {
-            // 已纳管或同源原生目录重新启用时直接放行，不再报错
+            // 已纳管或同源原生目录重新启用时保留原目录，若中心仓内容已变化则发出明确同步提示
             if rec.enabled_apps.iter().any(|a| a == app_id)
                 || is_managed_native_skill(&src, &target, &rec.source_url)
             {
+                if !same_skill_markdown(&src, &target) {
+                    warnings.push(format!(
+                        "{app_id} 中的 {} 为非托管原生目录，中心仓更新未覆盖该目录（请手动处理或改为托管模式）",
+                        rec.slug
+                    ));
+                }
                 final_enabled.insert(app_id.clone());
+                path_outcomes.insert(tkey, Ok(used_mode.clone()));
                 continue;
             }
         }
@@ -695,7 +843,14 @@ pub fn toggle_skill_apps_with_mode_in(
             && app_id == "hermes"
             && find_hermes_categorized_native_dir(&sdir, &rec.slug).is_some()
         {
+            if force_refresh {
+                warnings.push(format!(
+                    "{app_id} 中的 {} 为非托管分类原生目录，中心仓更新未覆盖该目录",
+                    rec.slug
+                ));
+            }
             final_enabled.insert(app_id.clone());
+            path_outcomes.insert(tkey, Ok(used_mode.clone()));
             continue;
         }
         if is_managed
@@ -704,19 +859,22 @@ pub fn toggle_skill_apps_with_mode_in(
             && !mode_changed
         {
             final_enabled.insert(app_id.clone());
+            path_outcomes.insert(tkey, Ok(used_mode.clone()));
             continue;
         }
 
         match link_or_copy_skill(&src, &target, &rec.slug, &target_mode) {
             Ok(mode) => {
-                used_mode = mode;
+                used_mode = mode.clone();
                 final_enabled.insert(app_id.clone());
+                path_outcomes.insert(tkey, Ok(mode));
             }
             Err(warn) => {
-                warnings.push(warn);
+                warnings.push(warn.clone());
                 if target.exists() {
                     final_enabled.insert(app_id.clone());
                 }
+                path_outcomes.insert(tkey, Err(warn));
             }
         }
     }
@@ -788,11 +946,6 @@ pub fn create_custom_skill_with_mode_in(
     let central = central_skills_dir(openclaw_dir);
     std::fs::create_dir_all(&central).map_err(|e| format!("创建中心仓目录失败: {e}"))?;
     let dest = central.join(&slug);
-    let staging = central.join(format!(
-        ".tmp-custom-{slug}-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_millis()
-    ));
     let body = if input.content.trim_start().starts_with("---") {
         input.content.to_string()
     } else {
@@ -802,14 +955,34 @@ pub fn create_custom_skill_with_mode_in(
             input.content.trim()
         )
     };
-    std::fs::create_dir_all(&staging).map_err(|e| format!("创建 Skill 暂存目录失败: {e}"))?;
-    if let Err(err) = std::fs::write(staging.join("SKILL.md"), body) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(format!("写入 SKILL.md 失败: {err}"));
-    }
-    if let Err(err) = swap_staging_dir_into_dest(&staging, &dest) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(err);
+    if dest.is_dir() {
+        // 已存在中心仓目录时仅原子覆写 SKILL.md，完整保留原有 scripts/ 等附属子目录
+        let tmp_md = dest.join(format!(
+            ".tmp-SKILL.md.{}.{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        std::fs::write(&tmp_md, body.as_bytes())
+            .map_err(|e| format!("写入 SKILL.md 临时文件失败: {e}"))?;
+        if let Err(err) = std::fs::rename(&tmp_md, dest.join("SKILL.md")) {
+            let _ = std::fs::remove_file(&tmp_md);
+            return Err(format!("更新 SKILL.md 失败: {err}"));
+        }
+    } else {
+        let staging = central.join(format!(
+            ".tmp-custom-{slug}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_millis()
+        ));
+        std::fs::create_dir_all(&staging).map_err(|e| format!("创建 Skill 暂存目录失败: {e}"))?;
+        if let Err(err) = std::fs::write(staging.join("SKILL.md"), body) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("写入 SKILL.md 失败: {err}"));
+        }
+        if let Err(err) = swap_staging_dir_into_dest(&staging, &dest) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(err);
+        }
     }
 
     let existing = get_skill_by_slug_conn(conn, &slug)?;
@@ -1138,12 +1311,11 @@ pub fn save_skill_repos(conn: &Connection, repos: &Value) -> Result<Value, Strin
         if owner.is_empty() || repo.is_empty() {
             continue;
         }
-        let subpath = item
-            .get("subpath")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .trim_matches('/');
+        let owner = validate_github_owner_or_repo("owner", owner)?;
+        let repo = validate_github_owner_or_repo("repo", repo)?;
+        let subpath = validate_github_subpath(
+            item.get("subpath").and_then(Value::as_str).unwrap_or(""),
+        )?;
         // 按 (owner, repo, subpath) 三元组去重，支持同一 Monorepo 配置不同子路径
         let dedup_key = format!(
             "{}/{}#{subpath}",
@@ -1153,11 +1325,11 @@ pub fn save_skill_repos(conn: &Connection, repos: &Value) -> Result<Value, Strin
         if !seen.insert(dedup_key) {
             continue;
         }
-        let branch = item
-            .get("branch")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
+        let branch = validate_github_branch(
+            item.get("branch")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        )?;
         let default_name = if subpath.is_empty() {
             format!("{owner}/{repo}")
         } else {
@@ -1204,6 +1376,136 @@ pub fn save_skill_repos(conn: &Connection, repos: &Value) -> Result<Value, Strin
     let val = Value::Array(cleaned);
     set_meta_json_conn(conn, META_SKILL_REPOS, &val)?;
     Ok(json!({ "ok": true, "repos": val }))
+}
+
+/// 校验 GitHub owner / repo 参数，严禁 `.`、`..`、控制字符、空白与 URL 分隔符
+fn validate_github_owner_or_repo(label: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 100
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || !matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '-')
+        })
+    {
+        return Err(format!("非法的 GitHub {label} 参数: {raw}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 校验 GitHub 分支参数，严禁 `.`、`..` 段穿越、控制字符与非法查询分隔符
+fn validate_github_branch(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("head")
+    {
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains("//")
+        || trimmed.contains("..")
+        || trimmed.contains("@{")
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '\\' | '?' | '#' | '%' | ':' | '~' | '^' | '*' | '[')
+        })
+    {
+        return Err(format!("非法的 GitHub branch 参数: {raw}"));
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains("..") {
+            return Err(format!("非法的 GitHub branch 段: {raw}"));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 校验 GitHub 仓库子路径，防止 `.`、`..`、控制字符与协议分隔符注入
+fn validate_github_subpath(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.contains("..")
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\\' | '?' | '#' | '%'))
+    {
+        return Err(format!("非法的仓库子路径参数: {raw}"));
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("非法的仓库子路径段: {raw}"));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 为 GitHub 仓库 Skill 目录解析跨浏览/安装一致的合法 slug（纯非 ASCII 目录名稳定映射为 `skill-<6位sha256>`）
+fn resolve_repo_skill_slug(slug_candidate: &str, dir_path: &str) -> Result<String, String> {
+    let clean = slug_candidate.trim();
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.contains("..")
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.chars().any(|c| c.is_control())
+    {
+        return Err(format!("无效的 Skill 目录标识: {slug_candidate}"));
+    }
+    if let Ok(slug) = sanitize_slug(clean) {
+        return Ok(slug);
+    }
+    let key = if dir_path.trim().is_empty() {
+        clean
+    } else {
+        dir_path.trim()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(key.as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    Ok(format!("skill-{}", &hex[..6]))
+}
+
+/// 流式读取 HTTP 响应并强制限制字节上限，避免先把超大响应全读入内存再判断
+async fn read_reqwest_bytes_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "{label} 大小 ({len} 字节) 超过安全上限 ({max_bytes} 字节)"
+            ));
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes).min(256 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("{label} 流式读取失败: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "{label} 体积超过安全上限 ({max_bytes} 字节)，已中止读取"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 fn encode_url_path(raw: &str) -> String {
@@ -1262,30 +1564,36 @@ fn format_github_error(status: u16, headers: &reqwest::header::HeaderMap, body: 
     format!("GitHub API 返回 HTTP {status}: {preview}")
 }
 
-/// 自动探测仓库默认分支并拉取递归树（空分支或 `main` 404 时查询 `/repos` 並按 `main` -> `master` 回退）
+/// 自动探测仓库默认分支并拉取递归树（空分支或 `main` 404 时查询 `/repos` 并按 `main` -> `master` 回退）
 async fn resolve_github_branch_and_tree(
     client: &reqwest::Client,
     owner: &str,
     repo: &str,
     requested_branch: &str,
 ) -> Result<(String, Value), String> {
-    let enc_owner = urlencoding::encode(owner);
-    let enc_repo = urlencoding::encode(repo);
-    let req_br = requested_branch.trim();
+    let owner = validate_github_owner_or_repo("owner", owner)?;
+    let repo = validate_github_owner_or_repo("repo", repo)?;
+    let req_br = validate_github_branch(requested_branch)?;
+    let enc_owner = urlencoding::encode(&owner).into_owned();
+    let enc_repo = urlencoding::encode(&repo).into_owned();
 
     let fetch_tree = |br: String| {
-        let url = format!(
-            "https://api.github.com/repos/{enc_owner}/{enc_repo}/git/trees/{}?recursive=1",
-            encode_url_path(&br)
-        );
+        let enc_owner = enc_owner.clone();
+        let enc_repo = enc_repo.clone();
         async move {
+            let clean_br = validate_github_branch(&br)?;
+            let url = format!(
+                "https://api.github.com/repos/{enc_owner}/{enc_repo}/git/trees/{}?recursive=1",
+                encode_url_path(&clean_br)
+            );
             let resp = github_get(client, &url)
                 .send()
                 .await
                 .map_err(|e| format!("访问 GitHub 仓库失败: {e}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            let text = resp.text().await.unwrap_or_default();
+            let bytes = read_reqwest_bytes_limited(resp, MAX_REPO_TREE_JSON_BYTES, "GitHub 仓库索引").await?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
             Ok::<_, String>((status, headers, text))
         }
     };
@@ -1295,16 +1603,19 @@ async fn resolve_github_branch_and_tree(
         if let Ok(resp) = github_get(client, &meta_url).send().await {
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            let text = resp.text().await.unwrap_or_default();
+            let bytes = read_reqwest_bytes_limited(resp, 1024 * 1024, "GitHub 仓库元数据")
+                .await
+                .unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
             if status < 400 {
                 if let Ok(doc) = serde_json::from_str::<Value>(&text) {
                     if let Some(def) = doc
                         .get("default_branch")
                         .and_then(Value::as_str)
-                        .map(str::trim)
+                        .and_then(|s| validate_github_branch(s).ok())
                         .filter(|s| !s.is_empty())
                     {
-                        return Ok(Some(def.to_string()));
+                        return Ok(Some(def));
                     }
                 }
             } else if status == 403 || status == 429 {
@@ -1384,18 +1695,16 @@ pub async fn browse_skill_repo(
     branch: &str,
     subpath: &str,
 ) -> Result<Value, String> {
-    let owner = owner.trim();
-    let repo = repo.trim();
-    let sub = subpath.trim().trim_matches('/');
-    if owner.is_empty() || repo.is_empty() {
-        return Err("缺少 GitHub 仓库 owner 或 repo".into());
-    }
+    let owner = validate_github_owner_or_repo("owner", owner)?;
+    let repo = validate_github_owner_or_repo("repo", repo)?;
+    let branch = validate_github_branch(branch)?;
+    let sub = validate_github_subpath(subpath)?;
     let client = {
         let conn = super::db::open_default_db()?;
         super::db::build_http_client_with_proxy(&conn, 25)?
     };
     let (resolved_branch, doc) =
-        resolve_github_branch_and_tree(&client, owner, repo, branch).await?;
+        resolve_github_branch_and_tree(&client, &owner, &repo, &branch).await?;
     let tree_truncated = doc
         .get("truncated")
         .and_then(Value::as_bool)
@@ -1468,8 +1777,10 @@ pub async fn browse_skill_repo(
             .rsplit('/')
             .next()
             .filter(|s| !s.is_empty())
-            .unwrap_or(repo);
-        let slug = sanitize_slug(slug_candidate).unwrap_or_else(|_| slug_candidate.to_string());
+            .unwrap_or(&repo);
+        let Ok(slug) = resolve_repo_skill_slug(slug_candidate, dir) else {
+            continue;
+        };
         let md_sha = entry.get("sha").and_then(Value::as_str).unwrap_or("");
         let remote_sha = dir_sha_map.get(dir).map(String::as_str).unwrap_or(md_sha);
         let saved_ver = versions.get(&slug);
@@ -1482,8 +1793,8 @@ pub async fn browse_skill_repo(
             })
             .unwrap_or("");
         let same_repo = saved_ver.is_some_and(|v| {
-            v.get("owner").and_then(Value::as_str) == Some(owner)
-                && v.get("repo").and_then(Value::as_str) == Some(repo)
+            v.get("owner").and_then(Value::as_str) == Some(owner.as_str())
+                && v.get("repo").and_then(Value::as_str) == Some(repo.as_str())
         });
         let has_update = is_installed
             && same_repo
@@ -1509,8 +1820,8 @@ pub async fn browse_skill_repo(
     }
 
     // 并发拉取 SKILL.md 描述预览（上限 30 项，分批并发 8，失败不影响列表返回）
-    let enc_owner = urlencoding::encode(owner);
-    let enc_repo = urlencoding::encode(repo);
+    let enc_owner = urlencoding::encode(&owner);
+    let enc_repo = urlencoding::encode(&repo);
     let enc_branch = encode_url_path(&resolved_branch);
     let preview_count = skills.len().min(30);
     for chunk_start in (0..preview_count).step_by(8) {
@@ -1539,9 +1850,13 @@ pub async fn browse_skill_repo(
                 if !resp.status().is_success() {
                     return (idx, None);
                 }
-                let Ok(text) = resp.text().await else {
+                let Ok(bytes) =
+                    read_reqwest_bytes_limited(resp, MAX_REPO_PREVIEW_MD_BYTES, "SKILL.md 预览")
+                        .await
+                else {
                     return (idx, None);
                 };
+                let text = String::from_utf8_lossy(&bytes);
                 let (name, desc, _) = parse_skill_frontmatter_text(&text, &fallback_name);
                 (idx, Some((name, desc)))
             }
@@ -1589,22 +1904,23 @@ pub async fn install_repo_skill_with_mode(
     enabled_apps: &[String],
     install_mode: Option<&str>,
 ) -> Result<Value, String> {
-    let owner = owner.trim();
-    let repo = repo.trim();
-    let dir_clean = skill_dir.trim().trim_matches('/');
+    let owner = validate_github_owner_or_repo("owner", owner)?;
+    let repo = validate_github_owner_or_repo("repo", repo)?;
+    let branch = validate_github_branch(branch)?;
+    let dir_clean = validate_github_subpath(skill_dir)?;
     let slug_raw = dir_clean
         .rsplit('/')
         .next()
         .filter(|s| !s.is_empty())
-        .unwrap_or(repo);
-    let slug = sanitize_slug(slug_raw)?;
+        .unwrap_or(&repo);
+    let slug = resolve_repo_skill_slug(slug_raw, &dir_clean)?;
 
     let client = {
         let conn = super::db::open_default_db()?;
         super::db::build_http_client_with_proxy(&conn, 30)?
     };
     let (resolved_branch, doc) =
-        resolve_github_branch_and_tree(&client, owner, repo, branch).await?;
+        resolve_github_branch_and_tree(&client, &owner, &repo, &branch).await?;
     let tree_truncated = doc
         .get("truncated")
         .and_then(Value::as_bool)
@@ -1677,11 +1993,12 @@ pub async fn install_repo_skill_with_mode(
     ));
     std::fs::create_dir_all(&staging).map_err(|e| format!("创建 Skill 暂存目录失败: {e}"))?;
 
-    let enc_owner = urlencoding::encode(owner);
-    let enc_repo = urlencoding::encode(repo);
+    let enc_owner = urlencoding::encode(&owner);
+    let enc_repo = urlencoding::encode(&repo);
     let enc_branch = encode_url_path(&resolved_branch);
 
     let dl_res: Result<(), String> = (|| async {
+        let mut total_downloaded: usize = 0;
         for (repo_path, rel) in &files {
             let raw_url = format!(
                 "https://raw.githubusercontent.com/{enc_owner}/{enc_repo}/{enc_branch}/{}",
@@ -1696,7 +2013,14 @@ pub async fn install_repo_skill_with_mode(
             if !r.status().is_success() {
                 return Err(format!("下载 {rel} 返回 HTTP {}", r.status().as_u16()));
             }
-            let bytes = r.bytes().await.map_err(|e| e.to_string())?;
+            let remaining_total = MAX_REPO_TOTAL_BYTES.saturating_sub(total_downloaded);
+            if remaining_total == 0 {
+                return Err("仓库 Skill 总下载体积超过 25MB 安全上限".into());
+            }
+            let file_cap = MAX_REPO_SINGLE_FILE_BYTES.min(remaining_total);
+            let bytes =
+                read_reqwest_bytes_limited(r, file_cap, &format!("仓库文件 {rel}")).await?;
+            total_downloaded = total_downloaded.saturating_add(bytes.len());
             let out_path = staging.join(rel);
             if !out_path.starts_with(&staging) {
                 return Err(format!("仓库文件包含非法路径: {rel}"));
@@ -2280,6 +2604,81 @@ mod tests {
         let bomb_err =
             install_zip_skills_in(&conn, "bomb.zip", &bomb_b64, &[], &home, &openclaw).unwrap_err();
         assert!(bomb_err.contains("50MB"), "unexpected error: {bomb_err}");
+
+        // 5. GitHub 路径穿越拦截 + 中文目录名一致性 + custom 保留附属子目录 + 共享技能目录联动
+        assert!(validate_github_branch("../../../../evil/repo/git/trees/main").is_err());
+        assert!(validate_github_owner_or_repo("owner", "../evil").is_err());
+        assert!(validate_github_owner_or_repo("repo", "foo/bar").is_err());
+        let zh_slug = resolve_repo_skill_slug("代码审查", "skills/代码审查").unwrap();
+        assert!(zh_slug.starts_with("skill-"));
+        assert_eq!(
+            zh_slug,
+            resolve_repo_skill_slug("代码审查", "skills/代码审查").unwrap()
+        );
+
+        // create_custom_skill 仅覆写 SKILL.md，绝不误删 scripts/ 子目录
+        create_custom_skill_in(
+            &conn,
+            &CustomSkillInput {
+                slug_raw: "with-scripts",
+                name: "With Scripts",
+                description: "v1",
+                content: "v1 body",
+                enabled_apps: &[],
+            },
+            &home,
+            &openclaw,
+        )
+        .unwrap();
+        let script_dir = central_skills_dir(&openclaw)
+            .join("with-scripts")
+            .join("scripts");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        std::fs::write(script_dir.join("run.sh"), "echo ok\n").unwrap();
+        create_custom_skill_in(
+            &conn,
+            &CustomSkillInput {
+                slug_raw: "with-scripts",
+                name: "With Scripts",
+                description: "v2",
+                content: "v2 body",
+                enabled_apps: &[],
+            },
+            &home,
+            &openclaw,
+        )
+        .unwrap();
+        assert!(script_dir.join("run.sh").is_file());
+
+        // 共享 ~/.codex/skills：codex 与 chatgpt 联动启停
+        let shared_toggled = toggle_skill_apps_in(
+            &conn,
+            "with-scripts",
+            &["codex".into()],
+            &home,
+            &openclaw,
+        )
+        .unwrap();
+        let enabled_arr = shared_toggled["skill"]["enabledApps"].as_array().unwrap();
+        assert!(enabled_arr.iter().any(|v| v == "codex"));
+        assert!(enabled_arr.iter().any(|v| v == "chatgpt"));
+        let shared_off = toggle_skill_apps_in(
+            &conn,
+            "with-scripts",
+            &["chatgpt".into()],
+            &home,
+            &openclaw,
+        )
+        .unwrap();
+        assert!(shared_off["skill"]["enabledApps"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(!home
+            .join(".codex")
+            .join("skills")
+            .join("with-scripts")
+            .exists());
 
         let _ = std::fs::remove_dir_all(&home);
     }

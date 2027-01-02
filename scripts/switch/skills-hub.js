@@ -8,12 +8,13 @@
  * - ZIP 安全校验：50MB 解压总上限（防 Zip-Bomb）、拒绝 symlink/加密条目、完整 ZIP64 与路径边界防护
  * - GitHub 仓自动探测默认分支（`main` -> `master` 回退）、URL 路径编码、500 文件上限、`truncated`/限流提示与更新检测
  */
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { APP_CATALOG, findCatalogApp, resolveAppPaths } from './catalog.js'
-import { proxyAwareRequest } from './presets-net.js'
+import { proxyAwareFetch } from './presets-net.js'
 
 const MANAGED_MARKER = '.clawpanel-managed.json'
 const META_SKILL_REPOS = 'skill_repos'
@@ -22,6 +23,10 @@ const MAX_ZIP_COMPRESSED_BYTES = 25 * 1024 * 1024
 const MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
 const MAX_ZIP_FILES = 2000
 const MAX_REPO_SKILL_FILES = 500
+const MAX_REPO_SINGLE_FILE_BYTES = 5 * 1024 * 1024
+const MAX_REPO_TOTAL_BYTES = 25 * 1024 * 1024
+const MAX_REPO_TREE_JSON_BYTES = 25 * 1024 * 1024
+const MAX_REPO_PREVIEW_MD_BYTES = 1024 * 1024
 const SKILLHUB_COS_BASE = 'https://skillhub-1388575217.cos.ap-guangzhou.myqcloud.com'
 const SKILLHUB_API_BASE = 'https://lightmake.site/api/v1'
 
@@ -111,14 +116,43 @@ export function parseSkillFrontmatter(skillDir, fallbackSlug) {
   return { name, description }
 }
 
-function copyDirRecursive(src, dst) {
+function copyDirRecursive(src, dst, rootKey = canonicalDirKey(src), depth = 32, visited = new Set([rootKey])) {
+  if (depth <= 0) {
+    throw new Error(`Skill 目录递归深度超限（疑似循环链接）: ${src}`)
+  }
   fs.mkdirSync(dst, { recursive: true })
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
     if (entry.name === MANAGED_MARKER) continue
     const from = path.join(src, entry.name)
     const to = path.join(dst, entry.name)
-    if (entry.isDirectory()) copyDirRecursive(from, to)
-    else if (entry.isFile()) fs.copyFileSync(from, to)
+    if (entry.isSymbolicLink()) {
+      // 仅允许仓库内部有效软链，严禁逃逸出 Skill 根目录或循环链接
+      let resolved
+      try {
+        resolved = fs.realpathSync(from)
+      } catch (err) {
+        throw new Error(`Skill 包含无效符号链接 ${from}: ${err.message}`)
+      }
+      const targetKey = canonicalDirKey(resolved)
+      if (!targetKey.startsWith(`${rootKey}/`)) {
+        throw new Error(`Skill 包含逃逸出仓库目录的符号链接，已拒绝复制: ${from}`)
+      }
+      const st = fs.statSync(resolved)
+      if (st.isDirectory()) {
+        if (visited.has(targetKey)) {
+          throw new Error(`Skill 包含循环目录符号链接: ${from}`)
+        }
+        visited.add(targetKey)
+        copyDirRecursive(resolved, to, rootKey, depth - 1, visited)
+      } else if (st.isFile()) {
+        fs.copyFileSync(resolved, to)
+      }
+    } else if (entry.isDirectory()) {
+      visited.add(canonicalDirKey(from))
+      copyDirRecursive(from, to, rootKey, depth - 1, visited)
+    } else if (entry.isFile()) {
+      fs.copyFileSync(from, to)
+    }
   }
 }
 
@@ -155,7 +189,23 @@ function removeManagedTarget(dst) {
   try { fs.lstatSync(dst); exists = true } catch {}
   if (!exists) return false
   if (isSymlinkOrJunction(dst)) {
-    fs.unlinkSync(dst)
+    // Windows 目录 Junction / 目录符号链接必须使用 rmdirSync 移除，unlinkSync 会抛出 EPERM
+    if (process.platform === 'win32') {
+      try {
+        fs.rmdirSync(dst)
+      } catch (err) {
+        if (err?.code === 'ENOTDIR') fs.unlinkSync(dst)
+        else {
+          try { fs.unlinkSync(dst) } catch { throw err }
+        }
+      }
+    } else {
+      try {
+        fs.unlinkSync(dst)
+      } catch (err) {
+        try { fs.rmdirSync(dst) } catch { throw err }
+      }
+    }
     return true
   }
   if (fs.existsSync(path.join(dst, MANAGED_MARKER))) {
@@ -336,10 +386,23 @@ export function scanImportSkill(
 
   const existing = store.getSkillBySlug(slug)
   const { name, description } = parseSkillFrontmatter(dest, slug)
+  const prefs = new Map(store.listAppPreferences().map(p => [p.appId, p]))
+  const skillsSiblings = buildSkillsPathToSiblings(prefs, { homeDir, openclawDir })
   const enabledSet = new Set(existing?.enabledApps || [])
   const cleanAppId = String(sourceAppId || '').trim()
   if (cleanAppId && findCatalogApp(cleanAppId)?.capabilities?.skills) {
-    enabledSet.add(cleanAppId)
+    let added = false
+    try {
+      const p = resolveAppPaths(cleanAppId, { homeDir, openclawDir, pref: prefs.get(cleanAppId) || null })
+      if (p.skillsDir) {
+        const sibs = skillsSiblings.get(canonicalDirKey(p.skillsDir))
+        if (sibs?.length) {
+          for (const sib of sibs) enabledSet.add(sib)
+          added = true
+        }
+      }
+    } catch {}
+    if (!added) enabledSet.add(cleanAppId)
   }
   const chosenMode = installMode
     ? normalizeInstallMode(installMode)
@@ -372,6 +435,20 @@ export function scanImportSkill(
   return { ok: true, skill: rec, warnings: [] }
 }
 
+/** 统计每个物理 skills_dir 对应的共享兄弟应用列表（如 codex + chatgpt 共用 ~/.codex/skills） */
+function buildSkillsPathToSiblings(prefs, { homeDir, openclawDir }) {
+  const map = new Map()
+  for (const meta of APP_CATALOG) {
+    if (!meta.capabilities?.skills) continue
+    const paths = resolveAppPaths(meta.id, { homeDir, openclawDir, pref: prefs.get(meta.id) || null })
+    if (!paths.skillsDir) continue
+    const key = canonicalDirKey(paths.skillsDir)
+    if (!map.has(key)) map.set(key, [])
+    map.get(key).push(meta.id)
+  }
+  return map
+}
+
 export function toggleSkillApps(
   store,
   { slug, enabledApps = [], installMode = '', forceRefresh = false, homeDir = os.homedir(), openclawDir = store.openclawDir } = {}
@@ -382,24 +459,48 @@ export function toggleSkillApps(
   if (!fs.existsSync(src)) throw new Error(`中心仓目录缺失: ${src}`)
 
   const prefs = new Map(store.listAppPreferences().map(p => [p.appId, p]))
-  const desired = new Set(
+  const skillsSiblings = buildSkillsPathToSiblings(prefs, { homeDir, openclawDir })
+  const prevEnabled = new Set(rec.enabledApps || [])
+  const rawDesired = new Set(
     (Array.isArray(enabledApps) ? enabledApps : [])
       .map(s => String(s || '').trim())
       .filter(s => findCatalogApp(s)?.capabilities?.skills)
   )
   const warnings = []
+
+  // 对共享同一物理 skills_dir 的兄弟应用执行对称联动，避免单边取消先删后建
+  const desired = new Set(rawDesired)
+  for (const siblings of skillsSiblings.values()) {
+    if (siblings.length <= 1) continue
+    const anyRemoved = siblings.some(s => prevEnabled.has(s) && !rawDesired.has(s))
+    const anyAdded = siblings.some(s => !prevEnabled.has(s) && rawDesired.has(s))
+    const anyPresent = siblings.some(s => rawDesired.has(s))
+    if (anyRemoved && !anyAdded) {
+      for (const s of siblings) desired.delete(s)
+      if (anyPresent) {
+        warnings.push(`${siblings.join(' / ')} 共享同一 Skills 目录，已同步取消分发`)
+      }
+    } else if (anyPresent) {
+      for (const s of siblings) desired.add(s)
+    }
+  }
+
   const targetMode = installMode
     ? normalizeInstallMode(installMode)
     : normalizeInstallMode(rec.installMode, 'symlink')
   const modeChanged = Boolean(installMode) && targetMode !== normalizeInstallMode(rec.installMode, 'symlink')
   let usedMode = targetMode
 
+  const cleanedTargets = new Set()
   for (const oldApp of rec.enabledApps || []) {
     if (desired.has(oldApp)) continue
     let paths
     try { paths = resolveAppPaths(oldApp, { homeDir, openclawDir, pref: prefs.get(oldApp) || null }) } catch { continue }
     if (!paths.skillsDir) continue
     const target = path.join(paths.skillsDir, rec.slug)
+    const tkey = canonicalDirKey(target)
+    if (cleanedTargets.has(tkey)) continue
+    cleanedTargets.add(tkey)
     let exists = false
     try { fs.lstatSync(target); exists = true } catch {}
     if (exists) {
@@ -415,37 +516,61 @@ export function toggleSkillApps(
   }
 
   const finalEnabled = new Set()
+  const pathOutcomes = new Map()
   for (const appId of desired) {
     const paths = resolveAppPaths(appId, { homeDir, openclawDir, pref: prefs.get(appId) || null })
     if (!paths.skillsDir) continue
     const target = path.join(paths.skillsDir, rec.slug)
+    const tkey = canonicalDirKey(target)
+    if (pathOutcomes.has(tkey)) {
+      const outcome = pathOutcomes.get(tkey)
+      if (outcome.ok) {
+        usedMode = outcome.mode
+        finalEnabled.add(appId)
+      } else if (fs.existsSync(target)) {
+        finalEnabled.add(appId)
+      }
+      continue
+    }
+
     let exists = false
     try { fs.lstatSync(target); exists = true } catch {}
     const isManaged = exists && (isSymlinkOrJunction(target) || fs.existsSync(path.join(target, MANAGED_MARKER)))
 
     if (exists && !isManaged) {
-      // 已纳管或同源原生目录重新启用时直接放行，绝不报「目标目录已存在未纳管原生 Skill」错
+      // 已纳管或同源原生目录重新启用时直接放行，若中心仓版本有变化则明确提示未覆盖原生目录
       if ((rec.enabledApps || []).includes(appId) || isManagedNativeSkill(src, target, rec.sourceUrl)) {
+        if (!sameSkillMarkdownContent(src, target)) {
+          warnings.push(`${appId} 中的 ${rec.slug} 为非托管原生目录，中心仓更新未覆盖该目录（请手动处理或改为托管模式）`)
+        }
         finalEnabled.add(appId)
+        pathOutcomes.set(tkey, { ok: true, mode: usedMode })
         continue
       }
     }
     if (!exists && appId === 'hermes' && findHermesCategorizedNativeDir(paths.skillsDir, rec.slug, rec.sourceUrl)) {
+      if (forceRefresh) {
+        warnings.push(`${appId} 中的 ${rec.slug} 为非托管分类原生目录，中心仓更新未覆盖该目录`)
+      }
       finalEnabled.add(appId)
+      pathOutcomes.set(tkey, { ok: true, mode: usedMode })
       continue
     }
 
     if (isManaged && (rec.enabledApps || []).includes(appId) && !forceRefresh && !modeChanged) {
       finalEnabled.add(appId)
+      pathOutcomes.set(tkey, { ok: true, mode: usedMode })
       continue
     }
 
     try {
       usedMode = linkOrCopySkill(src, target, rec.slug, targetMode)
       finalEnabled.add(appId)
+      pathOutcomes.set(tkey, { ok: true, mode: usedMode })
     } catch (err) {
       warnings.push(err.message)
       if (fs.existsSync(target)) finalEnabled.add(appId)
+      pathOutcomes.set(tkey, { ok: false })
     }
   }
 
@@ -480,7 +605,64 @@ function detectSingleZipRootDir(entries) {
   return root
 }
 
-/** 从 SkillHub 拉取真实 ZIP 包解压至中心仓（遵循全局出站代理与全部 ZIP 安全校验） */
+/** 使用流式分块读取并强制执行最大字节限制，防止超大响应打爆 V8 内存 */
+async function proxyAwareRequestLimited(
+  store,
+  targetUrl,
+  { method = 'GET', headers = {}, body = null, timeoutMs = 20000, maxBytes = MAX_REPO_TOTAL_BYTES, label = '远程资源' } = {}
+) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    const resp = await proxyAwareFetch(store, targetUrl, {
+      method,
+      headers,
+      body: body != null ? body : undefined,
+      signal: controller.signal,
+      connectTimeoutMs: Math.min(timeoutMs, 15000),
+    })
+    const contentLen = Number(resp.headers.get('content-length') || 0)
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      try { await resp.body?.cancel?.() } catch {}
+      controller.abort()
+      throw new Error(`${label} 大小 (${contentLen} 字节) 超过安全上限 (${maxBytes} 字节)`)
+    }
+    const chunks = []
+    let total = 0
+    if (resp.body) {
+      const reader = resp.body.getReader()
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (!value?.byteLength) continue
+          total += value.byteLength
+          if (total > maxBytes) {
+            try { await reader.cancel() } catch {}
+            controller.abort()
+            throw new Error(`${label} 体积超过安全上限 (${maxBytes} 字节)，已中止下载`)
+          }
+          chunks.push(Buffer.from(value))
+        }
+      } finally {
+        try { reader.releaseLock() } catch {}
+      }
+    }
+    const buffer = Buffer.concat(chunks, total)
+    const hdrObj = Object.fromEntries(resp.headers.entries())
+    return {
+      status: resp.status,
+      ok: resp.ok,
+      text: buffer.toString('utf8'),
+      buffer,
+      headers: hdrObj,
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** 从 SkillHub 拉取真实 ZIP 包解压至中心仓（遵循全局出站代理、25MB 流式上限与全部 ZIP 安全校验） */
 async function installSkillHub(store, payload = {}, { homeDir = os.homedir(), openclawDir = store.openclawDir } = {}) {
   const slug = sanitizeSlug(payload?.slug || payload?.name || '')
   const enabledApps = Array.isArray(payload?.enabledApps) ? payload.enabledApps : []
@@ -489,19 +671,25 @@ async function installSkillHub(store, payload = {}, { homeDir = os.homedir(), op
   const cosUrl = `${SKILLHUB_COS_BASE}/skills/${encodeURIComponent(slug)}.zip`
   let zipBuf = null
   try {
-    const resp = await proxyAwareRequest(store, cosUrl, {
+    const resp = await proxyAwareRequestLimited(store, cosUrl, {
       method: 'GET',
       headers: { 'user-agent': 'ClawPanel-SkillHub/1.0' },
       timeoutMs: 30000,
+      maxBytes: MAX_ZIP_COMPRESSED_BYTES,
+      label: 'COS 技能包',
     })
     if (resp.ok && resp.buffer?.length) zipBuf = resp.buffer
-  } catch {}
+  } catch (err) {
+    if (err.message?.includes('安全上限')) throw err
+  }
   if (!zipBuf) {
     const apiUrl = `${SKILLHUB_API_BASE}/download?slug=${encodeURIComponent(slug)}`
-    const resp = await proxyAwareRequest(store, apiUrl, {
+    const resp = await proxyAwareRequestLimited(store, apiUrl, {
       method: 'GET',
       headers: { 'user-agent': 'ClawPanel-SkillHub/1.0' },
       timeoutMs: 30000,
+      maxBytes: MAX_ZIP_COMPRESSED_BYTES,
+      label: 'SkillHub 技能包',
     })
     if (!resp.ok) throw new Error(`SkillHub 下载失败: HTTP ${resp.status}`)
     zipBuf = resp.buffer
@@ -609,18 +797,30 @@ export function installSkill(store, payload = {}, { homeDir = os.homedir(), open
   const central = centralSkillsDir(openclawDir)
   fs.mkdirSync(central, { recursive: true })
   const dest = path.join(central, slug)
-  const staging = path.join(central, `.tmp-custom-${slug}-${process.pid}-${Date.now()}`)
   const body = rawContent.startsWith('---')
     ? rawContent
     : `---\nname: ${name}\ndescription: ${description}\n---\n\n${rawContent}\n`
 
-  try {
-    fs.mkdirSync(staging, { recursive: true })
-    fs.writeFileSync(path.join(staging, 'SKILL.md'), body, 'utf8')
-    swapStagingDirIntoDest(staging, dest)
-  } catch (err) {
-    fs.rmSync(staging, { recursive: true, force: true })
-    throw err
+  if (fs.existsSync(dest) && fs.statSync(dest).isDirectory()) {
+    // 已存在中心仓目录时仅原子覆写 SKILL.md，完整保留原有 scripts/ 等附属子目录
+    const tmpMd = path.join(dest, `.tmp-SKILL.md.${process.pid}.${Date.now()}`)
+    try {
+      fs.writeFileSync(tmpMd, body, 'utf8')
+      fs.renameSync(tmpMd, path.join(dest, 'SKILL.md'))
+    } catch (err) {
+      try { fs.unlinkSync(tmpMd) } catch {}
+      throw err
+    }
+  } else {
+    const staging = path.join(central, `.tmp-custom-${slug}-${process.pid}-${Date.now()}`)
+    try {
+      fs.mkdirSync(staging, { recursive: true })
+      fs.writeFileSync(path.join(staging, 'SKILL.md'), body, 'utf8')
+      swapStagingDirIntoDest(staging, dest)
+    } catch (err) {
+      fs.rmSync(staging, { recursive: true, force: true })
+      throw err
+    }
   }
 
   const existing = store.getSkillBySlug(slug)
@@ -685,10 +885,13 @@ export function saveSkillRepos(store, repos) {
   const cleaned = []
   const seen = new Set()
   for (const item of repos) {
-    const owner = String(item?.owner || '').trim()
-    const repo = String(item?.repo || '').trim()
-    if (!owner || !repo) continue
-    const subpath = String(item?.subpath || '').trim().replace(/^\/+|\/+$/g, '')
+    const rawOwner = String(item?.owner || '').trim()
+    const rawRepo = String(item?.repo || '').trim()
+    if (!rawOwner || !rawRepo) continue
+    const owner = validateGithubOwnerOrRepo('owner', rawOwner)
+    const repo = validateGithubOwnerOrRepo('repo', rawRepo)
+    const subpath = validateGithubSubpath(item?.subpath || '')
+    const branch = validateGithubBranch(item?.branch || '')
     // 使用 (owner, repo, subpath) 三元组去重，支持同一 Monorepo 配置多个子目录
     const dedupKey = `${owner.toLowerCase()}/${repo.toLowerCase()}#${subpath}`
     if (seen.has(dedupKey)) continue
@@ -701,12 +904,88 @@ export function saveSkillRepos(store, repos) {
       name: String(item?.name || (subpath ? `${owner}/${repo}/${subpath}` : `${owner}/${repo}`)).trim(),
       owner,
       repo,
-      branch: String(item?.branch || '').trim(),
+      branch,
       subpath,
     })
   }
   store.setMetaJson(META_SKILL_REPOS, cleaned)
   return { ok: true, repos: cleaned }
+}
+
+function validateGithubOwnerOrRepo(label, raw) {
+  const trimmed = String(raw || '').trim()
+  if (
+    !trimmed
+    || trimmed.length > 100
+    || trimmed === '.'
+    || trimmed === '..'
+    || trimmed.includes('..')
+    || /[\u0000-\u001f\u007f\s]/.test(trimmed)
+    || !/^[A-Za-z0-9._-]+$/.test(trimmed)
+  ) {
+    throw new Error(`非法的 GitHub ${label} 参数: ${raw}`)
+  }
+  return trimmed
+}
+
+function validateGithubBranch(raw) {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed || trimmed.toLowerCase() === 'auto' || trimmed.toUpperCase() === 'HEAD') {
+    return trimmed
+  }
+  if (
+    trimmed.startsWith('/')
+    || trimmed.endsWith('/')
+    || trimmed.includes('//')
+    || trimmed.includes('..')
+    || trimmed.includes('@{')
+    || /[\u0000-\u001f\u007f\s\\?#%:~^*\[]/.test(trimmed)
+  ) {
+    throw new Error(`非法的 GitHub branch 参数: ${raw}`)
+  }
+  for (const seg of trimmed.split('/')) {
+    if (!seg || seg === '.' || seg === '..' || seg.includes('..')) {
+      throw new Error(`非法的 GitHub branch 段: ${raw}`)
+    }
+  }
+  return trimmed
+}
+
+function validateGithubSubpath(raw) {
+  const trimmed = String(raw || '').trim().replace(/^\/+|\/+$/g, '')
+  if (!trimmed) return ''
+  if (trimmed.includes('..') || /[\u0000-\u001f\u007f\\?#%]/.test(trimmed)) {
+    throw new Error(`非法的仓库子路径参数: ${raw}`)
+  }
+  for (const seg of trimmed.split('/')) {
+    if (!seg || seg === '.' || seg === '..') {
+      throw new Error(`非法的仓库子路径段: ${raw}`)
+    }
+  }
+  return trimmed
+}
+
+/** 解析 GitHub 仓库目录名对应的合法 slug（纯非 ASCII 目录稳定映射为 skill-<6位sha256>） */
+function resolveRepoSkillSlug(slugCandidate, dirPath = '') {
+  const clean = String(slugCandidate || '').trim()
+  if (
+    !clean
+    || clean === '.'
+    || clean === '..'
+    || clean.includes('..')
+    || clean.includes('/')
+    || clean.includes('\\')
+    || /[\u0000-\u001f\u007f]/.test(clean)
+  ) {
+    throw new Error(`无效的 Skill 目录标识: ${slugCandidate}`)
+  }
+  try {
+    return sanitizeSlug(clean)
+  } catch {
+    const key = String(dirPath || '').trim() || clean
+    const hex = crypto.createHash('sha256').update(key, 'utf8').digest('hex').slice(0, 6)
+    return `skill-${hex}`
+  }
 }
 
 function encodeUrlPath(rawPath) {
@@ -742,24 +1021,39 @@ function formatGithubError(resp) {
 
 /** 自动探测默认分支并拉取文件树（空分支或 `main` 返回 404 时查 `/repos` 并按 `main` -> `master` 回退） */
 async function resolveGithubBranchAndTree(store, owner, repo, requestedBranch) {
+  const o = validateGithubOwnerOrRepo('owner', owner)
+  const r = validateGithubOwnerOrRepo('repo', repo)
+  const reqBr = validateGithubBranch(requestedBranch)
   const headers = buildGithubHeaders()
-  const encOwner = encodeURIComponent(owner)
-  const encRepo = encodeURIComponent(repo)
-  const reqBr = String(requestedBranch || '').trim()
+  const encOwner = encodeURIComponent(o)
+  const encRepo = encodeURIComponent(r)
 
   const fetchTree = async br => {
-    const url = `https://api.github.com/repos/${encOwner}/${encRepo}/git/trees/${encodeUrlPath(br)}?recursive=1`
-    return await proxyAwareRequest(store, url, { method: 'GET', headers, timeoutMs: 25000 })
+    const cleanBr = validateGithubBranch(br)
+    const url = `https://api.github.com/repos/${encOwner}/${encRepo}/git/trees/${encodeUrlPath(cleanBr)}?recursive=1`
+    return await proxyAwareRequestLimited(store, url, {
+      method: 'GET',
+      headers,
+      timeoutMs: 25000,
+      maxBytes: MAX_REPO_TREE_JSON_BYTES,
+      label: 'GitHub 仓库索引',
+    })
   }
 
   const detectDefaultBranch = async () => {
     try {
       const metaUrl = `https://api.github.com/repos/${encOwner}/${encRepo}`
-      const metaResp = await proxyAwareRequest(store, metaUrl, { method: 'GET', headers, timeoutMs: 15000 })
+      const metaResp = await proxyAwareRequestLimited(store, metaUrl, {
+        method: 'GET',
+        headers,
+        timeoutMs: 15000,
+        maxBytes: 1024 * 1024,
+        label: 'GitHub 仓库元数据',
+      })
       if (metaResp.ok) {
         const metaDoc = JSON.parse(metaResp.text)
         const def = String(metaDoc?.default_branch || '').trim()
-        if (def) return def
+        if (def) return validateGithubBranch(def)
       } else if (metaResp.status === 403 || metaResp.status === 429) {
         throw new Error(formatGithubError(metaResp))
       }
@@ -803,12 +1097,12 @@ async function resolveGithubBranchAndTree(store, owner, repo, requestedBranch) {
 }
 
 export async function browseSkillRepo(store, { owner, repo, branch = '', subpath = '' } = {}) {
-  const o = String(owner || '').trim()
-  const r = String(repo || '').trim()
-  const sub = String(subpath || '').trim().replace(/^\/+|\/+$/g, '')
-  if (!o || !r) throw new Error('缺少 GitHub 仓库 owner 或 repo')
+  const o = validateGithubOwnerOrRepo('owner', owner)
+  const r = validateGithubOwnerOrRepo('repo', repo)
+  const br = validateGithubBranch(branch)
+  const sub = validateGithubSubpath(subpath)
 
-  const { branch: resolvedBranch, doc } = await resolveGithubBranchAndTree(store, o, r, branch)
+  const { branch: resolvedBranch, doc } = await resolveGithubBranchAndTree(store, o, r, br)
   const tree = Array.isArray(doc?.tree) ? doc.tree : []
   const treeTruncated = Boolean(doc?.truncated)
   const installed = new Set(store.listSkillRegistry().map(s => s.slug))
@@ -846,7 +1140,7 @@ export async function browseSkillRepo(store, { owner, repo, branch = '', subpath
     acceptedDirs.push(dir)
     const nameCand = (dir.split('/').filter(Boolean).pop()) || r
     let slug
-    try { slug = sanitizeSlug(nameCand) } catch { slug = nameCand }
+    try { slug = resolveRepoSkillSlug(nameCand, dir) } catch { continue }
     const remoteSha = String(dirShaMap.get(dir) || entry.sha || '')
     const savedVer = versions[slug] || null
     const isInstalled = installed.has(slug)
@@ -881,10 +1175,12 @@ export async function browseSkillRepo(store, { owner, repo, branch = '', subpath
     await Promise.all(batch.map(async sk => {
       try {
         const rawUrl = `https://raw.githubusercontent.com/${encOwner}/${encRepo}/${encBranch}/${encodeUrlPath(sk.skillMdPath)}`
-        const resp = await proxyAwareRequest(store, rawUrl, {
+        const resp = await proxyAwareRequestLimited(store, rawUrl, {
           method: 'GET',
           headers: { 'user-agent': 'ClawPanel-SwitchHub' },
           timeoutMs: 8000,
+          maxBytes: MAX_REPO_PREVIEW_MD_BYTES,
+          label: 'SKILL.md 预览',
         })
         if (resp.ok && resp.text) {
           const parsed = parseSkillFrontmatterText(resp.text, sk.name)
@@ -910,12 +1206,13 @@ export async function installRepoSkill(
   store,
   { owner, repo, branch = '', skillDir = '', enabledApps = [], installMode = '', homeDir = os.homedir(), openclawDir = store.openclawDir } = {}
 ) {
-  const o = String(owner || '').trim()
-  const r = String(repo || '').trim()
-  const dirClean = String(skillDir || '').trim().replace(/^\/+|\/+$/g, '')
-  const slug = sanitizeSlug((dirClean.split('/').filter(Boolean).pop()) || r)
+  const o = validateGithubOwnerOrRepo('owner', owner)
+  const r = validateGithubOwnerOrRepo('repo', repo)
+  const br = validateGithubBranch(branch)
+  const dirClean = validateGithubSubpath(skillDir)
+  const slug = resolveRepoSkillSlug((dirClean.split('/').filter(Boolean).pop()) || r, dirClean)
 
-  const { branch: resolvedBranch, doc } = await resolveGithubBranchAndTree(store, o, r, branch)
+  const { branch: resolvedBranch, doc } = await resolveGithubBranchAndTree(store, o, r, br)
   const treeTruncated = Boolean(doc?.truncated)
   const tree = Array.isArray(doc?.tree) ? doc.tree : []
   const dirEntry = tree.find(e => e?.type === 'tree' && String(e?.path || '') === dirClean)
@@ -949,14 +1246,23 @@ export async function installRepoSkill(
   try {
     fs.mkdirSync(staging, { recursive: true })
     const resolvedStaging = path.resolve(staging)
+    let totalDownloaded = 0
     for (const f of files) {
+      const remainingTotal = MAX_REPO_TOTAL_BYTES - totalDownloaded
+      if (remainingTotal <= 0) {
+        throw new Error('仓库 Skill 总下载体积超过 25MB 安全上限')
+      }
+      const fileCap = Math.min(MAX_REPO_SINGLE_FILE_BYTES, remainingTotal)
       const rawUrl = `https://raw.githubusercontent.com/${encOwner}/${encRepo}/${encBranch}/${encodeUrlPath(f.repoPath)}`
-      const resp = await proxyAwareRequest(store, rawUrl, {
+      const resp = await proxyAwareRequestLimited(store, rawUrl, {
         method: 'GET',
         headers: { 'user-agent': 'ClawPanel-SwitchHub' },
         timeoutMs: 30000,
+        maxBytes: fileCap,
+        label: `仓库文件 ${f.rel}`,
       })
       if (!resp.ok) throw new Error(`下载 ${f.rel} 返回 HTTP ${resp.status}`)
+      totalDownloaded += resp.buffer.length
       const outPath = path.join(staging, f.rel)
       const resolvedOut = path.resolve(outPath)
       if (!resolvedOut.startsWith(resolvedStaging + path.sep)) {

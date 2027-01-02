@@ -12,7 +12,14 @@ import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { APP_CATALOG, findCatalogApp, resolveAppPaths } from './catalog.js'
-import { captureSnapshot, restoreSnapshot, unifiedDiff, writeTextAtomic } from './snapshot.js'
+import {
+  captureSnapshot,
+  restoreSnapshot,
+  sha256Hex as snapSha256Hex,
+  snapshotsRootIn,
+  unifiedDiff,
+  writeTextAtomic,
+} from './snapshot.js'
 
 export const BUILTIN_PROMPT_TEMPLATES = [
   {
@@ -105,6 +112,72 @@ function renderPromptForPath(filePath, normalizedLf) {
   return normalizedLf
 }
 
+function presetMatchesDigest(preset, filePath, normalizedDigest) {
+  const normContent = normalizePromptText(preset.content)
+  if (sha256Hex(normContent) === normalizedDigest) return true
+  if (isCursorMdcPath(filePath)) {
+    return sha256Hex(renderPromptForPath(filePath, normContent)) === normalizedDigest
+  }
+  return false
+}
+
+/** 校验快照备份相对路径未穿越根目录并返回 UTF-8 原始文本 */
+function readVerifiedSnapshotText(openclawDir, snap) {
+  if (snap.sha256Before === 'ABSENT') return null
+  const rel = String(snap.backupRelPath || '').replace(/\\/g, '/')
+  if (!rel || path.isAbsolute(rel) || rel.split('/').some(seg => !seg || seg === '.' || seg === '..')) {
+    throw new Error('快照备份路径非法')
+  }
+  const backupPath = path.join(snapshotsRootIn(openclawDir), rel)
+  const buf = fs.readFileSync(backupPath)
+  if (snapSha256Hex(buf) !== snap.sha256Before) {
+    throw new Error('快照校验和不一致')
+  }
+  return new TextDecoder('utf-8', { fatal: true }).decode(buf)
+}
+
+/** 查找文件被面板首次接管前的原始状态（null 表示原本不存在） */
+function resolvePrePromptRestoreTarget(store, openclawDir, owners, filePath, presets) {
+  const targetKey = canonicalPathKey(filePath)
+  const seenIds = new Set()
+  const candidates = []
+  for (const owner of owners) {
+    for (const s of store.listSnapshots(owner, 100)) {
+      if (canonicalPathKey(s.filePath) === targetKey && !seenIds.has(s.id)) {
+        seenIds.add(s.id)
+        candidates.push(s)
+      }
+    }
+  }
+  candidates.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+  const promptSnaps = candidates.filter(s => {
+    const r = String(s.reason || '')
+    return r.startsWith('prompt:') && !r.startsWith('prompt:__deactivate__')
+  })
+  if (!promptSnaps.length) return { found: false, originalText: null }
+
+  for (const snap of promptSnaps) {
+    if (snap.sha256Before === 'ABSENT') return { found: true, originalText: null }
+    try {
+      const text = readVerifiedSnapshotText(openclawDir, snap)
+      if (text !== null) {
+        const digest = sha256Hex(normalizePromptText(text))
+        const wasPreset = presets.some(p => presetMatchesDigest(p, filePath, digest))
+        if (!wasPreset) return { found: true, originalText: text }
+      }
+    } catch {}
+  }
+
+  const earliest = promptSnaps[promptSnaps.length - 1]
+  if (earliest.sha256Before === 'ABSENT') return { found: true, originalText: null }
+  try {
+    const text = readVerifiedSnapshotText(openclawDir, earliest)
+    return { found: true, originalText: text }
+  } catch {
+    return { found: false, originalText: null }
+  }
+}
+
 /** 严格按 UTF-8 读取 Prompt 文件；遇到 GBK/UTF-16 等非 UTF-8 编码直接抛出明确错误 */
 function readPromptFileStrict(filePath) {
   if (!fs.existsSync(filePath)) return { exists: false, raw: '', bytes: 0 }
@@ -159,17 +232,10 @@ export function listPromptsOverview(store, { homeDir = os.homedir(), openclawDir
     let matchedPresetId = ''
     if (exists && !nonUtf8) {
       // 同哈希优先匹配当前已激活该应用的预设，其次匹配最新更新的预设（presets 已按 updated_at DESC 排序）
-      const hashMatches = p => {
-        const normContent = normalizePromptText(p.content)
-        const rawHash = sha256Hex(normContent)
-        if (rawHash === digest) return true
-        if (isCursorMdcPath(paths.promptFile)) {
-          return sha256Hex(renderPromptForPath(paths.promptFile, normContent)) === digest
-        }
-        return false
-      }
-      const activeMatch = presets.find(p => Array.isArray(p.activeApps) && p.activeApps.includes(meta.id) && hashMatches(p))
-      const firstMatch = activeMatch || presets.find(hashMatches)
+      const activeMatch = presets.find(
+        p => Array.isArray(p.activeApps) && p.activeApps.includes(meta.id) && presetMatchesDigest(p, paths.promptFile, digest)
+      )
+      const firstMatch = activeMatch || presets.find(p => presetMatchesDigest(p, paths.promptFile, digest))
       if (firstMatch) matchedPresetId = firstMatch.id
     }
 
@@ -224,19 +290,8 @@ export function savePromptPreset(store, payload) {
   return { preset: rec }
 }
 
-export function applyPromptPreset(
-  store,
-  { presetId, appIds = [], dryRun = false, homeDir = os.homedir(), openclawDir = store.openclawDir } = {}
-) {
-  const preset = store.getPromptPreset(presetId)
-  if (!preset) throw new Error(`Prompt 预设不存在: ${presetId}`)
-  const targets = Array.isArray(appIds) && appIds.length ? appIds : preset.targetApps
-  if (!targets.length) throw new Error('请至少选择一个目标应用')
-
-  const prefs = new Map(store.listAppPreferences().map(p => [p.appId, p]))
+function collectPromptTargetGroups(targets, prefs, { homeDir, openclawDir }) {
   const pathToSiblings = buildPathToSiblingApps(prefs, { homeDir, openclawDir })
-  const normalizedLf = normalizePromptText(preset.content)
-
   const byPath = new Map()
   for (const rawId of targets) {
     const meta = findCatalogApp(rawId)
@@ -251,13 +306,172 @@ export function applyPromptPreset(
       })
     }
   }
+  return Array.from(byPath.values())
+}
+
+function deactivatePromptApps(store, { appIds = [], dryRun = false, homeDir = os.homedir(), openclawDir = store.openclawDir } = {}) {
+  const targets = Array.isArray(appIds) ? appIds.filter(Boolean) : []
+  if (!targets.length) throw new Error('停用全局 Prompt 时请至少选择一个目标应用')
+
+  const prefs = new Map(store.listAppPreferences().map(p => [p.appId, p]))
+  const groups = collectPromptTargetGroups(targets, prefs, { homeDir, openclawDir })
+  if (!groups.length) throw new Error('未找到支持全局 Prompt 的目标应用')
+
+  const presets = store.listPromptPresets()
+  const plan = []
+  const warnings = []
+
+  for (const { filePath, appIds: owners } of groups) {
+    const { exists, raw: before } = readPromptFileStrict(filePath)
+    if (!exists) {
+      plan.push({
+        appIds: owners,
+        path: filePath,
+        exists: false,
+        changed: false,
+        after: '',
+        removeFile: false,
+        diff: '',
+      })
+      continue
+    }
+
+    const beforeDigest = sha256Hex(normalizePromptText(before))
+    const matchesActive = presets.some(
+      p => Array.isArray(p.activeApps) && p.activeApps.some(a => owners.includes(a)) && presetMatchesDigest(p, filePath, beforeDigest)
+    )
+    if (!matchesActive) {
+      warnings.push(`${filePath} 已被外部修改或并非当前激活预设内容，已保留磁盘文件并仅取消面板激活状态`)
+      plan.push({
+        appIds: owners,
+        path: filePath,
+        exists: true,
+        changed: false,
+        after: before,
+        removeFile: false,
+        diff: '',
+      })
+      continue
+    }
+
+    const restoreTarget = resolvePrePromptRestoreTarget(store, openclawDir, owners, filePath, presets)
+    if (restoreTarget.found && restoreTarget.originalText !== null) {
+      const orig = restoreTarget.originalText
+      plan.push({
+        appIds: owners,
+        path: filePath,
+        exists: true,
+        changed: before !== orig,
+        after: orig,
+        removeFile: false,
+        diff: unifiedDiff(path.basename(filePath), before, orig),
+      })
+    } else {
+      plan.push({
+        appIds: owners,
+        path: filePath,
+        exists: true,
+        changed: true,
+        after: '',
+        removeFile: true,
+        diff: unifiedDiff(path.basename(filePath), before, ''),
+      })
+    }
+  }
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      deactivated: true,
+      warnings,
+      files: plan.map(({ after: _a, removeFile: _r, ...rest }) => rest),
+    }
+  }
+
+  const snapshots = []
+  const rollbackSnaps = []
+  const filesWritten = []
+  try {
+    for (const item of plan) {
+      if (!item.changed) continue
+      let firstSnap = true
+      for (const owner of (item.appIds.length ? item.appIds : ['prompt'])) {
+        const snap = captureSnapshot(store, owner, item.path, 'prompt:__deactivate__')
+        if (firstSnap) {
+          rollbackSnaps.push(snap)
+          firstSnap = false
+        }
+        snapshots.push(snap)
+      }
+      if (item.removeFile) {
+        fs.unlinkSync(item.path)
+      } else {
+        writeTextAtomic(item.path, item.after, { sensitive: false })
+      }
+      filesWritten.push(item.path)
+    }
+  } catch (err) {
+    for (const snap of rollbackSnaps.reverse()) {
+      try { restoreSnapshot(store, snap.id) } catch {}
+    }
+    throw err
+  }
+
+  const deactivatedSet = new Set(plan.flatMap(p => p.appIds))
+  for (const p of store.listPromptPresets()) {
+    const nextActive = (p.activeApps || []).filter(a => !deactivatedSet.has(a))
+    if (nextActive.length !== (p.activeApps || []).length) {
+      store.upsertPromptPreset({ ...p, activeApps: nextActive, updatedAt: new Date().toISOString() })
+    }
+  }
+
+  return {
+    ok: true,
+    dryRun: false,
+    deactivated: true,
+    deactivatedApps: Array.from(deactivatedSet).sort(),
+    preset: null,
+    filesWritten,
+    snapshots,
+    warnings,
+    files: plan.map(({ after: _a, removeFile: _r, ...rest }) => rest),
+  }
+}
+
+export function applyPromptPreset(
+  store,
+  { presetId, appIds = [], dryRun = false, homeDir = os.homedir(), openclawDir = store.openclawDir } = {}
+) {
+  const trimmedId = String(presetId ?? '').trim()
+  if (!trimmedId || trimmedId === '__deactivate__') {
+    return deactivatePromptApps(store, { appIds, dryRun, homeDir, openclawDir })
+  }
+
+  const preset = store.getPromptPreset(trimmedId)
+  if (!preset) throw new Error(`Prompt 预设不存在: ${trimmedId}`)
+  const targets = Array.isArray(appIds) && appIds.length ? appIds : preset.targetApps
+  if (!targets.length) throw new Error('请至少选择一个目标应用')
+
+  const prefs = new Map(store.listAppPreferences().map(p => [p.appId, p]))
+  const groups = collectPromptTargetGroups(targets, prefs, { homeDir, openclawDir })
+  const normalizedLf = normalizePromptText(preset.content)
+  const allPresets = store.listPromptPresets()
 
   const plan = []
-  for (const { filePath, appIds: owners } of byPath.values()) {
+  const warnings = []
+  for (const { filePath, appIds: owners } of groups) {
     const { exists, raw: before } = readPromptFileStrict(filePath)
     const renderedLf = renderPromptForPath(filePath, normalizedLf)
     const preserveCrlf = exists && before.includes('\r\n')
     const after = preserveCrlf ? renderedLf.replace(/\n/g, '\r\n') : renderedLf
+    if (exists && before !== after) {
+      const beforeDigest = sha256Hex(normalizePromptText(before))
+      const isManagedOnDisk = allPresets.some(p => presetMatchesDigest(p, filePath, beforeDigest))
+      if (!isManagedOnDisk) {
+        warnings.push(`${filePath} 为未纳管的本地规则文件，启用预设将覆盖原内容（已自动创建快照可回滚）`)
+      }
+    }
     plan.push({
       appIds: owners,
       path: filePath,
@@ -269,21 +483,30 @@ export function applyPromptPreset(
   }
 
   if (dryRun) {
-    return { ok: true, dryRun: true, files: plan.map(({ after: _a, ...rest }) => rest) }
+    return { ok: true, dryRun: true, warnings, files: plan.map(({ after: _a, ...rest }) => rest) }
   }
 
   const snapshots = []
+  const rollbackSnaps = []
   const filesWritten = []
   try {
     for (const item of plan) {
       if (!item.changed) continue
-      const snap = captureSnapshot(store, item.appIds[0] || 'prompt', item.path, `prompt:${preset.id}`)
-      snapshots.push(snap)
+      let firstSnap = true
+      // 为共享同一物理规则文件的所有关联应用登记快照所属权
+      for (const owner of (item.appIds.length ? item.appIds : ['prompt'])) {
+        const snap = captureSnapshot(store, owner, item.path, `prompt:${preset.id}`)
+        if (firstSnap) {
+          rollbackSnaps.push(snap)
+          firstSnap = false
+        }
+        snapshots.push(snap)
+      }
       writeTextAtomic(item.path, item.after, { sensitive: false })
       filesWritten.push(item.path)
     }
   } catch (err) {
-    for (const snap of snapshots.reverse()) {
+    for (const snap of rollbackSnaps.reverse()) {
       try { restoreSnapshot(store, snap.id) } catch {}
     }
     throw err
@@ -308,6 +531,7 @@ export function applyPromptPreset(
     preset: updated,
     filesWritten,
     snapshots,
+    warnings,
     files: plan.map(({ after: _a, ...rest }) => rest),
   }
 }
@@ -330,19 +554,32 @@ export function importPromptFromApp(store, { appId, name = '', homeDir = os.home
   const existingPresets = store.listPromptPresets()
   const existingIds = new Set(existingPresets.map(p => p.id))
   const baseExisting = store.getPromptPreset(baseId)
+  const prefs = new Map(store.listAppPreferences().map(p => [p.appId, p]))
+  const pathToSiblings = buildPathToSiblingApps(prefs, { homeDir, openclawDir })
+  const siblings = pathToSiblings.get(canonicalPathKey(paths.promptFile)) || [meta.id]
+
   let id = baseId
-  let targetApps = [meta.id]
-  let activeApps = [meta.id]
+  let targetApps = Array.from(new Set(siblings)).sort()
+  let activeApps = Array.from(new Set(siblings)).sort()
 
   if (baseExisting) {
     const sameContent = normalizePromptText(baseExisting.content) === normalizePromptText(content)
     const sameName = !customTitle || customTitle === baseExisting.name
     if (sameContent && sameName) {
       id = baseExisting.id
-      targetApps = Array.from(new Set([...(baseExisting.targetApps || []), meta.id])).sort()
-      activeApps = Array.from(new Set([...(baseExisting.activeApps || []), meta.id])).sort()
+      targetApps = Array.from(new Set([...(baseExisting.targetApps || []), ...siblings])).sort()
+      activeApps = Array.from(new Set([...(baseExisting.activeApps || []), ...siblings])).sort()
     } else {
       id = allocateUniquePresetId(existingIds, baseId)
+    }
+  }
+
+  const siblingSet = new Set(siblings)
+  for (const other of existingPresets) {
+    if (other.id === id) continue
+    const nextActive = (other.activeApps || []).filter(a => !siblingSet.has(a))
+    if (nextActive.length !== (other.activeApps || []).length) {
+      store.upsertPromptPreset({ ...other, activeApps: nextActive })
     }
   }
 
