@@ -20116,6 +20116,41 @@ const handlers = {
   // —— 应用重启（Web 端由 tauri-api.js 包装层直接调 location.reload，到这里说明绕过了包装）——
   relaunch_app() { throw new Error('Web 模式请直接刷新浏览器') },
 
+  // —— 客户端覆盖安装 / 在线更新（Tauri 桌面专属，Web 模式无法覆盖本地客户端）——
+  // 返回与桌面端一致的结构化结果，便于前端统一按 ok / supported / cancelled / error 处理。
+  download_app_installer() {
+    return {
+      ok: false,
+      supported: false,
+      cancelled: false,
+      error: 'Web 模式不支持客户端覆盖安装，请从浏览器下载完整安装包或使用服务端更新脚本',
+    }
+  },
+  cancel_app_installer_download() {
+    return {
+      ok: false,
+      supported: false,
+      cancelled: false,
+      error: 'Web 模式不支持客户端覆盖安装，请从浏览器下载完整安装包或使用服务端更新脚本',
+    }
+  },
+  install_downloaded_app_installer() {
+    return {
+      ok: false,
+      supported: false,
+      cancelled: false,
+      error: 'Web 模式不支持客户端覆盖安装，请从浏览器下载完整安装包或使用服务端更新脚本',
+    }
+  },
+  reveal_downloaded_installer() {
+    return {
+      ok: false,
+      supported: false,
+      cancelled: false,
+      error: 'Web 模式不支持客户端覆盖安装，请从浏览器下载完整安装包或使用服务端更新脚本',
+    }
+  },
+
   // —— Cloudflare Tunnel / ClawApp 安装（Tauri 桌面专属）——
   install_cftunnel() { throw new Error('Web 模式不支持安装 Cloudflare Tunnel，请使用桌面客户端') },
   cftunnel_action() { throw new Error('Web 模式不支持操作 Cloudflare Tunnel，请使用桌面客户端') },

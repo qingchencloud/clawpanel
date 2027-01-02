@@ -17,7 +17,6 @@ import { isForeignGatewayError, showGatewayConflictGuidance } from './lib/gatewa
 import { tryShowEngagement } from './components/engagement.js'
 import { toast } from './components/toast.js'
 import { initI18n, t, getLang, setLang, getAvailableLangs } from './lib/i18n.js'
-import { renderMarkdown } from './lib/markdown.js'
 import { initFeatureGates } from './lib/feature-gates.js'
 import { onKernelChange } from './lib/kernel.js'
 import { showFloorBlocker, hideFloorBlocker } from './components/floor-blocker.js'
@@ -25,6 +24,7 @@ import { currentRoutePath, isSwitchHubRoute } from './lib/hub-routes.js'
 import { registerEngine, initEngineManager, getActiveEngine, getActiveEngineId, needsInitialEngineChoice, isEngineSetupDeferred, adoptActiveEngineSelection, onEngineChange, resolveEngineIdByRoute, syncEngineByRoute } from './lib/engine-manager.js'
 import { initSiteMessageCenter, refreshSiteMessageCenter } from './components/site-message-center.js'
 import { initProgressTray } from './components/sw-progress-tray.js'
+import { showInstallerUpdateModal } from './components/installer-update-modal.js'
 import openclawEngine from './engines/openclaw/index.js'
 import hermesEngine from './engines/hermes/index.js'
 import deepseekHarnessEngine from './engines/deepseek-harness/index.js'
@@ -66,82 +66,6 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;')
 }
 
-function sanitizeReleaseNotesHtml(html) {
-  if (!html || typeof DOMParser === 'undefined') return ''
-  const doc = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html')
-  const root = doc.body.firstElementChild
-  const allowedTags = new Set([
-    'A', 'BLOCKQUOTE', 'BR', 'CODE', 'DIV', 'EM', 'H1', 'H2', 'H3', 'H4',
-    'LI', 'OL', 'P', 'PRE', 'SPAN', 'STRONG', 'TABLE', 'TBODY', 'TD',
-    'TH', 'THEAD', 'TR', 'UL',
-  ])
-  const blockedTags = new Set(['EMBED', 'IFRAME', 'MATH', 'OBJECT', 'SCRIPT', 'STYLE', 'SVG'])
-
-  const walk = (node) => {
-    for (const child of Array.from(node.children)) {
-      if (blockedTags.has(child.tagName)) {
-        child.remove()
-        continue
-      }
-      if (!allowedTags.has(child.tagName)) {
-        walk(child)
-        child.replaceWith(...Array.from(child.childNodes))
-        continue
-      }
-
-      for (const attr of Array.from(child.attributes)) {
-        const name = attr.name.toLowerCase()
-        if (name.startsWith('on') || name === 'style') {
-          child.removeAttribute(attr.name)
-        }
-      }
-
-      if (child.tagName === 'A') {
-        const href = child.getAttribute('href') || ''
-        const safe = safeExternalHref(href, '')
-        if (safe) {
-          child.setAttribute('href', safe)
-          child.setAttribute('target', '_blank')
-          child.setAttribute('rel', 'noopener')
-        } else {
-          child.removeAttribute('href')
-        }
-      } else {
-        child.removeAttribute('href')
-        child.removeAttribute('src')
-        child.removeAttribute('target')
-        child.removeAttribute('rel')
-      }
-
-      walk(child)
-    }
-  }
-
-  walk(root)
-  return root.innerHTML
-}
-
-function renderReleaseNotesMarkdown(markdown) {
-  const text = String(markdown || '').trim()
-  if (!text) return ''
-  return sanitizeReleaseNotesHtml(renderMarkdown(text))
-}
-
-function safeExternalHref(raw, fallback = 'https://claw.qt.cool') {
-  try {
-    const url = new URL(String(raw || '').trim() || fallback, 'https://claw.qt.cool')
-    const host = url.hostname.toLowerCase()
-    if (host === 'claw.qt.cool') {
-      url.protocol = 'https:'
-      return url.toString()
-    }
-    if ((host === 'github.com' || host === 'api.github.com') && url.protocol === 'https:') {
-      return url.toString()
-    }
-  } catch {}
-  return fallback
-}
-
 function compareVersions(a, b) {
   const parse = (value) => String(value || '').replace(/^v/i, '').split(/[^0-9]/).filter(Boolean).map(Number)
   const pa = parse(a)
@@ -162,186 +86,6 @@ async function getInstalledAppVersion() {
     return await getVersion()
   } catch {
     return APP_VERSION
-  }
-}
-
-function formatBytes(value, fallback = '') {
-  const size = Number(value)
-  if (!Number.isFinite(size) || size <= 0) return fallback
-  const units = ['B', 'KB', 'MB', 'GB']
-  let next = size
-  let unit = 0
-  while (next >= 1024 && unit < units.length - 1) {
-    next /= 1024
-    unit += 1
-  }
-  return `${next >= 10 || unit === 0 ? next.toFixed(0) : next.toFixed(1)} ${units[unit]}`
-}
-
-function getInstallerAsset(panelInfo) {
-  const asset = panelInfo?.recommendedAsset
-  return asset && typeof asset === 'object' ? asset : null
-}
-
-function getInstallerUrl(panelInfo) {
-  return safeExternalHref(
-    panelInfo?.recommendedAsset?.downloadUrl || panelInfo?.downloadUrl || 'https://claw.qt.cool'
-  )
-}
-
-function getGitHubReleaseUrl(panelInfo) {
-  if (panelInfo?.source === 'site') return 'https://github.com/qingchencloud/clawpanel/releases'
-  return safeExternalHref(panelInfo?.url, 'https://github.com/qingchencloud/clawpanel/releases')
-}
-
-function getInstallerStepKey(asset) {
-  const platform = String(asset?.platform || '').toLowerCase()
-  const fileType = String(asset?.fileType || '').toLowerCase()
-  const name = String(asset?.name || '').toLowerCase()
-  if (platform === 'windows' || fileType === 'exe' || fileType === 'msi') return 'about.installerStepWindows'
-  if (platform === 'macos' || fileType === 'dmg') return 'about.installerStepMacos'
-  if (platform === 'linux') {
-    if (fileType === 'deb') return 'about.installerStepLinuxDeb'
-    if (fileType === 'rpm') return 'about.installerStepLinuxRpm'
-    if (fileType === 'appimage' || name.endsWith('.appimage')) return 'about.installerStepLinuxAppImage'
-    return 'about.installerStepLinux'
-  }
-  return 'about.installerStepGeneric'
-}
-
-function formatInstallerMeta(asset) {
-  if (!asset) return ''
-  const parts = []
-  const platform = [asset.platform, asset.arch].filter(Boolean).join(' / ')
-  const size = asset.sizeText || formatBytes(asset.size)
-  if (platform) parts.push(platform)
-  if (asset.fileType) parts.push(String(asset.fileType).toUpperCase())
-  if (size) parts.push(size)
-  if (asset.sourceText) parts.push(asset.sourceText)
-  return parts.join(' · ')
-}
-
-let _cleanupInstallerUpdateModal = null
-
-function showInstallerUpdateModal({ panelInfo, latest, installedVersion }) {
-  if (_cleanupInstallerUpdateModal) {
-    try { _cleanupInstallerUpdateModal() } catch {}
-    _cleanupInstallerUpdateModal = null
-  }
-  const old = document.getElementById('installer-update-overlay')
-  if (old) old.remove()
-
-  const asset = getInstallerAsset(panelInfo)
-  const downloadUrl = getInstallerUrl(panelInfo)
-  const githubUrl = getGitHubReleaseUrl(panelInfo)
-  const assetName = asset?.name || t('about.downloadFullInstaller')
-  const assetMeta = formatInstallerMeta(asset)
-  const changelog = String(panelInfo?.releaseNotes || '').trim()
-  const versionKey = String(latest || '').trim()
-  const sessionKey = versionKey ? `clawpanel_update_seen_session_${versionKey}` : ''
-
-  const overlay = document.createElement('div')
-  overlay.id = 'installer-update-overlay'
-  overlay.className = 'modal-overlay installer-update-overlay'
-  overlay.setAttribute('role', 'dialog')
-  overlay.setAttribute('aria-modal', 'true')
-  overlay.innerHTML = `
-    <div class="modal installer-update-modal" tabindex="-1">
-      <button class="installer-update-close" id="btn-installer-update-close" title="${escapeHtml(t('common.close'))}">&times;</button>
-      <div class="installer-update-head">
-        <div class="installer-update-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-            <path d="M7 10l5 5 5-5"/>
-            <path d="M12 15V3"/>
-          </svg>
-        </div>
-        <div class="installer-update-title-wrap">
-          <div class="installer-update-kicker">${escapeHtml(t('about.installerUpdateKicker'))}</div>
-          <div class="installer-update-title">${escapeHtml(t('about.versionAvailable', { version: latest }))}</div>
-          <div class="installer-update-subtitle">${escapeHtml(t('about.installerUpdateSubtitle'))}</div>
-        </div>
-      </div>
-
-      <div class="installer-update-grid">
-        <div class="installer-update-version-card">
-          <span>${escapeHtml(t('about.currentAppVersion'))}</span>
-          <strong>v${escapeHtml(installedVersion || APP_VERSION)}</strong>
-        </div>
-        <div class="installer-update-version-card installer-update-version-card-new">
-          <span>${escapeHtml(t('about.latestAppVersion'))}</span>
-          <strong>v${escapeHtml(latest)}</strong>
-        </div>
-      </div>
-
-      <div class="installer-update-asset">
-        <div class="installer-update-asset-label">${escapeHtml(t('about.recommendedInstaller'))}</div>
-        <div class="installer-update-asset-name">${escapeHtml(assetName)}</div>
-        ${assetMeta ? `<div class="installer-update-asset-meta">${escapeHtml(assetMeta)}</div>` : ''}
-      </div>
-
-      <div class="installer-update-steps">
-        <div class="installer-update-section-title">${escapeHtml(t('about.installerStepsTitle'))}</div>
-        <ol>
-          <li>${escapeHtml(t('about.installerStepDownload'))}</li>
-          <li>${escapeHtml(t(getInstallerStepKey(asset)))}</li>
-          <li>${escapeHtml(t('about.installerStepRestart'))}</li>
-        </ol>
-      </div>
-
-      ${changelog ? `
-        <div class="installer-update-notes">
-          <div class="installer-update-section-title">${escapeHtml(t('about.releaseNotes'))}</div>
-          <div class="installer-update-release-text installer-update-release-markdown">${renderReleaseNotesMarkdown(changelog)}</div>
-        </div>
-      ` : ''}
-
-      <div class="installer-update-actions">
-        <button class="btn btn-secondary btn-sm" id="btn-installer-update-later">${escapeHtml(t('about.remindLater'))}</button>
-        <button class="btn btn-secondary btn-sm" id="btn-installer-update-ignore">${escapeHtml(t('about.dismissVersion'))}</button>
-        <a class="btn btn-secondary btn-sm" id="btn-installer-update-github" href="${escapeHtml(githubUrl)}" target="_blank" rel="noopener">${escapeHtml(t('about.downloadFromGitHub'))}</a>
-        <a class="btn btn-primary btn-sm" id="btn-installer-update-download" href="${escapeHtml(downloadUrl)}" target="_blank" rel="noopener">${escapeHtml(t('about.downloadRecommendedInstaller'))}</a>
-      </div>
-    </div>
-  `
-
-  const onDocKeyDown = (event) => {
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      event.stopImmediatePropagation()
-      closeForSession()
-    }
-  }
-  const cleanup = () => {
-    document.removeEventListener('keydown', onDocKeyDown, true)
-    overlay.remove()
-    if (_cleanupInstallerUpdateModal === cleanup) _cleanupInstallerUpdateModal = null
-  }
-  const closeForSession = () => {
-    if (sessionKey) sessionStorage.setItem(sessionKey, '1')
-    cleanup()
-  }
-  const ignoreVersion = () => {
-    if (versionKey) localStorage.setItem('clawpanel_update_dismissed', versionKey)
-    cleanup()
-  }
-  _cleanupInstallerUpdateModal = cleanup
-
-  document.body.appendChild(overlay)
-  document.addEventListener('keydown', onDocKeyDown, true)
-  overlay.querySelector('#btn-installer-update-close')?.addEventListener('click', closeForSession)
-  overlay.querySelector('#btn-installer-update-later')?.addEventListener('click', closeForSession)
-  overlay.querySelector('#btn-installer-update-ignore')?.addEventListener('click', ignoreVersion)
-  overlay.querySelector('#btn-installer-update-download')?.addEventListener('click', closeForSession)
-  overlay.querySelector('#btn-installer-update-github')?.addEventListener('click', closeForSession)
-  overlay.addEventListener('click', (event) => {
-    if (event.target === overlay) closeForSession()
-  })
-  const modal = overlay.querySelector('.installer-update-modal')
-  if (modal) {
-    modal.scrollTop = 0
-    modal.focus({ preventScroll: true })
-    requestAnimationFrame(() => { modal.scrollTop = 0 })
   }
 }
 
@@ -1467,6 +1211,7 @@ const UPDATE_CHECK_INTERVAL = 30 * 60 * 1000 // 30 分钟
 const ANNOUNCEMENT_CHECK_INTERVAL = 30 * 60 * 1000 // 30 分钟
 let _updateCheckTimer = null
 let _announcementCheckTimer = null
+let _cleanupInstallerUpdateModal = null
 
 async function checkGlobalUpdate() {
   try {
@@ -1501,7 +1246,18 @@ async function openInstallerUpdateDialog(options = {}) {
   if (!latest) return false
   if (!options.force && compareVersions(latest, installedVersion) <= 0) return false
 
-  showInstallerUpdateModal({ panelInfo, latest, installedVersion })
+  // 更新弹窗已迁移至独立组件；保留清理句柄，重复打开时先释放旧实例
+  if (_cleanupInstallerUpdateModal) {
+    try { _cleanupInstallerUpdateModal() } catch {}
+    _cleanupInstallerUpdateModal = null
+  }
+  _cleanupInstallerUpdateModal = showInstallerUpdateModal({
+    panelInfo,
+    latest,
+    installedVersion,
+    autoStart: Boolean(options.autoStart),
+    titleHtml: escapeHtml(t('about.versionAvailable', { version: latest })),
+  })
   return true
 }
 

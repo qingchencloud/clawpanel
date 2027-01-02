@@ -83,7 +83,7 @@ pub(crate) fn should_prevent_lightweight_exit(
     !explicit_exit && !has_exit_code && lightweight_enabled && windows_empty && window_just_closed
 }
 
-fn explicit_quit(app: &AppHandle) {
+pub(crate) fn explicit_quit(app: &AppHandle) {
     EXPLICIT_EXIT_REQUESTED.store(true, Ordering::SeqCst);
     app.exit(0);
 }

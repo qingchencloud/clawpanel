@@ -551,6 +551,10 @@ pub fn run() {
             update::download_frontend_update,
             update::rollback_frontend_update,
             update::get_update_status,
+            update::download_app_installer,
+            update::cancel_app_installer_download,
+            update::install_downloaded_app_installer,
+            update::reveal_downloaded_installer,
             // Hermes Agent 管理
             hermes::check_python,
             hermes::check_hermes,

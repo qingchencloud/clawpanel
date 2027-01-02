@@ -465,6 +465,37 @@ function _debouncedReloadGateway() {
   _reloadTimer = setTimeout(() => { invoke('reload_gateway').catch(() => {}) }, 3000)
 }
 
+// 客户端覆盖安装命令仅在 Tauri 桌面端可用；Web/Mock 环境统一返回与 dev-api 兜底一致的结构化结果
+const WEB_INSTALLER_UNSUPPORTED_MESSAGE = 'Web 模式不支持客户端覆盖安装，请从浏览器下载完整安装包或使用服务端更新脚本'
+
+// Web/Mock 环境兜底：与 dev-api handler 保持相同字段（ok / supported / cancelled / error），避免非 Tauri 调用直接抛错
+function mockInvoke(cmd) {
+  if ([
+    'download_app_installer',
+    'cancel_app_installer_download',
+    'install_downloaded_app_installer',
+    'reveal_downloaded_installer',
+  ].includes(cmd)) {
+    return {
+      ok: false,
+      supported: false,
+      cancelled: false,
+      error: WEB_INSTALLER_UNSUPPORTED_MESSAGE,
+    }
+  }
+  return { ok: false, supported: false, error: `未实现的命令: ${cmd}` }
+}
+
+function installerInvoke(cmd, args) {
+  return invoke(cmd, args).catch((error) => {
+    // 桌面端保留原始错误，方便弹窗展示失败原因
+    if (isTauriRuntime()) throw error
+    const data = error && typeof error === 'object' ? error : {}
+    const fallback = mockInvoke(cmd)
+    return { ...fallback, error: data.error || fallback.error }
+  })
+}
+
 // 导出 API
 export const api = {
   platformPublicBenefits: () => platformInvoke('public_benefits'),
@@ -1033,6 +1064,17 @@ export const api = {
   getDeployConfig: () => cachedInvoke('get_deploy_config'),
   patchModelVision: () => invoke('patch_model_vision'),
   checkPanelUpdate: () => invoke('check_panel_update'),
+  // 面板完整安装包在线更新：桌面端一键下载 / 取消 / 启动安装器 / 打开安装包位置
+  downloadAppInstaller: ({ url, fileName, expectedHash, expectedSize, version } = {}) => installerInvoke('download_app_installer', {
+    url,
+    fileName,
+    expectedHash: expectedHash ?? null,
+    expectedSize: expectedSize ?? null,
+    version: version ?? null,
+  }),
+  cancelAppInstallerDownload: () => installerInvoke('cancel_app_installer_download'),
+  installDownloadedAppInstaller: ({ path, autoExit = true } = {}) => installerInvoke('install_downloaded_app_installer', { path, autoExit }),
+  revealDownloadedInstaller: ({ path } = {}) => installerInvoke('reveal_downloaded_installer', { path }),
   checkSiteAnnouncements: (locale) => invoke('check_site_announcements', { locale: normalizeSiteLocale(locale) }),
   writeEnvFile: (path, config) => invoke('write_env_file', { path, config }),
 

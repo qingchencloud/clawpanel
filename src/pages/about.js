@@ -294,14 +294,22 @@ function formatInstallerSummary(asset) {
   return meta ? `${name} (${meta})` : name
 }
 
-function renderPanelUpdateMeta({ statusHtml, installerSummary, websiteDownloadUrl, githubFallbackUrl }) {
+function renderPanelUpdateMeta({ statusHtml, installerSummary, websiteDownloadUrl, githubFallbackUrl, canOnlineUpdate = false }) {
+  // 桌面端且存在推荐安装包下载地址时，提供一键在线更新主按钮；浏览器下载仍作为次级兜底链接保留
+  const onlineButton = canOnlineUpdate
+    ? `<button class="btn btn-primary btn-sm" type="button" data-panel-update-online>${esc(t('about.updateNowOnline'))}</button>`
+    : ''
+  const downloadClass = canOnlineUpdate ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm'
+  // 已有在线更新主按钮时，官网直链作为“浏览器下载”兜底入口
+  const downloadLabel = canOnlineUpdate ? t('about.browserDownloadFallback') : t('about.downloadRecommendedInstaller')
   return `
     <div class="panel-update-status">${statusHtml}</div>
     ${installerSummary ? `<div class="panel-update-installer">${escapeAttr(installerSummary)}</div>` : ''}
     <div class="panel-update-actions">
+      ${onlineButton}
       <button class="btn btn-secondary btn-sm" type="button" data-panel-update-details>${t('about.viewUpdateDetails')}</button>
-      <a class="btn btn-primary btn-sm" href="${escapeAttr(websiteDownloadUrl)}" target="_blank" rel="noopener">${t('about.downloadRecommendedInstaller')}</a>
-      <a class="btn btn-secondary btn-sm" href="${escapeAttr(githubFallbackUrl)}" target="_blank" rel="noopener">${t('about.downloadFromGitHub')}</a>
+      <a class="${downloadClass}" href="${escapeAttr(websiteDownloadUrl)}" target="_blank" rel="noopener noreferrer">${downloadLabel}</a>
+      <a class="btn btn-secondary btn-sm" href="${escapeAttr(githubFallbackUrl)}" target="_blank" rel="noopener noreferrer">${t('about.downloadFromGitHub')}</a>
     </div>
   `
 }
@@ -310,6 +318,12 @@ function bindPanelUpdateDetails(meta, detail) {
   meta.querySelector('[data-panel-update-details]')?.addEventListener('click', () => {
     window.dispatchEvent(new CustomEvent('clawpanel:show-installer-update', {
       detail: { ...detail, force: true },
+    }))
+  })
+  meta.querySelector('[data-panel-update-online]')?.addEventListener('click', () => {
+    // 立即在线更新：打开更新弹窗后自动开始下载并启动安装器
+    window.dispatchEvent(new CustomEvent('clawpanel:show-installer-update', {
+      detail: { ...detail, force: true, autoStart: true },
     }))
   })
 }
@@ -338,6 +352,7 @@ async function checkNewVersion(cards, panelVersion) {
     const githubFallbackUrl = info?.source === 'site'
       ? 'https://github.com/qingchencloud/clawpanel/releases'
       : safeExternalHref(info?.url, 'https://github.com/qingchencloud/clawpanel/releases')
+    const canOnlineUpdate = isTauriRuntime() && !!recommendedAsset?.downloadUrl
     const effectiveVersion = isFakeUpdate ? binaryVersion : panelVersion
 
     if (isFakeUpdate) {
@@ -346,6 +361,7 @@ async function checkNewVersion(cards, panelVersion) {
         installerSummary,
         websiteDownloadUrl,
         githubFallbackUrl,
+        canOnlineUpdate,
       })
       bindPanelUpdateDetails(meta, { panelInfo: info, latest, installedVersion: binaryVersion })
     } else if (latest && latest !== effectiveVersion && compareVersions(latest, effectiveVersion) > 0) {
@@ -354,6 +370,7 @@ async function checkNewVersion(cards, panelVersion) {
         installerSummary,
         websiteDownloadUrl,
         githubFallbackUrl,
+        canOnlineUpdate,
       })
       bindPanelUpdateDetails(meta, { panelInfo: info, latest, installedVersion: binaryVersion })
     } else {
