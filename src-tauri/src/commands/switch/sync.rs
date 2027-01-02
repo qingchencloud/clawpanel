@@ -14,7 +14,8 @@ use super::db::{
     upsert_app_binding_conn, upsert_app_preference_conn, upsert_mcp_server_conn,
     upsert_model_pricing_conn, upsert_official_account_conn, upsert_prompt_preset_conn,
     upsert_provider_conn, upsert_skill_registry_conn, AppBindingRecord, AppPreferenceRecord,
-    McpServerRecord, OfficialAccountRecord, PromptPresetRecord, RouterSettings, SkillRegistryRecord,
+    McpServerRecord, OfficialAccountRecord, PromptPresetRecord, RouterSettings,
+    SkillRegistryRecord,
 };
 use super::presets_net::{
     read_response_text_bounded, send_with_safe_redirects, validate_outbound_url,
@@ -269,7 +270,8 @@ pub fn export_bundle_in(
             serde_json::to_value(m).unwrap_or_default()
         })
         .collect();
-    let mut outbound_proxy = get_meta_json_conn(conn, "outbound_proxy")?.unwrap_or_else(|| json!({}));
+    let mut outbound_proxy =
+        get_meta_json_conn(conn, "outbound_proxy")?.unwrap_or_else(|| json!({}));
     if !keep_secrets {
         if let Some(raw_url) = outbound_proxy
             .get("url")
@@ -333,7 +335,11 @@ pub fn import_bundle_in(
     if let Ok(pre) = export_bundle_in(conn, "", false) {
         let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f");
         let pre_json = serde_json::to_string_pretty(&pre).unwrap_or_default();
-        let _ = write_text_atomic(&backup_dir.join(format!("pre-import-{ts}.json")), &pre_json, true);
+        let _ = write_text_atomic(
+            &backup_dir.join(format!("pre-import-{ts}.json")),
+            &pre_json,
+            true,
+        );
         prune_pre_import_backups(&backup_dir);
     }
 
@@ -367,11 +373,10 @@ pub fn import_bundle_in(
     if let Some(arr) = data.get("providers").and_then(Value::as_array) {
         let mut n = 0usize;
         for (idx, item) in arr.iter().enumerate() {
-            let existing = item.get("id").and_then(Value::as_str).and_then(|id| {
-                super::db::get_provider_private_conn(&tx, id)
-                    .ok()
-                    .flatten()
-            });
+            let existing = item
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| super::db::get_provider_private_conn(&tx, id).ok().flatten());
             match normalize_provider_input(item, existing.as_ref(), (idx as i64 + 1) * 10) {
                 Ok(rec) => {
                     upsert_provider_conn(&tx, &rec)?;
@@ -1130,7 +1135,9 @@ mod tests {
         assert!(full_str.contains("proxypass"));
 
         // WebDAV SSRF 与路径穿越校验
-        assert!(save_webdav_config(&conn, &json!({ "url": "http://169.254.169.254/dav" })).is_err());
+        assert!(
+            save_webdav_config(&conn, &json!({ "url": "http://169.254.169.254/dav" })).is_err()
+        );
         assert!(save_webdav_config(
             &conn,
             &json!({ "url": "http://[::ffff:100.100.100.200]/dav" })

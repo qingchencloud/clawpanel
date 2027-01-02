@@ -182,7 +182,11 @@ fn render_prompt_for_path(path: &Path, normalized_lf: &str) -> String {
     }
 }
 
-fn preset_matches_digest(preset: &PromptPresetRecord, path: &Path, normalized_digest: &str) -> bool {
+fn preset_matches_digest(
+    preset: &PromptPresetRecord,
+    path: &Path,
+    normalized_digest: &str,
+) -> bool {
     let norm = normalize_prompt_text(&preset.content);
     if sha256_hex(&norm) == normalized_digest {
         return true;
@@ -381,7 +385,11 @@ pub fn list_prompts_overview_in(
                     p.active_apps.iter().any(|a| a == &meta.id)
                         && preset_matches_digest(p, &pf, &digest)
                 })
-                .or_else(|| presets.iter().find(|p| preset_matches_digest(p, &pf, &digest)));
+                .or_else(|| {
+                    presets
+                        .iter()
+                        .find(|p| preset_matches_digest(p, &pf, &digest))
+                });
             if let Some(p) = found {
                 matched = p.id.clone();
             }
@@ -644,13 +652,8 @@ fn deactivate_prompt_apps_in(
             let target = PathBuf::from(&item.path);
             let mut first_snap = true;
             for owner in &item.app_ids {
-                let snap = capture_snapshot(
-                    conn,
-                    openclaw_dir,
-                    owner,
-                    &target,
-                    "prompt:__deactivate__",
-                )?;
+                let snap =
+                    capture_snapshot(conn, openclaw_dir, owner, &target, "prompt:__deactivate__")?;
                 if first_snap {
                     rollback_snaps.push(snap.clone());
                     first_snap = false;

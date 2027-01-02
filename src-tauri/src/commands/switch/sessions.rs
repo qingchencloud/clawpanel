@@ -596,10 +596,7 @@ fn for_each_bounded_jsonl_line(file: &mut File, max_lines: usize, mut cb: impl F
     let mut oversized = false;
     let mut line_count = 0usize;
 
-    loop {
-        let Ok(n) = file.read(&mut chunk) else {
-            break;
-        };
+    while let Ok(n) = file.read(&mut chunk) {
         if n == 0 {
             break;
         }
@@ -966,7 +963,10 @@ fn query_sqlite_sessions(
     if app_id == "opencode" {
         let with_cnt = "SELECT s.id, COALESCE(s.title, ''), COALESCE(s.directory, ''), COALESCE(s.time_updated, 0), (SELECT COUNT(*) FROM message m WHERE m.session_id = s.id) FROM session s ORDER BY s.time_updated DESC LIMIT 200";
         let fallback_sql = "SELECT id, COALESCE(title, ''), COALESCE(directory, ''), COALESCE(time_updated, 0), 0 FROM session ORDER BY time_updated DESC LIMIT 200";
-        if let Ok(mut stmt) = conn.prepare(with_cnt).or_else(|_| conn.prepare(fallback_sql)) {
+        if let Ok(mut stmt) = conn
+            .prepare(with_cnt)
+            .or_else(|_| conn.prepare(fallback_sql))
+        {
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1341,12 +1341,20 @@ fn read_sqlite_session_detail(home_dir: &Path, uri: &str) -> Result<Value, Strin
                             .unwrap_or_default();
                         if text.is_empty() && !msg_id.is_empty() {
                             if let Some(ref mut ps) = part_stmt {
-                                if let Ok(part_rows) = ps.query_map([&msg_id], |r| r.get::<_, String>(0)) {
+                                if let Ok(part_rows) =
+                                    ps.query_map([&msg_id], |r| r.get::<_, String>(0))
+                                {
                                     let mut parts_text = Vec::new();
                                     for p_raw in part_rows.flatten() {
                                         if let Ok(pv) = serde_json::from_str::<Value>(&p_raw) {
-                                            let pt = pv.get("type").and_then(Value::as_str).unwrap_or("");
-                                            if matches!(pt, "" | "text" | "input_text" | "output_text") {
+                                            let pt = pv
+                                                .get("type")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("");
+                                            if matches!(
+                                                pt,
+                                                "" | "text" | "input_text" | "output_text"
+                                            ) {
                                                 let s = pv
                                                     .get("text")
                                                     .or_else(|| pv.get("content"))
@@ -1733,7 +1741,8 @@ mod tests {
     }
 
     #[test]
-    fn enforces_tail_window_256kb_line_skip_codex_dedup_kimi_parts_opencode_db_priority_and_cmd_safety() {
+    fn enforces_tail_window_256kb_line_skip_codex_dedup_kimi_parts_opencode_db_priority_and_cmd_safety(
+    ) {
         let home = std::env::temp_dir().join(format!(
             "clawpanel-sess-hardening-{}",
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
@@ -1773,17 +1782,9 @@ mod tests {
             )
             .unwrap();
             let b64 = "A".repeat(310 * 1024);
-            writeln!(
-                f,
-                r#"{{"role":"user","content":"{b64}"}}"#
-            )
-            .unwrap();
+            writeln!(f, r#"{{"role":"user","content":"{b64}"}}"#).unwrap();
             for i in 0..22_500usize {
-                writeln!(
-                    f,
-                    r#"{{"role":"user","content":"turn-{i:05}"}}"#
-                )
-                .unwrap();
+                writeln!(f, r#"{{"role":"user","content":"turn-{i:05}"}}"#).unwrap();
             }
         }
         let detail_huge = read_session_detail_in(&home, &huge_path.to_string_lossy()).unwrap();
@@ -1871,10 +1872,7 @@ mod tests {
         assert_eq!(oc_arr.len(), 1);
         let oc_fp = oc_arr[0]["filePath"].as_str().unwrap();
         assert!(oc_fp.starts_with("sqlite://"));
-        assert!(oc_arr[0]["updatedAt"]
-            .as_str()
-            .unwrap()
-            .contains(".555Z"));
+        assert!(oc_arr[0]["updatedAt"].as_str().unwrap().contains(".555Z"));
         let oc_detail = read_session_detail_in(&home, oc_fp).unwrap();
         assert_eq!(oc_detail["messages"][0]["text"], "来自 part 表的消息");
 

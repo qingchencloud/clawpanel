@@ -269,7 +269,11 @@ fn infer_mime_from_url(url: &str) -> &'static str {
     }
 }
 
-fn image_from_url_or_data(raw_url: &str, detail: Option<String>, hint_mime: Option<&str>) -> Option<IrImage> {
+fn image_from_url_or_data(
+    raw_url: &str,
+    detail: Option<String>,
+    hint_mime: Option<&str>,
+) -> Option<IrImage> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return None;
@@ -531,13 +535,16 @@ pub fn decode_request_to_ir(
                                                 for sb in sub_blocks {
                                                     match sb.get("type").and_then(Value::as_str) {
                                                         Some("text") => {
-                                                            if let Some(t) =
-                                                                sb.get("text").and_then(Value::as_str)
+                                                            if let Some(t) = sb
+                                                                .get("text")
+                                                                .and_then(Value::as_str)
                                                             {
                                                                 texts.push(t);
                                                             }
                                                         }
-                                                        Some("image" | "image_url" | "input_image") => {
+                                                        Some(
+                                                            "image" | "image_url" | "input_image",
+                                                        ) => {
                                                             if let Some(img) =
                                                                 decode_anthropic_image_block(sb)
                                                             {
@@ -709,13 +716,19 @@ pub fn decode_request_to_ir(
                                     }
                                     Some(Value::Array(arr)) => {
                                         for c in arr {
-                                            let ct = c.get("type").and_then(Value::as_str).unwrap_or("");
+                                            let ct =
+                                                c.get("type").and_then(Value::as_str).unwrap_or("");
                                             if matches!(ct, "input_image" | "image_url" | "image") {
                                                 if let Some(img) = decode_anthropic_image_block(c) {
                                                     parts.push(IrPart::Image(img));
                                                 }
-                                            } else if matches!(ct, "input_text" | "output_text" | "text" | "") {
-                                                if let Some(t) = c.get("text").and_then(Value::as_str) {
+                                            } else if matches!(
+                                                ct,
+                                                "input_text" | "output_text" | "text" | ""
+                                            ) {
+                                                if let Some(t) =
+                                                    c.get("text").and_then(Value::as_str)
+                                                {
                                                     if !t.is_empty() {
                                                         parts.push(IrPart::Text(t.to_string()));
                                                     }
@@ -899,7 +912,11 @@ pub fn decode_request_to_ir(
                                     Some(Value::Object(obj)) => obj
                                         .get("error")
                                         .or_else(|| obj.get("content"))
-                                        .and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string())))
+                                        .and_then(|v| {
+                                            v.as_str()
+                                                .map(str::to_string)
+                                                .or_else(|| Some(v.to_string()))
+                                        })
                                         .unwrap_or_else(|| Value::Object(obj.clone()).to_string()),
                                     Some(v) => v.to_string(),
                                     None => "{}".into(),
@@ -1468,8 +1485,9 @@ pub fn encode_ir_to_request(target_protocol: &str, ir: &IrRequest) -> Value {
                         } else {
                             content.clone()
                         };
-                        messages
-                            .push(json!({"role": "tool", "tool_call_id": tid, "content": final_content}));
+                        messages.push(
+                            json!({"role": "tool", "tool_call_id": tid, "content": final_content}),
+                        );
                         for img in tr_imgs {
                             extra_imgs.push(img);
                         }
@@ -2311,7 +2329,10 @@ pub fn sniff_usage_from_sse_payload(protocol: &str, payload: &str, acc: &mut IrU
                 let cand = um.get("candidatesTokenCount").and_then(Value::as_i64);
                 let thoughts = um.get("thoughtsTokenCount").and_then(Value::as_i64);
                 if cand.is_some() || thoughts.is_some() {
-                    let total_out = cand.unwrap_or(0).max(0).saturating_add(thoughts.unwrap_or(0).max(0));
+                    let total_out = cand
+                        .unwrap_or(0)
+                        .max(0)
+                        .saturating_add(thoughts.unwrap_or(0).max(0));
                     acc.output_tokens = acc.output_tokens.max(total_out);
                 }
             }
@@ -2739,7 +2760,9 @@ impl CrossProtocolSseTranslator {
                                 if let Some(inp) = cb.get("input") {
                                     let non_empty = match inp {
                                         Value::Object(map) => !map.is_empty(),
-                                        Value::String(s) => !s.trim().is_empty() && s.trim() != "{}",
+                                        Value::String(s) => {
+                                            !s.trim().is_empty() && s.trim() != "{}"
+                                        }
                                         Value::Null => false,
                                         _ => true,
                                     };
@@ -2749,7 +2772,8 @@ impl CrossProtocolSseTranslator {
                                             other => other.to_string(),
                                         };
                                         self.up_tool_has_args.insert(slot);
-                                        events.push(IrStreamEvent::ToolCallArgsDelta { slot, delta });
+                                        events
+                                            .push(IrStreamEvent::ToolCallArgsDelta { slot, delta });
                                     }
                                 }
                             }
@@ -3906,12 +3930,18 @@ mod tests {
             "https://cdn.example/a.jpg"
         );
         let gem_img = encode_ir_to_request("google-generative-ai", &ir_img);
-        assert_eq!(gem_img["contents"][0]["parts"][0]["inlineData"]["data"], "iVBORw==");
+        assert_eq!(
+            gem_img["contents"][0]["parts"][0]["inlineData"]["data"],
+            "iVBORw=="
+        );
         assert_eq!(
             gem_img["contents"][0]["parts"][1]["fileData"]["fileUri"],
             "https://cdn.example/a.jpg"
         );
-        let resp_img = encode_ir_to_request("openai-responses", &decode_request_to_ir("openai-completions", &oai_img, None, false));
+        let resp_img = encode_ir_to_request(
+            "openai-responses",
+            &decode_request_to_ir("openai-completions", &oai_img, None, false),
+        );
         assert_eq!(
             resp_img["input"][0]["content"][0]["image_url"],
             "data:image/png;base64,iVBORw=="
@@ -3942,11 +3972,8 @@ mod tests {
         assert_eq!(gem_sniffer.usage.output_tokens, 90);
 
         // 4. OpenAI Responses 推理流含 output_item.added/delta(summary_index)/output_item.done，且 Anthropic start.input & 多块 stop 保序
-        let mut anth_to_resp = CrossProtocolSseTranslator::new(
-            "anthropic-messages",
-            "openai-responses",
-            "o3".into(),
-        );
+        let mut anth_to_resp =
+            CrossProtocolSseTranslator::new("anthropic-messages", "openai-responses", "o3".into());
         let r_out = [
             anth_to_resp.push("data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":50}}}\n\n"),
             anth_to_resp.push("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n"),
@@ -3980,7 +4007,9 @@ mod tests {
         ]
         .concat()
         .join("");
-        assert!(a_out.contains("event: content_block_stop\ndata: {\"index\":0,\"type\":\"content_block_stop\"}"));
+        assert!(a_out.contains(
+            "event: content_block_stop\ndata: {\"index\":0,\"type\":\"content_block_stop\"}"
+        ));
         assert!(a_out.contains("\\\"k\\\":1"));
         assert!(a_out.contains("\\\"k\\\":2"));
     }

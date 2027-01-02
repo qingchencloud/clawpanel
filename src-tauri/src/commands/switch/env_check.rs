@@ -410,9 +410,8 @@ pub fn comment_shell_env_line_in(
                     && stmt.trim_start().starts_with("export ")
                     && !has_inline_fi
                 {
-                    single_if_replaced = Some(format!(
-                        "{before_stmt}: # [disabled by ClawPanel] {stmt}"
-                    ));
+                    single_if_replaced =
+                        Some(format!("{before_stmt}: # [disabled by ClawPanel] {stmt}"));
                 }
             }
             if let Some(replaced) = single_if_replaced {

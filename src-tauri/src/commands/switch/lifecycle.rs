@@ -1019,12 +1019,7 @@ fn stream_pipe_lines_tracked<R: Read>(
 
 #[cfg(test)]
 fn stream_pipe_lines<R: Read>(reader: R, task_id: Option<String>) -> String {
-    stream_pipe_lines_tracked(
-        reader,
-        task_id,
-        Arc::new(AtomicU64::new(0)),
-        Instant::now(),
-    )
+    stream_pipe_lines_tracked(reader, task_id, Arc::new(AtomicU64::new(0)), Instant::now())
 }
 
 fn read_panel_json_from_dir(openclaw_dir: &Path) -> Option<Value> {
@@ -1074,7 +1069,11 @@ fn collect_lifecycle_env_pairs(openclaw_dir: &Path) -> Vec<(String, String)> {
             if let Some(np) = cfg.get("networkProxy") {
                 let raw = np
                     .as_str()
-                    .or_else(|| np.as_object().and_then(|o| o.get("url")).and_then(Value::as_str))
+                    .or_else(|| {
+                        np.as_object()
+                            .and_then(|o| o.get("url"))
+                            .and_then(Value::as_str)
+                    })
                     .map(str::trim)
                     .unwrap_or("");
                 if !raw.is_empty() {
@@ -1235,7 +1234,8 @@ fn run_step_with_timeouts(
             break;
         }
         let last_ms = last_activity_ms.load(Ordering::Relaxed);
-        let idle_elapsed = Duration::from_millis((elapsed.as_millis() as u64).saturating_sub(last_ms));
+        let idle_elapsed =
+            Duration::from_millis((elapsed.as_millis() as u64).saturating_sub(last_ms));
         if !idle_timeout.is_zero() && idle_elapsed >= idle_timeout {
             timeout_msg = Some(format!(
                 "步骤执行空闲超时：{} 已连续 {}s 无输出",
@@ -2693,7 +2693,12 @@ mod tests {
         drop(conn);
 
         let pairs = collect_lifecycle_env_pairs(&tmp);
-        let find_val = |k: &str| pairs.iter().find(|(pk, _)| pk == k).map(|(_, v)| v.as_str());
+        let find_val = |k: &str| {
+            pairs
+                .iter()
+                .find(|(pk, _)| pk == k)
+                .map(|(_, v)| v.as_str())
+        };
         assert_eq!(find_val("HTTP_PROXY"), Some("http://127.0.0.1:7899"));
         assert_eq!(find_val("HTTPS_PROXY"), Some("http://127.0.0.1:7899"));
         assert_eq!(
@@ -2709,7 +2714,11 @@ mod tests {
         let idle_step = if cfg!(windows) {
             LifecycleStep {
                 program: "powershell.exe".into(),
-                args: vec!["-NoProfile".into(), "-Command".into(), "Start-Sleep -Seconds 10".into()],
+                args: vec![
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Start-Sleep -Seconds 10".into(),
+                ],
                 tolerate_failure: false,
                 only_if_prev_failed: false,
             }
@@ -2745,7 +2754,10 @@ mod tests {
         } else {
             LifecycleStep {
                 program: "sh".into(),
-                args: vec!["-c".into(), "while true; do echo tick; sleep 0.05; done".into()],
+                args: vec![
+                    "-c".into(),
+                    "while true; do echo tick; sleep 0.05; done".into(),
+                ],
                 tolerate_failure: false,
                 only_if_prev_failed: false,
             }

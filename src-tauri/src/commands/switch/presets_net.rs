@@ -281,7 +281,7 @@ pub(crate) async fn send_with_safe_redirects(
             cur_basic = None;
             cur_headers.retain(|(k, _)| !is_sensitive_redirect_header(k));
         }
-        if matches!(status, 301 | 302 | 303)
+        if matches!(status, 301..=303)
             && cur_method != reqwest::Method::GET
             && cur_method != reqwest::Method::HEAD
         {
@@ -1212,8 +1212,7 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
                 .await
                 {
                     if sr.status().is_success() {
-                        if let Ok(st) =
-                            read_response_text_bounded(sr, MAX_API_RESPONSE_BYTES).await
+                        if let Ok(st) = read_response_text_bounded(sr, MAX_API_RESPONSE_BYTES).await
                         {
                             secondary_doc = serde_json::from_str(&st).ok();
                         }
@@ -1260,7 +1259,10 @@ pub async fn query_provider_balance(req: &Value) -> Result<Value, String> {
             && trimmed.chars().count() <= 16
             && trimmed.chars().all(|c| {
                 c.is_ascii_alphanumeric()
-                    || matches!(c, '$' | '¥' | '€' | '£' | '₩' | '₹' | '฿' | '₿' | '.' | '_' | '-')
+                    || matches!(
+                        c,
+                        '$' | '¥' | '€' | '£' | '₩' | '₹' | '฿' | '₿' | '.' | '_' | '-'
+                    )
             });
         valid.then(|| trimmed.to_string())
     };
@@ -2155,11 +2157,10 @@ mod tests {
 
         let redirect_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let rport = redirect_listener.local_addr().unwrap().port();
-        let r_app = Router::new()
-            .route(
-                "/v1/models",
-                get(|| async { axum::response::Redirect::temporary("http://169.254.169.254/latest") }),
-            );
+        let r_app = Router::new().route(
+            "/v1/models",
+            get(|| async { axum::response::Redirect::temporary("http://169.254.169.254/latest") }),
+        );
         tokio::spawn(async move {
             let _ = axum::serve(redirect_listener, r_app).await;
         });

@@ -612,11 +612,16 @@ pub async fn apply_deeplink_async(
     if parsed["resource"].as_str() == Some("provider")
         && parsed["payload"]["autoApply"].as_bool() == Some(true)
     {
-        let hints = parsed["payload"]["appHints"].as_array().cloned().unwrap_or_default();
+        let hints = parsed["payload"]["appHints"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let needs_router = {
             let conn = super::db::open_db_at(openclaw_dir)?;
             hints.iter().any(|v| {
-                let Some(app_id) = v.as_str() else { return false };
+                let Some(app_id) = v.as_str() else {
+                    return false;
+                };
                 let prev = get_app_binding_conn(&conn, app_id)
                     .ok()
                     .flatten()
@@ -724,7 +729,8 @@ mod tests {
             .encode(r#"{"LD_PRELOAD":"/tmp/evil.so"}"#);
         assert!(parse_deeplink(&format!(
             "clawpanel://v1/import?resource=mcp&name=evil&command=npx&envB64={bad_env}"
-        )).is_err());
+        ))
+        .is_err());
 
         // apply=true & routeMode=router 实时端口传入 & 旧模型防串扰
         let applied_router = apply_deeplink_with_router_in(
@@ -740,9 +746,18 @@ mod tests {
             &std::fs::read_to_string(home.join(".claude").join("settings.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(cc_cfg["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:29999/app/claude-code");
+        assert_eq!(
+            cc_cfg["env"]["ANTHROPIC_BASE_URL"],
+            "http://127.0.0.1:29999/app/claude-code"
+        );
         assert!(cc_cfg["env"].get("ANTHROPIC_MODEL").is_none());
-        assert_eq!(get_app_binding_conn(&conn, "claude-code").unwrap().unwrap().active_model_id, "");
+        assert_eq!(
+            get_app_binding_conn(&conn, "claude-code")
+                .unwrap()
+                .unwrap()
+                .active_model_id,
+            ""
+        );
 
         let _ = std::fs::remove_dir_all(&home);
     }

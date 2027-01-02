@@ -126,7 +126,10 @@ pub async fn probe_provider_with_client(
             let msg = if err.is_timeout() {
                 "连接超时".to_string()
             } else {
-                sanitize_error_text(&err.to_string()).chars().take(160).collect()
+                sanitize_error_text(&err.to_string())
+                    .chars()
+                    .take(160)
+                    .collect()
             };
             json!({
                 "id": provider.id,
@@ -677,7 +680,8 @@ mod tests {
     async fn gemini_probe_uses_header_key_and_sanitizes_errors() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let captured =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
         let cap_m = captured.clone();
         let cap_s = captured.clone();
         let app = Router::new()
@@ -750,12 +754,18 @@ mod tests {
             .unwrap();
         assert_eq!(sc["ok"], false);
         let err_str = sc["error"].as_str().unwrap_or("");
-        assert!(!err_str.contains("AIzaSy"), "错误摘要泄露了 Gemini 密钥: {err_str}");
+        assert!(
+            !err_str.contains("AIzaSy"),
+            "错误摘要泄露了 Gemini 密钥: {err_str}"
+        );
 
         let seen = captured.lock().unwrap().clone();
         assert_eq!(seen.len(), 2);
         for (uri, hdr) in &seen {
-            assert!(!uri.contains("key="), "Gemini 探测 URL 不得携带 ?key=: {uri}");
+            assert!(
+                !uri.contains("key="),
+                "Gemini 探测 URL 不得携带 ?key=: {uri}"
+            );
             assert_eq!(hdr.as_deref(), Some("AIzaSyProbeSecret12345678901234"));
         }
         let _ = std::fs::remove_dir_all(&dir);

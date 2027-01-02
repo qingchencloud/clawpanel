@@ -979,10 +979,8 @@ pub(crate) fn has_jsonc_comments(raw: &str) -> bool {
             i += 1;
             continue;
         }
-        if b == b'/' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'/' || bytes[i + 1] == b'*' {
-                return true;
-            }
+        if b == b'/' && i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*') {
+            return true;
         }
         i += 1;
     }
@@ -1117,7 +1115,9 @@ fn jsonc_scan_value_end(bytes: &[u8], start: usize) -> usize {
                 let b = bytes[i];
                 if b.is_ascii_whitespace()
                     || matches!(b, b',' | b'}' | b']')
-                    || (b == b'/' && i + 1 < bytes.len() && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*'))
+                    || (b == b'/'
+                        && i + 1 < bytes.len()
+                        && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*'))
                 {
                     break;
                 }
@@ -1204,6 +1204,7 @@ struct JsoncEdit {
     order: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_jsonc_diff_edits(
     raw: &str,
     obj_open: usize,
@@ -1237,9 +1238,18 @@ fn collect_jsonc_diff_edits(
         if after_obj.contains_key(&prop.key) {
             continue;
         }
-        let line_start = raw[..prop.key_start].rfind('\n').map(|idx| idx + 1).unwrap_or(0);
-        let prefix_ws = raw[line_start..prop.key_start].chars().all(|c| c == ' ' || c == '\t');
-        let start = if prefix_ws { line_start } else { prop.key_start };
+        let line_start = raw[..prop.key_start]
+            .rfind('\n')
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        let prefix_ws = raw[line_start..prop.key_start]
+            .chars()
+            .all(|c| c == ' ' || c == '\t');
+        let start = if prefix_ws {
+            line_start
+        } else {
+            prop.key_start
+        };
         let mut end = prop.comma_idx.map(|c| c + 1).unwrap_or(prop.val_end);
         // 若删到行尾只剩空白，一并吸收该换行避免留下孤立空行
         let tail = &raw[end..];
@@ -1285,7 +1295,11 @@ fn collect_jsonc_diff_edits(
             }
         }
         let indented = jsonc_line_indent_at(raw, prop.key_start);
-        let use_indent = if indented.is_empty() { &prop_indent } else { &indented };
+        let use_indent = if indented.is_empty() {
+            &prop_indent
+        } else {
+            &indented
+        };
         let formatted = format_json_indented(new_val, use_indent, eol)?;
         *seq += 1;
         edits.push(JsoncEdit {
@@ -1379,7 +1393,8 @@ pub(crate) fn serialize_json_preserving_comments(
     if before_doc == after_doc {
         return Ok(before_raw.to_string());
     }
-    let (Some(before_map), Some(after_map)) = (before_doc.as_object(), after_doc.as_object()) else {
+    let (Some(before_map), Some(after_map)) = (before_doc.as_object(), after_doc.as_object())
+    else {
         return Ok(format!(
             "{}\n",
             serde_json::to_string_pretty(after_doc).map_err(|e| e.to_string())?
@@ -1394,13 +1409,22 @@ pub(crate) fn serialize_json_preserving_comments(
     let root_open = jsonc_skip_trivia(clean.as_bytes(), 0);
     let mut edits = Vec::new();
     let mut seq = 0usize;
-    if collect_jsonc_diff_edits(clean, root_open, before_map, after_map, "", eol, &mut edits, &mut seq).is_err() {
+    if collect_jsonc_diff_edits(
+        clean, root_open, before_map, after_map, "", eol, &mut edits, &mut seq,
+    )
+    .is_err()
+    {
         return Ok(format!(
             "{}\n",
             serde_json::to_string_pretty(after_doc).map_err(|e| e.to_string())?
         ));
     }
-    edits.sort_by(|a, b| b.start.cmp(&a.start).then_with(|| b.end.cmp(&a.end)).then_with(|| b.order.cmp(&a.order)));
+    edits.sort_by(|a, b| {
+        b.start
+            .cmp(&a.start)
+            .then_with(|| b.end.cmp(&a.end))
+            .then_with(|| b.order.cmp(&a.order))
+    });
     let mut out = clean.to_string();
     for e in edits {
         if e.start <= e.end && e.end <= out.len() {
@@ -1587,7 +1611,10 @@ fn apply_common_toml_snippets(
         common_doc.get("apps").and_then(|m| m.get(app_id)),
     ] {
         let Some(snip) = src else { continue };
-        if snip.is_null() || snip.as_object().is_some_and(|o| o.is_empty()) || snip.as_str().is_some_and(|s| s.trim().is_empty()) {
+        if snip.is_null()
+            || snip.as_object().is_some_and(|o| o.is_empty())
+            || snip.as_str().is_some_and(|s| s.trim().is_empty())
+        {
             continue;
         }
         snippets.push(snip);
@@ -1799,7 +1826,11 @@ pub fn patch_codex_toml(
     set_toml_bool_preserving_decor(section, "requires_openai_auth", true);
 
     let mut out = preserve_toml_eol(source, doc.to_string());
-    let eol = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    let eol = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     if !out.is_empty() && !out.ends_with('\n') {
         out.push_str(eol);
     }
@@ -1863,7 +1894,11 @@ pub fn patch_kimi_toml(
     }
 
     let mut out = preserve_toml_eol(source, doc.to_string());
-    let eol = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    let eol = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     if !out.is_empty() && !out.ends_with('\n') {
         out.push_str(eol);
     }
@@ -1871,7 +1906,11 @@ pub fn patch_kimi_toml(
 }
 
 /// 轻量 YAML 顶级区块精准补丁（复用于 Hermes `model:` 与 MiniMax `custom_provider:`）
-fn patch_yaml_section(source: &str, section_name: &str, entries: &[(&str, Option<&str>)]) -> String {
+fn patch_yaml_section(
+    source: &str,
+    section_name: &str,
+    entries: &[(&str, Option<&str>)],
+) -> String {
     let eol = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -1903,7 +1942,9 @@ fn patch_yaml_section(source: &str, section_name: &str, entries: &[(&str, Option
             if after_trim.is_empty() || after_trim.starts_with('#') {
                 header_idx = Some(i);
                 for (j, next_slot) in lines.iter().enumerate().skip(i + 1) {
-                    let Some(next) = next_slot.as_ref() else { continue };
+                    let Some(next) = next_slot.as_ref() else {
+                        continue;
+                    };
                     let nt = next.trim();
                     if !nt.is_empty()
                         && !nt.starts_with('#')
@@ -1945,7 +1986,10 @@ fn patch_yaml_section(source: &str, section_name: &str, entries: &[(&str, Option
                     .filter_map(|(k, v)| v.filter(|s| !s.is_empty()).map(|sv| (*k, sv)))
                     .collect();
                 if !non_empty.is_empty() {
-                    if lines.last().is_some_and(|l| l.as_deref().is_some_and(|s| !s.trim().is_empty())) {
+                    if lines
+                        .last()
+                        .is_some_and(|l| l.as_deref().is_some_and(|s| !s.trim().is_empty()))
+                    {
                         lines.push(Some(String::new()));
                     }
                     lines.push(Some(header_prefix));
@@ -3016,7 +3060,10 @@ pub fn plan_app_apply_in(
         .unwrap_or("");
     let model_id = if !intent.model_id.trim().is_empty() {
         intent.model_id.trim().to_string()
-    } else if let Some(p) = provider.as_ref().filter(|p| !p.default_model.trim().is_empty()) {
+    } else if let Some(p) = provider
+        .as_ref()
+        .filter(|p| !p.default_model.trim().is_empty())
+    {
         p.default_model.trim().to_string()
     } else {
         first_model_id.to_string()
@@ -3332,7 +3379,8 @@ pub fn plan_app_apply_in(
                     set_doc["model"] = json!({});
                 }
                 set_doc["model"]["name"] = json!(model_id);
-            } else if let Some(model_obj) = set_doc.get_mut("model").and_then(Value::as_object_mut) {
+            } else if let Some(model_obj) = set_doc.get_mut("model").and_then(Value::as_object_mut)
+            {
                 model_obj.remove("name");
                 if model_obj.is_empty() {
                     if let Some(root_map) = set_doc.as_object_mut() {
@@ -5798,7 +5846,9 @@ NODE_ENV = "prod"
 
     #[test]
     fn zero_dataloss_toml_inline_upgrade_yaml_jsonc_and_model_bleed_guards() {
-        use crate::commands::switch::db::{normalize_provider_input, open_db_at, upsert_provider_conn};
+        use crate::commands::switch::db::{
+            normalize_provider_input, open_db_at, upsert_provider_conn,
+        };
 
         // 1. Codex/Kimi InlineTable 自动升级、CRLF 保留与 commonDoc.global 合并
         let codex_inline = "model = \"old-model\"\r\nmodel_providers = { openai = { name = \"OpenAI\", base_url = \"https://api.openai.com/v1\" }, clawpanel = { name = \"Old\", extra = \"keep\" } }\r\n";
@@ -5815,8 +5865,14 @@ NODE_ENV = "prod"
         assert!(!codex_after.contains("model = \"old-model\""));
         let parsed_codex: toml_edit::DocumentMut = codex_after.parse().unwrap();
         assert!(parsed_codex["model_providers"].is_table());
-        assert_eq!(parsed_codex["model_providers"]["clawpanel"]["extra"].as_str(), Some("keep"));
-        assert_eq!(parsed_codex["model_providers"]["openai"]["base_url"].as_str(), Some("https://api.openai.com/v1"));
+        assert_eq!(
+            parsed_codex["model_providers"]["clawpanel"]["extra"].as_str(),
+            Some("keep")
+        );
+        assert_eq!(
+            parsed_codex["model_providers"]["openai"]["base_url"].as_str(),
+            Some("https://api.openai.com/v1")
+        );
 
         let common_applied = apply_common_toml_snippets(
             "existing = 1\r\n",
@@ -5855,7 +5911,9 @@ NODE_ENV = "prod"
         assert_eq!(parsed_jsonc["added"], true);
 
         // 4. WSL 双斜杠路径 & 空模型清除 & OpenClaw/OpenCode 指针清理 & apply_app_plan_in 防反向污染
-        assert!(is_wsl_unc_path("//wsl.localhost/Ubuntu/home/u/.codex/config.toml"));
+        assert!(is_wsl_unc_path(
+            "//wsl.localhost/Ubuntu/home/u/.codex/config.toml"
+        ));
         assert!(is_wsl_unc_path("//wsl$/Debian/home/u/.codex/config.toml"));
 
         let home = std::env::temp_dir().join(format!(
@@ -5918,8 +5976,14 @@ NODE_ENV = "prod"
             Some(18799),
         )
         .unwrap();
-        let oc1: Value = serde_json::from_str(&std::fs::read_to_string(openclaw_dir.join("openclaw.json")).unwrap()).unwrap();
-        assert_eq!(oc1["agents"]["defaults"]["model"]["primary"], "withmodels/wm-model-1");
+        let oc1: Value = serde_json::from_str(
+            &std::fs::read_to_string(openclaw_dir.join("openclaw.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            oc1["agents"]["defaults"]["model"]["primary"],
+            "withmodels/wm-model-1"
+        );
 
         // 再切到无模型线路 p-nomodel：不得保留旧指针，也不得将旧 modelId 写回 switch.db
         let res2 = apply_app_plan_in(
@@ -5939,10 +6003,23 @@ NODE_ENV = "prod"
             Some(18799),
         )
         .unwrap();
-        assert!(res2["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("清除旧模型指针")));
-        let oc2: Value = serde_json::from_str(&std::fs::read_to_string(openclaw_dir.join("openclaw.json")).unwrap()).unwrap();
+        assert!(res2["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("清除旧模型指针")));
+        let oc2: Value = serde_json::from_str(
+            &std::fs::read_to_string(openclaw_dir.join("openclaw.json")).unwrap(),
+        )
+        .unwrap();
         assert!(oc2.pointer("/agents/defaults/model/primary").is_none());
-        assert_eq!(get_app_binding_conn(&conn, "openclaw").unwrap().unwrap().active_model_id, "");
+        assert_eq!(
+            get_app_binding_conn(&conn, "openclaw")
+                .unwrap()
+                .unwrap()
+                .active_model_id,
+            ""
+        );
 
         let _ = std::fs::remove_dir_all(&home);
     }

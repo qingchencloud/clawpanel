@@ -307,17 +307,14 @@ pub fn capture_current_account_in(
     } else {
         format!("{service}-{}", chrono::Utc::now().format("%m%d-%H%M"))
     };
-    let id = matched
-        .as_ref()
-        .map(|m| m.id.clone())
-        .unwrap_or_else(|| {
-            format!(
-                "acc-{}-{}-{:04x}",
-                service,
-                chrono::Utc::now().timestamp_millis(),
-                rand::random::<u16>()
-            )
-        });
+    let id = matched.as_ref().map(|m| m.id.clone()).unwrap_or_else(|| {
+        format!(
+            "acc-{}-{}-{:04x}",
+            service,
+            chrono::Utc::now().timestamp_millis(),
+            rand::random::<u16>()
+        )
+    });
     let clean_notes = if !notes.trim().is_empty() {
         notes.trim().to_string()
     } else {
@@ -355,16 +352,13 @@ pub fn save_account_in(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .and_then(|id| get_official_account_conn(conn, id).ok().flatten());
-    let id = existing
-        .as_ref()
-        .map(|e| e.id.clone())
-        .unwrap_or_else(|| {
-            format!(
-                "acc-{service}-{}-{:04x}",
-                chrono::Utc::now().timestamp_millis(),
-                rand::random::<u16>()
-            )
-        });
+    let id = existing.as_ref().map(|e| e.id.clone()).unwrap_or_else(|| {
+        format!(
+            "acc-{service}-{}-{:04x}",
+            chrono::Utc::now().timestamp_millis(),
+            rand::random::<u16>()
+        )
+    });
     let label = payload
         .get("label")
         .and_then(Value::as_str)

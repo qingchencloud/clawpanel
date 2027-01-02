@@ -469,9 +469,9 @@ fn build_http_client_opt(
             builder = builder.proxy(reqwest::Proxy::custom(move |url| {
                 let host = url.host_str().unwrap_or("").to_ascii_lowercase();
                 if should_bypass_proxy_host(&host)
-                    || no_proxy_entries
-                        .iter()
-                        .any(|rule| host == *rule || (rule.starts_with('.') && host.ends_with(rule)))
+                    || no_proxy_entries.iter().any(|rule| {
+                        host == *rule || (rule.starts_with('.') && host.ends_with(rule))
+                    })
                 {
                     None
                 } else {

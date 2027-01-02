@@ -328,7 +328,11 @@ pub fn write_model_channels(config: Value) -> Result<Value, String> {
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|ch| ch.get("id").and_then(Value::as_str).map(|s| s.trim().to_string()))
+                .filter_map(|ch| {
+                    ch.get("id")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                })
                 .filter(|id| !id.is_empty())
                 .collect()
         })

@@ -172,7 +172,10 @@ fn copy_dir_recursive_inner(
     visited: &mut HashSet<String>,
 ) -> Result<(), String> {
     if depth == 0 {
-        return Err(format!("Skill 目录递归深度超限（疑似循环链接）: {}", src.display()));
+        return Err(format!(
+            "Skill 目录递归深度超限（疑似循环链接）: {}",
+            src.display()
+        ));
     }
     std::fs::create_dir_all(dst).map_err(|e| format!("创建目录失败 {}: {e}", dst.display()))?;
     for entry in
@@ -582,7 +585,8 @@ pub fn scan_import_skill_with_options_in(
         .unwrap_or_default();
     if let Some(app_id) = source_app_id.map(str::trim).filter(|s| !s.is_empty()) {
         if find_catalog_app(app_id).is_some_and(|a| a.capabilities.skills) {
-            if let Ok(paths) = resolve_app_paths(app_id, home_dir, openclaw_dir, prefs.get(app_id)) {
+            if let Ok(paths) = resolve_app_paths(app_id, home_dir, openclaw_dir, prefs.get(app_id))
+            {
                 if let Some(sdir) = paths.skills_dir {
                     let key = canonical_dir_key(&sdir);
                     if let Some(sibs) = skills_siblings.get(&key) {
@@ -1074,6 +1078,7 @@ pub fn list_skills_overview(conn: &Connection) -> Result<Value, String> {
     list_skills_overview_in(conn, &default_home_dir(), &crate::commands::openclaw_dir())
 }
 
+#[allow(dead_code)]
 pub fn scan_import_skill(
     conn: &Connection,
     source_path: &str,
@@ -1088,6 +1093,7 @@ pub fn scan_import_skill(
     )
 }
 
+#[allow(dead_code)]
 pub fn toggle_skill_apps(
     conn: &Connection,
     slug: &str,
@@ -1313,9 +1319,8 @@ pub fn save_skill_repos(conn: &Connection, repos: &Value) -> Result<Value, Strin
         }
         let owner = validate_github_owner_or_repo("owner", owner)?;
         let repo = validate_github_owner_or_repo("repo", repo)?;
-        let subpath = validate_github_subpath(
-            item.get("subpath").and_then(Value::as_str).unwrap_or(""),
-        )?;
+        let subpath =
+            validate_github_subpath(item.get("subpath").and_then(Value::as_str).unwrap_or(""))?;
         // 按 (owner, repo, subpath) 三元组去重，支持同一 Monorepo 配置不同子路径
         let dedup_key = format!(
             "{}/{}#{subpath}",
@@ -1325,11 +1330,8 @@ pub fn save_skill_repos(conn: &Connection, repos: &Value) -> Result<Value, Strin
         if !seen.insert(dedup_key) {
             continue;
         }
-        let branch = validate_github_branch(
-            item.get("branch")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-        )?;
+        let branch =
+            validate_github_branch(item.get("branch").and_then(Value::as_str).unwrap_or(""))?;
         let default_name = if subpath.is_empty() {
             format!("{owner}/{repo}")
         } else {
@@ -1592,7 +1594,9 @@ async fn resolve_github_branch_and_tree(
                 .map_err(|e| format!("访问 GitHub 仓库失败: {e}"))?;
             let status = resp.status().as_u16();
             let headers = resp.headers().clone();
-            let bytes = read_reqwest_bytes_limited(resp, MAX_REPO_TREE_JSON_BYTES, "GitHub 仓库索引").await?;
+            let bytes =
+                read_reqwest_bytes_limited(resp, MAX_REPO_TREE_JSON_BYTES, "GitHub 仓库索引")
+                    .await?;
             let text = String::from_utf8_lossy(&bytes).into_owned();
             Ok::<_, String>((status, headers, text))
         }
@@ -2018,8 +2022,7 @@ pub async fn install_repo_skill_with_mode(
                 return Err("仓库 Skill 总下载体积超过 25MB 安全上限".into());
             }
             let file_cap = MAX_REPO_SINGLE_FILE_BYTES.min(remaining_total);
-            let bytes =
-                read_reqwest_bytes_limited(r, file_cap, &format!("仓库文件 {rel}")).await?;
+            let bytes = read_reqwest_bytes_limited(r, file_cap, &format!("仓库文件 {rel}")).await?;
             total_downloaded = total_downloaded.saturating_add(bytes.len());
             let out_path = staging.join(rel);
             if !out_path.starts_with(&staging) {
@@ -2651,25 +2654,15 @@ mod tests {
         assert!(script_dir.join("run.sh").is_file());
 
         // 共享 ~/.codex/skills：codex 与 chatgpt 联动启停
-        let shared_toggled = toggle_skill_apps_in(
-            &conn,
-            "with-scripts",
-            &["codex".into()],
-            &home,
-            &openclaw,
-        )
-        .unwrap();
+        let shared_toggled =
+            toggle_skill_apps_in(&conn, "with-scripts", &["codex".into()], &home, &openclaw)
+                .unwrap();
         let enabled_arr = shared_toggled["skill"]["enabledApps"].as_array().unwrap();
         assert!(enabled_arr.iter().any(|v| v == "codex"));
         assert!(enabled_arr.iter().any(|v| v == "chatgpt"));
-        let shared_off = toggle_skill_apps_in(
-            &conn,
-            "with-scripts",
-            &["chatgpt".into()],
-            &home,
-            &openclaw,
-        )
-        .unwrap();
+        let shared_off =
+            toggle_skill_apps_in(&conn, "with-scripts", &["chatgpt".into()], &home, &openclaw)
+                .unwrap();
         assert!(shared_off["skill"]["enabledApps"]
             .as_array()
             .unwrap()

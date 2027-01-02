@@ -14,8 +14,10 @@ use serde_json::{json, Value};
 use std::sync::LazyLock;
 
 static RE_QUERY_SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)([?&](?:key|api_key|apikey|token|access_token|secret|password|auth)=)[^&\s"'>#]+"#)
-        .expect("valid query secret regex")
+    Regex::new(
+        r#"(?i)([?&](?:key|api_key|apikey|token|access_token|secret|password|auth)=)[^&\s"'>#]+"#,
+    )
+    .expect("valid query secret regex")
 });
 static RE_URL_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(https?://)[^/@\s"']+:[^/@\s"']*@"#).expect("valid url userinfo regex")
@@ -24,7 +26,8 @@ static RE_BEARER_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(Bearer\s+)[A-Za-z0-9._\-~+/=]{6,}"#).expect("valid bearer regex")
 });
 static RE_RAW_KEY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\b(?:AIza[0-9A-Za-z_\-]{16,}|sk-[0-9A-Za-z_\-]{12,})"#).expect("valid raw key regex")
+    Regex::new(r#"\b(?:AIza[0-9A-Za-z_\-]{16,}|sk-[0-9A-Za-z_\-]{12,})"#)
+        .expect("valid raw key regex")
 });
 
 /// 脱敏异常信息与 URL 查询串中的敏感凭据（防止 Gemini `?key=`、Bearer Token、Basic Auth 写入日志或回传客户端）
@@ -1128,7 +1131,10 @@ mod tests {
         assert_eq!(matched.0, 0.5);
         // 明确本地模型计 $0，OpenRouter :thinking / Bedrock :0 / 微调 ft: 正常计费
         assert_eq!(default_model_pricing("ollama/qwen3:32b").0, 0.0);
-        assert_eq!(default_model_pricing("meta-llama/llama-3.3-70b:free").0, 0.0);
+        assert_eq!(
+            default_model_pricing("meta-llama/llama-3.3-70b:free").0,
+            0.0
+        );
         assert!(default_model_pricing("anthropic/claude-sonnet-4:thinking").0 > 0.0);
         assert!(default_model_pricing("us.anthropic.claude-sonnet-4-20250514-v1:0").0 > 0.0);
         assert!(default_model_pricing("ft:gpt-4o-2024-08-06:org::123").0 > 0.0);
@@ -1182,7 +1188,10 @@ mod tests {
         let (anth_out, changed) = rectify_request("anthropic-messages", &anth, &cfg);
         assert!(changed);
         assert!(anth_out.get("thinking").is_none());
-        assert!(anth_out["system"].as_str().unwrap().contains("Always verify."));
+        assert!(anth_out["system"]
+            .as_str()
+            .unwrap()
+            .contains("Always verify."));
         assert_eq!(
             anth_out["messages"][1]["content"][0]["content"][1]["text"],
             "[Unsupported Image]"
@@ -1198,7 +1207,8 @@ mod tests {
                 { "role": "user", "content": "u2" }
             ]
         });
-        let (oai_out, _) = rectify_request("openai-completions", &oai_non, &RectifierConfig::default());
+        let (oai_out, _) =
+            rectify_request("openai-completions", &oai_non, &RectifierConfig::default());
         assert!(oai_out.get("reasoning_effort").is_none());
         assert_eq!(oai_out["messages"][0]["role"], "system");
         assert_eq!(oai_out["messages"][1]["role"], "user");
@@ -1209,8 +1219,11 @@ mod tests {
             "reasoning_effort": "high",
             "messages": [{ "role": "user", "content": "hi" }]
         });
-        let (oai_think_out, _) =
-            rectify_request("openai-completions", &oai_think, &RectifierConfig::default());
+        let (oai_think_out, _) = rectify_request(
+            "openai-completions",
+            &oai_think,
+            &RectifierConfig::default(),
+        );
         assert_eq!(oai_think_out["reasoning_effort"], "high");
 
         // 3. WHATWG 多行 data: 拼接检测伪 200 错误 + 凭据脱敏

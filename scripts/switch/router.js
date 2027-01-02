@@ -1253,15 +1253,11 @@ function selectAggregateCandidates(requestedModel, candidates, binding = null) {
   if (slashIdx > 0) {
     const pid = reqStr.slice(0, slashIdx)
     const realModel = reqStr.slice(slashIdx + 1)
-    const realLow = realModel.trim().toLowerCase()
-    const idx = candidates.findIndex(p => p.id === pid)
-    if (idx >= 0) {
-      const p = candidates[idx]
-      if (!Array.isArray(p.models) || !p.models.length || providerDeclaresModel(p, realLow)) {
-        return {
-          effectiveModel: realModel,
-          orderedCandidates: appendOfficialFallbackIfEnabled([p], candidates, binding),
-        }
+    const p = candidates.find(item => item.id === pid)
+    if (p) {
+      return {
+        effectiveModel: realModel,
+        orderedCandidates: appendOfficialFallbackIfEnabled([p], candidates, binding),
       }
     }
   }

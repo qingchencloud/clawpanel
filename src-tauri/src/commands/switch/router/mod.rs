@@ -74,7 +74,7 @@ struct CachedRouterSettings {
 
 enum LogWorkerMsg {
     Record {
-        entry: TrafficLogEntry,
+        entry: Box<TrafficLogEntry>,
         cost_multiplier: f64,
     },
     Flush(oneshot::Sender<()>),
@@ -232,7 +232,12 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
 /// 严格校验 Host 头必须为本地回环（仅 127.0.0.1 / localhost / [::1]，可选合法端口），防御 DNS Rebinding
 fn is_valid_loopback_host(raw: &str) -> bool {
     let s = raw.trim();
-    if s.is_empty() || s.contains('@') || s.contains('/') || s.contains('\\') || s.chars().any(char::is_whitespace) {
+    if s.is_empty()
+        || s.contains('@')
+        || s.contains('/')
+        || s.contains('\\')
+        || s.chars().any(char::is_whitespace)
+    {
         return false;
     }
     if let Some(rest) = s.strip_prefix('[') {
@@ -408,7 +413,10 @@ impl LocalRouter {
             let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
             cb.configure(settings.failover_threshold, settings.cooldown_secs);
         }
-        let mut cache = self.settings_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self
+            .settings_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *cache = Some(CachedRouterSettings {
             settings: settings.clone(),
             loaded_at: Instant::now(),
@@ -700,8 +708,8 @@ impl LocalRouter {
                 let binding = get_app_binding_conn(&conn, &app_id_owned)?;
                 let proxy_cfg =
                     get_outbound_proxy_conn(&conn).unwrap_or_else(|_| json!({"enabled":false}));
-                let client = get_cached_http_client_for_proxy(&proxy_cfg, None)
-                    .unwrap_or(fallback_client);
+                let client =
+                    get_cached_http_client_for_proxy(&proxy_cfg, None).unwrap_or(fallback_client);
                 let rectifier_cfg: RectifierConfig = get_meta_json_conn(&conn, "router_rectifier")
                     .ok()
                     .flatten()
@@ -825,7 +833,10 @@ impl LocalRouter {
 
         // 优先走内存缓存鉴权，减少并发请求时的 SQLite 读取；DB 故障时严格 Fail-Closed，绝不免鉴权放行
         let cached_opt = {
-            let guard = self.settings_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self
+                .settings_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             guard.clone()
         };
         let mut expected = String::new();
@@ -888,7 +899,7 @@ impl LocalRouter {
     fn record_log(&self, entry: TrafficLogEntry, cost_multiplier: f64) {
         if let Some(tx) = self.ensure_log_sender() {
             let _ = tx.try_send(LogWorkerMsg::Record {
-                entry,
+                entry: Box::new(entry),
                 cost_multiplier,
             });
             return;
@@ -1058,7 +1069,8 @@ impl LocalRouter {
         let (attempt_list, all_open_forced): (Vec<ProviderRecord>, bool) = {
             let cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
             let now = now_ms();
-            let candidate_ids: Vec<&str> = ordered_candidates.iter().map(|p| p.id.as_str()).collect();
+            let candidate_ids: Vec<&str> =
+                ordered_candidates.iter().map(|p| p.id.as_str()).collect();
             let any_probe_in_flight = cb.has_any_probe_in_flight(&candidate_ids);
             let any_eligible = ordered_candidates
                 .iter()
@@ -1211,46 +1223,45 @@ impl LocalRouter {
             };
 
             let attempt_start = Instant::now();
-            let upstream_resp = match tokio::time::timeout(attempt_timeout, req_builder.send())
-                .await
-            {
-                Ok(Ok(r)) => r,
-                Ok(Err(err)) => {
-                    last_status = StatusCode::BAD_GATEWAY;
-                    last_code = "connect_error".into();
-                    last_msg = sanitize_error_text(&format!("{url}: {err}"))
-                        .chars()
-                        .take(240)
-                        .collect();
-                    {
-                        let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
-                        cb.record_failure(&provider.id, now_ms(), false, &last_msg);
+            let upstream_resp =
+                match tokio::time::timeout(attempt_timeout, req_builder.send()).await {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(err)) => {
+                        last_status = StatusCode::BAD_GATEWAY;
+                        last_code = "connect_error".into();
+                        last_msg = sanitize_error_text(&format!("{url}: {err}"))
+                            .chars()
+                            .take(240)
+                            .collect();
+                        {
+                            let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                            cb.record_failure(&provider.id, now_ms(), false, &last_msg);
+                        }
+                        probe_guard.commit();
+                        if can_failover_next {
+                            continue;
+                        }
+                        break;
                     }
-                    probe_guard.commit();
-                    if can_failover_next {
-                        continue;
+                    Err(_) => {
+                        last_status = StatusCode::GATEWAY_TIMEOUT;
+                        last_code = "first_byte_timeout".into();
+                        last_msg = if is_stream {
+                            format!("上游首字节响应超时 ({}s)", attempt_timeout.as_secs())
+                        } else {
+                            format!("上游非流式推理超时 ({}s)", attempt_timeout.as_secs())
+                        };
+                        {
+                            let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                            cb.record_failure(&provider.id, now_ms(), false, &last_msg);
+                        }
+                        probe_guard.commit();
+                        if can_failover_next {
+                            continue;
+                        }
+                        break;
                     }
-                    break;
-                }
-                Err(_) => {
-                    last_status = StatusCode::GATEWAY_TIMEOUT;
-                    last_code = "first_byte_timeout".into();
-                    last_msg = if is_stream {
-                        format!("上游首字节响应超时 ({}s)", attempt_timeout.as_secs())
-                    } else {
-                        format!("上游非流式推理超时 ({}s)", attempt_timeout.as_secs())
-                    };
-                    {
-                        let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
-                        cb.record_failure(&provider.id, now_ms(), false, &last_msg);
-                    }
-                    probe_guard.commit();
-                    if can_failover_next {
-                        continue;
-                    }
-                    break;
-                }
-            };
+                };
 
             let ttfb_ms = attempt_start.elapsed().as_millis() as i64;
             let status_u16 = upstream_resp.status().as_u16();
@@ -1399,7 +1410,8 @@ impl LocalRouter {
                                     break;
                                 }
                             }
-                            if first_chunks.is_empty() || !has_complete_first_sse_payload(&probe_str)
+                            if first_chunks.is_empty()
+                                || !has_complete_first_sse_payload(&probe_str)
                             {
                                 stream_err = Some((
                                     "empty_stream",
@@ -1634,7 +1646,10 @@ impl LocalRouter {
                         }
                     }
                     drop(stream);
-                    if !client_aborted && mid_err_code.is_empty() && translator.stream_error.is_none() {
+                    if !client_aborted
+                        && mid_err_code.is_empty()
+                        && translator.stream_error.is_none()
+                    {
                         for frame in translator.finish() {
                             if tx.send(Ok(Bytes::from(frame))).await.is_err() {
                                 client_aborted = true;
@@ -1686,38 +1701,41 @@ impl LocalRouter {
             }
 
             // 非流式直通 / 流式收到 JSON 错体 / 跨协议单次响应
-            let resp_text =
-                match tokio::time::timeout(attempt_timeout, upstream_resp.text()).await {
-                    Ok(Ok(t)) => t,
-                    Ok(Err(e)) => {
-                        last_status = StatusCode::BAD_GATEWAY;
-                        last_code = "read_body_error".into();
-                        last_msg = sanitize_error_text(&e.to_string()).chars().take(240).collect();
-                        {
-                            let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
-                            cb.record_failure(&provider.id, now_ms(), false, &last_msg);
-                        }
-                        probe_guard.commit();
-                        if can_failover_next {
-                            continue;
-                        }
-                        break;
+            let resp_text = match tokio::time::timeout(attempt_timeout, upstream_resp.text()).await
+            {
+                Ok(Ok(t)) => t,
+                Ok(Err(e)) => {
+                    last_status = StatusCode::BAD_GATEWAY;
+                    last_code = "read_body_error".into();
+                    last_msg = sanitize_error_text(&e.to_string())
+                        .chars()
+                        .take(240)
+                        .collect();
+                    {
+                        let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                        cb.record_failure(&provider.id, now_ms(), false, &last_msg);
                     }
-                    Err(_) => {
-                        last_status = StatusCode::GATEWAY_TIMEOUT;
-                        last_code = "body_timeout".into();
-                        last_msg = "读取上游响应正文超时".into();
-                        {
-                            let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
-                            cb.record_failure(&provider.id, now_ms(), false, &last_msg);
-                        }
-                        probe_guard.commit();
-                        if can_failover_next {
-                            continue;
-                        }
-                        break;
+                    probe_guard.commit();
+                    if can_failover_next {
+                        continue;
                     }
-                };
+                    break;
+                }
+                Err(_) => {
+                    last_status = StatusCode::GATEWAY_TIMEOUT;
+                    last_code = "body_timeout".into();
+                    last_msg = "读取上游响应正文超时".into();
+                    {
+                        let mut cb = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
+                        cb.record_failure(&provider.id, now_ms(), false, &last_msg);
+                    }
+                    probe_guard.commit();
+                    if can_failover_next {
+                        continue;
+                    }
+                    break;
+                }
+            };
 
             // 必须在 record_success() 之前检测伪 200 错误体；尾节点或禁 Failover 时也绝不穿透返回 200
             if rectifier_cfg.enabled && rectifier_cfg.detect_fake_200_error {
@@ -1953,11 +1971,11 @@ fn append_official_fallback_if_enabled(
     candidates: &[ProviderRecord],
     binding: Option<&AppBindingRecord>,
 ) -> Vec<ProviderRecord> {
-    if binding.is_some_and(|b| b.official_fallback) {
-        if !list.iter().any(|p| p.id == OFFICIAL_PROVIDER_ID) {
-            if let Some(off) = candidates.iter().find(|p| p.id == OFFICIAL_PROVIDER_ID) {
-                list.push(off.clone());
-            }
+    if binding.is_some_and(|b| b.official_fallback)
+        && !list.iter().any(|p| p.id == OFFICIAL_PROVIDER_ID)
+    {
+        if let Some(off) = candidates.iter().find(|p| p.id == OFFICIAL_PROVIDER_ID) {
+            list.push(off.clone());
         }
     }
     list
@@ -1996,17 +2014,9 @@ fn select_aggregate_candidates(
     }
 
     if let Some((pid, real_model)) = requested_model.split_once('/') {
-        let real_low = real_model.trim().to_ascii_lowercase();
-        if let Some(pos) = candidates.iter().position(|p| p.id == pid) {
-            let p = &candidates[pos];
-            if p.models.is_empty() || provider_declares_model(p, &real_low) {
-                let list = append_official_fallback_if_enabled(
-                    vec![p.clone()],
-                    candidates,
-                    binding,
-                );
-                return (real_model.to_string(), list);
-            }
+        if let Some(p) = candidates.iter().find(|p| p.id == pid) {
+            let list = append_official_fallback_if_enabled(vec![p.clone()], candidates, binding);
+            return (real_model.to_string(), list);
         }
     }
 
@@ -2037,8 +2047,8 @@ fn filter_inbound_anthropic_beta(
     thinking_enabled: bool,
 ) -> Option<String> {
     let raw = incoming?;
-    let allow_oauth = resolved_api_key.starts_with("sk-ant-oat")
-        || auth_mode.eq_ignore_ascii_case("oauth");
+    let allow_oauth =
+        resolved_api_key.starts_with("sk-ant-oat") || auth_mode.eq_ignore_ascii_case("oauth");
     let allow_thinking = thinking_enabled && !is_explicit_non_thinking_model(target_model);
     let mut kept: Vec<String> = Vec::new();
     for item in raw.split(',') {
@@ -2163,7 +2173,9 @@ fn build_upstream_request(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         let filtered_in = filter_inbound_anthropic_beta(
-            inbound_headers.get("anthropic-beta").and_then(|v| v.to_str().ok()),
+            inbound_headers
+                .get("anthropic-beta")
+                .and_then(|v| v.to_str().ok()),
             trimmed_key,
             &provider.auth_mode,
             target_model,
@@ -2180,7 +2192,9 @@ fn build_upstream_request(
             .get("openai-beta")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let client_val = inbound_headers.get("openai-beta").and_then(|v| v.to_str().ok());
+        let client_val = inbound_headers
+            .get("openai-beta")
+            .and_then(|v| v.to_str().ok());
         if let Some(merged) = merge_beta_header(existing.as_deref(), client_val) {
             if let Ok(hv) = HeaderValue::from_str(&merged) {
                 hdrs.insert(HeaderName::from_static("openai-beta"), hv);
@@ -2543,11 +2557,11 @@ async fn handle_app_gemini(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::response::IntoResponse;
     use crate::commands::switch::db::{
         normalize_provider_input, query_traffic_conn, upsert_app_binding_conn,
         upsert_model_pricing_conn, upsert_provider_conn,
     };
+    use axum::response::IntoResponse;
 
     #[tokio::test]
     async fn end_to_end_failover_live_sse_translation_and_large_payload() {
@@ -3001,8 +3015,10 @@ mod tests {
 
     #[tokio::test]
     async fn red_team_auth_dns_ssrf_breaker_deadlock_keepalive_and_nonstream_timeout() {
-        let seen_gem_req = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
-        let seen_oai_beta = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let seen_gem_req =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let seen_oai_beta =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
         let gem_cap = seen_gem_req.clone();
         let oai_cap = seen_oai_beta.clone();
 
@@ -3076,7 +3092,10 @@ mod tests {
         // 配置极小首字节超时（5s），验证非流式不受其 5s 限制误超时
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES ('router_rectifier', ?1)",
-            rusqlite::params![json!({"enabled":true,"firstByteTimeoutSecs":5,"streamIdleTimeoutSecs":15}).to_string()],
+            rusqlite::params![
+                json!({"enabled":true,"firstByteTimeoutSecs":5,"streamIdleTimeoutSecs":15})
+                    .to_string()
+            ],
         )
         .unwrap();
 
@@ -3169,7 +3188,9 @@ mod tests {
 
         // 1. DNS Rebinding & Fetch Metadata 防护
         let r_host = client
-            .post(format!("{base_url}/app/gemini-cli/v1beta/models/gemini-2.5-pro:generateContent"))
+            .post(format!(
+                "{base_url}/app/gemini-cli/v1beta/models/gemini-2.5-pro:generateContent"
+            ))
             .header("host", format!("evil.com:{port}"))
             .header("x-goog-api-key", &token)
             .json(&json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}))
@@ -3484,7 +3505,10 @@ mod tests {
         assert_eq!(r_probe_ok.status(), StatusCode::OK);
         {
             let cb = router.breakers.lock().unwrap_or_else(|e| e.into_inner());
-            assert!(!cb.is_probe_in_flight("p2"), "备站 p2 不得遗留 probe_in_flight 死锁");
+            assert!(
+                !cb.is_probe_in_flight("p2"),
+                "备站 p2 不得遗留 probe_in_flight 死锁"
+            );
         }
 
         // 2. 客户端流式半途断流：drop response 后路由器应迅速停止拉取上游流

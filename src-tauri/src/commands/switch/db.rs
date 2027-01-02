@@ -1132,8 +1132,9 @@ pub fn delete_provider_conn(conn: &Connection, id: &str) -> Result<bool, String>
             Ok(ok)
         }
         Err(err) => {
-            let _ = conn
-                .execute_batch("ROLLBACK TO SAVEPOINT sp_delete_provider; RELEASE SAVEPOINT sp_delete_provider;");
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT sp_delete_provider; RELEASE SAVEPOINT sp_delete_provider;",
+            );
             Err(err)
         }
     }
@@ -1264,8 +1265,7 @@ pub fn sync_legacy_channels_doc_to_db_with_options(
             }
         }
         for old in existing {
-            if !keep_ids.contains(&old.id)
-                && removable_ids.is_none_or(|set| set.contains(&old.id))
+            if !keep_ids.contains(&old.id) && removable_ids.is_none_or(|set| set.contains(&old.id))
             {
                 delete_provider_conn(conn, &old.id)?;
             }
@@ -3347,7 +3347,8 @@ mod tests {
     }
 
     #[test]
-    fn redteam_sync_legacy_protects_switch_channels_delete_cleans_chain_and_skill_dual_unique_merges() {
+    fn redteam_sync_legacy_protects_switch_channels_delete_cleans_chain_and_skill_dual_unique_merges(
+    ) {
         let dir = temp_openclaw_dir("redteam-db");
         let conn = open_db_at(&dir).unwrap();
 
@@ -3413,7 +3414,10 @@ mod tests {
         let leg_after = get_provider_private_conn(&conn, "ch-legacy-1")
             .unwrap()
             .unwrap();
-        assert_eq!(leg_after.provider_config["balanceSnapshot"]["remaining"], 99.0);
+        assert_eq!(
+            leg_after.provider_config["balanceSnapshot"]["remaining"],
+            99.0
+        );
         assert_eq!(leg_after.priority, 25);
 
         // 3. delete_provider_conn 原子清理 failover_chain_json 悬空 ID

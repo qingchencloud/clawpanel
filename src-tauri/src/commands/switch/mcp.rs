@@ -1328,7 +1328,11 @@ fn scan_jsonc_value_end(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 /// 扫描 JSONC `{ ... }` 对象顶层属性的起止字节位置，用于局部无损修补
-fn scan_jsonc_object_props(src: &str, obj_start: usize, obj_end: usize) -> Option<Vec<JsoncPropSpan>> {
+fn scan_jsonc_object_props(
+    src: &str,
+    obj_start: usize,
+    obj_end: usize,
+) -> Option<Vec<JsoncPropSpan>> {
     let bytes = src.as_bytes();
     if obj_start >= obj_end || bytes.get(obj_start) != Some(&b'{') {
         return None;
@@ -1353,7 +1357,10 @@ fn scan_jsonc_object_props(src: &str, obj_start: usize, obj_end: usize) -> Optio
         let val_end = scan_jsonc_value_end(bytes, val_start)?;
         let after_val = skip_ws_and_jsonc_comments(bytes, val_end);
         let (comma_pos, next_pos) = if bytes.get(after_val) == Some(&b',') {
-            (Some(after_val), skip_ws_and_jsonc_comments(bytes, after_val + 1))
+            (
+                Some(after_val),
+                skip_ws_and_jsonc_comments(bytes, after_val + 1),
+            )
         } else {
             (None, after_val)
         };
@@ -1397,7 +1404,9 @@ fn line_indent_at(src: &str, pos: usize) -> String {
 fn line_span_if_isolated(src: &str, start: usize, end: usize) -> (usize, usize) {
     let bytes = src.as_bytes();
     let line_start = src[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let prefix_ws = src[line_start..start].chars().all(|c| c == ' ' || c == '\t');
+    let prefix_ws = src[line_start..start]
+        .chars()
+        .all(|c| c == ' ' || c == '\t');
     let mut del_end = end;
     let mut suffix_ws = true;
     while del_end < bytes.len() && (bytes[del_end] == b' ' || bytes[del_end] == b'\t') {
@@ -1436,7 +1445,9 @@ fn verify_patched_json_or_jsonc(
     label: &str,
 ) -> bool {
     if was_strict_json {
-        let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(candidate.trim_start_matches('\u{feff}')) else {
+        let Ok(Value::Object(parsed)) =
+            serde_json::from_str::<Value>(candidate.trim_start_matches('\u{feff}'))
+        else {
             return false;
         };
         return &parsed == expected_doc;
@@ -1457,13 +1468,17 @@ fn patch_jsonc_container_surgical(
 ) -> Result<String, String> {
     let clean_no_bom = source.trim_start_matches('\u{feff}');
     if clean_no_bom.trim().is_empty() {
-        let mut out =
-            serde_json::to_string_pretty(&Value::Object(expected_doc.clone())).map_err(|e| e.to_string())?;
+        let mut out = serde_json::to_string_pretty(&Value::Object(expected_doc.clone()))
+            .map_err(|e| e.to_string())?;
         out.push('\n');
         return Ok(out);
     }
     let was_strict_json = serde_json::from_str::<Value>(clean_no_bom).is_ok();
-    let eol = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    let eol = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
 
     let bytes = source.as_bytes();
     let mut root_start = 0usize;
@@ -1518,12 +1533,14 @@ fn patch_jsonc_container_surgical(
                                         .ok()
                                         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
                                     if old_parsed.as_ref() != Some(new_val) {
-                                        let rep = format_indented_json(new_val, &entry_indent, eol)?;
+                                        let rep =
+                                            format_indented_json(new_val, &entry_indent, eol)?;
                                         edits.push((prop.val_start, prop.val_end, rep));
                                     }
                                 } else {
                                     let end = prop.comma_pos.map(|c| c + 1).unwrap_or(prop.val_end);
-                                    let (ds, de) = line_span_if_isolated(source, prop.key_start, end);
+                                    let (ds, de) =
+                                        line_span_if_isolated(source, prop.key_start, end);
                                     edits.push((ds, de, String::new()));
                                 }
                             }
@@ -1538,15 +1555,21 @@ fn patch_jsonc_container_surgical(
                                 } else {
                                     let mut added_blocks = Vec::new();
                                     for (k, v) in &added_keys {
-                                        let k_json = serde_json::to_string(k).map_err(|e| e.to_string())?;
+                                        let k_json =
+                                            serde_json::to_string(k).map_err(|e| e.to_string())?;
                                         let v_json = format_indented_json(v, &entry_indent, eol)?;
-                                        added_blocks.push(format!("{entry_indent}{k_json}: {v_json}"));
+                                        added_blocks
+                                            .push(format!("{entry_indent}{k_json}: {v_json}"));
                                     }
                                     let joined = added_blocks.join(&format!(",{eol}"));
                                     if let Some(cp) = lk.comma_pos {
                                         edits.push((cp + 1, cp + 1, format!("{eol}{joined}")));
                                     } else {
-                                        edits.push((lk.val_end, lk.val_end, format!(",{eol}{joined}")));
+                                        edits.push((
+                                            lk.val_end,
+                                            lk.val_end,
+                                            format!(",{eol}{joined}"),
+                                        ));
                                     }
                                 }
                             }
@@ -1593,7 +1616,10 @@ fn patch_jsonc_container_surgical(
                 let insertion = format!("{prop_indent}{key_json}: {val_json}");
                 let candidate = if let Some(last) = root_props.last() {
                     if let Some(cp) = last.comma_pos {
-                        apply_byte_edits(source, vec![(cp + 1, cp + 1, format!("{eol}{insertion}"))])
+                        apply_byte_edits(
+                            source,
+                            vec![(cp + 1, cp + 1, format!("{eol}{insertion}"))],
+                        )
                     } else {
                         apply_byte_edits(
                             source,
@@ -1610,8 +1636,8 @@ fn patch_jsonc_container_surgical(
         }
     }
 
-    let mut out =
-        serde_json::to_string_pretty(&Value::Object(expected_doc.clone())).map_err(|e| e.to_string())?;
+    let mut out = serde_json::to_string_pretty(&Value::Object(expected_doc.clone()))
+        .map_err(|e| e.to_string())?;
     out.push('\n');
     Ok(out)
 }
@@ -1648,8 +1674,7 @@ pub fn render_mcp_for_format(
             let mut alias_entries: HashMap<String, Value> = HashMap::new();
             let keys: Vec<String> = map.keys().cloned().collect();
             for key in keys {
-                let should_drop =
-                    managed_ids.contains(&key) && !desired_ids.contains(key.as_str());
+                let should_drop = managed_ids.contains(&key) && !desired_ids.contains(key.as_str());
                 if should_drop {
                     let sid = sanitize_mcp_id(&key);
                     if desired_ids.contains(sid.as_str()) {
@@ -1681,8 +1706,7 @@ pub fn render_mcp_for_format(
             let mut alias_entries: HashMap<String, Value> = HashMap::new();
             let keys: Vec<String> = map.keys().cloned().collect();
             for key in keys {
-                let should_drop =
-                    managed_ids.contains(&key) && !desired_ids.contains(key.as_str());
+                let should_drop = managed_ids.contains(&key) && !desired_ids.contains(key.as_str());
                 if should_drop {
                     let sid = sanitize_mcp_id(&key);
                     if desired_ids.contains(sid.as_str()) {
@@ -1698,13 +1722,7 @@ pub fn render_mcp_for_format(
                 map.insert(rec.id.clone(), encode_opencode_mcp_entry(rec, existing_val));
             }
             doc.insert("mcp".into(), Value::Object(map.clone()));
-            patch_jsonc_container_surgical(
-                source,
-                "mcp",
-                &map,
-                &doc,
-                "OpenCode opencode.json",
-            )
+            patch_jsonc_container_surgical(source, "mcp", &map, &doc, "OpenCode opencode.json")
         }
         "codex-toml" => {
             let clean = source.trim_start_matches('\u{feff}');
@@ -1867,8 +1885,7 @@ pub fn render_mcp_for_format(
             let existing_keys: Vec<serde_yaml::Value> = map.keys().cloned().collect();
             for k_val in existing_keys {
                 if let Some(k_str) = k_val.as_str() {
-                    let should_drop =
-                        managed_ids.contains(k_str) && !desired_ids.contains(k_str);
+                    let should_drop = managed_ids.contains(k_str) && !desired_ids.contains(k_str);
                     if should_drop {
                         let sid = sanitize_mcp_id(k_str);
                         if desired_ids.contains(sid.as_str()) {
@@ -2184,7 +2201,9 @@ fn sync_mcp_shared_siblings(
             && siblings
                 .iter()
                 .any(|s| prev_set.contains(s) && !raw_set.contains(s));
-        let any_added = siblings.iter().any(|s| !prev_set.contains(s) && raw_set.contains(s));
+        let any_added = siblings
+            .iter()
+            .any(|s| !prev_set.contains(s) && raw_set.contains(s));
         let any_present = siblings.iter().any(|s| raw_set.contains(s));
         if any_removed && !any_added {
             for s in siblings {
@@ -2588,13 +2607,7 @@ pub fn save_mcp_server_in(
     write_meta_string_list(conn, META_MCP_KNOWN_IDS, &known)?;
 
     let sync = if auto_sync {
-        Some(apply_mcp_sync_in(
-            conn,
-            home_dir,
-            openclaw_dir,
-            None,
-            None,
-        )?)
+        Some(apply_mcp_sync_in(conn, home_dir, openclaw_dir, None, None)?)
     } else {
         None
     };
@@ -3002,9 +3015,11 @@ mod tests {
         assert!(toml_after.contains("env_vars = [\"FOO\"]"));
         assert!(toml_after.contains("command = \"uvx\""));
         // chatgpt 也能查到共享配置快照
-        assert!(!super::super::db::list_snapshots_conn(&conn, Some("chatgpt"), 20)
-            .unwrap()
-            .is_empty());
+        assert!(
+            !super::super::db::list_snapshots_conn(&conn, Some("chatgpt"), 20)
+                .unwrap()
+                .is_empty()
+        );
 
         // 单边取消 codex 应联动取消 chatgpt 并从磁盘删除 cx1
         let unlinked = save_mcp_server_in(
@@ -3020,7 +3035,9 @@ mod tests {
             .unwrap()
             .is_empty());
         apply_mcp_sync_in(&conn, &home, &openclaw, None, None).unwrap();
-        assert!(!std::fs::read_to_string(&codex_toml).unwrap().contains("cx1"));
+        assert!(!std::fs::read_to_string(&codex_toml)
+            .unwrap()
+            .contains("cx1"));
 
         let _ = std::fs::remove_dir_all(&home);
     }

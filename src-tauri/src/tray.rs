@@ -639,8 +639,8 @@ fn prepare_tray_hot_switch(
             .unwrap_or("")
             .to_string()
     };
-    let is_cross_protocol = crate::commands::switch::catalog::find_catalog_app(app_id)
-        .is_some_and(|meta| {
+    let is_cross_protocol =
+        crate::commands::switch::catalog::find_catalog_app(app_id).is_some_and(|meta| {
             !provider.protocol.trim().is_empty() && meta.native_protocol != provider.protocol
         });
     // 跨协议渠道（如 OpenAI -> Claude Code）从直连自动升为本地路由模式互转
@@ -1090,7 +1090,8 @@ mod tests {
 
         // 保留已有 tier_models，官方通道与跨协议渠道自动从 direct 升为 router
         let mut with_tiers = b2.clone();
-        with_tiers.tier_models = serde_json::json!({ "sonnet": "claude-sonnet-4-5", "haiku": "claude-haiku-4-5" });
+        with_tiers.tier_models =
+            serde_json::json!({ "sonnet": "claude-sonnet-4-5", "haiku": "claude-haiku-4-5" });
         crate::commands::switch::db::upsert_app_binding_conn(&conn, &with_tiers).unwrap();
 
         let p_openai = normalize_provider_input(
@@ -1108,20 +1109,37 @@ mod tests {
         .unwrap();
         crate::commands::switch::db::upsert_provider_conn(&conn, &p_openai).unwrap();
 
-        let prep_cross = prepare_tray_hot_switch(&conn, &home, &openclaw_dir, "claude-code", "p-oa-cross").unwrap();
+        let prep_cross =
+            prepare_tray_hot_switch(&conn, &home, &openclaw_dir, "claude-code", "p-oa-cross")
+                .unwrap();
         assert_eq!(prep_cross.target_mode, "router");
         assert_eq!(prep_cross.target_model, "gpt-5");
         assert_eq!(prep_cross.tier_models["sonnet"], "claude-sonnet-4-5");
 
-        let prep_official = prepare_tray_hot_switch(&conn, &home, &openclaw_dir, "claude-code", "clawpanel-official").unwrap();
+        let prep_official = prepare_tray_hot_switch(
+            &conn,
+            &home,
+            &openclaw_dir,
+            "claude-code",
+            "clawpanel-official",
+        )
+        .unwrap();
         assert_eq!(prep_official.target_mode, "router");
         assert_eq!(prep_official.tier_models["haiku"], "claude-haiku-4-5");
 
         // 轻量模式退出拦截条件：仅当最近刚关闭窗口且无显式退出与非空退出码时拦截，不阻塞托盘/Dock/系统关机
-        assert!(should_prevent_lightweight_exit(false, false, true, true, true));
-        assert!(!should_prevent_lightweight_exit(true, false, true, true, true));
-        assert!(!should_prevent_lightweight_exit(false, true, true, true, true));
-        assert!(!should_prevent_lightweight_exit(false, false, true, true, false));
+        assert!(should_prevent_lightweight_exit(
+            false, false, true, true, true
+        ));
+        assert!(!should_prevent_lightweight_exit(
+            true, false, true, true, true
+        ));
+        assert!(!should_prevent_lightweight_exit(
+            false, true, true, true, true
+        ));
+        assert!(!should_prevent_lightweight_exit(
+            false, false, true, true, false
+        ));
 
         let _ = std::fs::remove_dir_all(&home);
     }
