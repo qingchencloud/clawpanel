@@ -2738,9 +2738,18 @@ mod tests {
         assert_eq!(resp3.status(), StatusCode::FORBIDDEN);
 
         // 等待异步记账落盘并校验缓存 Token + 自定义定价 + cost_multiplier
-        tokio::time::sleep(Duration::from_millis(80)).await;
         let conn2 = open_db_at(&dir).unwrap();
-        let traffic = query_traffic_conn(&conn2, Some("claude-code"), None, None, 20, 0).unwrap();
+        let mut traffic = json!({});
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            traffic = query_traffic_conn(&conn2, Some("claude-code"), None, None, 20, 0).unwrap();
+            if traffic["items"]
+                .as_array()
+                .is_some_and(|arr| arr.len() >= 2)
+            {
+                break;
+            }
+        }
         let items = traffic["items"].as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(traffic["today"]["failoverCount"], 2);
@@ -3522,7 +3531,12 @@ mod tests {
         assert_eq!(r_stream.status(), StatusCode::OK);
         let _first = r_stream.chunk().await.unwrap();
         drop(r_stream);
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        for _ in 0..40 {
+            if up_aborted.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(
             up_aborted.load(std::sync::atomic::Ordering::SeqCst),
             "客户端断开后本地路由必须通过 tx.closed() 尽快中止上游流消费"
