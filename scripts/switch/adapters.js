@@ -1987,8 +1987,42 @@ export function planAppApply(store, intent, opts = {}) {
     const before = readTextOrEmpty(paths.config)
     const doc = applyCommonJsonSnippets(readJsonObjectStrict(paths.config), commonDoc, appId)
     const providerKey = usesRouter ? 'clawpanel-router' : slugifyProvider(provider)
+    // 官方通道走本地路由时需补齐 OpenClaw 兼容元数据，避免客户端注入 store/prompt_cache 等官网不接受字段
+    const isOfficialTarget = usesRouter && (providerId === 'clawpanel-official' || modelId.startsWith('official/'))
+    const officialProviderModels = isPlainObject(doc.models?.providers?.['clawpanel-official'])
+      ? doc.models.providers['clawpanel-official'].models
+      : null
+    const officialCompat = {
+      supportsStore: false,
+      supportsDeveloperRole: false,
+      supportsReasoningEffort: false,
+      supportsPromptCacheKey: false,
+      maxTokensField: 'max_tokens',
+    }
     const models = (provider?.models?.length ? provider.models : (modelId ? [{ id: modelId, name: modelId }] : []))
-      .map(m => ({ ...m, id: m.id, name: m.name || m.id }))
+      .map(m => {
+        const entry = { ...m, id: m.id, name: m.name || m.id }
+        const isOfficialEntry = isOfficialTarget && (String(entry.id || '').startsWith('official/') || provider === null)
+        if (!isOfficialEntry) return entry
+        const officialMeta = Array.isArray(officialProviderModels)
+          ? officialProviderModels.find(item => isPlainObject(item) && item.id === entry.id)
+          : null
+        // 复用官网通道已保存的真实上下文与输出上限；缺失或非法时回退到保守默认值
+        const contextWindow = Number.isSafeInteger(officialMeta?.contextWindow) && officialMeta.contextWindow > 0
+          ? officialMeta.contextWindow
+          : 200000
+        const rawMaxTokens = Number.isSafeInteger(officialMeta?.maxTokens) && officialMeta.maxTokens > 0
+          ? officialMeta.maxTokens
+          : 2048
+        return {
+          ...entry,
+          contextWindow,
+          maxTokens: Math.min(8192, Math.max(1, rawMaxTokens)),
+          reasoning: false,
+          input: ['text'],
+          compat: { ...officialCompat },
+        }
+      })
     const prevProviders = doc.models?.providers && typeof doc.models.providers === 'object' ? doc.models.providers : {}
     const providerEntry = usesRouter
       ? {
@@ -2013,15 +2047,31 @@ export function planAppApply(store, intent, opts = {}) {
       },
     }
     if (modelId) {
+      const primary = `${providerKey}/${modelId}`
+      const nextDefaults = {
+        ...(doc.agents?.defaults || {}),
+        model: {
+          ...(doc.agents?.defaults?.model || {}),
+          primary,
+        },
+      }
+      // 仅当原有模型声明表非空时才补齐新主模型条目，避免无端创建 agents.defaults.models
+      const prevAgentModels = doc.agents?.defaults?.models
+      if (isPlainObject(prevAgentModels) && Object.keys(prevAgentModels).length > 0) {
+        const nextAgentModels = { ...prevAgentModels }
+        nextAgentModels[primary] ??= {}
+        nextDefaults.models = nextAgentModels
+      }
+      // 若存在 modelPolicy.allow 白名单，同步纳入新主模型，避免被策略拦截
+      const prevModelPolicy = doc.agents?.defaults?.modelPolicy
+      if (isPlainObject(prevModelPolicy) && Array.isArray(prevModelPolicy.allow)) {
+        const nextAllow = [...prevModelPolicy.allow]
+        if (!nextAllow.includes(primary)) nextAllow.push(primary)
+        nextDefaults.modelPolicy = { ...prevModelPolicy, allow: nextAllow }
+      }
       nextDoc.agents = {
         ...(doc.agents || {}),
-        defaults: {
-          ...(doc.agents?.defaults || {}),
-          model: {
-            ...(doc.agents?.defaults?.model || {}),
-            primary: `${providerKey}/${modelId}`,
-          },
-        },
+        defaults: nextDefaults,
       }
     } else {
       if (nextDoc.agents?.defaults?.model && typeof nextDoc.agents.defaults.model === 'object') {

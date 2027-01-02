@@ -3563,12 +3563,15 @@ pub fn plan_app_apply_in(
             let before = read_text_or_empty(&p);
             let mut doc = read_json_object_strict(&p)?;
             apply_common_json_snippets(&mut doc, &common_doc, app_id);
+            // 官方通道（或 official/ 前缀模型）经本地路由接入时，必须为模型补齐严格的上下文与兼容声明。
+            let is_official_target = uses_router
+                && (raw_provider_id == "clawpanel-official" || model_id.starts_with("official/"));
             let prov_key = if uses_router {
                 "clawpanel-router".to_string()
             } else {
                 slugify_provider(provider.as_ref().unwrap())
             };
-            let models: Vec<Value> = provider
+            let mut models: Vec<Value> = provider
                 .as_ref()
                 .filter(|pr| !pr.models.is_empty())
                 .map(|pr| {
@@ -3593,6 +3596,48 @@ pub fn plan_app_apply_in(
                         vec![json!({"id": model_id, "name": model_id})]
                     }
                 });
+            if is_official_target {
+                // 复用 clawpanel-official 既有模型元数据；缺失时使用安全默认值并强制封顶 8192。
+                let official_models = doc
+                    .pointer("/models/providers/clawpanel-official/models")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for entry in models.iter_mut() {
+                    let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
+                    if !id.starts_with("official/") && provider.is_some() {
+                        continue;
+                    }
+                    let official = official_models
+                        .iter()
+                        .find(|model| model.get("id").and_then(Value::as_str) == Some(id));
+                    let context_window = official
+                        .and_then(|model| model.get("contextWindow").and_then(Value::as_u64))
+                        .filter(|value| *value >= 1)
+                        .unwrap_or(200_000);
+                    let max_tokens = official
+                        .and_then(|model| model.get("maxTokens").and_then(Value::as_u64))
+                        .filter(|value| *value >= 1)
+                        .unwrap_or(2048)
+                        .min(8192);
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("contextWindow".into(), json!(context_window));
+                        obj.insert("maxTokens".into(), json!(max_tokens));
+                        obj.insert("reasoning".into(), json!(false));
+                        obj.insert("input".into(), json!(["text"]));
+                        obj.insert(
+                            "compat".into(),
+                            json!({
+                                "supportsStore": false,
+                                "supportsDeveloperRole": false,
+                                "supportsReasoningEffort": false,
+                                "supportsPromptCacheKey": false,
+                                "maxTokensField": "max_tokens",
+                            }),
+                        );
+                    }
+                }
+            }
             if !doc.get("models").is_some_and(Value::is_object) {
                 doc["models"] = json!({});
             }
@@ -3629,6 +3674,7 @@ pub fn plan_app_apply_in(
             };
             doc["models"]["providers"][&prov_key] = entry;
             if !model_id.is_empty() {
+                let primary = format!("{prov_key}/{model_id}");
                 if !doc.get("agents").is_some_and(Value::is_object) {
                     doc["agents"] = json!({});
                 }
@@ -3641,8 +3687,33 @@ pub fn plan_app_apply_in(
                 {
                     doc["agents"]["defaults"]["model"] = json!({});
                 }
-                doc["agents"]["defaults"]["model"]["primary"] =
-                    json!(format!("{prov_key}/{model_id}"));
+                doc["agents"]["defaults"]["model"]["primary"] = json!(primary.clone());
+                // 仅在已有非空模型白名单时登记主模型，绝不凭空创建 agents.defaults.models，
+                // 以保留 OpenClaw 2026.8.1 未配置白名单时允许任意模型的默认行为。
+                if doc
+                    .pointer("/agents/defaults/models")
+                    .and_then(Value::as_object)
+                    .is_some_and(|models| !models.is_empty())
+                {
+                    if let Some(entries) = doc
+                        .pointer_mut("/agents/defaults/models")
+                        .and_then(Value::as_object_mut)
+                    {
+                        entries.entry(primary.clone()).or_insert_with(|| json!({}));
+                    }
+                }
+                // 已有 modelPolicy.allow 时同步追加主模型，避免被策略拦截；字段不存在则不创建。
+                if let Some(allow) = doc
+                    .pointer_mut("/agents/defaults/modelPolicy/allow")
+                    .and_then(Value::as_array_mut)
+                {
+                    if !allow
+                        .iter()
+                        .any(|value| value.as_str() == Some(primary.as_str()))
+                    {
+                        allow.push(json!(primary));
+                    }
+                }
             } else {
                 if let Some(m) = doc
                     .pointer_mut("/agents/defaults/model")
@@ -6020,6 +6091,339 @@ NODE_ENV = "prod"
                 .active_model_id,
             ""
         );
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    // 生成 OpenClaw 应用计划并解析目标 openclaw.json 的预期内容，供官方通道相关用例复用。
+    fn openclaw_plan_after(
+        conn: &Connection,
+        home: &Path,
+        openclaw_dir: &Path,
+        route_mode: &str,
+        provider_id: &str,
+        model_id: &str,
+    ) -> (ApplyPlan, Value) {
+        let plan = plan_app_apply_in(
+            conn,
+            &ApplyIntent {
+                app_id: "openclaw".into(),
+                route_mode: route_mode.into(),
+                provider_id: provider_id.into(),
+                model_id: model_id.into(),
+                tier_models: json!({}),
+                failover_chain: None,
+                failover_enabled: None,
+                official_fallback: None,
+            },
+            home,
+            openclaw_dir,
+            Some(18799),
+        )
+        .unwrap();
+        let file = plan
+            .files
+            .iter()
+            .find(|file| {
+                Path::new(&file.path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    == Some("openclaw.json")
+            })
+            .expect("OpenClaw 计划必须包含 openclaw.json");
+        let after = serde_json::from_str::<Value>(&file.after).unwrap();
+        (plan, after)
+    }
+
+    fn expected_official_compat() -> Value {
+        json!({
+            "supportsStore": false,
+            "supportsDeveloperRole": false,
+            "supportsReasoningEffort": false,
+            "supportsPromptCacheKey": false,
+            "maxTokensField": "max_tokens",
+        })
+    }
+
+    #[test]
+    fn openclaw_official_target_enriches_router_models_with_compat() {
+        let home = std::env::temp_dir().join(format!(
+            "clawpanel-rs-oc-official-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let openclaw_dir = home.join(".openclaw");
+        std::fs::create_dir_all(&openclaw_dir).unwrap();
+        let conn = open_db_at(&openclaw_dir).unwrap();
+        std::fs::write(
+            openclaw_dir.join("openclaw.json"),
+            serde_json::to_string_pretty(&json!({
+                "models": {"providers": {"clawpanel-official": {
+                    "baseUrl": "http://127.0.0.1:18789/engine/placeholder/v1",
+                    "api": "openai-completions",
+                    "apiKey": "clawpanel-local",
+                    "models": [
+                        {"id": "official/deepseek-flash", "name": "DeepSeek Flash", "reasoning": false, "input": ["text"], "contextWindow": 128000, "maxTokens": 4096},
+                        {"id": "official/oversized", "name": "Oversized", "contextWindow": 64000, "maxTokens": 16384},
+                        {"id": "official/no-meta", "name": "NoMeta"}
+                    ]
+                }}}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 官方通道接入路由：复用 clawpanel-official 的上下文窗口与输出上限
+        let (plan, after) = openclaw_plan_after(
+            &conn,
+            &home,
+            &openclaw_dir,
+            "router",
+            "clawpanel-official",
+            "official/deepseek-flash",
+        );
+        assert_eq!(plan.route_mode, "router");
+        let router = &after["models"]["providers"]["clawpanel-router"];
+        assert_eq!(router["baseUrl"], "http://127.0.0.1:18799/app/openclaw/v1");
+        assert_eq!(router["api"], "openai-completions");
+        let models = router["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "official/deepseek-flash");
+        assert_eq!(models[0]["name"], "official/deepseek-flash");
+        assert_eq!(models[0]["contextWindow"], 128000);
+        assert_eq!(models[0]["maxTokens"], 4096);
+        assert_eq!(models[0]["reasoning"], false);
+        assert_eq!(models[0]["input"], json!(["text"]));
+        assert_eq!(models[0]["compat"], expected_official_compat());
+        assert_eq!(models[0]["compat"].as_object().unwrap().len(), 5);
+        assert_eq!(
+            after["agents"]["defaults"]["model"]["primary"],
+            "clawpanel-router/official/deepseek-flash"
+        );
+        // 既有官方通道条目保持不变
+        assert_eq!(
+            after.pointer("/models/providers/clawpanel-official/models/0/contextWindow"),
+            Some(&json!(128000))
+        );
+
+        // 官方 maxTokens 超过 8192 时强制封顶
+        let (_, capped) = openclaw_plan_after(
+            &conn,
+            &home,
+            &openclaw_dir,
+            "router",
+            "clawpanel-official",
+            "official/oversized",
+        );
+        let capped_model = &capped["models"]["providers"]["clawpanel-router"]["models"][0];
+        assert_eq!(capped_model["contextWindow"], 64000);
+        assert_eq!(capped_model["maxTokens"], 8192);
+        assert_eq!(capped_model["compat"], expected_official_compat());
+
+        // 官方条目缺少元数据时回落默认值 200000 / 2048
+        let (_, defaulted) = openclaw_plan_after(
+            &conn,
+            &home,
+            &openclaw_dir,
+            "router",
+            "clawpanel-official",
+            "official/no-meta",
+        );
+        let defaulted_model = &defaulted["models"]["providers"]["clawpanel-router"]["models"][0];
+        assert_eq!(defaulted_model["contextWindow"], 200000);
+        assert_eq!(defaulted_model["maxTokens"], 2048);
+        assert_eq!(defaulted_model["reasoning"], false);
+        assert_eq!(defaulted_model["input"], json!(["text"]));
+        assert_eq!(defaulted_model["compat"], expected_official_compat());
+
+        // 直连模式选中官方通道会自动升级为 router，同样写入默认 maxTokens 2048 与 compat
+        let (direct_plan, direct_after) = openclaw_plan_after(
+            &conn,
+            &home,
+            &openclaw_dir,
+            "direct",
+            "clawpanel-official",
+            "official/unknown-model",
+        );
+        assert_eq!(direct_plan.route_mode, "router");
+        let direct_model = &direct_after["models"]["providers"]["clawpanel-router"]["models"][0];
+        assert_eq!(direct_model["id"], "official/unknown-model");
+        assert_eq!(direct_model["contextWindow"], 200000);
+        assert_eq!(direct_model["maxTokens"], 2048);
+        assert_eq!(direct_model["compat"], expected_official_compat());
+
+        // 未选渠道但模型带 official/ 前缀时同样识别为官方目标
+        let (_, prefix_after) = openclaw_plan_after(
+            &conn,
+            &home,
+            &openclaw_dir,
+            "router",
+            "",
+            "official/prefix-only",
+        );
+        let prefix_model = &prefix_after["models"]["providers"]["clawpanel-router"]["models"][0];
+        assert_eq!(prefix_model["contextWindow"], 200000);
+        assert_eq!(prefix_model["maxTokens"], 2048);
+        assert_eq!(prefix_model["compat"], expected_official_compat());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn openclaw_apply_preserves_existing_defaults_models_and_syncs_allowlist() {
+        let home = std::env::temp_dir().join(format!(
+            "clawpanel-rs-oc-models-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let openclaw_dir = home.join(".openclaw");
+        std::fs::create_dir_all(&openclaw_dir).unwrap();
+        let conn = open_db_at(&openclaw_dir).unwrap();
+        let initial = json!({
+            "agents": {
+                "defaults": {
+                    "models": {
+                        "qtcool/gpt-5.5": {},
+                        "vendor/custom": {"alias": "keep-me"}
+                    },
+                    "modelPolicy": {"allow": ["qtcool/gpt-5.5"]}
+                }
+            }
+        });
+        std::fs::write(
+            openclaw_dir.join("openclaw.json"),
+            serde_json::to_string_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+
+        let primary = "clawpanel-router/official/deepseek-flash";
+        let (_, after) = openclaw_plan_after(
+            &conn,
+            &home,
+            &openclaw_dir,
+            "router",
+            "clawpanel-official",
+            "official/deepseek-flash",
+        );
+        assert_eq!(after["agents"]["defaults"]["model"]["primary"], primary);
+        let models = after["agents"]["defaults"]["models"].as_object().unwrap();
+        assert_eq!(models.len(), 3);
+        assert_eq!(models.get("qtcool/gpt-5.5"), Some(&json!({})));
+        assert_eq!(
+            models.get("vendor/custom"),
+            Some(&json!({"alias": "keep-me"}))
+        );
+        assert_eq!(models.get(primary), Some(&json!({})));
+        let allow = after["agents"]["defaults"]["modelPolicy"]["allow"]
+            .as_array()
+            .unwrap();
+        assert_eq!(allow, &vec![json!("qtcool/gpt-5.5"), json!(primary)]);
+
+        // 幂等：将结果写回后再次应用，不重复追加主模型或 allow 条目
+        std::fs::write(
+            openclaw_dir.join("openclaw.json"),
+            serde_json::to_string_pretty(&after).unwrap(),
+        )
+        .unwrap();
+        let (_, again) = openclaw_plan_after(
+            &conn,
+            &home,
+            &openclaw_dir,
+            "router",
+            "clawpanel-official",
+            "official/deepseek-flash",
+        );
+        let models_again = again["agents"]["defaults"]["models"].as_object().unwrap();
+        assert_eq!(models_again.len(), 3);
+        assert_eq!(models_again.get("qtcool/gpt-5.5"), Some(&json!({})));
+        assert_eq!(models_again.get(primary), Some(&json!({})));
+        let allow_again = again["agents"]["defaults"]["modelPolicy"]["allow"]
+            .as_array()
+            .unwrap();
+        assert_eq!(allow_again, &vec![json!("qtcool/gpt-5.5"), json!(primary)]);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn openclaw_apply_never_creates_defaults_models_when_absent_or_empty() {
+        let home = std::env::temp_dir().join(format!(
+            "clawpanel-rs-oc-allowany-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let openclaw_dir = home.join(".openclaw");
+        std::fs::create_dir_all(&openclaw_dir).unwrap();
+        let conn = open_db_at(&openclaw_dir).unwrap();
+
+        // 缺失 agents.defaults.models：不得创建，保留 OpenClaw 2026.8.1 默认放行任意模型的行为
+        std::fs::write(
+            openclaw_dir.join("openclaw.json"),
+            "{\"agents\":{\"defaults\":{\"model\":{\"primary\":\"old/old\"}}}}\n",
+        )
+        .unwrap();
+        let (_, after) = openclaw_plan_after(
+            &conn,
+            &home,
+            &openclaw_dir,
+            "router",
+            "clawpanel-official",
+            "official/deepseek-flash",
+        );
+        assert_eq!(
+            after["agents"]["defaults"]["model"]["primary"],
+            "clawpanel-router/official/deepseek-flash"
+        );
+        assert!(
+            after.pointer("/agents/defaults/models").is_none(),
+            "不得凭空创建 agents.defaults.models"
+        );
+        assert!(
+            after.pointer("/agents/defaults/modelPolicy").is_none(),
+            "不得凭空创建 modelPolicy"
+        );
+
+        // 空白名单已存在时也不登记主模型，且保持为空对象
+        std::fs::write(
+            openclaw_dir.join("openclaw.json"),
+            "{\"agents\":{\"defaults\":{\"models\":{}}}}\n",
+        )
+        .unwrap();
+        let (_, empty) = openclaw_plan_after(
+            &conn,
+            &home,
+            &openclaw_dir,
+            "router",
+            "clawpanel-official",
+            "official/deepseek-flash",
+        );
+        assert_eq!(
+            empty["agents"]["defaults"]["model"]["primary"],
+            "clawpanel-router/official/deepseek-flash"
+        );
+        let empty_models = empty
+            .pointer("/agents/defaults/models")
+            .and_then(Value::as_object)
+            .unwrap();
+        assert!(empty_models.is_empty(), "空 models 不得被插入主模型");
+        assert!(empty.pointer("/agents/defaults/modelPolicy").is_none());
+
+        // 连 agents 都不存在时同样不创建 models
+        std::fs::write(openclaw_dir.join("openclaw.json"), "{}\n").unwrap();
+        let (_, bare) = openclaw_plan_after(
+            &conn,
+            &home,
+            &openclaw_dir,
+            "router",
+            "clawpanel-official",
+            "official/deepseek-flash",
+        );
+        assert_eq!(
+            bare["agents"]["defaults"]["model"]["primary"],
+            "clawpanel-router/official/deepseek-flash"
+        );
+        assert!(bare.pointer("/agents/defaults/models").is_none());
+        assert!(bare.pointer("/agents/defaults/modelPolicy").is_none());
 
         let _ = std::fs::remove_dir_all(&home);
     }

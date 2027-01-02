@@ -616,6 +616,187 @@ function isValidPngBytes(bytes, expectedW, expectedH, maxBytes) {
   return ended
 }
 
+/** 判断是否为可安全展开的普通对象（非 null、非数组） */
+function isPlainObjectRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * 将 OpenClaw 等客户端构造的对话请求归一化为官网 /v1/chat/completions 严格契约：
+ * 仅保留 13 个顶层字段，修正 developer 角色、多段文本、空工具调用、token 上限与工具列表。
+ * 深拷贝输入，绝不修改调用方对象；非普通对象原样返回。
+ */
+export function sanitizeOfficialChatBody(body, catalogModels = []) {
+  if (!isPlainObjectRecord(body)) return body
+  let out
+  try {
+    // 通过 JSON 往返安全深拷贝，剔除不可序列化字段且不触碰调用方对象
+    out = JSON.parse(JSON.stringify(body))
+  } catch {
+    return body
+  }
+  if (!isPlainObjectRecord(out)) return body
+
+  const allowedKeys = new Set([
+    'model', 'messages', 'stream', 'stream_options', 'max_tokens', 'max_completion_tokens',
+    'temperature', 'top_p', 'stop', 'tools', 'tool_choice', 'n', 'parallel_tool_calls',
+  ])
+  for (const key of Object.keys(out)) {
+    if (!allowedKeys.has(key)) delete out[key]
+  }
+
+  // 目录既支持数组，也兼容 { data: [...] } 形态
+  const catalog = Array.isArray(catalogModels)
+    ? catalogModels
+    : (Array.isArray(catalogModels?.data) ? catalogModels.data : [])
+  const catalogModel = catalog.find(m => isPlainObjectRecord(m) && m.id === out.model) || null
+  const maxOutCap = Math.min(
+    8192,
+    Math.max(1, Number.isSafeInteger(catalogModel?.max_output_tokens) && catalogModel.max_output_tokens > 0 ? catalogModel.max_output_tokens : 8192)
+  )
+
+  // token 上限：优先 max_tokens，其次 max_completion_tokens；非法值一律清除，最终统一写入 max_tokens
+  const hasMaxTokens = Number.isSafeInteger(out.max_tokens) && out.max_tokens >= 1
+  const hasMaxCompletion = Number.isSafeInteger(out.max_completion_tokens) && out.max_completion_tokens >= 1
+  const requestedLimit = hasMaxTokens ? out.max_tokens : (hasMaxCompletion ? out.max_completion_tokens : null)
+  delete out.max_completion_tokens
+  if (requestedLimit !== null) out.max_tokens = Math.min(maxOutCap, Math.max(1, requestedLimit))
+  else delete out.max_tokens
+
+  // stream_options 仅允许在流式请求中出现，且只保留布尔型 include_usage
+  if (out.stream !== true) {
+    delete out.stream_options
+  } else if (isPlainObjectRecord(out.stream_options)) {
+    const nextStreamOptions = {}
+    if (typeof out.stream_options.include_usage === 'boolean') nextStreamOptions.include_usage = out.stream_options.include_usage
+    if (Object.keys(nextStreamOptions).length > 0) out.stream_options = nextStreamOptions
+    else delete out.stream_options
+  } else {
+    delete out.stream_options
+  }
+
+  // 官网不接受 null 的 n，但也不擅自改写其他非法值（如 n: 2），交由上游判定
+  if (out.n === null) delete out.n
+
+  // 消息归一化：剔除客户端私有字段，统一角色与内容形态
+  if (Array.isArray(out.messages)) {
+    const strippedMessageKeys = [
+      'cache_control', 'reasoning_content', 'reasoning', 'timestamp', '__openclaw',
+      'annotations', 'refusal', 'provider_specific_fields',
+    ]
+    for (const msg of out.messages) {
+      if (!isPlainObjectRecord(msg)) continue
+      for (const key of strippedMessageKeys) delete msg[key]
+      if (msg.role === 'developer') msg.role = 'system'
+      if (Array.isArray(msg.tool_calls) && msg.tool_calls.length === 0) delete msg.tool_calls
+      if (Array.isArray(msg.content)) {
+        if (msg.content.length === 0) {
+          msg.content = ''
+        } else {
+          // 仅当全部为纯文本分片（且不带图片字段）时拼接为字符串；多模态数组保持原样
+          const textOnly = msg.content.every(item => isPlainObjectRecord(item)
+            && ['text', 'input_text', 'output_text'].includes(item.type)
+            && typeof item.text === 'string'
+            && !('image_url' in item) && !('image' in item) && !('input_image' in item))
+          if (textOnly) msg.content = msg.content.map(item => item.text).join('')
+        }
+      }
+      // assistant 携带工具调用时允许 content 为 null，其余场景统一补为空字符串
+      if (msg.content === null && !(msg.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0)) {
+        msg.content = ''
+      }
+    }
+    // 合并开头连续的 system（含已转换的 developer）字符串消息，遇到非 system 或非字符串内容立即停止
+    let leadingSystemCount = 0
+    while (leadingSystemCount < out.messages.length) {
+      const msg = out.messages[leadingSystemCount]
+      if (!isPlainObjectRecord(msg) || msg.role !== 'system' || typeof msg.content !== 'string') break
+      leadingSystemCount += 1
+    }
+    if (leadingSystemCount > 1) {
+      const mergedTexts = []
+      for (let i = 0; i < leadingSystemCount; i++) {
+        const text = out.messages[i].content
+        if (text) mergedTexts.push(text)
+      }
+      out.messages = [
+        { ...out.messages[0], role: 'system', content: mergedTexts.join('\n\n') },
+        ...out.messages.slice(leadingSystemCount),
+      ]
+    }
+  }
+
+  // 工具归一化：能力禁用、空列表或 null 时整体移除工具相关字段
+  const toolsDisabled = catalogModel?.capabilities?.tool_calls === false
+  const toolNameOf = tool => (isPlainObjectRecord(tool) && isPlainObjectRecord(tool.function) && typeof tool.function.name === 'string'
+    ? tool.function.name
+    : null)
+  if (toolsDisabled || (Array.isArray(out.tools) && out.tools.length === 0) || out.tools === null) {
+    delete out.tools
+    delete out.tool_choice
+    delete out.parallel_tool_calls
+  } else if (Array.isArray(out.tools) && out.tools.length > 0) {
+    for (const tool of out.tools) {
+      if (!isPlainObjectRecord(tool)) continue
+      delete tool.cache_control
+      if (isPlainObjectRecord(tool.function)) delete tool.function.cache_control
+    }
+    if (out.tools.length > 32) {
+      const keptIndexes = new Set()
+      const keepIndex = idx => {
+        if (!Number.isInteger(idx) || idx < 0 || idx >= out.tools.length || keptIndexes.has(idx) || keptIndexes.size >= 32) return
+        keptIndexes.add(idx)
+      }
+      // 优先级 (a)：tool_choice 指定的工具
+      const choiceName = isPlainObjectRecord(out.tool_choice) && isPlainObjectRecord(out.tool_choice.function)
+        ? out.tool_choice.function.name
+        : null
+      if (typeof choiceName === 'string' && choiceName) {
+        keepIndex(out.tools.findIndex(tool => toolNameOf(tool) === choiceName))
+      }
+      // 优先级 (b)：历史消息 tool_calls 中引用过的工具
+      const referencedNames = new Set()
+      if (Array.isArray(out.messages)) {
+        for (const msg of out.messages) {
+          if (!isPlainObjectRecord(msg) || !Array.isArray(msg.tool_calls)) continue
+          for (const call of msg.tool_calls) {
+            const name = isPlainObjectRecord(call) && isPlainObjectRecord(call.function) ? call.function.name : null
+            if (typeof name === 'string' && name) referencedNames.add(name)
+          }
+        }
+      }
+      if (referencedNames.size > 0) {
+        for (let i = 0; i < out.tools.length && keptIndexes.size < 32; i++) {
+          const name = toolNameOf(out.tools[i])
+          if (name && referencedNames.has(name)) keepIndex(i)
+        }
+      }
+      // 优先级 (c)：其余工具按原始顺序补足至 32 个；输出仍保持工具原始顺序
+      for (let i = 0; i < out.tools.length && keptIndexes.size < 32; i++) keepIndex(i)
+      out.tools = out.tools.filter((_, index) => keptIndexes.has(index))
+    }
+    // 裁剪后若 tool_choice 指向不存在的工具，必须移除，避免上游因未知工具名拒绝
+    const finalChoiceName = isPlainObjectRecord(out.tool_choice) && isPlainObjectRecord(out.tool_choice.function)
+      ? out.tool_choice.function.name
+      : null
+    // 空字符串同样视为无法指向有效工具，必须一并清理
+    if (isPlainObjectRecord(out.tool_choice) && typeof finalChoiceName === 'string') {
+      const availableNames = new Set()
+      for (const tool of out.tools) {
+        const name = toolNameOf(tool)
+        if (name) availableNames.add(name)
+      }
+      if (!availableNames.has(finalChoiceName)) delete out.tool_choice
+    }
+  }
+  // 未携带 tools 时不存在可指向的工具，tool_choice 必须与 parallel_tool_calls 一并剔除
+  if (!('tools' in out)) delete out.tool_choice
+  // parallel_tool_calls 仅在携带工具且显式为 false 时保留，其余情况一律剔除
+  if (!('tools' in out) || out.parallel_tool_calls !== false) delete out.parallel_tool_calls
+
+  return out
+}
+
 function validateModelRequestBody(body, isCliEngine = false) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw new Error('invalid_official_request')
@@ -2651,7 +2832,13 @@ export function createPlatformWebRuntime({
       || state.vault?.eligible_model_ids?.[0]
       || ''
     if (!model) throw new Error('official_models_unavailable')
-    const bodyObj = { ...payloadObj, model }
+    // 冷启动时模型目录为空，先尽力拉取一次以缓存 max_output_tokens 与工具能力，失败不阻断对话
+    if (!Array.isArray(state.models?.data) || state.models.data.length === 0) {
+      try {
+        await fetchModels(model, runtimeName)
+      } catch {}
+    }
+    const bodyObj = sanitizeOfficialChatBody({ ...payloadObj, model }, state.models?.data || [])
     const session = await getModelCredential(epoch, model, runtimeName)
     const keyPair = vaultKeyPair()
     const wire = await sendRequest({
